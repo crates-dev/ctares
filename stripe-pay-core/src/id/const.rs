@@ -39,3 +39,9 @@ pub(crate) const PREFIX3_REFUND: u32 = u32::from_le_bytes(*b"re_\0");
 
 /// Packed 3-byte little-endian prefix for webhook Event (`evt`).
 pub(crate) const PREFIX3_EVENT: u32 = u32::from_le_bytes(*b"evt\0");
+
+/// Packed 4-byte native-endian prefix for Customer (`cus_`).
+pub(crate) const PREFIX4_CUSTOMER: u32 = u32::from_ne_bytes(*b"cus_");
+
+/// Packed 4-byte native-endian prefix for webhook Event (`evt_`).
+pub(crate) const PREFIX4_EVENT: u32 = u32::from_ne_bytes(*b"evt_");

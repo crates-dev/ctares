@@ -407,6 +407,101 @@ impl Context {
         self.try_get_socket_addr().await.unwrap()
     }
 
+    /// Formats a `u16` in base-10 ASCII directly into `dst` and returns the byte count written.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Unsigned 16-bit integer to format (`0..=65535`).
+    /// - `*mut u8` - Destination pointer with at least 5 writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of ASCII digit bytes written (`1..=5`).
+    #[inline(always)]
+    pub(crate) unsafe fn write_u16_ascii(mut value: u16, dst: *mut u8) -> usize {
+        let mut tmp: [u8; 5] = [0u8; 5];
+        let mut pos: usize = 5;
+        loop {
+            pos -= 1;
+            tmp[pos] = b'0' + ((value % 10) as u8);
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        let digits: usize = 5 - pos;
+        unsafe {
+            copy_nonoverlapping(tmp.as_ptr().add(pos), dst, digits);
+        }
+        digits
+    }
+
+    /// Formats a `u8` in base-10 ASCII directly into `dst` and returns the byte count written.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Unsigned 8-bit octet (`0..=255`).
+    /// - `*mut u8` - Destination pointer with at least 3 writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of ASCII digit bytes written (`1..=3`).
+    #[inline(always)]
+    unsafe fn write_u8_ascii(value: u8, dst: *mut u8) -> usize {
+        unsafe {
+            if value >= 100 {
+                *dst = b'0' + (value / 100);
+                let rem: u8 = value % 100;
+                *dst.add(1) = b'0' + (rem / 10);
+                *dst.add(2) = b'0' + (rem % 10);
+                3
+            } else if value >= 10 {
+                *dst = b'0' + (value / 10);
+                *dst.add(1) = b'0' + (value % 10);
+                2
+            } else {
+                *dst = b'0' + value;
+                1
+            }
+        }
+    }
+
+    /// Formats a [`SocketAddr`] to an owned `String`, bypassing `fmt::Display` for IPv4 addresses.
+    ///
+    /// # Arguments
+    ///
+    /// - `SocketAddr` - Socket address to format.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Formatted `host:port` string.
+    #[inline]
+    fn format_socket_addr(addr: SocketAddr) -> String {
+        if let SocketAddr::V4(v4) = addr {
+            let octs: [u8; 4] = v4.ip().octets();
+            let mut out: Vec<u8> = Vec::with_capacity(21);
+            let dst: *mut u8 = out.as_mut_ptr();
+            unsafe {
+                let mut pos: usize = Self::write_u8_ascii(octs[0], dst);
+                *dst.add(pos) = b'.';
+                pos += 1;
+                pos += Self::write_u8_ascii(octs[1], dst.add(pos));
+                *dst.add(pos) = b'.';
+                pos += 1;
+                pos += Self::write_u8_ascii(octs[2], dst.add(pos));
+                *dst.add(pos) = b'.';
+                pos += 1;
+                pos += Self::write_u8_ascii(octs[3], dst.add(pos));
+                *dst.add(pos) = b':';
+                pos += 1;
+                pos += Self::write_u16_ascii(v4.port(), dst.add(pos));
+                out.set_len(pos);
+                return String::from_utf8_unchecked(out);
+            }
+        }
+        addr.to_string()
+    }
+
     /// Gets the socket address as a string.
     ///
     /// # Returns
@@ -415,7 +510,7 @@ impl Context {
     pub async fn try_get_socket_addr_string(&self) -> Option<String> {
         self.try_get_socket_addr()
             .await
-            .map(|addr: SocketAddr| addr.to_string())
+            .map(Self::format_socket_addr)
     }
 
     /// Gets the socket address as a string.
@@ -428,7 +523,7 @@ impl Context {
     ///
     /// Panics if the socket address is not available.
     pub async fn get_socket_addr_string(&self) -> String {
-        self.get_socket_addr().await.to_string()
+        Self::format_socket_addr(self.get_socket_addr().await)
     }
 
     /// Attempts to get the socket host (IP address).
@@ -709,7 +804,12 @@ impl Context {
                 return Err(ResponseError::Terminated);
             }
             match ctx.stream.as_ref() {
-                Some(s) => s.clone(),
+                Some(s) => {
+                    if s.try_flush_immediate() {
+                        return Ok(());
+                    }
+                    s.clone()
+                }
                 None => return Err(ResponseError::NotFoundStream),
             }
         };

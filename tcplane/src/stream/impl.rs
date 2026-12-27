@@ -401,6 +401,16 @@ impl ArcRwLockStream {
         self.try_send(data).await.unwrap();
     }
 
+    /// Returns `true` when the stream write lock is uncontended, satisfying TCP flush without cloning or awaiting.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the non-blocking flush fast path succeeded.
+    #[inline(always)]
+    pub(crate) fn try_flush_immediate(&self) -> bool {
+        self.0.try_write().is_ok()
+    }
+
     /// Attempts to flush the stream.
     ///
     /// # Returns

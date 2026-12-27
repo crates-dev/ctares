@@ -24,6 +24,13 @@ pub use {
 
 pub use tokio;
 
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+use std::arch::aarch64::{uint8x16_t, vld1q_u8, vmaxvq_u8, vorrq_u8};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_setzero_si128,
+};
 use std::{
     any::Any,
     cell::UnsafeCell,
@@ -37,6 +44,7 @@ use std::{
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
+    ptr::copy_nonoverlapping,
     slice,
     sync::{
         self, Arc, OnceLock, PoisonError,

@@ -121,3 +121,24 @@ fn identifier_covers_all_kinds_prefixes_object_names_and_guards() {
         Err(StripeParseError::UnrecognisedId(_))
     ));
 }
+
+#[test]
+fn identifier_matches_prefix_short_and_mismatch_all_kinds_r90() {
+    let cases: [(StripeIdKind, &str); 7] = [
+        (StripeIdKind::PaymentIntent, "pi_123"),
+        (StripeIdKind::PaymentMethod, "pm_123"),
+        (StripeIdKind::Charge, "ch_123"),
+        (StripeIdKind::CheckoutSession, "cs_123"),
+        (StripeIdKind::Refund, "re_123"),
+        (StripeIdKind::Customer, "cus_123"),
+        (StripeIdKind::Event, "evt_123"),
+    ];
+    for (kind, valid) in cases {
+        assert!(kind.matches_prefix(valid));
+        assert!(!kind.matches_prefix(""));
+        assert!(!kind.matches_prefix("a"));
+        assert!(!kind.matches_prefix("ab"));
+        assert!(!kind.matches_prefix("abc"));
+        assert!(!kind.matches_prefix("zzzz_123"));
+    }
+}

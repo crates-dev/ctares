@@ -615,7 +615,7 @@ impl CompareVersion {
     /// - `bool` - `true` when `version` is syntactically valid.
     #[inline(always)]
     pub fn is_valid(version: &str) -> bool {
-        Version::try_parse_packed_u64(version).is_some() || Version::parse_fast(version).is_ok()
+        Version::parse_fast(version).is_ok()
     }
 
     /// Compares two version strings and returns a `VersionLevel` enum.
@@ -958,64 +958,6 @@ impl CompareVersion {
         Ok(())
     }
 
-    /// Evaluates a single comparator against a packed 64-bit numeric semver key when RHS also fits in packed form.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Packed target version key `(major << 42) | (minor << 21) | patch`.
-    /// - `&str` - Comparator expression (`^`, `~`, `>=`, `<=`, `>`, `<`, or `=`).
-    ///
-    /// # Returns
-    ///
-    /// - `Option<bool>` - Match result on packed fast-path hit, or `None` to fall back to general parsing.
-    #[inline(always)]
-    fn matches_comparator_packed(target: u64, comparator: &str) -> Option<bool> {
-        let bytes: &[u8] = comparator.as_bytes();
-        if bytes.is_empty() {
-            return None;
-        }
-        match bytes[0] {
-            CARET_BYTE => {
-                let rhs: u64 =
-                    Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(1..) })?;
-                Some((target >> PACKED_MAJOR_SHIFT) == (rhs >> PACKED_MAJOR_SHIFT) && target >= rhs)
-            }
-            TILDE_BYTE => {
-                let rhs: u64 =
-                    Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(1..) })?;
-                Some((target >> PACKED_MINOR_SHIFT) == (rhs >> PACKED_MINOR_SHIFT) && target >= rhs)
-            }
-            EQ_BYTE => {
-                let rhs: u64 =
-                    Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(1..) })?;
-                Some(target == rhs)
-            }
-            GT_BYTE => {
-                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
-                    let rhs: u64 =
-                        Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(2..) })?;
-                    Some(target >= rhs)
-                } else {
-                    let rhs: u64 =
-                        Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(1..) })?;
-                    Some(target > rhs)
-                }
-            }
-            LT_BYTE => {
-                if bytes.len() >= 2 && bytes[1] == EQ_BYTE {
-                    let rhs: u64 =
-                        Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(2..) })?;
-                    Some(target <= rhs)
-                } else {
-                    let rhs: u64 =
-                        Version::try_parse_packed_u64(unsafe { comparator.get_unchecked(1..) })?;
-                    Some(target < rhs)
-                }
-            }
-            _ => None,
-        }
-    }
-
     /// Checks whether a version satisfies a comparator (`^`, `~`, `>=`, `<=`, `>`, `<`, or `=`).
     ///
     /// # Arguments
@@ -1041,13 +983,6 @@ impl CompareVersion {
         {
             return Err(VersionError::InvalidRangeFormat);
         }
-        if let Some(t_packed) = Version::try_parse_packed_u64(version) {
-            if let Some(matched) = Self::matches_comparator_packed(t_packed, comparator) {
-                return Ok(matched);
-            }
-            let target: Version<'_> = Version::from_packed_u64(t_packed);
-            return Self::matches_comparator_parsed(&target, comparator);
-        }
         let target: Version<'_> = Version::parse_fast(version).map_err(Version::tag_to_error)?;
         Self::matches_comparator_parsed(&target, comparator)
     }
@@ -1065,24 +1000,6 @@ impl CompareVersion {
     #[inline]
     pub fn satisfies_all(version: &str, comparators: &[&str]) -> Result<bool, VersionError> {
         if comparators.is_empty() {
-            return Ok(true);
-        }
-        if let Some(t_packed) = Version::try_parse_packed_u64(version) {
-            for (idx, &comparator) in comparators.iter().enumerate() {
-                match Self::matches_comparator_packed(t_packed, comparator) {
-                    Some(true) => {}
-                    Some(false) => return Ok(false),
-                    None => {
-                        let target: Version<'_> = Version::from_packed_u64(t_packed);
-                        for &rest_comp in &comparators[idx..] {
-                            if !Self::matches_comparator_parsed(&target, rest_comp)? {
-                                return Ok(false);
-                            }
-                        }
-                        return Ok(true);
-                    }
-                }
-            }
             return Ok(true);
         }
         let target: Version<'_> = Version::parse_fast(version).map_err(Version::tag_to_error)?;

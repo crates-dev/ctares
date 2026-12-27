@@ -102,3 +102,52 @@ fn test_try_send_vectored_stack_and_heap_paths() {
         assert_eq!(ctx_unique.get_request().await, b"shared-req");
     });
 }
+
+#[test]
+fn test_simd_trailing_zeros_socket_addr_formats_and_contended_flush_r90() {
+    let mut padded: Vec<u8> = vec![0u8; 200];
+    padded[0] = 1;
+    padded[9] = 9;
+    assert_eq!(ListUtils::remove_trailing_zeros(&mut padded).len(), 10);
+    let mut near_end: Vec<u8> = vec![0u8; 80];
+    near_end[70] = 7;
+    assert_eq!(ListUtils::remove_trailing_zeros(&mut near_end).len(), 71);
+    let mut all_zero_128: Vec<u8> = vec![0u8; 128];
+    assert!(ListUtils::remove_trailing_zeros(&mut all_zero_128).is_empty());
+    let mut all_zero_32: Vec<u8> = vec![0u8; 32];
+    assert!(ListUtils::remove_trailing_zeros(&mut all_zero_32).is_empty());
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 0), "127.0.0.1:0");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 42), "127.0.0.1:42");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 8080), "127.0.0.1:8080");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 65535), "127.0.0.1:65535");
+    let runtime: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+        let (server, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+        let v4_addr: SocketAddr = SocketAddr::from(([10u8, 20, 128, 1], 65000));
+        let v4_stream: ArcRwLockStream = ArcRwLockStream::from_stream_with_addr(client, v4_addr);
+        let ctx_v4: Context = Context::from(v4_stream.clone());
+        assert_eq!(
+            ctx_v4.try_get_socket_addr_string().await.as_deref(),
+            Some("10.20.128.1:65000")
+        );
+        let v6_addr: SocketAddr = SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], 8080));
+        let v6_stream: ArcRwLockStream = ArcRwLockStream::from_stream_with_addr(server, v6_addr);
+        let ctx_v6: Context = Context::from(v6_stream);
+        assert_eq!(
+            ctx_v6.try_get_socket_addr_string().await.as_deref(),
+            Some("[::1]:8080")
+        );
+        let hold_s: ArcRwLockStream = v4_stream.clone();
+        let holder: JoinHandle<()> = tokio::spawn(async move {
+            let held_w: RwLockWriteGuard<'_, TcpStream> = hold_s.write().await;
+            sleep(Duration::from_millis(25)).await;
+            drop(held_w);
+        });
+        sleep(Duration::from_millis(5)).await;
+        ctx_v4.try_flush().await.unwrap();
+        holder.await.unwrap();
+    });
+}

@@ -47,6 +47,17 @@ pub(crate) struct ExtraBlockSummary {
     pub(crate) empty: u64,
 }
 
+/// Deferred unconstrained (`None`) anchor bitmask accumulators used during batch [`GlobSet::compile`].
+#[derive(Debug, Default)]
+pub(crate) struct DeferredWildMasks {
+    /// Deferred `(first, second, penult, last)` wild masks for inline block 0.
+    pub(crate) block0: [u64; 4],
+    /// Deferred wild masks per overflow [`AnchorBlock`].
+    pub(crate) extra: Vec<[u64; 4]>,
+    /// Deferred `(first, last)` wild masks per [`ExtraBlockSummary`].
+    pub(crate) summary: Vec<[u64; 2]>,
+}
+
 /// Open-addressed hash slot mapping a static directory prefix (1-segment or 2-segment) to an inline matcher or branch chain.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DirPrefixSlot {

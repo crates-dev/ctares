@@ -487,3 +487,41 @@ fn test_copy_text_fast_65_to_600b_styled_outputs_r81() {
         assert_eq!(seg.to_ansi_string(), out);
     }
 }
+
+#[test]
+fn test_color_contrast_use_lut_all_81_pairs_r90() {
+    let all_colors: [Color; 9] = [
+        Color::Default,
+        Color::Black,
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::Magenta,
+        Color::Cyan,
+        Color::White,
+    ];
+    for &fg in &all_colors {
+        for &bg in &all_colors {
+            let fg_t: ColorType = ColorType::Use(fg);
+            let bg_t: ColorType = ColorType::Use(bg);
+            let fg_rgb: (u8, u8, u8) = ColorContrast::extract_rgb_from_color_type(&fg_t);
+            let bg_rgb: (u8, u8, u8) = ColorContrast::extract_rgb_from_color_type(&bg_t);
+            let expected_ok: bool = ColorContrast::calculate_contrast_ratio(fg_rgb, bg_rgb) >= 4.5;
+            assert_eq!(
+                ColorContrast::has_sufficient_contrast(&fg_t, &bg_t),
+                expected_ok
+            );
+            let adjusted: ColorType = ColorContrast::ensure_sufficient_contrast(&fg_t, &bg_t);
+            if expected_ok {
+                assert_eq!(adjusted, fg_t);
+            } else {
+                let expected_adj: ColorType = ColorContrast::ensure_sufficient_contrast(
+                    &ColorType::Rgb(fg_rgb.0, fg_rgb.1, fg_rgb.2),
+                    &ColorType::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2),
+                );
+                assert_eq!(adjusted, expected_adj);
+            }
+        }
+    }
+}

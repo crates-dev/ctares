@@ -1,3 +1,5 @@
+use super::*;
+
 /// Default color (no formatting).
 pub(crate) const DEFAULT: &str = "";
 
@@ -733,6 +735,126 @@ pub(crate) const LIGHTEN_RGB_LUT: [u8; 256] = {
         let scaled: u8 = ((i as f64) * 2.5) as u8;
         table[i] = if scaled > 200 { scaled } else { 200 };
         i += 1;
+    }
+    table
+};
+
+/// Precomputed WCAG 4.5:1 sufficiency flags for all `9 * 9 = 81` `(Color, Color)` pairs.
+pub(crate) const USE_CONTRAST_OK_LUT: [bool; 81] = {
+    let color_rgb: [(u8, u8, u8); 9] = [
+        (128, 128, 128),
+        (0, 0, 0),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    let mut table: [bool; 81] = [false; 81];
+    let mut fg: usize = 0;
+    while fg < 9 {
+        let (tr, tg, tb): (u8, u8, u8) = color_rgb[fg];
+        let t_lum: f64 =
+            SRGB_LUM_R[tr as usize] + SRGB_LUM_G[tg as usize] + SRGB_LUM_B[tb as usize];
+        let mut bg: usize = 0;
+        while bg < 9 {
+            let (br, bgr, bb): (u8, u8, u8) = color_rgb[bg];
+            let b_lum: f64 =
+                SRGB_LUM_R[br as usize] + SRGB_LUM_G[bgr as usize] + SRGB_LUM_B[bb as usize];
+            let lighter: f64 = if t_lum > b_lum { t_lum } else { b_lum };
+            let darker: f64 = if t_lum < b_lum { t_lum } else { b_lum };
+            table[fg * 9 + bg] = (lighter + 0.05) >= 4.5 * (darker + 0.05);
+            bg += 1;
+        }
+        fg += 1;
+    }
+    table
+};
+
+/// Precomputed WCAG contrast-adjusted [`ColorType`] results for all `9 * 9 = 81` `(Color, Color)` pairs.
+pub(crate) const USE_CONTRAST_ADJUSTED_LUT: [ColorType; 81] = {
+    let colors: [Color; 9] = [
+        Color::Default,
+        Color::Black,
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::Magenta,
+        Color::Cyan,
+        Color::White,
+    ];
+    let color_rgb: [(u8, u8, u8); 9] = [
+        (128, 128, 128),
+        (0, 0, 0),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    let mut table: [ColorType; 81] = [ColorType::Use(Color::Default); 81];
+    let mut fg: usize = 0;
+    while fg < 9 {
+        let (tr, tg, tb): (u8, u8, u8) = color_rgb[fg];
+        let mut bg: usize = 0;
+        while bg < 9 {
+            let entry: ColorType = if fg == 0 && bg == 0 {
+                ColorType::Rgb(255, 255, 255)
+            } else if USE_CONTRAST_OK_LUT[fg * 9 + bg] {
+                ColorType::Use(colors[fg])
+            } else {
+                let (br, bgr, bb): (u8, u8, u8) = color_rgb[bg];
+                let b_lum: f64 =
+                    SRGB_LUM_R[br as usize] + SRGB_LUM_G[bgr as usize] + SRGB_LUM_B[bb as usize];
+                if b_lum > 0.5 {
+                    let max_ch: u8 = if tr >= tg && tr >= tb {
+                        tr
+                    } else if tg >= tb {
+                        tg
+                    } else {
+                        tb
+                    };
+                    if max_ch == 0 {
+                        ColorType::Rgb(0, 0, 0)
+                    } else {
+                        let nr: u8 = DARKEN_RGB_LUT[tr as usize];
+                        let ng: u8 = DARKEN_RGB_LUT[tg as usize];
+                        let nb: u8 = DARKEN_RGB_LUT[tb as usize];
+                        let n_lum: f64 = SRGB_LUM_R[nr as usize]
+                            + SRGB_LUM_G[ng as usize]
+                            + SRGB_LUM_B[nb as usize];
+                        let l2: f64 = if n_lum > b_lum { n_lum } else { b_lum };
+                        let d2: f64 = if n_lum < b_lum { n_lum } else { b_lum };
+                        if (l2 + 0.05) >= 4.5 * (d2 + 0.05) {
+                            ColorType::Rgb(nr, ng, nb)
+                        } else {
+                            ColorType::Rgb(0, 0, 0)
+                        }
+                    }
+                } else {
+                    let nr: u8 = LIGHTEN_RGB_LUT[tr as usize];
+                    let ng: u8 = LIGHTEN_RGB_LUT[tg as usize];
+                    let nb: u8 = LIGHTEN_RGB_LUT[tb as usize];
+                    let n_lum: f64 =
+                        SRGB_LUM_R[nr as usize] + SRGB_LUM_G[ng as usize] + SRGB_LUM_B[nb as usize];
+                    let l2: f64 = if n_lum > b_lum { n_lum } else { b_lum };
+                    let d2: f64 = if n_lum < b_lum { n_lum } else { b_lum };
+                    if (l2 + 0.05) >= 4.5 * (d2 + 0.05) {
+                        ColorType::Rgb(nr, ng, nb)
+                    } else {
+                        ColorType::Rgb(255, 255, 255)
+                    }
+                }
+            };
+            table[fg * 9 + bg] = entry;
+            bg += 1;
+        }
+        fg += 1;
     }
     table
 };

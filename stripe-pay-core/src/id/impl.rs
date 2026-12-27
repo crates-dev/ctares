@@ -52,13 +52,40 @@ impl StripeIdKind {
     ///
     /// - `bool` - `true` when the value starts with this family's
     ///   prefix followed by an underscore.
-    #[inline]
+    #[inline(always)]
     pub fn matches_prefix(&self, value: &str) -> bool {
-        let prefix: &[u8] = self.prefix().as_bytes();
         let bytes: &[u8] = value.as_bytes();
-        bytes.len() > prefix.len()
-            && bytes[prefix.len()] == UNDERSCORE_BYTE
-            && &bytes[..prefix.len()] == prefix
+        let len: usize = bytes.len();
+        match self {
+            StripeIdKind::PaymentIntent => {
+                len >= 3
+                    && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+                        == PREFIX3_PAYMENT_INTENT
+            }
+            StripeIdKind::PaymentMethod => {
+                len >= 3
+                    && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+                        == PREFIX3_PAYMENT_METHOD
+            }
+            StripeIdKind::Charge => {
+                len >= 3 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]) == PREFIX3_CHARGE
+            }
+            StripeIdKind::CheckoutSession => {
+                len >= 3
+                    && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+                        == PREFIX3_CHECKOUT_SESSION
+            }
+            StripeIdKind::Refund => {
+                len >= 3 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]) == PREFIX3_REFUND
+            }
+            StripeIdKind::Customer => {
+                len >= 4
+                    && unsafe { read_unaligned(bytes.as_ptr().cast::<u32>()) } == PREFIX4_CUSTOMER
+            }
+            StripeIdKind::Event => {
+                len >= 4 && unsafe { read_unaligned(bytes.as_ptr().cast::<u32>()) } == PREFIX4_EVENT
+            }
+        }
     }
 }
 

@@ -1601,7 +1601,7 @@ impl Utf8Chunker {
         out.reserve(est);
         let mut pos: usize = 0;
         let stride4: usize = max_bytes.saturating_mul(4);
-        if max_bytes <= 8 && len >= 64 && Self::is_all_ascii_simd(bytes) {
+        if max_bytes <= 32 && len >= 64 && Self::is_all_ascii_simd(bytes) {
             let dst: *mut &'a str = out.as_mut_ptr();
             let mut written: usize = 0;
             let step2: usize = max_bytes * 2;

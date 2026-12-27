@@ -3269,8 +3269,40 @@ impl CronSchedule {
         } else {
             0
         };
-        let first_month: u8 = months.trailing_zeros() as u8;
+        let single_zero_sec: bool = *seconds == 1;
         let simple_weekdays: bool = *months == ALL_MONTHS_MASK && !*day_restricted;
+        if count < 16 && single_zero_sec && simple_weekdays {
+            let mut m_rem: u64 = min_rem;
+            let mut h_rem: u64 = hr_rem;
+            let mut cur_hr_base: i64 = hr_base;
+            loop {
+                while m_rem != 0 && written < count {
+                    let m: u32 = m_rem.trailing_zeros();
+                    m_rem &= m_rem - 1;
+                    unsafe {
+                        dst.add(written).write(cur_hr_base + i64::from(m) * 60);
+                    }
+                    written += 1;
+                }
+                if written >= count {
+                    unsafe {
+                        out.set_len(written);
+                    }
+                    return;
+                }
+                if h_rem == 0 {
+                    break;
+                }
+                let h: u32 = h_rem.trailing_zeros();
+                h_rem &= h_rem - 1;
+                cur_hr_base = day_base + i64::from(h) * 3600;
+                m_rem = *minutes;
+            }
+            min_rem = m_rem;
+            hr_rem = h_rem;
+            hr_base = cur_hr_base;
+        }
+        let first_month: u8 = months.trailing_zeros() as u8;
         let w14: u64 = *weekdays | (*weekdays << 7);
         let mut dow: u8 = UtcDateTime::weekday_from_days(cur_days);
         let (mut year, mut month, mut month_start_days, mut rem_days): (i32, u8, i64, u64) =
@@ -3288,7 +3320,6 @@ impl CronSchedule {
                 };
                 (y, m, ms, valid & (!0u64 << (d + 1)))
             };
-        let single_zero_sec: bool = *seconds == 1;
         if simple_weekdays {
             let per_hour: usize = (minutes.count_ones() as usize) * (seconds.count_ones() as usize);
             let per_day: usize = (hours.count_ones() as usize) * per_hour;
@@ -3757,18 +3788,24 @@ impl CronSchedule {
         }
         while year >= min_year {
             let dim: u8 = UtcDateTime::days_in_month(year, month);
-            let month_start_days: i64 = UtcDateTime::days_from_civil(year, month, 1);
-            let valid_days: u64 = if *weekday_restricted {
+            if *weekday_restricted {
+                let month_start_days: i64 = UtcDateTime::days_from_civil(year, month, 1);
                 let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
-                month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim)
-            } else {
-                *days & (((1u64 << dim) - 1) << 1)
-            };
-            if valid_days != 0 {
+                let valid_days: u64 =
+                    month_day_mask_weekday(*days, *weekdays, *day_restricted, first_dow, dim);
                 let matched_day: u8 = 63 - valid_days.leading_zeros() as u8;
                 return Some(
                     (month_start_days + i64::from(matched_day - 1)) * 86_400 + last_hms_secs,
                 );
+            } else {
+                let valid_days: u64 = *days & (((1u64 << dim) - 1) << 1);
+                if valid_days != 0 {
+                    let matched_day: u8 = 63 - valid_days.leading_zeros() as u8;
+                    return Some(
+                        UtcDateTime::days_from_civil(year, month, matched_day) * 86_400
+                            + last_hms_secs,
+                    );
+                }
             }
             match prev_set_bit(*months, month - 1) {
                 Some(prev_m) => month = prev_m,
@@ -4138,8 +4175,40 @@ impl CronSchedule {
         let mut sec_rem: u64 = *seconds & ((1u64 << second) - 1);
         let mut min_rem: u64 = *minutes & ((1u64 << minute) - 1);
         let mut hr_rem: u64 = *hours & ((1u64 << hour) - 1);
-        let last_month: u8 = 63 - months.leading_zeros() as u8;
+        let single_zero_sec: bool = *seconds == 1;
         let simple_weekdays: bool = *months == ALL_MONTHS_MASK && !*day_restricted;
+        if count < 16 && single_zero_sec && simple_weekdays {
+            let mut m_rem: u64 = min_rem;
+            let mut h_rem: u64 = hr_rem;
+            let mut cur_hr_base: i64 = hr_base;
+            loop {
+                while m_rem != 0 && written < count {
+                    let m: u32 = 63 - m_rem.leading_zeros();
+                    m_rem ^= 1u64 << m;
+                    unsafe {
+                        dst.add(written).write(cur_hr_base + i64::from(m) * 60);
+                    }
+                    written += 1;
+                }
+                if written >= count {
+                    unsafe {
+                        out.set_len(written);
+                    }
+                    return;
+                }
+                if h_rem == 0 {
+                    break;
+                }
+                let h: u32 = 63 - h_rem.leading_zeros();
+                h_rem ^= 1u64 << h;
+                cur_hr_base = day_base + i64::from(h) * 3600;
+                m_rem = *minutes;
+            }
+            min_rem = m_rem;
+            hr_rem = h_rem;
+            hr_base = cur_hr_base;
+        }
+        let last_month: u8 = 63 - months.leading_zeros() as u8;
         let w14: u64 = *weekdays | (*weekdays << 7);
         let mut dow: u8 = UtcDateTime::weekday_from_days(cur_days);
         let (mut year, mut month, mut month_start_days, mut rem_days): (i32, u8, i64, u64) =
@@ -4157,7 +4226,6 @@ impl CronSchedule {
                 };
                 (y, m, ms, valid & ((1u64 << d) - 1))
             };
-        let single_zero_sec: bool = *seconds == 1;
         if simple_weekdays {
             let per_hour: usize = (minutes.count_ones() as usize) * (seconds.count_ones() as usize);
             let per_day: usize = (hours.count_ones() as usize) * per_hour;

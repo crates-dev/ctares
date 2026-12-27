@@ -417,6 +417,9 @@ impl ColorContrast {
     /// - `bool` - Whether contrast is sufficient (ratio >= 4.5)
     #[inline(always)]
     pub fn has_sufficient_contrast(text_color: &ColorType, bg_color: &ColorType) -> bool {
+        if let (ColorType::Use(fg), ColorType::Use(bg)) = (*text_color, *bg_color) {
+            return USE_CONTRAST_OK_LUT[(fg as usize) * 9 + (bg as usize)];
+        }
         let text_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(text_color);
         let bg_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(bg_color);
         let text_lum: f64 = Self::calculate_luminance(text_rgb.0, text_rgb.1, text_rgb.2);
@@ -436,10 +439,8 @@ impl ColorContrast {
     /// - `ColorType` - Adjusted text color with sufficient contrast
     #[inline(always)]
     pub fn ensure_sufficient_contrast(text_color: &ColorType, bg_color: &ColorType) -> ColorType {
-        if matches!(*text_color, ColorType::Use(Color::Default))
-            && matches!(*bg_color, ColorType::Use(Color::Default))
-        {
-            return ColorType::Rgb(255, 255, 255);
+        if let (ColorType::Use(fg), ColorType::Use(bg)) = (*text_color, *bg_color) {
+            return USE_CONTRAST_ADJUSTED_LUT[(fg as usize) * 9 + (bg as usize)];
         }
         let text_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(text_color);
         let bg_rgb: (u8, u8, u8) = Self::extract_rgb_from_color_type(bg_color);
