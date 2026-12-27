@@ -278,6 +278,410 @@ impl ChineseIdCard {
         }
     }
 
+    /// Computes weighted sums, digit-max accumulator, and packed 2-byte tails for 8 IDs in NEON.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `uint8x16_t` - Broadcast `b'0'` vector.
+    /// - `uint8x16_t` - Loaded 16-byte `WEIGHTS[0..16]` vector.
+    ///
+    /// # Returns
+    ///
+    /// - `(uint16x8_t, uint8x16_t, uint8x16_t)` - `(sums16, max_body, packed_tails_16)`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn sum_8_neon_core(
+        ptrs: [*const u8; 8],
+        v_zero: uint8x16_t,
+        weights: uint8x16_t,
+    ) -> (uint16x8_t, uint8x16_t, uint8x16_t) {
+        unsafe {
+            let d0: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[0]), v_zero);
+            let d1: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[1]), v_zero);
+            let m01: uint8x16_t = vmaxq_u8(d0, d1);
+            let p01: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d0, weights), vmulq_u8(d1, weights)));
+            let d2: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[2]), v_zero);
+            let d3: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[3]), v_zero);
+            let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
+            let p23: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d2, weights), vmulq_u8(d3, weights)));
+            let q03: uint16x8_t = vpaddq_u16(p01, p23);
+            let d4: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[4]), v_zero);
+            let d5: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[5]), v_zero);
+            let m45: uint8x16_t = vmaxq_u8(d4, d5);
+            let p45: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d4, weights), vmulq_u8(d5, weights)));
+            let d6: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[6]), v_zero);
+            let d7: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[7]), v_zero);
+            let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
+            let p67: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d6, weights), vmulq_u8(d7, weights)));
+            let t0123: u64 = u64::from(read_unaligned(ptrs[0].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[1].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[2].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[3].add(16).cast::<u16>())) << 48);
+            let t4567: u64 = u64::from(read_unaligned(ptrs[4].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[5].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[6].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[7].add(16).cast::<u16>())) << 48);
+            let tl: uint8x16_t =
+                vreinterpretq_u8_u64(vsetq_lane_u64::<1>(t4567, vdupq_n_u64(t0123)));
+            (vpaddq_u16(q03, vpaddq_u16(p45, p67)), m_body, tl)
+        }
+    }
+
+    /// Validates sixteen 18-byte Chinese ID candidates simultaneously using full 128-bit NEON
+    /// tail extraction, single `vmaxvq_u8` digit gate, single `vqtbl1q_u8` check lookup, and one 16B store.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 16]` - Sixteen pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut bool` - Destination pointer with room for 16 `bool` values.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl)` vectors.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn validate_16_neon_hoisted(
+        ptrs: [*const u8; 16],
+        dst: *mut bool,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t),
+    ) {
+        let (v_zero, weights, check_tbl): (uint8x16_t, uint8x16_t, uint8x16_t) = consts;
+        unsafe {
+            let (sums_lo, m_lo, tl_lo): (uint16x8_t, uint8x16_t, uint8x16_t) =
+                Self::sum_8_neon_core(
+                    [
+                        ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6], ptrs[7],
+                    ],
+                    v_zero,
+                    weights,
+                );
+            let (sums_hi, m_hi, tl_hi): (uint16x8_t, uint8x16_t, uint8x16_t) =
+                Self::sum_8_neon_core(
+                    [
+                        ptrs[8], ptrs[9], ptrs[10], ptrs[11], ptrs[12], ptrs[13], ptrs[14],
+                        ptrs[15],
+                    ],
+                    v_zero,
+                    weights,
+                );
+            let d16_16: uint8x16_t = vsubq_u8(vuzp1q_u8(tl_lo, tl_hi), v_zero);
+            let actual_16: uint8x16_t = vuzp2q_u8(tl_lo, tl_hi);
+            if vmaxvq_u8(vmaxq_u8(vmaxq_u8(m_lo, m_hi), d16_16)) > 9 {
+                let mut k: usize = 0;
+                while k < 16 {
+                    *dst.add(k) = Self::validate_18_neon_hoisted(ptrs[k], v_zero, weights);
+                    k += 1;
+                }
+                return;
+            }
+            let s_lo: uint16x8_t =
+                vaddq_u16(sums_lo, vshlq_n_u16::<1>(vmovl_u8(vget_low_u8(d16_16))));
+            let s_hi: uint16x8_t =
+                vaddq_u16(sums_hi, vshlq_n_u16::<1>(vmovl_u8(vget_high_u8(d16_16))));
+            let q_lo: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(s_lo), 2979));
+            let q_hi: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(s_hi), 2979));
+            let rem_lo: uint16x8_t = vmlsq_n_u16(s_lo, q_lo, 11);
+            let rem_hi: uint16x8_t = vmlsq_n_u16(s_hi, q_hi, 11);
+            let rem_16: uint8x16_t = vcombine_u8(vmovn_u16(rem_lo), vmovn_u16(rem_hi));
+            let expected: uint8x16_t = vqtbl1q_u8(check_tbl, rem_16);
+            let ok: uint8x16_t = vandq_u8(vceqq_u8(expected, actual_16), vdupq_n_u8(1));
+            vst1q_u8(dst.cast::<u8>(), ok);
+        }
+    }
+
+    /// Computes weighted sums, transposed 2-digit pair columns, max body digit, and packed tails for 8 IDs.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `uint8x16_t` - Broadcast `b'0'` vector.
+    /// - `uint8x16_t` - Loaded 16-byte `WEIGHTS[0..16]` vector.
+    /// - `uint8x16_t` - Loaded 16-byte `PAIR_WEIGHTS_16` vector.
+    ///
+    /// # Returns
+    ///
+    /// - `(uint16x8_t, uint8x16_t, uint8x16_t, [uint8x16_t; 4])` - `(sums16, max_body, tails_16, [r01_23, r45_y01, y23_mon, day_seq])`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn parse_8_neon_stage(
+        ptrs: [*const u8; 8],
+        v_zero: uint8x16_t,
+        weights: uint8x16_t,
+        pair_w: uint8x16_t,
+    ) -> (uint16x8_t, uint8x16_t, uint8x16_t, [uint8x16_t; 4]) {
+        unsafe {
+            let d0: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[0]), v_zero);
+            let d1: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[1]), v_zero);
+            let m01: uint8x16_t = vmaxq_u8(d0, d1);
+            let p01: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d0, weights), vmulq_u8(d1, weights)));
+            let u01: uint8x16_t = vpaddq_u8(vmulq_u8(d0, pair_w), vmulq_u8(d1, pair_w));
+            let d2: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[2]), v_zero);
+            let d3: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[3]), v_zero);
+            let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
+            let p23: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d2, weights), vmulq_u8(d3, weights)));
+            let u23: uint8x16_t = vpaddq_u8(vmulq_u8(d2, pair_w), vmulq_u8(d3, pair_w));
+            let q03: uint16x8_t = vpaddq_u16(p01, p23);
+            let d4: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[4]), v_zero);
+            let d5: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[5]), v_zero);
+            let m45: uint8x16_t = vmaxq_u8(d4, d5);
+            let p45: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d4, weights), vmulq_u8(d5, weights)));
+            let u45: uint8x16_t = vpaddq_u8(vmulq_u8(d4, pair_w), vmulq_u8(d5, pair_w));
+            let d6: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[6]), v_zero);
+            let d7: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[7]), v_zero);
+            let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
+            let p67: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d6, weights), vmulq_u8(d7, weights)));
+            let u67: uint8x16_t = vpaddq_u8(vmulq_u8(d6, pair_w), vmulq_u8(d7, pair_w));
+            let t0123: u64 = u64::from(read_unaligned(ptrs[0].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[1].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[2].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[3].add(16).cast::<u16>())) << 48);
+            let t4567: u64 = u64::from(read_unaligned(ptrs[4].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[5].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[6].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[7].add(16).cast::<u16>())) << 48);
+            let tl: uint8x16_t =
+                vreinterpretq_u8_u64(vsetq_lane_u64::<1>(t4567, vdupq_n_u64(t0123)));
+            let a0: uint8x16_t = vzip1q_u8(u01, u23);
+            let a1: uint8x16_t = vzip2q_u8(u01, u23);
+            let a2: uint8x16_t = vzip1q_u8(u45, u67);
+            let a3: uint8x16_t = vzip2q_u8(u45, u67);
+            let b0: uint32x4_t = vreinterpretq_u32_u8(vzip1q_u8(a0, a1));
+            let b1: uint32x4_t = vreinterpretq_u32_u8(vzip2q_u8(a0, a1));
+            let b2: uint32x4_t = vreinterpretq_u32_u8(vzip1q_u8(a2, a3));
+            let b3: uint32x4_t = vreinterpretq_u32_u8(vzip2q_u8(a2, a3));
+            let cols: [uint8x16_t; 4] = [
+                vreinterpretq_u8_u32(vzip1q_u32(b0, b2)),
+                vreinterpretq_u8_u32(vzip2q_u32(b0, b2)),
+                vreinterpretq_u8_u32(vzip1q_u32(b1, b3)),
+                vreinterpretq_u8_u32(vzip2q_u32(b1, b3)),
+            ];
+            (vpaddq_u16(q03, vpaddq_u16(p45, p67)), m_body, tl, cols)
+        }
+    }
+
+    /// Parses sixteen 18-byte Chinese ID candidates simultaneously in full 128-bit NEON,
+    /// executing all calendar-date, leap-year, check-code, and validity reductions across 16 lanes at once.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 16]` - Sixteen pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut Option<ChineseIdInfo>` - Destination pointer with room for 16 `Option<ChineseIdInfo>` values.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, pair_w, dim_tbl)` vectors.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn parse_16_neon_hoisted(
+        ptrs: [*const u8; 16],
+        dst: *mut Option<ChineseIdInfo>,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) {
+        let (v_zero, weights, check_tbl, pair_w, dim_tbl): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = consts;
+        unsafe {
+            let (sums_lo, m_lo, tl_lo, cols_lo): (
+                uint16x8_t,
+                uint8x16_t,
+                uint8x16_t,
+                [uint8x16_t; 4],
+            ) = Self::parse_8_neon_stage(
+                [
+                    ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6], ptrs[7],
+                ],
+                v_zero,
+                weights,
+                pair_w,
+            );
+            let (sums_hi, m_hi, tl_hi, cols_hi): (
+                uint16x8_t,
+                uint8x16_t,
+                uint8x16_t,
+                [uint8x16_t; 4],
+            ) = Self::parse_8_neon_stage(
+                [
+                    ptrs[8], ptrs[9], ptrs[10], ptrs[11], ptrs[12], ptrs[13], ptrs[14], ptrs[15],
+                ],
+                v_zero,
+                weights,
+                pair_w,
+            );
+            let d16_16: uint8x16_t = vsubq_u8(vuzp1q_u8(tl_lo, tl_hi), v_zero);
+            let actual_16: uint8x16_t = vuzp2q_u8(tl_lo, tl_hi);
+            if vmaxvq_u8(vmaxq_u8(vmaxq_u8(m_lo, m_hi), d16_16)) > 9 {
+                Self::parse_8_neon_slow(
+                    [
+                        ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6], ptrs[7],
+                    ],
+                    dst,
+                );
+                Self::parse_8_neon_slow(
+                    [
+                        ptrs[8], ptrs[9], ptrs[10], ptrs[11], ptrs[12], ptrs[13], ptrs[14],
+                        ptrs[15],
+                    ],
+                    dst.add(8),
+                );
+                return;
+            }
+            let s_lo: uint16x8_t =
+                vaddq_u16(sums_lo, vshlq_n_u16::<1>(vmovl_u8(vget_low_u8(d16_16))));
+            let s_hi: uint16x8_t =
+                vaddq_u16(sums_hi, vshlq_n_u16::<1>(vmovl_u8(vget_high_u8(d16_16))));
+            let q_lo: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(s_lo), 2979));
+            let q_hi: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(s_hi), 2979));
+            let rem_lo: uint16x8_t = vmlsq_n_u16(s_lo, q_lo, 11);
+            let rem_hi: uint16x8_t = vmlsq_n_u16(s_hi, q_hi, 11);
+            let rem_16: uint8x16_t = vcombine_u8(vmovn_u16(rem_lo), vmovn_u16(rem_hi));
+            let chk_eq: uint8x16_t = vceqq_u8(vqtbl1q_u8(check_tbl, rem_16), actual_16);
+            let y01_lo: uint8x8_t = vget_high_u8(cols_lo[1]);
+            let y01_hi: uint8x8_t = vget_high_u8(cols_hi[1]);
+            let y23_lo: uint8x8_t = vget_low_u8(cols_lo[2]);
+            let y23_hi: uint8x8_t = vget_low_u8(cols_hi[2]);
+            let y01_16: uint8x16_t = vcombine_u8(y01_lo, y01_hi);
+            let y23_16: uint8x16_t = vcombine_u8(y23_lo, y23_hi);
+            let months_16: uint8x16_t =
+                vcombine_u8(vget_high_u8(cols_lo[2]), vget_high_u8(cols_hi[2]));
+            let days_16: uint8x16_t = vcombine_u8(vget_low_u8(cols_lo[3]), vget_low_u8(cols_hi[3]));
+            let years_lo: uint16x8_t = vmlaq_n_u16(vmovl_u8(y23_lo), vmovl_u8(y01_lo), 100);
+            let years_hi: uint16x8_t = vmlaq_n_u16(vmovl_u8(y23_hi), vmovl_u8(y01_hi), 100);
+            let min_y: uint16x8_t = vdupq_n_u16(MIN_BIRTH_YEAR);
+            let span_y: uint16x8_t = vdupq_n_u16(MAX_BIRTH_YEAR - MIN_BIRTH_YEAR);
+            let yr_ok: uint8x16_t = vcombine_u8(
+                vmovn_u16(vcleq_u16(vsubq_u16(years_lo, min_y), span_y)),
+                vmovn_u16(vcleq_u16(vsubq_u16(years_hi, min_y), span_y)),
+            );
+            let base_max: uint8x16_t = vqtbl1q_u8(dim_tbl, vsubq_u8(months_16, vdupq_n_u8(1)));
+            let is_div4: uint8x16_t = vceqq_u8(vandq_u8(y23_16, vdupq_n_u8(3)), vdupq_n_u8(0));
+            let is_feb: uint8x16_t = vceqq_u8(months_16, vdupq_n_u8(2));
+            let is_nonleap_century: uint8x16_t = vandq_u8(
+                vceqq_u8(y23_16, vdupq_n_u8(0)),
+                vtstq_u8(y01_16, vdupq_n_u8(1)),
+            );
+            let leap_u8: uint8x16_t = vbicq_u8(vandq_u8(is_div4, is_feb), is_nonleap_century);
+            let max_days: uint8x16_t = vsubq_u8(base_max, leap_u8);
+            let day_ok: uint8x16_t = vandq_u8(
+                vcgtq_u8(days_16, vdupq_n_u8(0)),
+                vcleq_u8(days_16, max_days),
+            );
+            let all_ok: uint8x16_t = vandq_u8(vandq_u8(chk_eq, day_ok), yr_ok);
+            let r0123_lo: uint16x8_t = vmlaq_n_u16(
+                vmovl_u8(vget_high_u8(cols_lo[0])),
+                vmovl_u8(vget_low_u8(cols_lo[0])),
+                100,
+            );
+            let r45_lo: uint16x8_t = vmovl_u8(vget_low_u8(cols_lo[1]));
+            let reg0: uint32x4_t =
+                vmlal_n_u16(vmovl_u16(vget_low_u16(r45_lo)), vget_low_u16(r0123_lo), 100);
+            let reg1: uint32x4_t = vmlal_n_u16(
+                vmovl_u16(vget_high_u16(r45_lo)),
+                vget_high_u16(r0123_lo),
+                100,
+            );
+            let r0123_hi: uint16x8_t = vmlaq_n_u16(
+                vmovl_u8(vget_high_u8(cols_hi[0])),
+                vmovl_u8(vget_low_u8(cols_hi[0])),
+                100,
+            );
+            let r45_hi: uint16x8_t = vmovl_u8(vget_low_u8(cols_hi[1]));
+            let reg2: uint32x4_t =
+                vmlal_n_u16(vmovl_u16(vget_low_u16(r45_hi)), vget_low_u16(r0123_hi), 100);
+            let reg3: uint32x4_t = vmlal_n_u16(
+                vmovl_u16(vget_high_u16(r45_hi)),
+                vget_high_u16(r0123_hi),
+                100,
+            );
+            #[cfg(target_endian = "little")]
+            {
+                const _: () = assert!(
+                    size_of::<Option<ChineseIdInfo>>() == size_of::<u64>()
+                        && align_of::<Option<ChineseIdInfo>>() == align_of::<u64>()
+                );
+                let day_gender_16: uint8x16_t = vorrq_u8(days_16, vshlq_n_u8::<7>(d16_16));
+                let md_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(months_16, day_gender_16));
+                let md_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(months_16, day_gender_16));
+                let hi0: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(years_lo, md_lo));
+                let hi1: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(years_lo, md_lo));
+                let hi2: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(years_hi, md_hi));
+                let hi3: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(years_hi, md_hi));
+                let out01: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(reg0, hi0));
+                let out23: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg0, hi0));
+                let out45: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(reg1, hi1));
+                let out67: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg1, hi1));
+                let out89: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(reg2, hi2));
+                let outab: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg2, hi2));
+                let outcd: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(reg3, hi3));
+                let outef: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg3, hi3));
+                let dst_u8: *mut u8 = dst.cast::<u8>();
+                if vminvq_u8(all_ok) != 0 {
+                    vst1q_u8(dst_u8, out01);
+                    vst1q_u8(dst_u8.add(16), out23);
+                    vst1q_u8(dst_u8.add(32), out45);
+                    vst1q_u8(dst_u8.add(48), out67);
+                    vst1q_u8(dst_u8.add(64), out89);
+                    vst1q_u8(dst_u8.add(80), outab);
+                    vst1q_u8(dst_u8.add(96), outcd);
+                    vst1q_u8(dst_u8.add(112), outef);
+                } else {
+                    let m2_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(all_ok, all_ok));
+                    let m2_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(all_ok, all_ok));
+                    let m4_0: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(m2_lo, m2_lo));
+                    let m4_1: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(m2_lo, m2_lo));
+                    let m4_2: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(m2_hi, m2_hi));
+                    let m4_3: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(m2_hi, m2_hi));
+                    vst1q_u8(
+                        dst_u8,
+                        vandq_u8(out01, vreinterpretq_u8_u32(vzip1q_u32(m4_0, m4_0))),
+                    );
+                    vst1q_u8(
+                        dst_u8.add(16),
+                        vandq_u8(out23, vreinterpretq_u8_u32(vzip2q_u32(m4_0, m4_0))),
+                    );
+                    vst1q_u8(
+                        dst_u8.add(32),
+                        vandq_u8(out45, vreinterpretq_u8_u32(vzip1q_u32(m4_1, m4_1))),
+                    );
+                    vst1q_u8(
+                        dst_u8.add(48),
+                        vandq_u8(out67, vreinterpretq_u8_u32(vzip2q_u32(m4_1, m4_1))),
+                    );
+                    vst1q_u8(
+                        dst_u8.add(64),
+                        vandq_u8(out89, vreinterpretq_u8_u32(vzip1q_u32(m4_2, m4_2))),
+                    );
+                    vst1q_u8(
+                        dst_u8.add(80),
+                        vandq_u8(outab, vreinterpretq_u8_u32(vzip2q_u32(m4_2, m4_2))),
+                    );
+                    vst1q_u8(
+                        dst_u8.add(96),
+                        vandq_u8(outcd, vreinterpretq_u8_u32(vzip1q_u32(m4_3, m4_3))),
+                    );
+                    vst1q_u8(
+                        dst_u8.add(112),
+                        vandq_u8(outef, vreinterpretq_u8_u32(vzip2q_u32(m4_3, m4_3))),
+                    );
+                }
+            }
+        }
+    }
+
     /// Validates eight 18-byte Chinese ID candidates simultaneously using fused 8-way NEON.
     ///
     /// Uses 8-bit `vpaddq_u8` first-stage reduction (max pairwise product sum `144 <= 255`) before
@@ -2375,7 +2779,32 @@ impl ChineseIdCard {
             let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
             let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
             let consts: (uint8x16_t, uint8x16_t, uint8x16_t) = (v_zero, weights, check_tbl);
-            while i + 8 <= len {
+            while i + 16 <= len {
+                Self::validate_16_neon_hoisted(
+                    [
+                        ids.get_unchecked(i).as_ptr(),
+                        ids.get_unchecked(i + 1).as_ptr(),
+                        ids.get_unchecked(i + 2).as_ptr(),
+                        ids.get_unchecked(i + 3).as_ptr(),
+                        ids.get_unchecked(i + 4).as_ptr(),
+                        ids.get_unchecked(i + 5).as_ptr(),
+                        ids.get_unchecked(i + 6).as_ptr(),
+                        ids.get_unchecked(i + 7).as_ptr(),
+                        ids.get_unchecked(i + 8).as_ptr(),
+                        ids.get_unchecked(i + 9).as_ptr(),
+                        ids.get_unchecked(i + 10).as_ptr(),
+                        ids.get_unchecked(i + 11).as_ptr(),
+                        ids.get_unchecked(i + 12).as_ptr(),
+                        ids.get_unchecked(i + 13).as_ptr(),
+                        ids.get_unchecked(i + 14).as_ptr(),
+                        ids.get_unchecked(i + 15).as_ptr(),
+                    ],
+                    dst.add(i),
+                    consts,
+                );
+                i += 16;
+            }
+            if i + 8 <= len {
                 Self::validate_8_neon_hoisted(
                     [
                         ids.get_unchecked(i).as_ptr(),
@@ -2874,7 +3303,32 @@ impl ChineseIdCard {
             let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
                 (v_zero, weights, check_tbl, pair_w, dim_tbl);
             let consts4: (uint8x16_t, uint8x16_t, uint8x16_t) = (v_zero, weights, check_tbl);
-            while i + 8 <= len {
+            while i + 16 <= len {
+                Self::parse_16_neon_hoisted(
+                    [
+                        ids.get_unchecked(i).as_ptr(),
+                        ids.get_unchecked(i + 1).as_ptr(),
+                        ids.get_unchecked(i + 2).as_ptr(),
+                        ids.get_unchecked(i + 3).as_ptr(),
+                        ids.get_unchecked(i + 4).as_ptr(),
+                        ids.get_unchecked(i + 5).as_ptr(),
+                        ids.get_unchecked(i + 6).as_ptr(),
+                        ids.get_unchecked(i + 7).as_ptr(),
+                        ids.get_unchecked(i + 8).as_ptr(),
+                        ids.get_unchecked(i + 9).as_ptr(),
+                        ids.get_unchecked(i + 10).as_ptr(),
+                        ids.get_unchecked(i + 11).as_ptr(),
+                        ids.get_unchecked(i + 12).as_ptr(),
+                        ids.get_unchecked(i + 13).as_ptr(),
+                        ids.get_unchecked(i + 14).as_ptr(),
+                        ids.get_unchecked(i + 15).as_ptr(),
+                    ],
+                    dst.add(i),
+                    consts8,
+                );
+                i += 16;
+            }
+            if i + 8 <= len {
                 Self::parse_8_neon_hoisted(
                     [
                         ids.get_unchecked(i).as_ptr(),

@@ -96,6 +96,58 @@ unsafe fn write_color_type_ptr(
     pos - start
 }
 
+/// Blasts a precomputed ANSI CSI prefix for `(ColorType::Use(fg), ColorType::Use(bg), bold)` into `dst`.
+///
+/// Uses 1 SIMD store for standard colors (`len <= 16`) and 2 SIMD stores for contrast-adjusted `Default`
+/// RGB prefixes (`len <= 24`), bypassing runtime WCAG contrast math and branchy byte formatting.
+///
+/// # Arguments
+///
+/// - `Color` - Foreground built-in color.
+/// - `Color` - Background built-in color.
+/// - `bool` - Whether bold styling is applied.
+/// - `*mut u8` - Destination pointer with at least 32 writable bytes of slack.
+///
+/// # Returns
+///
+/// - `usize` - Exact byte length of the emitted ANSI CSI opening sequence.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn store_use_prefix_simd(fg: Color, bg: Color, bold: bool, dst: *mut u8) -> usize {
+    let idx: usize = ((fg as usize) * 9 + (bg as usize)) * 2 + usize::from(bold);
+    let (buf, len_u8): &([u8; 32], u8) = unsafe { USE_PREFIX_LUT.get_unchecked(idx) };
+    let len: usize = *len_u8 as usize;
+    let src: *const u8 = buf.as_ptr();
+    unsafe {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            vst1q_u8(dst, vld1q_u8(src));
+            if len > 16 {
+                vst1q_u8(dst.add(16), vld1q_u8(src.add(16)));
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            _mm_storeu_si128(
+                dst.cast::<__m128i>(),
+                _mm_loadu_si128(src.cast::<__m128i>()),
+            );
+            if len > 16 {
+                _mm_storeu_si128(
+                    dst.add(16).cast::<__m128i>(),
+                    _mm_loadu_si128(src.add(16).cast::<__m128i>()),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            copy_nonoverlapping(src, dst, len);
+        }
+    }
+    len
+}
+
 /// Formats the complete ANSI CSI opening prefix into an uninitialized 48-byte stack buffer.
 ///
 /// # Arguments
@@ -108,13 +160,17 @@ unsafe fn write_color_type_ptr(
 /// # Returns
 ///
 /// - `usize` - Number of ASCII bytes written to `dst`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 unsafe fn build_styled_prefix_ptr(
     dst: *mut u8,
     color: &ColorType,
     bg_color: &ColorType,
     bold: bool,
 ) -> usize {
+    if let (ColorType::Use(fg), ColorType::Use(bg)) = (*color, *bg_color) {
+        return unsafe { store_use_prefix_simd(fg, bg, bold, dst) };
+    }
     let adjusted_color: ColorType = if matches!(*color, ColorType::Use(Color::Default)) {
         ColorContrast::ensure_sufficient_contrast(color, bg_color)
     } else {
@@ -302,13 +358,8 @@ unsafe fn write_styled_segment_ptr(
         let mut pos: usize = build_styled_prefix_ptr(dst, color, bg_color, bold);
         copy_text_fast(text_bytes.as_ptr(), dst.add(pos), text_len);
         pos += text_len;
-        write_unaligned(dst.add(pos).cast::<u32>(), SGR_RESET_U32);
-        pos += 4;
-        if endl {
-            *dst.add(pos) = LINE_FEED_BYTE;
-            pos += 1;
-        }
-        pos
+        write_unaligned(dst.add(pos).cast::<u64>(), SGR_RESET_NL_U64);
+        pos + 4 + usize::from(endl)
     }
 }
 
@@ -392,44 +443,44 @@ pub(crate) fn write_styled_list(buf: &mut String, items: &[ColorOutput<'_>]) {
                 bold,
                 endl,
             } = item;
-            let key: (ColorType, ColorType, bool) = (*color, *bg_color, *bold);
             let cur_dst: *mut u8 = base_ptr.add(written);
-            let pref_len: usize = if slot0_valid && slot0_key == key {
-                store_cached_prefix_simd(slot0_buf.as_ptr(), cur_dst, slot0_len);
-                slot0_len
-            } else if slot1_valid && slot1_key == key {
-                store_cached_prefix_simd(slot1_buf.as_ptr(), cur_dst, slot1_len);
-                slot1_len
-            } else if next_slot == 0 {
-                let len: usize =
-                    build_styled_prefix_ptr(slot0_buf.as_mut_ptr(), color, bg_color, *bold);
-                slot0_key = key;
-                slot0_len = len;
-                slot0_valid = true;
-                next_slot = 1;
-                store_cached_prefix_simd(slot0_buf.as_ptr(), cur_dst, len);
-                len
-            } else {
-                let len: usize =
-                    build_styled_prefix_ptr(slot1_buf.as_mut_ptr(), color, bg_color, *bold);
-                slot1_key = key;
-                slot1_len = len;
-                slot1_valid = true;
-                next_slot = 0;
-                store_cached_prefix_simd(slot1_buf.as_ptr(), cur_dst, len);
-                len
-            };
+            let pref_len: usize =
+                if let (ColorType::Use(fg), ColorType::Use(bg)) = (*color, *bg_color) {
+                    store_use_prefix_simd(fg, bg, *bold, cur_dst)
+                } else {
+                    let key: (ColorType, ColorType, bool) = (*color, *bg_color, *bold);
+                    if slot0_valid && slot0_key == key {
+                        store_cached_prefix_simd(slot0_buf.as_ptr(), cur_dst, slot0_len);
+                        slot0_len
+                    } else if slot1_valid && slot1_key == key {
+                        store_cached_prefix_simd(slot1_buf.as_ptr(), cur_dst, slot1_len);
+                        slot1_len
+                    } else if next_slot == 0 {
+                        let len: usize =
+                            build_styled_prefix_ptr(slot0_buf.as_mut_ptr(), color, bg_color, *bold);
+                        slot0_key = key;
+                        slot0_len = len;
+                        slot0_valid = true;
+                        next_slot = 1;
+                        store_cached_prefix_simd(slot0_buf.as_ptr(), cur_dst, len);
+                        len
+                    } else {
+                        let len: usize =
+                            build_styled_prefix_ptr(slot1_buf.as_mut_ptr(), color, bg_color, *bold);
+                        slot1_key = key;
+                        slot1_len = len;
+                        slot1_valid = true;
+                        next_slot = 0;
+                        store_cached_prefix_simd(slot1_buf.as_ptr(), cur_dst, len);
+                        len
+                    }
+                };
             let text_bytes: &[u8] = text.as_bytes();
             let text_len: usize = text_bytes.len();
             copy_text_fast(text_bytes.as_ptr(), cur_dst.add(pref_len), text_len);
-            let mut pos: usize = pref_len + text_len;
-            write_unaligned(cur_dst.add(pos).cast::<u32>(), SGR_RESET_U32);
-            pos += 4;
-            if *endl {
-                *cur_dst.add(pos) = LINE_FEED_BYTE;
-                pos += 1;
-            }
-            written += pos;
+            let pos: usize = pref_len + text_len;
+            write_unaligned(cur_dst.add(pos).cast::<u64>(), SGR_RESET_NL_U64);
+            written += pos + 4 + usize::from(*endl);
         }
         vec.set_len(old_len + written);
     }

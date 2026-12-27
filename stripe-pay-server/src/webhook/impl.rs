@@ -321,40 +321,6 @@ impl WebhookEvent {
         Self::is_timestamp_within_tolerance(self.get_timestamp(), now, tolerance)
     }
 
-    /// Verifies a signature using a pre-formatted `"{timestamp}."` stack prefix with zero allocations.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Canonical `"{timestamp}."` ASCII prefix bytes.
-    /// - `&str` - Exact request payload.
-    /// - `&[u8; DIGEST_HEX_CHARS]` - Caller-supplied 64-byte hex digest.
-    /// - `&str` - Webhook signing secret.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<(), WebhookError>` - `Ok(())` when the digest matches.
-    #[inline(always)]
-    fn verify_signature_with_ts_prefix(
-        ts_prefix: &[u8],
-        payload: &str,
-        sig_bytes: &[u8; DIGEST_HEX_CHARS],
-        secret: &str,
-    ) -> Result<(), WebhookError> {
-        if secret.is_empty() {
-            return Err(WebhookError::EmptySecret);
-        }
-        let matched: bool = WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
-            // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
-            let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
-            let (inner, outer): (&[u32; 8], &[u32; 8]) = cache.get_key_states(secret.as_bytes());
-            hmac_sha256_two_parts_verify(inner, outer, ts_prefix, payload.as_bytes(), sig_bytes)
-        });
-        if matched {
-            return Ok(());
-        }
-        Err(WebhookError::SignatureMismatch)
-    }
-
     /// Verifies a signature against `(timestamp, payload, secret)` with zero heap allocations.
     ///
     /// # Arguments
@@ -588,9 +554,6 @@ impl WebhookEvent {
     /// # Returns
     ///
     /// - `Option<(i64, *const u8, &[u8; DIGEST_HEX_CHARS])>` - `(timestamp, ts_digits_ptr, sig_hex)` when structured canonically.
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(target_endian = "little")]
-    #[cfg(any(target_feature = "sha2", target_os = "macos", not(debug_assertions)))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     fn parse_canonical_80_fast(header: &str) -> Option<(i64, *const u8, &[u8; DIGEST_HEX_CHARS])> {
@@ -623,6 +586,12 @@ impl WebhookEvent {
         None
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_feature = "avx512f",
+        target_feature = "avx2",
+        not(debug_assertions)
+    ))]
     /// Parses a canonical 80-byte `t=XXXXXXXXXX,v1=<64hex>` header without heap allocations.
     ///
     /// # Arguments
@@ -661,6 +630,93 @@ impl WebhookEvent {
         None
     }
 
+    /// Verifies one raw webhook request using precomputed HMAC midstates, returning `(timestamp, sig_slice)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Raw `Stripe-Signature` header value.
+    /// - `&str` - Exact request body Stripe signed.
+    /// - `&[u32; 8]` - Precomputed inner HMAC midstate.
+    /// - `&[u32; 8]` - Precomputed outer HMAC midstate.
+    /// - `i64` - Current Unix timestamp in seconds.
+    /// - `i64` - Accepted drift in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(i64, &'a str), WebhookError>` - Verified `(timestamp, signature_str)` or rejection reason.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn verify_webhook_parts_with_states<'a>(
+        header: &'a str,
+        payload: &str,
+        inner: &[u32; 8],
+        outer: &[u32; 8],
+        now: i64,
+        tolerance: i64,
+    ) -> Result<(i64, &'a str), WebhookError> {
+        if let Some((timestamp, ts_ptr, sig_bytes)) = Self::parse_canonical_80_fast(header) {
+            if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
+                if unsafe { has_no_comma_64(sig_bytes.as_ptr()) } {
+                    return Err(WebhookError::TimestampOutOfTolerance);
+                }
+            } else {
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_endian = "little")]
+                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                let matched: bool = unsafe {
+                    hmac_sha256_canonical_verify_aarch64(
+                        inner,
+                        outer,
+                        ts_ptr,
+                        payload.as_bytes(),
+                        sig_bytes,
+                    )
+                };
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+                let matched: bool = {
+                    let mut ts_prefix: [u8; 11] = [SIGNED_PAYLOAD_DOT; 11];
+                    unsafe {
+                        copy_nonoverlapping(ts_ptr, ts_prefix.as_mut_ptr(), 10);
+                    }
+                    hmac_sha256_two_parts_verify(
+                        inner,
+                        outer,
+                        &ts_prefix,
+                        payload.as_bytes(),
+                        sig_bytes,
+                    )
+                };
+                if matched {
+                    return Ok((timestamp, &header[16..]));
+                }
+                if unsafe { has_no_comma_64(sig_bytes.as_ptr()) } {
+                    return Err(WebhookError::SignatureMismatch);
+                }
+            }
+        }
+        let (timestamp, signature): (i64, &str) = Self::parse_signature_header_ref(header)?;
+        if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
+            return Err(WebhookError::TimestampOutOfTolerance);
+        }
+        let sig_bytes: &[u8; DIGEST_HEX_CHARS] = match signature.as_bytes().try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(WebhookError::SignatureMismatch),
+        };
+        let mut ts_buf: [u8; TIMESTAMP_PREFIX_BUF_LEN] = [0u8; TIMESTAMP_PREFIX_BUF_LEN];
+        let start: usize = Self::format_timestamp_prefix(timestamp, &mut ts_buf);
+        if hmac_sha256_two_parts_verify(
+            inner,
+            outer,
+            &ts_buf[start..],
+            payload.as_bytes(),
+            sig_bytes,
+        ) {
+            return Ok((timestamp, signature));
+        }
+        Err(WebhookError::SignatureMismatch)
+    }
+
     /// Verifies one raw webhook request using precomputed HMAC midstates without touching TLS.
     ///
     /// # Arguments
@@ -684,36 +740,9 @@ impl WebhookEvent {
         now: i64,
         tolerance: i64,
     ) -> Result<i64, WebhookError> {
-        if let Some((timestamp, ts_prefix, sig_bytes)) = Self::parse_canonical_80(header) {
-            if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
-                return Err(WebhookError::TimestampOutOfTolerance);
-            }
-            if hmac_sha256_two_parts_verify(inner, outer, &ts_prefix, payload.as_bytes(), sig_bytes)
-            {
-                return Ok(timestamp);
-            }
-            return Err(WebhookError::SignatureMismatch);
-        }
-        let (timestamp, signature): (i64, &str) = Self::parse_signature_header_ref(header)?;
-        if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
-            return Err(WebhookError::TimestampOutOfTolerance);
-        }
-        let sig_bytes: &[u8; DIGEST_HEX_CHARS] = match signature.as_bytes().try_into() {
-            Ok(bytes) => bytes,
-            Err(_) => return Err(WebhookError::SignatureMismatch),
-        };
-        let mut ts_buf: [u8; TIMESTAMP_PREFIX_BUF_LEN] = [0u8; TIMESTAMP_PREFIX_BUF_LEN];
-        let start: usize = Self::format_timestamp_prefix(timestamp, &mut ts_buf);
-        if hmac_sha256_two_parts_verify(
-            inner,
-            outer,
-            &ts_buf[start..],
-            payload.as_bytes(),
-            sig_bytes,
-        ) {
-            return Ok(timestamp);
-        }
-        Err(WebhookError::SignatureMismatch)
+        let (timestamp, _): (i64, &str) =
+            Self::verify_webhook_parts_with_states(header, payload, inner, outer, now, tolerance)?;
+        Ok(timestamp)
     }
 
     /// Verifies 4-element canonical chunks on `aarch64` using hoisted 4-way ARMv8 SHA-2 into `dst`.
@@ -1131,40 +1160,23 @@ impl WebhookEvent {
         now: i64,
         tolerance: i64,
     ) -> Result<i64, WebhookError> {
-        let bytes: &[u8] = header.as_bytes();
-        if bytes.len() == 80
-            && ((bytes[0] == TIMESTAMP_KEY_BYTE)
-                & (bytes[1] == KEY_VALUE_SEPARATOR_BYTE)
-                & (bytes[2] != ASCII_ZERO)
-                & (bytes[12] == TIMESTAMP_SEPARATOR_BYTE)
-                & (bytes[13] == SCHEME_KEY_V_BYTE)
-                & (bytes[14] == SCHEME_KEY_ONE_BYTE)
-                & (bytes[15] == KEY_VALUE_SEPARATOR_BYTE))
-            && unsafe { has_no_comma_64(bytes.as_ptr().add(16)) }
-        {
-            if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(2)) } {
-                let d8: u8 = bytes[10].wrapping_sub(ASCII_ZERO);
-                let d9: u8 = bytes[11].wrapping_sub(ASCII_ZERO);
-                if d8 <= 9 && d9 <= 9 {
-                    let timestamp: i64 = (chunk8 * 100 + u64::from(d8) * 10 + u64::from(d9)) as i64;
-                    if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
-                        return Err(WebhookError::TimestampOutOfTolerance);
-                    }
-                    let mut ts_prefix: [u8; 11] = [SIGNED_PAYLOAD_DOT; 11];
-                    ts_prefix[..10].copy_from_slice(&bytes[2..12]);
-                    let sig_bytes: &[u8; DIGEST_HEX_CHARS] =
-                        unsafe { &*bytes.as_ptr().add(16).cast::<[u8; DIGEST_HEX_CHARS]>() };
-                    Self::verify_signature_with_ts_prefix(&ts_prefix, payload, sig_bytes, secret)?;
-                    return Ok(timestamp);
-                }
+        if secret.is_empty() {
+            let (timestamp, _): (i64, &str) = Self::parse_signature_header_ref(header)?;
+            if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
+                return Err(WebhookError::TimestampOutOfTolerance);
             }
-            return Err(WebhookError::MissingSignature);
+            return Err(WebhookError::EmptySecret);
         }
-        let (timestamp, signature): (i64, &str) = Self::parse_signature_header_ref(header)?;
-        if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
-            return Err(WebhookError::TimestampOutOfTolerance);
-        }
-        Self::verify_signature_parts(timestamp, payload, signature, secret)?;
+        let (timestamp, _): (i64, &str) =
+            WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
+                // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
+                let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
+                let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                    cache.get_key_states(secret.as_bytes());
+                Self::verify_webhook_parts_with_states(
+                    header, payload, inner, outer, now, tolerance,
+                )
+            })?;
         Ok(timestamp)
     }
 
@@ -1192,11 +1204,23 @@ impl WebhookEvent {
         now: i64,
         tolerance: i64,
     ) -> Result<WebhookEvent, WebhookError> {
-        let (timestamp, signature): (i64, &str) = Self::parse_signature_header_ref(header)?;
-        if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
-            return Err(WebhookError::TimestampOutOfTolerance);
+        if secret.is_empty() {
+            let (timestamp, _): (i64, &str) = Self::parse_signature_header_ref(header)?;
+            if !Self::is_timestamp_within_tolerance(timestamp, now, tolerance) {
+                return Err(WebhookError::TimestampOutOfTolerance);
+            }
+            return Err(WebhookError::EmptySecret);
         }
-        Self::verify_signature_parts(timestamp, payload, signature, secret)?;
+        let (timestamp, signature): (i64, &str) =
+            WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
+                // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
+                let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
+                let (inner, outer): (&[u32; 8], &[u32; 8]) =
+                    cache.get_key_states(secret.as_bytes());
+                Self::verify_webhook_parts_with_states(
+                    header, payload, inner, outer, now, tolerance,
+                )
+            })?;
         Ok(WebhookEvent::new(
             String::from(payload),
             timestamp,
@@ -1311,8 +1335,18 @@ impl WebhookVerifier {
         now: i64,
         tolerance: i64,
     ) -> Result<WebhookEvent, WebhookError> {
-        let timestamp: i64 = self.verify_webhook_raw(header, payload, now, tolerance)?;
-        let (_, signature): (i64, &str) = WebhookEvent::parse_signature_header_ref(header)?;
+        let Self {
+            inner_state,
+            outer_state,
+        } = self;
+        let (timestamp, signature): (i64, &str) = WebhookEvent::verify_webhook_parts_with_states(
+            header,
+            payload,
+            inner_state,
+            outer_state,
+            now,
+            tolerance,
+        )?;
         Ok(WebhookEvent::new(
             String::from(payload),
             timestamp,

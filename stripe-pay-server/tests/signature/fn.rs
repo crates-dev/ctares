@@ -1039,4 +1039,106 @@ fn webhook_verifier_single_and_batch_all_paths() {
             assert_eq!(*r, Ok(base_ts + k as i64));
         }
     }
+    for pay_len in [20usize, 46, 53, 80, 110, 117] {
+        let p: String = "z".repeat(pay_len);
+        let s: String = verifier.compute_signature(base_ts, &p);
+        let h: String = format!("t={base_ts},v1={s}");
+        assert_eq!(
+            verifier.verify_webhook_raw(&h, &p, base_ts + 5, DEFAULT_TOLERANCE_SECONDS),
+            Ok(base_ts)
+        );
+        let ev_v: WebhookEvent = verifier
+            .verify_webhook(&h, &p, base_ts + 5, DEFAULT_TOLERANCE_SECONDS)
+            .unwrap();
+        assert_eq!(ev_v.get_timestamp(), base_ts);
+        let ev_e: WebhookEvent =
+            WebhookEvent::verify_webhook(&h, &p, SECRET, base_ts + 5, DEFAULT_TOLERANCE_SECONDS)
+                .unwrap();
+        assert_eq!(ev_e.get_timestamp(), base_ts);
+    }
+    let stale_comma: String = format!("t={},v1=aaa{},t={base_ts}", base_ts - 1000, "0".repeat(48));
+    assert_eq!(stale_comma.len(), 80);
+    assert!(
+        verifier
+            .verify_webhook_raw(
+                &stale_comma,
+                PAYLOAD,
+                base_ts + 5,
+                DEFAULT_TOLERANCE_SECONDS
+            )
+            .is_err()
+    );
+    let stale_canon: String = format!("t={},v1={sig_ref}", base_ts - 1000);
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &stale_canon,
+            PAYLOAD,
+            "",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::TimestampOutOfTolerance)
+    );
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &header_ok,
+            PAYLOAD,
+            "",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::EmptySecret)
+    );
+    let non_canon_stale: String = format!("v0=legacy,t={},v1={sig_ref}", base_ts - 1000);
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &non_canon_stale,
+            PAYLOAD,
+            "",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::TimestampOutOfTolerance)
+    );
+    let non_canon_ok: String = format!("v0=legacy,t={base_ts},v1={sig_ref}");
+    assert_eq!(
+        WebhookEvent::verify_webhook_raw(
+            &non_canon_ok,
+            PAYLOAD,
+            "",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::EmptySecret)
+    );
+    assert_eq!(
+        WebhookEvent::verify_webhook(
+            &stale_canon,
+            PAYLOAD,
+            "",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::TimestampOutOfTolerance)
+    );
+    assert_eq!(
+        WebhookEvent::verify_webhook(
+            &header_ok,
+            PAYLOAD,
+            "",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::EmptySecret)
+    );
+    assert_eq!(
+        WebhookEvent::verify_webhook(
+            "t=1700000000,v1=short",
+            PAYLOAD,
+            "",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::EmptySecret)
+    );
 }

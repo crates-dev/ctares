@@ -767,4 +767,85 @@ fn test_common_log_lines_fixed_width_44_to_59_bytes() {
         FileLogger::common_log_lines_fixed_width_into(grp, &mut out_fixed);
         assert_eq!(out_fixed.lines().count(), grp.len());
     }
+    let edge_24: [&str; 5] = ["INFO  req=000001 ok done"; 5];
+    FileLogger::common_log_lines_fixed_width_into(&edge_24, &mut out_fixed);
+    FileLogger::common_log_lines_into(&edge_24, &mut out_ref);
+    assert_eq!(out_fixed.len(), out_ref.len());
+    for (a, b) in out_fixed.lines().zip(out_ref.lines()) {
+        assert_eq!(&a[20..], &b[20..]);
+    }
+    let mut small_cap: String = String::new();
+    FileLogger::common_log_lines_fixed_width_into(&edge_24, &mut small_cap);
+    assert_eq!(small_cap.lines().count(), 5);
+    let cr_24_q0: [&str; 4] = [
+        "INFO  req=000001 ok don\r",
+        edge_24[1],
+        edge_24[2],
+        edge_24[3],
+    ];
+    let cr_24_q1: [&str; 4] = [
+        edge_24[0],
+        "INFO  req=000001 ok don\r",
+        edge_24[2],
+        edge_24[3],
+    ];
+    let cr_24_q2: [&str; 4] = [
+        edge_24[0],
+        edge_24[1],
+        "INFO  req=000001 ok don\r",
+        edge_24[3],
+    ];
+    let cr_24_q3: [&str; 4] = [
+        edge_24[0],
+        edge_24[1],
+        edge_24[2],
+        "INFO  req=000001 ok don\r",
+    ];
+    let mix_24_q: [&str; 4] = [edge_24[0], edge_24[1], "short", edge_24[3]];
+    let mix_24_tail: [&str; 5] = [edge_24[0], edge_24[1], edge_24[2], edge_24[3], "short"];
+    let cr_24_tail: [&str; 5] = [
+        edge_24[0],
+        edge_24[1],
+        edge_24[2],
+        edge_24[3],
+        "INFO  req=000001 ok don\r",
+    ];
+    for grp in [
+        &cr_24_q0[..],
+        &cr_24_q1[..],
+        &cr_24_q2[..],
+        &cr_24_q3[..],
+        &mix_24_q[..],
+        &mix_24_tail[..],
+        &cr_24_tail[..],
+    ] {
+        FileLogger::common_log_lines_fixed_width_into(grp, &mut out_fixed);
+        assert_eq!(out_fixed.lines().count(), grp.len());
+    }
+    let cr_pairs_24: [&str; 4] = [
+        "INFO  req=000001 ok don\r",
+        edge_24[0],
+        edge_24[0],
+        "INFO  req=000001 ok don\r",
+    ];
+    FileLogger::common_log_lines_into(&cr_pairs_24, &mut out_ref);
+    assert_eq!(out_ref.lines().count(), 4);
+    let cr_pairs_44: [&str; 4] = [
+        "0123456789012345678901234567890123456789012\r",
+        edge_44[0],
+        edge_44[0],
+        "0123456789012345678901234567890123456789012\r",
+    ];
+    FileLogger::common_log_lines_into(&cr_pairs_44, &mut out_ref);
+    assert_eq!(out_ref.lines().count(), 4);
+    let mut mixed_in: String = String::new();
+    for i in 0..8usize {
+        mixed_in.push_str(&format!("short line {i:02} ok!\n"));
+        mixed_in.push_str(&format!("medium line length 35 bytes #{i:02} ok\n"));
+        mixed_in.push_str(&format!(
+            "longer line hitting 52 bytes bucket for test idx={i:02}!!\n"
+        ));
+    }
+    FileLogger::common_log_into(mixed_in.as_str(), &mut out_ref);
+    assert_eq!(out_ref.lines().count(), 24);
 }

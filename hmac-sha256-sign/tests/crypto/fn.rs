@@ -705,3 +705,36 @@ fn test_hmac_batch_all_tail_buckets_and_shared_padding() {
         }
     }
 }
+
+#[test]
+fn test_hkdf_expand_all_info_and_output_buckets() {
+    let prk: [u8; SHA256_DIGEST_LEN] = HkdfSha256::extract(b"salt-bucket", b"ikm-bucket-data");
+    let key: HmacSha256Key = HmacSha256Key::new(&prk);
+    for info_len in [0usize, 13, 22, 23, 31, 32, 54, 55, 64, 100] {
+        let info: Vec<u8> = (0..info_len)
+            .map(|i: usize| (i as u8).wrapping_mul(7))
+            .collect();
+        for out_len in [16usize, 32, 48, 64, 110] {
+            let mut got: Vec<u8> = vec![0u8; out_len];
+            assert!(HkdfSha256::expand(&prk, &info, &mut got));
+            let mut expected: Vec<u8> = Vec::with_capacity(out_len);
+            let mut prev: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+            let mut has_prev: bool = false;
+            let mut ctr: u8 = 1;
+            while expected.len() < out_len {
+                let c: [u8; 1] = [ctr];
+                let blk: [u8; SHA256_DIGEST_LEN] = if has_prev {
+                    key.sign_parts(&[&prev, &info, &c])
+                } else {
+                    key.sign_parts(&[&info, &c])
+                };
+                let take: usize = (out_len - expected.len()).min(SHA256_DIGEST_LEN);
+                expected.extend_from_slice(&blk[..take]);
+                prev = blk;
+                has_prev = true;
+                ctr = ctr.wrapping_add(1);
+            }
+            assert_eq!(got, expected);
+        }
+    }
+}
