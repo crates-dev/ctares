@@ -3420,18 +3420,43 @@ impl<N> ConsistentHashRing<N> {
             return;
         }
         out.reserve(wanted);
-        let mut slot: usize = self.locate_slot(KetamaHasher::hash_bytes(key));
-        let first_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+        let start_slot: usize = self.locate_slot(KetamaHasher::hash_bytes(key));
+        let nodes_ptr: *const u32 = ring_nodes.as_ptr();
+        let first_u32: u32 = unsafe { *nodes_ptr.add(start_slot) };
+        let first_idx: usize = first_u32 as usize;
         out.push(unsafe { values.get_unchecked(first_idx) });
-        let mut found: usize = 1;
-        slot += 1;
+        if wanted == 1 {
+            return;
+        }
+        let mut slot: usize = start_slot + 1;
         if slot == ring_len {
             slot = 0;
         }
+        if wanted <= 3 {
+            let mut second_u32: u32 = first_u32;
+            let mut found: usize = 1;
+            let mut cur: usize = slot;
+            loop {
+                let n: u32 = unsafe { *nodes_ptr.add(cur) };
+                if n != first_u32 && n != second_u32 {
+                    out.push(unsafe { values.get_unchecked(n as usize) });
+                    found += 1;
+                    if found == wanted {
+                        return;
+                    }
+                    second_u32 = n;
+                }
+                cur += 1;
+                if cur == ring_len {
+                    cur = 0;
+                }
+            }
+        }
+        let mut found: usize = 1;
         if node_count <= 64 {
             let mut seen: u64 = 1u64 << first_idx;
             while found < wanted {
-                let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+                let node_idx: usize = unsafe { *nodes_ptr.add(slot) as usize };
                 let bit: u64 = 1u64 << node_idx;
                 if (seen & bit) == 0 {
                     seen |= bit;
@@ -3449,7 +3474,7 @@ impl<N> ConsistentHashRing<N> {
             let mut seen: [u64; 4] = [0u64; 4];
             seen[first_idx >> 6] = 1u64 << (first_idx & 63);
             while found < wanted {
-                let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+                let node_idx: usize = unsafe { *nodes_ptr.add(slot) as usize };
                 let word: &mut u64 = unsafe { seen.get_unchecked_mut(node_idx >> 6) };
                 let bit: u64 = 1u64 << (node_idx & 63);
                 if (*word & bit) == 0 {
@@ -3468,7 +3493,7 @@ impl<N> ConsistentHashRing<N> {
             let mut seen: [usize; 16] = [0usize; 16];
             seen[0] = first_idx;
             while found < wanted {
-                let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+                let node_idx: usize = unsafe { *nodes_ptr.add(slot) as usize };
                 let mut duplicate: bool = false;
                 let mut k: usize = 0;
                 while k < found {
@@ -3495,7 +3520,7 @@ impl<N> ConsistentHashRing<N> {
         let mut seen: HashSet<usize> = HashSet::with_capacity(wanted);
         let _: bool = seen.insert(first_idx);
         while found < wanted {
-            let node_idx: usize = unsafe { *ring_nodes.get_unchecked(slot) as usize };
+            let node_idx: usize = unsafe { *nodes_ptr.add(slot) as usize };
             if seen.insert(node_idx) {
                 out.push(unsafe { values.get_unchecked(node_idx) });
                 found += 1;
@@ -3589,24 +3614,74 @@ impl<N> ConsistentHashRing<N> {
             .map(|m: &RingNodeMeta| m.weight.saturating_mul(vnodes_per_weight))
             .sum();
         let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(total_vnodes);
+        let mut counts: [u32; RING_REBUILD_RADIX_BUCKETS] = [0u32; RING_REBUILD_RADIX_BUCKETS];
         for (node_idx, meta) in node_meta.iter().enumerate() {
             let vcount: usize = meta.weight.saturating_mul(vnodes_per_weight);
-            let id_bytes: &[u8] = meta.id.as_bytes();
-            let node_u32: u32 = node_idx as u32;
-            for v in 0..vcount {
-                let point: u64 =
-                    KetamaHasher::hash_bytes_seeded(id_bytes, (v as u64).wrapping_add(1));
-                pairs.push((point, node_u32));
-            }
+            KetamaHasher::append_vnode_hashes(
+                meta.id.as_bytes(),
+                vcount,
+                node_idx as u32,
+                &mut pairs,
+                &mut counts,
+            );
         }
-        pairs.sort_unstable_by_key(|(h, idx): &(u64, u32)| (*h, *idx));
         ring_hashes.clear();
         ring_nodes.clear();
-        ring_hashes.reserve(pairs.len());
-        ring_nodes.reserve(pairs.len());
-        for (h, idx) in pairs {
-            ring_hashes.push(h);
-            ring_nodes.push(idx);
+        ring_hashes.reserve(total_vnodes);
+        ring_nodes.reserve(total_vnodes);
+        if total_vnodes <= RING_REBUILD_RADIX_THRESHOLD {
+            pairs.sort_unstable_by_key(|(h, idx): &(u64, u32)| (*h, *idx));
+            for (h, idx) in pairs {
+                ring_hashes.push(h);
+                ring_nodes.push(idx);
+            }
+            self.rebuild_radix_index();
+            return;
+        }
+        let mut offsets: [usize; RING_REBUILD_RADIX_BUCKETS] = [0usize; RING_REBUILD_RADIX_BUCKETS];
+        let mut acc: usize = 0;
+        let mut b: usize = 0;
+        while b < RING_REBUILD_RADIX_BUCKETS {
+            offsets[b] = acc;
+            acc += counts[b] as usize;
+            b += 1;
+        }
+        let mut buckets: Vec<(u64, u32)> = Vec::with_capacity(total_vnodes);
+        let spare: &mut [MaybeUninit<(u64, u32)>] = buckets.spare_capacity_mut();
+        let mut cursors: [usize; RING_REBUILD_RADIX_BUCKETS] = offsets;
+        for &(h, idx) in &pairs {
+            let bucket: usize = (h >> RING_REBUILD_RADIX_SHIFT) as usize;
+            unsafe {
+                let pos: usize = *cursors.get_unchecked(bucket);
+                *cursors.get_unchecked_mut(bucket) = pos + 1;
+                spare.get_unchecked_mut(pos).write((h, idx));
+            }
+        }
+        // SAFETY: Every element in `0..total_vnodes` was initialized exactly once by the prefix-sum scatter.
+        unsafe {
+            buckets.set_len(total_vnodes);
+        }
+        let hashes_dst: *mut u64 = ring_hashes.as_mut_ptr();
+        let nodes_dst: *mut u32 = ring_nodes.as_mut_ptr();
+        let mut bi: usize = 0;
+        while bi < RING_REBUILD_RADIX_BUCKETS {
+            let start: usize = offsets[bi];
+            let end: usize = cursors[bi];
+            let slice: &mut [(u64, u32)] = &mut buckets[start..end];
+            slice.sort_unstable_by_key(|(h, idx): &(u64, u32)| (*h, *idx));
+            for (offset, &(h, idx)) in slice.iter().enumerate() {
+                let k: usize = start + offset;
+                unsafe {
+                    hashes_dst.add(k).write(h);
+                    nodes_dst.add(k).write(idx);
+                }
+            }
+            bi += 1;
+        }
+        // SAFETY: All `total_vnodes` slots of `ring_hashes` and `ring_nodes` were written above.
+        unsafe {
+            ring_hashes.set_len(total_vnodes);
+            ring_nodes.set_len(total_vnodes);
         }
         self.rebuild_radix_index();
     }

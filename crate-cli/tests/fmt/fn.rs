@@ -2893,3 +2893,101 @@ fn test_round76_toml_canonical_validator_and_yaml_clean_run_coverage() {
         assert_eq!(formatted, idempotent);
     }
 }
+
+#[test]
+fn test_round78_json_and_markdown_fast_path_coverage() {
+    let deep_arr: String = format!("{}{}{}\n", "[".repeat(13), "1", "]".repeat(13));
+    let deep_obj: String = format!("{}{}{}\n", "{\"a\":".repeat(13), "1", "}".repeat(13));
+    let long_inline_obj: String = format!("{{ \"k\": \"{}\" }}\n", "a".repeat(76));
+    let long_inline_arr: String = format!("[\"{}\", \"{}\"]\n", "a".repeat(40), "b".repeat(40));
+    let json_cases: [&str; 46] = [
+        "{}\n",
+        "[]\n",
+        "\"scalar\"\n",
+        "-42\n",
+        "true\n",
+        "false\n",
+        "null\n",
+        "{ \"a\": 1, \"b\": \"x\" }\n",
+        "[1, 2, 3]\n",
+        "[{ \"a\": 1 }, { \"b\": 2 }]\n",
+        "{\n  \"a\": 1,\n  \"b\": [1, 2, 3],\n  \"c\": { \"x\": true },\n  \"d\": []\n}\n",
+        "[\n  { \"a\": 1, \"b\": 2 },\n  { \"c\": 3, \"d\": 4 }\n]\n",
+        "[\n  [1, 2],\n  [3, 4]\n]\n",
+        "[\n  [\n    \"alpha\",\n    \"beta\"\n  ]\n]\n",
+        "{\n  \"nested\": [\n    { \"a\": 1, \"b\": 2 },\n    { \"c\": 3, \"d\": 4 }\n  ]\n}\n",
+        deep_arr.as_str(),
+        deep_obj.as_str(),
+        long_inline_obj.as_str(),
+        long_inline_arr.as_str(),
+        "{\n  \"a\":1\n}\n",
+        "{\n \"a\": 1\n}\n",
+        "{\n  \"a\": 1,\r\n  \"b\": 2\n}\n",
+        "{ \"a\":1 }\n",
+        "{ \"a\": {\n  \"b\": 1\n} }\n",
+        "{ \"a\": 1 ]\n",
+        "{\"a\":1}\n",
+        "{\n  \"a\": 1\n]\n",
+        "{\n  \"a\": 1\n  \"b\": 2\n}\n",
+        "[\n  1,\n  2\n]\n",
+        "[\n  \"a\"\n]\n",
+        "[\n  \"a\",\n  \"b\"\n}\n",
+        "[\n  \"a\"\n  \"b\"\n]\n",
+        "[\n \"a\"\n]\n",
+        "[{\n  \"a\": 1\n}]\n",
+        "[1, 2 }\n",
+        "[{ \"a\": 1, \"b\": 2 }, { \"c\": 3, \"d\": 4 }]\n",
+        "[[1, 2], [3, 4]]\n",
+        "{\n  \"x\": {\n    \"a\": 1\n  }\n}\n",
+        "{\n  \"a\": 1\n} \n",
+        "{\n",
+        "[\n",
+        "{\n  \"a\": [\n    \"x\",\n    \"y\"\n  ]\n}\n",
+        "{\n  \"a\": {\n    \"b\": 1\n  },\n  \"c\": \"d\"\n}\n",
+        "{\n  \"a\": {\n    \"b\": 1\n }\n}\n",
+        "{\n  \"a\": [\n    \"x\"\n ]\n}\n",
+        "[1,2]\n",
+    ];
+    for sample in json_cases {
+        let res: Result<String, io::Error> = JsonFormatter::format_json(sample);
+        if let Ok(formatted) = res {
+            let idempotent: String = JsonFormatter::format_json(&formatted).unwrap();
+            assert_eq!(formatted, idempotent);
+        }
+        let res_str: Result<String, io::Error> = JsonFormatter::format_json_stringify(sample);
+        if let Ok(formatted) = res_str {
+            let idempotent: String = JsonFormatter::format_json_stringify(&formatted).unwrap();
+            assert_eq!(formatted, idempotent);
+        }
+    }
+    let md_cases: [&str; 23] = [
+        "# Title\n\nPlain paragraph line.\n\n- item one\n- item two\n\n1. step one\n2. step two\n\n```json\n{\n  \"a\": 1\n}\n```\n\nAnother paragraph.\n",
+        "# Title\n\n\nPlain paragraph.\n\n",
+        "  Plain padded paragraph  \r\n\r\n# Heading\r\n\r\n* star item\r\n\r\n1. first\r\n",
+        "First line\nSecond line\n",
+        "Paragraph\n# Heading\n",
+        "Paragraph\n```json\n{\"a\":1}\n```\n",
+        "Paragraph\n| a | b |\n| - | - |\n| 1 | 2 |\n",
+        "Paragraph\n- item\n",
+        "Paragraph\n1. item\n",
+        "# Title\n\n```sh\necho ok\r\n```\n",
+        "# Title\n\n```json\n{\"a\":1}\n```\n",
+        "# Title\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\nFinal paragraph",
+        "Simple paragraph without trailing newline",
+        "\n\n# Leading Blank\n\n- a\n- b\n\n1. one\n2. two\n\n```sh\necho hi\n```\n\n",
+        "# Title\n   \n# Next  \n\n- item  \n\n1. first  \n\nParagraph  \n",
+        "# Title\n\n```sh  \necho hi\n```",
+        "# Title\n\n```sh\necho hi\n```\r\n",
+        "# Title\r\n\r\n- item\n\n1. one\n",
+        "# Title\n\n- a\n1. b\n",
+        "```sh\r\necho hi\n```\n",
+        "# Title\n\n```sh  \necho hi\n```\n",
+        "- item",
+        "1. item",
+    ];
+    for sample in md_cases {
+        let formatted: String = MarkdownFormatter::format_markdown(sample);
+        let idempotent: String = MarkdownFormatter::format_markdown(&formatted);
+        assert_eq!(formatted, idempotent);
+    }
+}

@@ -587,8 +587,8 @@ impl Ipv4Cidr {
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Full input CIDR byte slice (`len >= 9`, `ip_len in 7..=15`).
-    /// - `usize` - Byte length of the IPv4 address portion preceding `'/'`.
+    /// - `&[u8]` - Full input byte slice (`len >= 7`, `ip_len in 7..=15`).
+    /// - `usize` - Byte length of the IPv4 address portion.
     ///
     /// # Returns
     ///
@@ -602,16 +602,19 @@ impl Ipv4Cidr {
         unsafe {
             let v: uint8x16_t = if len >= 16 {
                 vld1q_u8(ptr)
-            } else {
-                let mut buf: [u8; 16] = [0u8; 16];
+            } else if len > 8 {
                 let lo: u64 = ptr.cast::<u64>().read_unaligned();
-                let hi: u64 = ptr.add(len - 8).cast::<u64>().read_unaligned();
-                buf.as_mut_ptr().cast::<u64>().write_unaligned(lo);
-                buf.as_mut_ptr()
-                    .add(len - 8)
-                    .cast::<u64>()
-                    .write_unaligned(hi);
-                vld1q_u8(buf.as_ptr())
+                let hi_raw: u64 = ptr.add(len - 8).cast::<u64>().read_unaligned();
+                let hi: u64 = hi_raw >> ((16 - len) << 3);
+                vreinterpretq_u8_u64(vsetq_lane_u64(hi, vdupq_n_u64(lo), 1))
+            } else if len == 8 {
+                let lo: u64 = ptr.cast::<u64>().read_unaligned();
+                vreinterpretq_u8_u64(vsetq_lane_u64(0, vdupq_n_u64(lo), 1))
+            } else {
+                let lo4: u64 = u64::from(ptr.cast::<u32>().read_unaligned());
+                let hi4: u64 = u64::from(ptr.add(3).cast::<u32>().read_unaligned());
+                let lo: u64 = lo4 | ((hi4 >> 8) << 32);
+                vreinterpretq_u8_u64(vsetq_lane_u64(0, vdupq_n_u64(lo), 1))
             };
             let active: uint8x16_t = vld1q_u8(IPV4_LEN_MASKS.get_unchecked(ip_len).as_ptr());
             let digits: uint8x16_t = vsubq_u8(v, vdupq_n_u8(ASCII_ZERO));
@@ -677,22 +680,88 @@ impl Ipv4Cidr {
             return Err(IpCidrError::EmptyInput);
         }
         if !require_slash {
-            let mut idx: usize = 0;
-            let ip: u32 = Self::parse_addr_u32(bytes, &mut idx)?;
-            let p: u8 = if idx == len {
-                IPV4_MAX_PREFIX_LEN
-            } else if bytes[idx] == ASCII_SLASH {
-                Self::parse_prefix_bytes(&bytes[idx + 1..])?
-            } else {
-                return Err(IpCidrError::InvalidIpAddress);
-            };
-            let mask: u32 = Self::prefix_to_mask(p);
-            let network: u32 = ip & mask;
-            return Ok(Self {
-                network,
-                mask,
-                prefix_len: p,
-            });
+            if (7..=18).contains(&len) {
+                let slash_info: Option<(usize, u8)> = if len >= 10
+                    && unsafe { *bytes.get_unchecked(len - 3) } == ASCII_SLASH
+                {
+                    let d0: u8 = unsafe { *bytes.get_unchecked(len - 2) }.wrapping_sub(ASCII_ZERO);
+                    let d1: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(ASCII_ZERO);
+                    if d0.wrapping_sub(1) <= 2 && d1 <= MAX_DECIMAL_DIGIT {
+                        let p: u8 = d0 * 10 + d1;
+                        if p <= IPV4_MAX_PREFIX_LEN {
+                            Some((len - 3, p))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if len >= 9 && unsafe { *bytes.get_unchecked(len - 2) } == ASCII_SLASH {
+                    let p: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(ASCII_ZERO);
+                    if p <= MAX_DECIMAL_DIGIT {
+                        Some((len - 2, p))
+                    } else {
+                        None
+                    }
+                } else if len <= 15 {
+                    Some((len, IPV4_MAX_PREFIX_LEN))
+                } else {
+                    None
+                };
+                if let Some((ip_len, p)) = slash_info
+                    && (7..=15).contains(&ip_len)
+                {
+                    #[cfg(target_arch = "aarch64")]
+                    let parsed_ip: Option<u32> = Self::parse_ipv4_addr_neon(bytes, ip_len);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let parsed_ip: Option<u32> = if ip_len >= 8 {
+                        let mut fwd: usize = 0;
+                        let mut bwd: usize = ip_len;
+                        Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT).and_then(
+                            |o0: u32| {
+                                Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT)
+                                    .and_then(|o1: u32| {
+                                        Self::parse_octet_back_unchecked(bytes, &mut bwd).and_then(
+                                            |o3: u32| {
+                                                if bwd < 5 {
+                                                    return None;
+                                                }
+                                                Self::parse_octet_back_unchecked(bytes, &mut bwd)
+                                                    .and_then(|o2: u32| {
+                                                        if fwd == bwd + 1 {
+                                                            Some(
+                                                                (o0 << 24)
+                                                                    | (o1 << 16)
+                                                                    | (o2 << 8)
+                                                                    | o3,
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                            },
+                                        )
+                                    })
+                            },
+                        )
+                    } else {
+                        let mut idx7: usize = 0;
+                        Self::parse_addr_u32(bytes, &mut idx7)
+                            .ok()
+                            .filter(|_: &u32| idx7 == ip_len)
+                    };
+                    if let Some(ip) = parsed_ip {
+                        let mask: u32 = Self::prefix_to_mask(p);
+                        let network: u32 = ip & mask;
+                        return Ok(Self {
+                            network,
+                            mask,
+                            prefix_len: p,
+                        });
+                    }
+                }
+            }
+            return Err(Self::classify_parse_error(bytes));
         }
         if !(9..=18).contains(&len) {
             return Err(Self::classify_parse_error(bytes));
@@ -762,42 +831,6 @@ impl Ipv4Cidr {
             mask,
             prefix_len,
         })
-    }
-
-    /// Parses an IPv4 prefix length (`0..=32`) from ASCII bytes without leading zeros.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - ASCII prefix bytes following `/`.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<u8, IpCidrError>` - The validated prefix length or `InvalidPrefixLength`.
-    #[inline(always)]
-    pub(crate) fn parse_prefix_bytes(bytes: &[u8]) -> Result<u8, IpCidrError> {
-        let len: usize = bytes.len();
-        if len == 0 || len > 2 {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        let first: u8 = bytes[0].wrapping_sub(ASCII_ZERO);
-        if first > MAX_DECIMAL_DIGIT {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        if len == 1 {
-            return Ok(first);
-        }
-        if first == 0 {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        let second: u8 = bytes[1].wrapping_sub(ASCII_ZERO);
-        if second > MAX_DECIMAL_DIGIT {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        let prefix: u8 = first * 10 + second;
-        if prefix > IPV4_MAX_PREFIX_LEN {
-            return Err(IpCidrError::InvalidPrefixLength);
-        }
-        Ok(prefix)
     }
 
     /// Appends a decimal `u8` (`0..=255`) into `buf` at `*pos`.

@@ -546,3 +546,24 @@ fn text_sparse_router_swar_prewarm_list_tags_and_batch_with_tags() {
         "d1"
     );
 }
+
+#[test]
+fn test_round78_router_from_bytes_padded_id_and_tag_coverage() {
+    let mut payload: Vec<u8> = Vec::new();
+    encode_test_router_header(&mut payload, 1024, 32, 32);
+    push_test_varint(&mut payload, 1);
+    push_test_str(&mut payload, " padded.doc ");
+    push_test_varint(&mut payload, 2);
+    push_test_varint(&mut payload, 1);
+    push_test_varint(&mut payload, 2);
+    push_test_varint(&mut payload, 2);
+    push_test_str(&mut payload, " padded.tag ");
+    push_test_str(&mut payload, "   ");
+    let framed: Vec<u8> = frame_test_envelope(*b"SERT", 1, 0, &payload);
+    let restored: TextSparseRouter = TextSparseRouter::from_bytes(&framed).unwrap();
+    assert!(restored.contains("padded.doc"));
+    assert_eq!(
+        restored.get_tags("padded.doc"),
+        vec!["padded.tag".to_string()]
+    );
+}

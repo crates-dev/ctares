@@ -14,6 +14,9 @@ use super::*;
 pub(crate) fn skip_fast_json_ws(bytes: &[u8], pos: &mut usize) -> Option<bool> {
     let len: usize = bytes.len();
     let mut i: usize = *pos;
+    if i < len && bytes[i] > JSON_BYTE_SPACE {
+        return Some(false);
+    }
     let mut newlines: usize = 0;
     while i < len {
         match bytes[i] {
@@ -517,6 +520,350 @@ pub(crate) fn write_fast_json_node(
     }
 }
 
+/// Matches a 2-byte literal sequence at `*pos` and advances `*pos` by 2 on match.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input bytes.
+/// - `&mut usize` - Current byte cursor.
+/// - `[u8; 2]` - Required 2-byte sequence.
+///
+/// # Returns
+///
+/// - `bool` - `true` when both bytes matched and `*pos` advanced.
+#[inline]
+fn match_json_pair(bytes: &[u8], pos: &mut usize, expected: [u8; 2]) -> bool {
+    let start: usize = *pos;
+    if bytes.get(start..start + 2) == Some(expected.as_slice()) {
+        *pos = start + 2;
+        return true;
+    }
+    false
+}
+
+/// Matches exactly `count` consecutive ASCII spaces at `*pos`, advancing `*pos` on match.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input bytes.
+/// - `&mut usize` - Current byte cursor.
+/// - `usize` - Required space count.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `count` spaces were matched and consumed.
+#[inline]
+fn match_json_spaces(bytes: &[u8], pos: &mut usize, count: usize) -> bool {
+    let start: usize = *pos;
+    let Some(slice) = bytes.get(start..start + count) else {
+        return false;
+    };
+    if slice.iter().all(|&b: &u8| b == JSON_BYTE_SPACE) {
+        *pos = start + count;
+        return true;
+    }
+    false
+}
+
+/// Checks whether a validated child layout matches Prettier 3.7.4 wrapping rules at `(col, avail_width)`.
+///
+/// # Arguments
+///
+/// - `u8` - Child layout tag (`0` = scalar/empty, `1` = inline non-empty container, `2` = expanded container).
+/// - `u32` - Single-line flat width of the child.
+/// - `bool` - Whether the child forces multi-line expansion.
+/// - `usize` - Starting column of the child.
+/// - `usize` - Available print width on the current line.
+/// - `bool` - Whether `json-stringify` forced expansion is active.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the child's existing inline/expanded form is canonical.
+#[inline]
+fn check_canonical_json_layout(
+    layout_tag: u8,
+    flat_len: u32,
+    force_break: bool,
+    col: usize,
+    avail_width: usize,
+    always_expand: bool,
+) -> bool {
+    if layout_tag == 0 {
+        return true;
+    }
+    let forced: bool = always_expand || force_break;
+    let should_expand: bool = forced || col + (flat_len as usize) > avail_width;
+    (layout_tag == 2) == should_expand
+}
+
+/// Matches the delimiter following one expanded object entry or array item (`",\n"` for non-last, `"\n"` for last).
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input bytes.
+/// - `&mut usize` - Current byte cursor.
+///
+/// # Returns
+///
+/// - `Option<bool>` - `Some(true)` for non-last (`",\n"`), `Some(false)` for last (`"\n"`), or `None` on mismatch.
+#[inline]
+fn match_json_expanded_sep(bytes: &[u8], pos: &mut usize) -> Option<bool> {
+    if match_json_pair(bytes, pos, [JSON_BYTE_COMMA, JSON_BYTE_LF]) {
+        return Some(true);
+    }
+    if bytes.get(*pos) == Some(&JSON_BYTE_LF) {
+        *pos += 1;
+        return Some(false);
+    }
+    None
+}
+
+/// Validates in place that a JSON value at `*pos` is already formatted identically to Prettier 3.7.4.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input bytes.
+/// - `&mut usize` - Current byte cursor.
+/// - `usize` - Current indentation column in spaces.
+/// - `bool` - When `true`, enforces `json-stringify` forced expansion.
+/// - `usize` - Current container nesting depth.
+///
+/// # Returns
+///
+/// - `Option<(u32, bool, u8, u8)>` - `(flat_len, force_break, layout_tag, shape_tag)` where `layout_tag` is `0` (scalar/empty), `1` (inline), or `2` (expanded), and `shape_tag` is `0` (other), `1` (multi-key object), `2` (multi-item array), or `3` (number scalar).
+fn validate_canonical_json_value(
+    bytes: &[u8],
+    pos: &mut usize,
+    indent: usize,
+    always_expand: bool,
+    depth: usize,
+) -> Option<(u32, bool, u8, u8)> {
+    let &first_byte: &u8 = bytes.get(*pos)?;
+    match first_byte {
+        JSON_BYTE_LBRACE => {
+            if depth >= JSON_FAST_MAX_DEPTH {
+                return None;
+            }
+            let &next: &u8 = bytes.get(*pos + 1)?;
+            if next == JSON_BYTE_RBRACE {
+                *pos += 2;
+                return Some((2, false, 0, 0));
+            }
+            if !always_expand && next == JSON_BYTE_SPACE {
+                *pos += 2;
+                let mut count: usize = 0;
+                let mut flat_len: u32 = 4;
+                loop {
+                    let (ks, ke): (u32, u32) = parse_fast_json_string(bytes, pos)?;
+                    if !match_json_pair(bytes, pos, [JSON_BYTE_COLON, JSON_BYTE_SPACE]) {
+                        return None;
+                    }
+                    let (vf, _, vlay, _): (u32, bool, u8, u8) =
+                        validate_canonical_json_value(bytes, pos, indent, false, depth + 1)?;
+                    if vlay == 2 {
+                        return None;
+                    }
+                    if count > 0 {
+                        flat_len = flat_len.saturating_add(2);
+                    }
+                    flat_len = flat_len.saturating_add((ke - ks) + 2 + vf);
+                    count += 1;
+                    if match_json_pair(bytes, pos, [JSON_BYTE_COMMA, JSON_BYTE_SPACE]) {
+                        continue;
+                    }
+                    if match_json_pair(bytes, pos, [JSON_BYTE_SPACE, JSON_BYTE_RBRACE]) {
+                        break;
+                    }
+                    return None;
+                }
+                return Some((flat_len, false, 1, u8::from(count > 1)));
+            }
+            if next != JSON_BYTE_LF {
+                return None;
+            }
+            *pos += 2;
+            let child_indent: usize = indent + PRETTIER_TAB_WIDTH;
+            let mut count: usize = 0;
+            let mut flat_len: u32 = 4;
+            loop {
+                if !match_json_spaces(bytes, pos, child_indent) {
+                    return None;
+                }
+                let (ks, ke): (u32, u32) = parse_fast_json_string(bytes, pos)?;
+                if !match_json_pair(bytes, pos, [JSON_BYTE_COLON, JSON_BYTE_SPACE]) {
+                    return None;
+                }
+                let child_col: usize = child_indent + ((ke - ks) as usize) + 2;
+                let (vf, vb, vlay, _): (u32, bool, u8, u8) = validate_canonical_json_value(
+                    bytes,
+                    pos,
+                    child_indent,
+                    always_expand,
+                    depth + 1,
+                )?;
+                if count > 0 {
+                    flat_len = flat_len.saturating_add(2);
+                }
+                flat_len = flat_len.saturating_add((ke - ks) + 2 + vf);
+                count += 1;
+                let is_non_last: bool = match_json_expanded_sep(bytes, pos)?;
+                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
+                if !check_canonical_json_layout(vlay, vf, vb, child_col, child_avail, always_expand)
+                {
+                    return None;
+                }
+                if !is_non_last {
+                    break;
+                }
+            }
+            if !match_json_spaces(bytes, pos, indent) || bytes.get(*pos) != Some(&JSON_BYTE_RBRACE)
+            {
+                return None;
+            }
+            *pos += 1;
+            Some((flat_len, true, 2, u8::from(count > 1)))
+        }
+        JSON_BYTE_LBRACKET => {
+            if depth >= JSON_FAST_MAX_DEPTH {
+                return None;
+            }
+            let &next: &u8 = bytes.get(*pos + 1)?;
+            if next == JSON_BYTE_RBRACKET {
+                *pos += 2;
+                return Some((2, false, 0, 0));
+            }
+            if !always_expand && next != JSON_BYTE_LF {
+                *pos += 1;
+                let mut count: usize = 0;
+                let mut flat_len: u32 = 2;
+                let mut all_multi_obj: bool = true;
+                let mut all_multi_arr: bool = true;
+                loop {
+                    let (vf, _, vlay, vshape): (u32, bool, u8, u8) =
+                        validate_canonical_json_value(bytes, pos, indent, false, depth + 1)?;
+                    if vlay == 2 {
+                        return None;
+                    }
+                    all_multi_obj &= vshape == 1;
+                    all_multi_arr &= vshape == 2;
+                    if count > 0 {
+                        flat_len = flat_len.saturating_add(2);
+                    }
+                    flat_len = flat_len.saturating_add(vf);
+                    count += 1;
+                    if match_json_pair(bytes, pos, [JSON_BYTE_COMMA, JSON_BYTE_SPACE]) {
+                        continue;
+                    }
+                    if bytes.get(*pos) == Some(&JSON_BYTE_RBRACKET) {
+                        *pos += 1;
+                        break;
+                    }
+                    return None;
+                }
+                if count > 1 && (all_multi_obj || all_multi_arr) {
+                    return None;
+                }
+                return Some((flat_len, false, 1, if count > 1 { 2 } else { 0 }));
+            }
+            if next != JSON_BYTE_LF {
+                return None;
+            }
+            *pos += 2;
+            let child_indent: usize = indent + PRETTIER_TAB_WIDTH;
+            let mut count: usize = 0;
+            let mut flat_len: u32 = 2;
+            let mut force_break: bool = false;
+            let mut all_multi_obj: bool = true;
+            let mut all_multi_arr: bool = true;
+            let mut all_numbers: bool = true;
+            loop {
+                if !match_json_spaces(bytes, pos, child_indent) {
+                    return None;
+                }
+                let (vf, vb, vlay, vshape): (u32, bool, u8, u8) = validate_canonical_json_value(
+                    bytes,
+                    pos,
+                    child_indent,
+                    always_expand,
+                    depth + 1,
+                )?;
+                all_multi_obj &= vshape == 1;
+                all_multi_arr &= vshape == 2;
+                all_numbers &= vshape == 3;
+                force_break |= vb;
+                if count > 0 {
+                    flat_len = flat_len.saturating_add(2);
+                }
+                flat_len = flat_len.saturating_add(vf);
+                count += 1;
+                let is_non_last: bool = match_json_expanded_sep(bytes, pos)?;
+                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
+                if !check_canonical_json_layout(
+                    vlay,
+                    vf,
+                    vb,
+                    child_indent,
+                    child_avail,
+                    always_expand,
+                ) {
+                    return None;
+                }
+                if !is_non_last {
+                    break;
+                }
+            }
+            if !always_expand && all_numbers {
+                return None;
+            }
+            if !match_json_spaces(bytes, pos, indent)
+                || bytes.get(*pos) != Some(&JSON_BYTE_RBRACKET)
+            {
+                return None;
+            }
+            *pos += 1;
+            if count > 1 && (all_multi_obj || all_multi_arr) {
+                force_break = true;
+            }
+            Some((flat_len, force_break, 2, if count > 1 { 2 } else { 0 }))
+        }
+        _ => {
+            let is_num: bool = first_byte == JSON_BYTE_MINUS || first_byte.is_ascii_digit();
+            let (s, e): (u32, u32) = parse_fast_json_scalar(bytes, pos)?;
+            Some((e - s, false, 0, if is_num { 3 } else { 0 }))
+        }
+    }
+}
+
+/// Returns `true` when `bytes` is already formatted identically to Prettier 3.7.4 (`json` or `json-stringify`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON bytes.
+/// - `bool` - When `true`, enforces `json-stringify` forced expansion.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `input` can be returned directly without arena construction or re-emission.
+#[inline(never)]
+fn is_canonical_json_fast(bytes: &[u8], always_expand: bool) -> bool {
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    let Some((flat_len, force_break, layout_tag, _)) =
+        validate_canonical_json_value(bytes, &mut pos, 0, always_expand, 0)
+    else {
+        return false;
+    };
+    pos + 1 == len
+        && check_canonical_json_layout(
+            layout_tag,
+            flat_len,
+            force_break,
+            0,
+            PRETTIER_PRINT_WIDTH,
+            always_expand,
+        )
+}
+
 /// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON (`json` or `json-stringify` dialect).
 ///
 /// # Arguments
@@ -531,6 +878,12 @@ pub(crate) fn try_format_json_fast(input: &str, always_expand: bool) -> Option<S
     let bytes: &[u8] = input.as_bytes();
     if bytes.is_empty() || bytes.len() > JSON_FAST_MAX_BYTES {
         return None;
+    }
+    if bytes.len() >= 2
+        && bytes[bytes.len() - 1] == JSON_BYTE_LF
+        && is_canonical_json_fast(bytes, always_expand)
+    {
+        return Some(input.to_owned());
     }
     let mut pos: usize = 0;
     let _: bool = skip_fast_json_ws(bytes, &mut pos)?;

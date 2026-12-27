@@ -2937,3 +2937,25 @@ fn test_round58_v4_dir19_all_lanes_inline_and_direct_coverage() {
         assert_eq!(res[idx], map.get_v4(Ipv4Addr::from(raw)));
     }
 }
+
+#[test]
+fn test_round78_coalesce_v4_radix_overlap_coverage() {
+    let mut cidrs: Vec<IpCidr> = Vec::with_capacity(640);
+    for i in 0..600u32 {
+        let a: u8 = (i % 64) as u8;
+        let b: u8 = ((i / 64) * 4) as u8;
+        cidrs.push(IpCidr::V4(
+            Ipv4Cidr::new(Ipv4Addr::new(a, b, 0, 0), 16).unwrap(),
+        ));
+    }
+    cidrs.push(IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(0, 0, 0, 0), 14).unwrap(),
+    ));
+    cidrs.push(IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(0, 3, 0, 0), 15).unwrap(),
+    ));
+    let set: IpCidrSet = IpCidrSet::from_cidrs(&cidrs);
+    assert!(set.contains_v4(Ipv4Addr::new(0, 2, 1, 1)));
+    assert!(set.contains_v4(Ipv4Addr::new(0, 4, 1, 1)));
+    assert!(set.v4_range_count() > 0);
+}

@@ -13,6 +13,8 @@ pub(crate) enum FastMdBlockKind {
     Table,
     /// Top-level fenced code block.
     CodeFence,
+    /// Single-line plain ASCII paragraph.
+    Paragraph,
 }
 
 /// Column alignment in a GFM pipe table.

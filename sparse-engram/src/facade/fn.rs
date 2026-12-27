@@ -255,29 +255,27 @@ pub(crate) fn is_single_ascii_alias_trigger(trigger_lower: &str) -> bool {
         .all(|byte: u8| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Frames `payload` inside a canonical 16-byte IEEE CRC32-protected facade snapshot envelope.
+/// Patches a reserved 16-byte facade envelope header and IEEE CRC32 checksum in place, avoiding a full payload copy.
 ///
 /// # Arguments
 ///
-/// - `[u8; 4]` - Four-byte ASCII magic header tag identifying the facade snapshot kind.
-/// - `&[u8]` - Canonical encoded payload bytes.
+/// - `[u8; 4]` - Four-byte ASCII magic header tag.
+/// - `CodecWriter` - Writer whose buffer begins with `FACADE_HEADER_LEN` zero placeholder bytes followed by payload.
 ///
 /// # Returns
 ///
 /// - `Vec<u8>` - Complete framed snapshot buffer (`header || payload`).
-pub(crate) fn encode_facade_envelope(magic: [u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut header: [u8; FACADE_HEADER_LEN] = [0; FACADE_HEADER_LEN];
-    header[..4].copy_from_slice(&magic);
-    header[4..6].copy_from_slice(&FACADE_SNAPSHOT_VERSION.to_le_bytes());
-    header[6..8].copy_from_slice(&FACADE_SNAPSHOT_FLAGS.to_le_bytes());
-    let payload_len_u32: u32 = payload.len() as u32;
-    header[8..12].copy_from_slice(&payload_len_u32.to_le_bytes());
-    let checksum: u32 = Crc32::checksum_pair(&header[..FACADE_CRC_OFFSET], payload);
-    header[FACADE_CRC_OFFSET..FACADE_HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
-    let mut out: Vec<u8> = Vec::with_capacity(FACADE_HEADER_LEN.saturating_add(payload.len()));
-    out.extend_from_slice(&header);
-    out.extend_from_slice(payload);
-    out
+pub(crate) fn finalize_facade_envelope(magic: [u8; 4], mut writer: CodecWriter) -> Vec<u8> {
+    let buffer: &mut [u8] = writer.get_mut_buffer().as_mut_slice();
+    let payload_len_u32: u32 = (buffer.len() - FACADE_HEADER_LEN) as u32;
+    buffer[..4].copy_from_slice(&magic);
+    buffer[4..6].copy_from_slice(&FACADE_SNAPSHOT_VERSION.to_le_bytes());
+    buffer[6..8].copy_from_slice(&FACADE_SNAPSHOT_FLAGS.to_le_bytes());
+    buffer[8..12].copy_from_slice(&payload_len_u32.to_le_bytes());
+    let checksum: u32 =
+        Crc32::checksum_pair(&buffer[..FACADE_CRC_OFFSET], &buffer[FACADE_HEADER_LEN..]);
+    buffer[FACADE_CRC_OFFSET..FACADE_HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
+    writer.into_bytes()
 }
 
 /// Validates a 16-byte facade snapshot header and IEEE CRC32 checksum, returning the borrowed payload slice.

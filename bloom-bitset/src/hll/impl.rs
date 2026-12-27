@@ -428,6 +428,115 @@ impl HyperLogLog {
         registers.fill(0);
     }
 
+    /// Accumulates `sum(2^(-min(r, 64)))` and zero-register count using x86_64 AVX2 direct IEEE-754 `f64` exponent synthesis.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Register slice with power-of-two length `>= 32`.
+    ///
+    /// # Returns
+    ///
+    /// - `(f64, usize)` - Harmonic sum and count of zero registers.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn harmonic_sum_avx2(registers: &[u8]) -> (f64, usize) {
+        let len: usize = registers.len();
+        let ptr: *const u8 = registers.as_ptr();
+        unsafe {
+            let vzero: __m256i = _mm256_setzero_si256();
+            let v64: __m256i = _mm256_set1_epi8(64);
+            let v1023: __m256i = _mm256_set1_epi16(1023);
+            let mut acc0: __m256d = _mm256_setzero_pd();
+            let mut acc1: __m256d = _mm256_setzero_pd();
+            let mut acc2: __m256d = _mm256_setzero_pd();
+            let mut acc3: __m256d = _mm256_setzero_pd();
+            let mut zeros: usize = 0;
+            let mut idx: usize = 0;
+            while idx + 32 <= len {
+                let v: __m256i = _mm256_loadu_si256(ptr.add(idx).cast::<__m256i>());
+                zeros += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vzero)) as u32).count_ones()
+                    as usize;
+                let r: __m256i = _mm256_min_epu8(v, v64);
+                let e_lo: __m256i =
+                    _mm256_slli_epi16(_mm256_sub_epi16(v1023, _mm256_unpacklo_epi8(r, vzero)), 4);
+                let e_hi: __m256i =
+                    _mm256_slli_epi16(_mm256_sub_epi16(v1023, _mm256_unpackhi_epi8(r, vzero)), 4);
+                let z0: __m256i = _mm256_unpacklo_epi16(vzero, e_lo);
+                let z1: __m256i = _mm256_unpackhi_epi16(vzero, e_lo);
+                let z2: __m256i = _mm256_unpacklo_epi16(vzero, e_hi);
+                let z3: __m256i = _mm256_unpackhi_epi16(vzero, e_hi);
+                acc0 = _mm256_add_pd(acc0, _mm256_castsi256_pd(_mm256_unpacklo_epi32(vzero, z0)));
+                acc1 = _mm256_add_pd(acc1, _mm256_castsi256_pd(_mm256_unpackhi_epi32(vzero, z0)));
+                acc2 = _mm256_add_pd(acc2, _mm256_castsi256_pd(_mm256_unpacklo_epi32(vzero, z1)));
+                acc3 = _mm256_add_pd(acc3, _mm256_castsi256_pd(_mm256_unpackhi_epi32(vzero, z1)));
+                acc0 = _mm256_add_pd(acc0, _mm256_castsi256_pd(_mm256_unpacklo_epi32(vzero, z2)));
+                acc1 = _mm256_add_pd(acc1, _mm256_castsi256_pd(_mm256_unpackhi_epi32(vzero, z2)));
+                acc2 = _mm256_add_pd(acc2, _mm256_castsi256_pd(_mm256_unpacklo_epi32(vzero, z3)));
+                acc3 = _mm256_add_pd(acc3, _mm256_castsi256_pd(_mm256_unpackhi_epi32(vzero, z3)));
+                idx += 32;
+            }
+            let sum_v: __m256d =
+                _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+            let lo128: __m128d = _mm256_castpd256_pd128(sum_v);
+            let hi128: __m128d = _mm256_extractf128_pd(sum_v, 1);
+            let pair: __m128d = _mm_add_pd(lo128, hi128);
+            let sum: f64 = _mm_cvtsd_f64(_mm_add_pd(pair, _mm_unpackhi_pd(pair, pair)));
+            (sum, zeros)
+        }
+    }
+
+    /// Accumulates `sum(2^(-min(r, 64)))` and zero-register count using x86_64 SSE2 direct IEEE-754 `f64` exponent synthesis.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Register slice with power-of-two length `>= 16`.
+    ///
+    /// # Returns
+    ///
+    /// - `(f64, usize)` - Harmonic sum and count of zero registers.
+    #[cfg(target_arch = "x86_64")]
+    fn harmonic_sum_sse2(registers: &[u8]) -> (f64, usize) {
+        let len: usize = registers.len();
+        let ptr: *const u8 = registers.as_ptr();
+        unsafe {
+            let vzero: __m128i = _mm_setzero_si128();
+            let v64: __m128i = _mm_set1_epi8(64);
+            let v1023: __m128i = _mm_set1_epi16(1023);
+            let mut acc0: __m128d = _mm_setzero_pd();
+            let mut acc1: __m128d = _mm_setzero_pd();
+            let mut acc2: __m128d = _mm_setzero_pd();
+            let mut acc3: __m128d = _mm_setzero_pd();
+            let mut zeros: usize = 0;
+            let mut idx: usize = 0;
+            while idx + 16 <= len {
+                let v: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                zeros += (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vzero)) as u32).count_ones() as usize;
+                let r: __m128i = _mm_min_epu8(v, v64);
+                let e_lo: __m128i =
+                    _mm_slli_epi16(_mm_sub_epi16(v1023, _mm_unpacklo_epi8(r, vzero)), 4);
+                let e_hi: __m128i =
+                    _mm_slli_epi16(_mm_sub_epi16(v1023, _mm_unpackhi_epi8(r, vzero)), 4);
+                let z0: __m128i = _mm_unpacklo_epi16(vzero, e_lo);
+                let z1: __m128i = _mm_unpackhi_epi16(vzero, e_lo);
+                let z2: __m128i = _mm_unpacklo_epi16(vzero, e_hi);
+                let z3: __m128i = _mm_unpackhi_epi16(vzero, e_hi);
+                acc0 = _mm_add_pd(acc0, _mm_castsi128_pd(_mm_unpacklo_epi32(vzero, z0)));
+                acc1 = _mm_add_pd(acc1, _mm_castsi128_pd(_mm_unpackhi_epi32(vzero, z0)));
+                acc2 = _mm_add_pd(acc2, _mm_castsi128_pd(_mm_unpacklo_epi32(vzero, z1)));
+                acc3 = _mm_add_pd(acc3, _mm_castsi128_pd(_mm_unpackhi_epi32(vzero, z1)));
+                acc0 = _mm_add_pd(acc0, _mm_castsi128_pd(_mm_unpacklo_epi32(vzero, z2)));
+                acc1 = _mm_add_pd(acc1, _mm_castsi128_pd(_mm_unpackhi_epi32(vzero, z2)));
+                acc2 = _mm_add_pd(acc2, _mm_castsi128_pd(_mm_unpacklo_epi32(vzero, z3)));
+                acc3 = _mm_add_pd(acc3, _mm_castsi128_pd(_mm_unpackhi_epi32(vzero, z3)));
+                idx += 16;
+            }
+            let pair: __m128d = _mm_add_pd(_mm_add_pd(acc0, acc1), _mm_add_pd(acc2, acc3));
+            let sum: f64 = _mm_cvtsd_f64(_mm_add_pd(pair, _mm_unpackhi_pd(pair, pair)));
+            (sum, zeros)
+        }
+    }
+
     /// Estimates the number of distinct elements inserted so far using Flajolet et al. bias correction.
     ///
     /// # Returns
@@ -443,27 +552,101 @@ impl HyperLogLog {
             64 => 0.709,
             _ => 0.7213 / (1.0 + 1.079 / mf),
         };
-        let mut h0: [u32; 65] = [0u32; 65];
-        let mut h1: [u32; 65] = [0u32; 65];
-        let mut h2: [u32; 65] = [0u32; 65];
-        let mut h3: [u32; 65] = [0u32; 65];
-        let (quads, _): (&[[u8; 4]], &[u8]) = registers.as_chunks::<4>();
-        for &[r0, r1, r2, r3] in quads {
-            unsafe {
-                *h0.get_unchecked_mut(usize::from(r0).min(64)) += 1;
-                *h1.get_unchecked_mut(usize::from(r1).min(64)) += 1;
-                *h2.get_unchecked_mut(usize::from(r2).min(64)) += 1;
-                *h3.get_unchecked_mut(usize::from(r3).min(64)) += 1;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let (sum, zeros): (f64, usize) = unsafe {
+            let ptr: *const u8 = registers.as_ptr();
+            let vzero8: uint8x16_t = vdupq_n_u8(0);
+            let vzero16: uint16x8_t = vdupq_n_u16(0);
+            let vzero32: uint32x4_t = vdupq_n_u32(0);
+            let v64: uint8x16_t = vdupq_n_u8(64);
+            let v1023: uint16x8_t = vdupq_n_u16(1023);
+            let mut acc0: float64x2_t = vdupq_n_f64(0.0);
+            let mut acc1: float64x2_t = vdupq_n_f64(0.0);
+            let mut acc2: float64x2_t = vdupq_n_f64(0.0);
+            let mut acc3: float64x2_t = vdupq_n_f64(0.0);
+            let mut total_zeros: usize = 0;
+            let mut chunk_start: usize = 0;
+            while chunk_start < m {
+                let chunk_end: usize = (chunk_start + 2048).min(m);
+                let mut z_acc: uint8x16_t = vzero8;
+                let mut idx: usize = chunk_start;
+                while idx < chunk_end {
+                    let v: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    z_acc = vsubq_u8(z_acc, vceqq_u8(v, vzero8));
+                    let r: uint8x16_t = vminq_u8(v, v64);
+                    let e_lo: uint16x8_t = vshlq_n_u16::<4>(vsubw_u8(v1023, vget_low_u8(r)));
+                    let e_hi: uint16x8_t = vshlq_n_u16::<4>(vsubw_u8(v1023, vget_high_u8(r)));
+                    let z0: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(vzero16, e_lo));
+                    let z1: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(vzero16, e_lo));
+                    let z2: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(vzero16, e_hi));
+                    let z3: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(vzero16, e_hi));
+                    acc0 = vaddq_f64(acc0, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z0)));
+                    acc1 = vaddq_f64(acc1, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z0)));
+                    acc2 = vaddq_f64(acc2, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z1)));
+                    acc3 = vaddq_f64(acc3, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z1)));
+                    acc0 = vaddq_f64(acc0, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z2)));
+                    acc1 = vaddq_f64(acc1, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z2)));
+                    acc2 = vaddq_f64(acc2, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z3)));
+                    acc3 = vaddq_f64(acc3, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z3)));
+                    idx += 16;
+                }
+                total_zeros += usize::from(vaddlvq_u8(z_acc));
+                chunk_start = chunk_end;
             }
-        }
-        let zeros: usize = (h0[0] + h1[0] + h2[0] + h3[0]) as usize;
-        let mut sum: f64 = 0.0;
-        let mut i: usize = 0;
-        while i < 65 {
-            let count: u32 = h0[i] + h1[i] + h2[i] + h3[i];
-            sum += (count as f64) * HLL_POW2_NEG[i];
-            i += 1;
-        }
+            let total_sum: f64 =
+                vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
+            (total_sum, total_zeros)
+        };
+        #[cfg(target_arch = "x86_64")]
+        let (sum, zeros): (f64, usize) = {
+            #[cfg(target_feature = "avx2")]
+            {
+                if m >= 32 {
+                    unsafe { Self::harmonic_sum_avx2(registers) }
+                } else {
+                    Self::harmonic_sum_sse2(registers)
+                }
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                #[cfg(not(debug_assertions))]
+                if m >= 32 && has_x86_avx2() {
+                    unsafe { Self::harmonic_sum_avx2(registers) }
+                } else {
+                    Self::harmonic_sum_sse2(registers)
+                }
+                #[cfg(debug_assertions)]
+                {
+                    Self::harmonic_sum_sse2(registers)
+                }
+            }
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(target_arch = "x86_64"))]
+        let (sum, zeros): (f64, usize) = {
+            let mut h0: [u32; 65] = [0u32; 65];
+            let mut h1: [u32; 65] = [0u32; 65];
+            let mut h2: [u32; 65] = [0u32; 65];
+            let mut h3: [u32; 65] = [0u32; 65];
+            let (quads, _): (&[[u8; 4]], &[u8]) = registers.as_chunks::<4>();
+            for &[r0, r1, r2, r3] in quads {
+                unsafe {
+                    *h0.get_unchecked_mut(usize::from(r0).min(64)) += 1;
+                    *h1.get_unchecked_mut(usize::from(r1).min(64)) += 1;
+                    *h2.get_unchecked_mut(usize::from(r2).min(64)) += 1;
+                    *h3.get_unchecked_mut(usize::from(r3).min(64)) += 1;
+                }
+            }
+            let z: usize = (h0[0] + h1[0] + h2[0] + h3[0]) as usize;
+            let mut s: f64 = 0.0;
+            let mut i: usize = 0;
+            while i < 65 {
+                let count: u32 = h0[i] + h1[i] + h2[i] + h3[i];
+                s += (count as f64) * HLL_POW2_NEG[i];
+                i += 1;
+            }
+            (s, z)
+        };
         let raw: f64 = alpha * mf * mf / sum;
         if raw <= 2.5 * mf && zeros > 0 {
             mf * (mf / (zeros as f64)).ln()

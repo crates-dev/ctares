@@ -1205,3 +1205,42 @@ fn test_round64_inline_keys_late_length_mismatch_coverage() {
     assert_eq!(flat_res[0], no_inline_ring.get(&flat_data[..24]));
     assert_eq!(flat_res[1], no_inline_ring.get(&flat_data[24..]));
 }
+
+#[test]
+fn test_round78_rebuild_radix_and_replicas_coverage() {
+    let mut nodes: Vec<(String, usize, usize)> = Vec::with_capacity(230);
+    nodes.push((String::new(), 0, 1));
+    nodes.push(("ab".to_string(), 1, 1));
+    nodes.push(("abcde".to_string(), 2, 1));
+    nodes.push(("short-node-12".to_string(), 3, 1));
+    nodes.push(("medium-aes-node-20ch".to_string(), 4, 1));
+    nodes.push((
+        "very-long-node-identifier-exceeding-32-bytes".to_string(),
+        5,
+        1,
+    ));
+    for i in 6..230usize {
+        nodes.push((format!("backend-aes-node-{i:04}"), i, 1));
+    }
+    let big_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(5, nodes);
+    assert_eq!(big_ring.virtual_len(), 230 * 5);
+    let hit: Option<&usize> = big_ring.get(b"probe-key-1");
+    assert!(hit.is_some());
+    let small_nodes: Vec<(String, usize, usize)> = (0..5usize)
+        .map(|i: usize| (format!("n-{i}"), i, 1))
+        .collect();
+    let small_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(3, small_nodes);
+    let mut out: Vec<&usize> = Vec::new();
+    for k in 0..64u32 {
+        let kb: [u8; 4] = k.to_le_bytes();
+        small_ring.get_replicas_into(&kb, 1, &mut out);
+        assert_eq!(out.len(), 1);
+        small_ring.get_replicas_into(&kb, 2, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_ne!(out[0], out[1]);
+        small_ring.get_replicas_into(&kb, 3, &mut out);
+        assert_eq!(out.len(), 3);
+        small_ring.get_replicas_into(&kb, 4, &mut out);
+        assert_eq!(out.len(), 4);
+    }
+}

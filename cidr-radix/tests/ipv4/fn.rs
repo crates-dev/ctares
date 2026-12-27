@@ -262,3 +262,71 @@ fn test_ipv4_contains_and_relations() {
     assert!(sub.overlaps(net));
     assert!(!net.overlaps(other));
 }
+
+#[test]
+fn test_round78_ipv4_parse_or_host_fast_path_coverage() {
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1.2.3.4"),
+        Ok(Ipv4Cidr::from_host(Ipv4Addr::new(1, 2, 3, 4)))
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("10.0.0.1"),
+        Ok(Ipv4Cidr::from_host(Ipv4Addr::new(10, 0, 0, 1)))
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1.2.3.4/8"),
+        Ok(Ipv4Cidr::new(Ipv4Addr::new(1, 0, 0, 0), 8).unwrap())
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1.2.3.4/24"),
+        Ok(Ipv4Cidr::new(Ipv4Addr::new(1, 2, 3, 0), 24).unwrap())
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("255.255.255.255/32"),
+        Ok(Ipv4Cidr::new(Ipv4Addr::new(255, 255, 255, 255), 32).unwrap())
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("10.0.0.0/33"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("10.0.0.0/08"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("10.0.0.0/1x"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("10.0.0.0/x"),
+        Err(IpCidrError::InvalidPrefixLength)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1234567890123456"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1.2.3.x"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("10.0.0.x"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1.2.3/24"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1234567890123456/8"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1.2..123"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+    assert_eq!(
+        Ipv4Cidr::parse_or_host("1.2.3.4.5"),
+        Err(IpCidrError::InvalidIpAddress)
+    );
+}
