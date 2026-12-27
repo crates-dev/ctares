@@ -1020,3 +1020,33 @@ async fn test_vectored_send_fast_partial_contended_and_errors() {
     assert_eq!(n_lock, 2);
     assert_eq!(&l_buf, b"ok");
 }
+
+#[tokio::test]
+async fn test_remove_trailing_zeros_128b_and_ipv6_addr_r99() {
+    let mut b_all_zero: Vec<u8> = vec![0u8; 300];
+    assert!(ListUtils::remove_trailing_zeros(&mut b_all_zero).is_empty());
+    let mut b_256: Vec<u8> = vec![0u8; 300];
+    b_256[40] = 7;
+    assert_eq!(ListUtils::remove_trailing_zeros(&mut b_256).len(), 41);
+    let mut b_128_hi: Vec<u8> = vec![0u8; 200];
+    b_128_hi[150] = 9;
+    assert_eq!(ListUtils::remove_trailing_zeros(&mut b_128_hi).len(), 151);
+    let mut b_64_tail: Vec<u8> = vec![0u8; 90];
+    b_64_tail[3] = 5;
+    assert_eq!(ListUtils::remove_trailing_zeros(&mut b_64_tail).len(), 4);
+    let mut b_small_8: Vec<u8> = vec![0u8; 12];
+    b_small_8[1] = 2;
+    assert_eq!(ListUtils::remove_trailing_zeros(&mut b_small_8).len(), 2);
+    let mut b_small_zero: Vec<u8> = vec![0u8; 12];
+    assert!(ListUtils::remove_trailing_zeros(&mut b_small_zero).is_empty());
+    let listener: TcpListener = TcpListener::bind("[::1]:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (c_res, s_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = c_res.unwrap();
+    let (_server, _): (TcpStream, SocketAddr) = s_res.unwrap();
+    let ctx: Context = Context::from(ArcRwLockStream::from_stream(client));
+    let addr_str: String = ctx.get_socket_addr_string().await;
+    assert_eq!(addr_str, addr.to_string());
+    assert!(addr_str.starts_with("[::1]:"));
+}

@@ -19,6 +19,15 @@ pub const SPLIT_REQUEST_BYTES: &[u8] = b"\r\n\r\n";
 /// Colon byte used in address formatting.
 pub(crate) const COLON_BYTE: u8 = b':';
 
+/// Bracketed IPv6 loopback prefix `"[::1]:"` for direct socket address formatting.
+pub(crate) const IPV6_LOOPBACK_PREFIX: &[u8; 6] = b"[::1]:";
+
+/// Bracketed IPv6 unspecified prefix `"[::]:"` for direct socket address formatting.
+pub(crate) const IPV6_UNSPEC_PREFIX: &[u8; 5] = b"[::]:";
+
+/// Bracketed IPv4-mapped IPv6 prefix `"[::ffff:"` for direct socket address formatting.
+pub(crate) const IPV6_V4MAPPED_PREFIX: &[u8; 8] = b"[::ffff:";
+
 /// Colon with space for display formatting.
 pub(crate) const COLON_SPACE: &str = ": ";
 

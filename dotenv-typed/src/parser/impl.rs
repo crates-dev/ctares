@@ -524,11 +524,20 @@ impl<'a> EnvView<'a> {
         } else {
             entries.as_slice()
         };
-        let mut out: Vec<&'a str> = Vec::with_capacity(slice.len());
-        for entry in slice {
-            out.push(unsafe {
-                source.get_unchecked(entry.key_start as usize..entry.key_end as usize)
-            });
+        let count: usize = slice.len();
+        let mut out: Vec<&'a str> = Vec::with_capacity(count);
+        let dst: *mut &'a str = out.as_mut_ptr();
+        let mut i: usize = 0;
+        while i < count {
+            let entry: &EnvEntry = unsafe { slice.get_unchecked(i) };
+            unsafe {
+                dst.add(i)
+                    .write(source.get_unchecked(entry.key_start as usize..entry.key_end as usize));
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(count);
         }
         out
     }

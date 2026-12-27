@@ -2724,3 +2724,29 @@ fn test_simple_braces_stack_compile_and_fallbacks_r93() {
         GlobError::ExpansionLimitExceeded
     );
 }
+
+#[test]
+fn test_multi_brace_flat_compiler_all_edges_r99() {
+    let p2: GlobPattern = GlobPattern::compile("src/{api,web}/{user,order}.{rs,ts}").unwrap();
+    assert!(p2.is_match("src/api/user.rs"));
+    assert!(p2.is_match("src/web/order.ts"));
+    assert!(!p2.is_match("src/api/item.rs"));
+    let p4: GlobPattern = GlobPattern::compile("{a,b}/{c,d}/{e,f}/{g,h}").unwrap();
+    assert!(p4.is_match("a/d/e/h"));
+    let p5: GlobPattern = GlobPattern::compile("{a,b}/{c,d}/{e,f}/{g,h}/{i,j}").unwrap();
+    assert!(p5.is_match("b/c/f/g/j"));
+    let p_complex: GlobPattern = GlobPattern::compile("{a,b}/?/{c,d}").unwrap();
+    assert!(p_complex.is_match("a/x/d"));
+    assert!(!p_complex.is_match("a/xy/d"));
+    let p_17: GlobPattern =
+        GlobPattern::compile("{a,b}/{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17}").unwrap();
+    assert!(p_17.is_match("b/17"));
+    let long_multi: String = format!("{}/{{a,b}}/{{c,d}}", "x".repeat(260));
+    let p_long: GlobPattern = GlobPattern::compile(&long_multi).unwrap();
+    assert!(p_long.is_match(&format!("{}/b/d", "x".repeat(260))));
+    let over_limit: &str = "{1,2,3,4,5,6,7,8,9,10}{1,2,3,4,5,6,7,8,9,10}{1,2,3,4,5,6,7,8,9,10}";
+    assert_eq!(
+        GlobPattern::compile(over_limit).unwrap_err(),
+        GlobError::ExpansionLimitExceeded
+    );
+}

@@ -2690,6 +2690,34 @@ impl Decode {
         if w == 3 {
             let expect_lo: u32 = unsafe { c0_pair_ptr.cast::<u32>().read_unaligned() };
             let expect_hi: u16 = unsafe { c0_pair_ptr.add(4).cast::<u16>().read_unaligned() };
+            let expect_6: u64 =
+                u64::from(u32::from_le(expect_lo)) | (u64::from(u16::from_le(expect_hi)) << 32);
+            while pos + 16 <= len {
+                unsafe {
+                    let p: *const u8 = in_ptr.add(pos);
+                    let w0: u64 = u64::from_le(p.cast::<u64>().read_unaligned());
+                    if (w0 & 0x0000_FFFF_FFFF_FFFF) != expect_6 {
+                        break;
+                    }
+                    let raw2: u32 =
+                        u32::from_le(p.add(6).cast::<u32>().read_unaligned()) & 0x00FF_FFFF;
+                    let raw3: u32 =
+                        u32::from_le(p.add(9).cast::<u32>().read_unaligned()) & 0x00FF_FFFF;
+                    let v2: u32 = Self::match_c2_raw(c2_pats, raw2);
+                    let v3: u32 = Self::lookup_unicode_scalar(raw_table, raw3);
+                    if ((v2 >> 2) | (v3 >> 6)) != 0 {
+                        break;
+                    }
+                    let b: u8 = ((v2 << 6) | v3) as u8;
+                    if b == 0 {
+                        break;
+                    }
+                    ascii_or |= b;
+                    *out_ptr.add(out_len) = b;
+                    out_len += 1;
+                    pos += 12;
+                }
+            }
             while pos + 12 <= len {
                 unsafe {
                     let p: *const u8 = in_ptr.add(pos);
@@ -3545,6 +3573,30 @@ impl Decode {
             }
             return Ok(());
         }
+        Self::decode_unicode_into(charset, charset_bytes, decode_str, bytes, out_str)
+    }
+
+    /// Decodes a Unicode-charset encoded string directly into `out_str` using the thread-local Unicode cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Unicode character set string.
+    /// - `&[u8]` - Raw UTF-8 bytes of `charset`.
+    /// - `&str` - Encoded string to decode.
+    /// - `&[u8]` - Raw UTF-8 bytes of `decode_str`.
+    /// - `&mut String` - Cleared destination string buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), DecodeError>` - `Ok(())` on success or charset validation error.
+    #[inline]
+    fn decode_unicode_into(
+        charset: &str,
+        charset_bytes: &[u8],
+        decode_str: &str,
+        bytes: &[u8],
+        out_str: &mut String,
+    ) -> Result<(), DecodeError> {
         UNICODE_CHARSET_CACHE.with(
             |cell: &UnsafeCell<UnicodeCharsetCache>| -> Result<(), DecodeError> {
                 let cache: &mut UnicodeCharsetCache = unsafe { &mut *cell.get() };
@@ -3553,12 +3605,17 @@ impl Decode {
                         .ok_or(DecodeError::CharsetError)?;
                 }
                 let table: &[(u32, u32); UNICODE_HASH_SLOTS] = &cache.decode_table;
-                let max_out: usize = decode_str.len() >> 2;
+                let ulen: usize = cache.uniform_char_len as usize;
+                let max_out: usize = if ulen != 0 {
+                    bytes.len() / (ulen * 4)
+                } else {
+                    bytes.len() >> 2
+                };
                 let decoded: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
                 if decoded.capacity() < max_out {
                     decoded.reserve_exact(max_out);
                 }
-                let (mut pos, mut ascii_or): (usize, u8) = if cache.uniform_char_len != 0 {
+                let (mut pos, mut ascii_or): (usize, u8) = if ulen != 0 {
                     Self::decode_unicode_uniform(cache, bytes, decoded)
                 } else {
                     Self::decode_unicode_mixed(cache, bytes, decoded)
@@ -3638,6 +3695,11 @@ impl Decode {
             if let Some(res) = cached_res {
                 return res;
             }
+        }
+        if !charset.is_ascii() {
+            let mut out: String = String::new();
+            Self::decode_unicode_into(charset, charset_bytes, decode_str, bytes, &mut out)?;
+            return Ok(out);
         }
         let mut out: String = String::with_capacity(bytes.len() >> 2);
         Self::execute_into(charset, decode_str, &mut out)?;

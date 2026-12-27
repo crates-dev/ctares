@@ -1178,3 +1178,65 @@ fn test_split_by_chars_ascii_16_to_64_and_gt64_r93() {
     Utf8Chunker::split_by_chars_into(&mixed_tail, 80, &mut out);
     assert_eq!(out.concat(), mixed_tail);
 }
+
+#[tokio::test]
+async fn test_missing_chunks_overflow_u64_and_unaligned_r99() {
+    let dir: PathBuf = temp_dir().join("ctares_chunkify_r99_missing");
+    let _: io::Result<()> = remove_dir_all(&dir);
+    create_dir_all(&dir).unwrap();
+    let dir_str: String = dir.to_string_lossy().to_string();
+    let strat_200: ChunkStrategy<'_> = ChunkStrategy::new(
+        0,
+        "out.bin",
+        &dir_str,
+        "r99_file_200",
+        200,
+        |id: &str, idx: usize| format!("{id}_{idx}.chunk"),
+    )
+    .unwrap();
+    for i in 0..64usize {
+        strat_200.save_chunk(b"a", i).await.unwrap();
+    }
+    for i in 64..128usize {
+        strat_200.save_chunk(b"b", i).await.unwrap();
+    }
+    strat_200.save_chunk(b"c", 130).await.unwrap();
+    strat_200.save_chunk(b"d", 199).await.unwrap();
+    let missing_200: Vec<usize> = strat_200.missing_chunks();
+    assert_eq!(missing_200.len(), 70);
+    assert_eq!(missing_200[0], 128);
+    assert_eq!(missing_200[1], 129);
+    assert_eq!(missing_200[2], 131);
+    assert_eq!(*missing_200.last().unwrap(), 198);
+    let _: usize = strat_200.cancel_upload();
+    let strat_unaligned_multi: ChunkStrategy<'_> = ChunkStrategy::new(
+        67,
+        "out2.bin",
+        &dir_str,
+        "r99_file_unaligned_multi",
+        150,
+        |id: &str, idx: usize| format!("{id}_{idx}.chunk"),
+    )
+    .unwrap();
+    strat_unaligned_multi.save_chunk(b"x", 68).await.unwrap();
+    strat_unaligned_multi.save_chunk(b"x", 149).await.unwrap();
+    let miss_um: Vec<usize> = strat_unaligned_multi.missing_chunks();
+    assert_eq!(miss_um.len(), 81);
+    assert_eq!(miss_um[0], 67);
+    assert_eq!(miss_um[1], 69);
+    assert_eq!(*miss_um.last().unwrap(), 148);
+    let _: usize = strat_unaligned_multi.cancel_upload();
+    let strat_unaligned_single: ChunkStrategy<'_> = ChunkStrategy::new(
+        67,
+        "out3.bin",
+        &dir_str,
+        "r99_file_unaligned_single",
+        70,
+        |id: &str, idx: usize| format!("{id}_{idx}.chunk"),
+    )
+    .unwrap();
+    strat_unaligned_single.save_chunk(b"y", 68).await.unwrap();
+    assert_eq!(strat_unaligned_single.missing_chunks(), vec![67, 69]);
+    let _: usize = strat_unaligned_single.cancel_upload();
+    let _: io::Result<()> = remove_dir_all(&dir);
+}

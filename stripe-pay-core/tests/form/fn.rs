@@ -1658,3 +1658,26 @@ fn test_direct_one_to_one_form_encode_and_customer_desc_r96() {
         "alpha_key=plain&zebra_key_0123456789=val%3D1%26x%3D2"
     );
 }
+
+#[test]
+fn test_expand_key_all_digits_and_form_clone_r99() {
+    let cases: [usize; 12] = [0, 7, 9, 10, 42, 99, 100, 512, 999, 1000, 9999, 10_000];
+    for idx in cases {
+        assert_eq!(FormField::expand_key(idx), format!("expand[{idx}]"));
+    }
+    assert_eq!(FormField::expand_key(123_456), "expand[123456]");
+    assert_eq!(FormField::expand_key(1_000_000), "expand[1000000]");
+    assert_eq!(FormField::expand_key(98_765_432), "expand[98765432]");
+    let empty_clone: FormParams = FormParams::new().clone();
+    assert!(empty_clone.is_empty());
+    let mut inline_fp: FormParams = FormParams::new();
+    for i in 0..5usize {
+        inline_fp.set(format!("k{i}"), format!("v{i}"));
+    }
+    assert_eq!(inline_fp.clone(), inline_fp);
+    let mut heap_fp: FormParams = FormParams::new();
+    for i in 0..14usize {
+        heap_fp.set(format!("k{i:02}"), format!("v{i:02}"));
+    }
+    assert_eq!(heap_fp.clone(), heap_fp);
+}

@@ -1,10 +1,9 @@
 use super::*;
 
-/// Compiles a simple non-nested `{a,b,c}` brace pattern directly into branches via a stack buffer without `Vec<String>` allocations.
+/// Compiles up to 4 flat non-nested `{a,b}` brace groups directly into branches via a 256-byte stack buffer.
 ///
-/// Returns `Ok(Some(branches))` when the pattern has a single flat `{a,b,...}` group with no
-/// escapes, character classes, or nested braces in its alternatives/suffix and each expanded
-/// branch fits in 256 bytes; returns `Ok(None)` to fall back to [`expand_braces`].
+/// Eliminates intermediate `String` and `Vec<String>` allocations from recursive [`expand_braces`]
+/// for single-group and multi-group Cartesian brace patterns whose expanded branches fit in 256 bytes.
 ///
 /// # Arguments
 ///
@@ -20,8 +19,10 @@ pub(crate) fn try_compile_simple_braces(
 ) -> Result<Option<Vec<CompiledBranch>>, GlobError> {
     let bytes: &[u8] = pattern.as_bytes();
     let len: usize = bytes.len();
-    let mut open_idx: usize = usize::MAX;
-    let mut close_idx: usize = usize::MAX;
+    let mut opens: [usize; 4] = [0; 4];
+    let mut closes: [usize; 4] = [0; 4];
+    let mut group_count: usize = 0;
+    let mut in_brace: bool = false;
     let mut i: usize = 0;
     while i < len {
         let b: u8 = unsafe { *bytes.get_unchecked(i) };
@@ -29,88 +30,195 @@ pub(crate) fn try_compile_simple_braces(
             return Ok(None);
         }
         if b == BYTE_OPEN_BRACE {
-            if open_idx != usize::MAX {
+            if in_brace || group_count == 4 {
                 return Ok(None);
             }
-            open_idx = i;
+            opens[group_count] = i;
+            in_brace = true;
         } else if b == BYTE_CLOSE_BRACE {
-            if open_idx == usize::MAX || close_idx != usize::MAX {
+            if !in_brace {
                 return Ok(None);
             }
-            close_idx = i;
+            closes[group_count] = i;
+            group_count += 1;
+            in_brace = false;
         }
         i += 1;
     }
-    if open_idx == usize::MAX || close_idx == usize::MAX {
+    if in_brace || group_count == 0 {
         return Ok(None);
     }
-    let prefix: &[u8] = unsafe { bytes.get_unchecked(..open_idx) };
-    let suffix: &[u8] = unsafe { bytes.get_unchecked(close_idx + 1..) };
-    let fixed_len: usize = prefix.len() + suffix.len();
-    let mut alt_count: usize = 1;
-    let mut max_alt_len: usize = 0;
-    let mut cur_start: usize = open_idx + 1;
-    let mut pos: usize = cur_start;
-    while pos < close_idx {
-        if unsafe { *bytes.get_unchecked(pos) } == BYTE_COMMA {
-            let alt_len: usize = pos - cur_start;
-            if alt_len > max_alt_len {
-                max_alt_len = alt_len;
+    if group_count == 1 {
+        let open_idx: usize = opens[0];
+        let close_idx: usize = closes[0];
+        let prefix: &[u8] = unsafe { bytes.get_unchecked(..open_idx) };
+        let suffix: &[u8] = unsafe { bytes.get_unchecked(close_idx + 1..) };
+        let fixed_len: usize = prefix.len() + suffix.len();
+        let mut alt_count: usize = 1;
+        let mut max_alt_len: usize = 0;
+        let mut cur_start: usize = open_idx + 1;
+        let mut pos: usize = cur_start;
+        while pos < close_idx {
+            if unsafe { *bytes.get_unchecked(pos) } == BYTE_COMMA {
+                let alt_len: usize = pos - cur_start;
+                if alt_len > max_alt_len {
+                    max_alt_len = alt_len;
+                }
+                alt_count += 1;
+                cur_start = pos + 1;
             }
-            alt_count += 1;
-            cur_start = pos + 1;
+            pos += 1;
         }
-        pos += 1;
+        let last_alt_len: usize = close_idx - cur_start;
+        if last_alt_len > max_alt_len {
+            max_alt_len = last_alt_len;
+        }
+        if alt_count > MAX_BRACE_BRANCHES {
+            return Err(GlobError::ExpansionLimitExceeded);
+        }
+        if fixed_len + max_alt_len > 256 {
+            return Ok(None);
+        }
+        let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        unsafe {
+            copy_nonoverlapping(prefix.as_ptr(), base, prefix.len());
+        }
+        let mut branches: Vec<CompiledBranch> = Vec::with_capacity(alt_count);
+        let mut alt_start: usize = open_idx + 1;
+        let mut scan: usize = alt_start;
+        loop {
+            if scan == close_idx || unsafe { *bytes.get_unchecked(scan) } == BYTE_COMMA {
+                let alt_len: usize = scan - alt_start;
+                let total_len: usize = fixed_len + alt_len;
+                let branch: CompiledBranch = unsafe {
+                    copy_nonoverlapping(
+                        bytes.as_ptr().add(alt_start),
+                        base.add(prefix.len()),
+                        alt_len,
+                    );
+                    copy_nonoverlapping(
+                        suffix.as_ptr(),
+                        base.add(prefix.len() + alt_len),
+                        suffix.len(),
+                    );
+                    let raw: &str =
+                        from_utf8_unchecked(from_raw_parts(base.cast_const(), total_len));
+                    if let Some(simple) = try_compile_simple_branch(raw, path_aware) {
+                        simple
+                    } else {
+                        compile_branch(raw, path_aware)?
+                    }
+                };
+                branches.push(branch);
+                if scan == close_idx {
+                    break;
+                }
+                alt_start = scan + 1;
+            }
+            scan += 1;
+        }
+        return Ok(Some(branches));
     }
-    let last_alt_len: usize = close_idx - cur_start;
-    if last_alt_len > max_alt_len {
-        max_alt_len = last_alt_len;
+    let mut alt_spans: [[(usize, usize); 16]; 4] = [[(0, 0); 16]; 4];
+    let mut alt_counts: [usize; 4] = [0; 4];
+    let mut total_branches: usize = 1;
+    let mut max_expanded_len: usize = opens[0] + (len - closes[group_count - 1] - 1);
+    let mut g: usize = 0;
+    while g < group_count {
+        if g > 0 {
+            max_expanded_len += opens[g] - closes[g - 1] - 1;
+        }
+        let open_g: usize = opens[g];
+        let close_g: usize = closes[g];
+        let mut count_g: usize = 0;
+        let mut max_alt_g: usize = 0;
+        let mut cur_start: usize = open_g + 1;
+        let mut pos: usize = cur_start;
+        loop {
+            if pos == close_g || unsafe { *bytes.get_unchecked(pos) } == BYTE_COMMA {
+                if count_g == 16 {
+                    return Ok(None);
+                }
+                let alt_len: usize = pos - cur_start;
+                alt_spans[g][count_g] = (cur_start, alt_len);
+                count_g += 1;
+                if alt_len > max_alt_g {
+                    max_alt_g = alt_len;
+                }
+                if pos == close_g {
+                    break;
+                }
+                cur_start = pos + 1;
+            }
+            pos += 1;
+        }
+        alt_counts[g] = count_g;
+        max_expanded_len += max_alt_g;
+        total_branches = total_branches.saturating_mul(count_g);
+        if total_branches > MAX_BRACE_BRANCHES {
+            return Err(GlobError::ExpansionLimitExceeded);
+        }
+        g += 1;
     }
-    if alt_count > MAX_BRACE_BRANCHES {
-        return Err(GlobError::ExpansionLimitExceeded);
-    }
-    if fixed_len + max_alt_len > 256 {
+    if max_expanded_len > 256 {
         return Ok(None);
     }
     let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
     let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+    let prefix0_len: usize = opens[0];
     unsafe {
-        copy_nonoverlapping(prefix.as_ptr(), base, prefix.len());
+        copy_nonoverlapping(bytes.as_ptr(), base, prefix0_len);
     }
-    let mut branches: Vec<CompiledBranch> = Vec::with_capacity(alt_count);
-    let mut alt_start: usize = open_idx + 1;
-    let mut scan: usize = alt_start;
+    let tail_start: usize = closes[group_count - 1] + 1;
+    let tail_len: usize = len - tail_start;
+    let mut branches: Vec<CompiledBranch> = Vec::with_capacity(total_branches);
+    let mut choice: [usize; 4] = [0; 4];
     loop {
-        if scan == close_idx || unsafe { *bytes.get_unchecked(scan) } == BYTE_COMMA {
-            let alt_len: usize = scan - alt_start;
-            let total_len: usize = fixed_len + alt_len;
-            let branch: CompiledBranch = unsafe {
-                copy_nonoverlapping(
-                    bytes.as_ptr().add(alt_start),
-                    base.add(prefix.len()),
-                    alt_len,
-                );
-                copy_nonoverlapping(
-                    suffix.as_ptr(),
-                    base.add(prefix.len() + alt_len),
-                    suffix.len(),
-                );
-                let raw: &str = from_utf8_unchecked(from_raw_parts(base.cast_const(), total_len));
-                if let Some(simple) = try_compile_simple_branch(raw, path_aware) {
-                    simple
-                } else {
-                    compile_branch(raw, path_aware)?
+        let mut out_pos: usize = prefix0_len;
+        let mut k: usize = 0;
+        while k < group_count {
+            let (alt_start, alt_len): (usize, usize) = alt_spans[k][choice[k]];
+            unsafe {
+                copy_nonoverlapping(bytes.as_ptr().add(alt_start), base.add(out_pos), alt_len);
+            }
+            out_pos += alt_len;
+            if k + 1 < group_count {
+                let mid_start: usize = closes[k] + 1;
+                let mid_len: usize = opens[k + 1] - mid_start;
+                unsafe {
+                    copy_nonoverlapping(bytes.as_ptr().add(mid_start), base.add(out_pos), mid_len);
                 }
-            };
-            branches.push(branch);
-            if scan == close_idx {
+                out_pos += mid_len;
+            }
+            k += 1;
+        }
+        unsafe {
+            copy_nonoverlapping(bytes.as_ptr().add(tail_start), base.add(out_pos), tail_len);
+        }
+        out_pos += tail_len;
+        let branch: CompiledBranch = unsafe {
+            let raw: &str = from_utf8_unchecked(from_raw_parts(base.cast_const(), out_pos));
+            if let Some(simple) = try_compile_simple_branch(raw, path_aware) {
+                simple
+            } else {
+                compile_branch(raw, path_aware)?
+            }
+        };
+        branches.push(branch);
+        let mut dim: usize = group_count;
+        loop {
+            dim -= 1;
+            choice[dim] += 1;
+            if choice[dim] < alt_counts[dim] {
                 break;
             }
-            alt_start = scan + 1;
+            choice[dim] = 0;
+            if dim == 0 {
+                return Ok(Some(branches));
+            }
         }
-        scan += 1;
     }
-    Ok(Some(branches))
 }
 
 /// Expands top-level and nested `{a,b}` brace alternations into concrete branch strings.
