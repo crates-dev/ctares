@@ -25,6 +25,24 @@ pub struct InlineKey {
     pub(crate) repr: InlineKeyRepr,
 }
 
+/// Pre-hashed rate-limit key token storing a precomputed digest, shard index, and immutable slot hint.
+///
+/// Eliminates repeated key hashing, shard index computation, and open-addressing probes on hot
+/// [`KeyedRateLimiter`] calls while remaining safe across shard resizes, evictions, and distinct limiters.
+#[derive(Clone, Debug)]
+pub struct PrehashedKey<K> {
+    /// Precomputed 64-bit key digest matching the originating limiter's seeded hasher.
+    pub(crate) hash: u64,
+    /// Precomputed shard partition index in `0..KEYED_SHARD_COUNT`.
+    pub(crate) shard_idx: usize,
+    /// Originating limiter's 64-bit hash seed verifying cross-limiter compatibility.
+    pub(crate) limiter_seed: u64,
+    /// Immutable speculative slot index (`0..2` inline, `2 + idx` overflow, or `SLOT_HINT_NONE`).
+    pub(crate) slot_hint: u32,
+    /// Owned key value for exact collision verification and cold insertion fallback.
+    pub(crate) key: K,
+}
+
 /// Read-only key metadata stored inside a shard slot.
 #[derive(Debug)]
 pub(crate) struct ShardKey<K> {

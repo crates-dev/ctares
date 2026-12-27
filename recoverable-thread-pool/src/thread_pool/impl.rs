@@ -1531,6 +1531,7 @@ impl SharedQueue {
             sp_lane,
             multi_producer,
             parked_count,
+            ..
         } = self;
         let parked_atomic: &AtomicUsize = &parked_count.value;
         let len: usize = slots.len();
@@ -2008,6 +2009,58 @@ impl SharedQueue {
         count
     }
 
+    /// Distributes `0..count` across active workers as zero-allocation strided index tasks preserving stripe affinity.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Total number of indexed invocations to execute.
+    /// - `F` - Cloneable static indexed callback executed for every index in `0..count`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of indexed invocations accepted (`count`, or `0` if empty).
+    #[inline]
+    pub(crate) fn enqueue_many_static<F>(&self, count: usize, job: F) -> usize
+    where
+        F: Fn(usize) + Send + Sync + Clone + 'static,
+    {
+        let Self { slots, .. } = self;
+        let len: usize = slots.len();
+        if count == 0 {
+            return 0;
+        }
+        let tid: usize = SingleProducerLane::current_tid();
+        let active: usize = len.min(count);
+        let mut idx: usize = 0;
+        while idx < active {
+            let start: usize = idx;
+            let stride: usize = active;
+            let f: F = job.clone();
+            self.push_batch_task(
+                tid,
+                idx,
+                InlineTask::new_guarded(move || {
+                    let mut i: usize = start;
+                    loop {
+                        let res: Result<(), Box<dyn Any + Send>> =
+                            catch_unwind(AssertUnwindSafe(|| {
+                                while i < count {
+                                    let cur: usize = i;
+                                    i += stride;
+                                    f(cur);
+                                }
+                            }));
+                        if res.is_ok() {
+                            break;
+                        }
+                    }
+                }),
+            );
+            idx += 1;
+        }
+        count
+    }
+
     /// Generates and enqueues `count` homogeneous jobs distributed across worker rings without iterator overhead.
     ///
     /// # Arguments
@@ -2270,6 +2323,31 @@ where
     pub(crate) fn new(queue: &'a SharedQueue, chunk_size: usize) -> Self {
         let worker_count: usize = queue.worker_count();
         let eff_chunk: usize = chunk_size.max(1);
+        if worker_count == 4 {
+            let mut v0: Vec<F> = Vec::with_capacity(eff_chunk);
+            let mut v1: Vec<F> = Vec::with_capacity(eff_chunk);
+            let mut v2: Vec<F> = Vec::with_capacity(eff_chunk);
+            let mut v3: Vec<F> = Vec::with_capacity(eff_chunk);
+            let fast_ptrs: [*mut F; 4] = [
+                v0.as_mut_ptr(),
+                v1.as_mut_ptr(),
+                v2.as_mut_ptr(),
+                v3.as_mut_ptr(),
+            ];
+            return Self {
+                queue,
+                tid: SingleProducerLane::current_tid(),
+                worker_count,
+                chunk_size: eff_chunk,
+                fast_ptrs,
+                fast_vecs: [v0, v1, v2, v3],
+                next_slot: 0,
+                fast_cursor: 0,
+                fast_limit4: eff_chunk * 4,
+                submitted: 0,
+                buckets: Vec::new(),
+            };
+        }
         let mut buckets: Vec<Vec<F>> = Vec::with_capacity(worker_count);
         let mut idx: usize = 0;
         while idx < worker_count {
@@ -2281,10 +2359,105 @@ where
             tid: SingleProducerLane::current_tid(),
             worker_count,
             chunk_size: eff_chunk,
+            fast_ptrs: [ptr::null_mut(); 4],
+            fast_vecs: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             next_slot: 0,
+            fast_cursor: 0,
+            fast_limit4: 0,
             submitted: 0,
             buckets,
         }
+    }
+
+    /// Out-of-line 4-worker full-wave chunk flush keeping `push()` minimal and register-friendly.
+    ///
+    /// # Arguments
+    ///
+    /// - `&SharedQueue` - Target shared pool queue.
+    /// - `usize` - Non-zero calling producer thread token.
+    /// - `&mut [*mut F; 4]` - Inline raw write pointers refreshed with fresh staging buffers.
+    /// - `&mut [Vec<F>; 4]` - Inline owned staging vectors flushed and replaced.
+    /// - `usize` - Number of closures written per worker chunk.
+    #[cold]
+    #[inline(never)]
+    fn flush_fast_4w_full(
+        queue: &SharedQueue,
+        tid: usize,
+        fast_ptrs: &mut [*mut F; 4],
+        fast_vecs: &mut [Vec<F>; 4],
+        count: usize,
+    ) {
+        let mut idx: usize = 0;
+        while idx < 4 {
+            let mut full: Vec<F> = mem::replace(&mut fast_vecs[idx], Vec::with_capacity(count));
+            fast_ptrs[idx] = fast_vecs[idx].as_mut_ptr();
+            unsafe {
+                full.set_len(count);
+            }
+            if count == 1 {
+                let single: F = unsafe {
+                    let item: F = ptr::read(full.as_ptr());
+                    full.set_len(0);
+                    item
+                };
+                queue.push_batch_task(tid, idx, InlineTask::new_raw(single));
+            } else {
+                queue.push_batch_task(tid, idx, InlineTask::new_chunk(full));
+            }
+            idx += 1;
+        }
+    }
+
+    /// Out-of-line general fallback for `push()` on non-4-worker pools or non-slab closures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&SharedQueue` - Target shared pool queue.
+    /// - `(usize, usize, usize)` - Tuple of `(tid, worker_count, chunk_size)`.
+    /// - `(&mut usize, &mut usize, &mut Vec<Vec<F>>)` - Mutable general batch staging state.
+    /// - `F` - Synchronous job implementing `RecoverableFunction`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when accepted, or `false` if the owning pool has zero workers.
+    #[cold]
+    #[inline(never)]
+    fn push_general(
+        queue: &SharedQueue,
+        meta: (usize, usize, usize),
+        state: (&mut usize, &mut usize, &mut Vec<Vec<F>>),
+        job: F,
+    ) -> bool {
+        let (tid, workers, chunk_size): (usize, usize, usize) = meta;
+        let (next_slot, submitted, buckets): (&mut usize, &mut usize, &mut Vec<Vec<F>>) = state;
+        if workers == 0 {
+            return false;
+        }
+        let slot: usize = *next_slot;
+        let bucket: &mut Vec<F> = unsafe { buckets.get_unchecked_mut(slot) };
+        let b_len: usize = bucket.len();
+        unsafe {
+            bucket.as_mut_ptr().add(b_len).write(job);
+            bucket.set_len(b_len + 1);
+        }
+        *submitted += 1;
+        let next: usize = slot + 1;
+        *next_slot = if next == workers { 0 } else { next };
+        if b_len + 1 == chunk_size {
+            let mut full: Vec<F> = mem::replace(bucket, Vec::with_capacity(chunk_size));
+            let task: InlineTask = if full.len() == 1 {
+                let single: F = unsafe {
+                    let item: F = ptr::read(full.as_ptr());
+                    full.set_len(0);
+                    item
+                };
+                InlineTask::new_raw(single)
+            } else {
+                InlineTask::new_chunk(full)
+            };
+            queue.push_batch_task(tid, slot, task);
+        }
+        true
     }
 
     /// Buffers `job` into the next round-robin worker chunk, flushing automatically when full.
@@ -2303,39 +2476,38 @@ where
             tid,
             worker_count,
             chunk_size,
+            fast_ptrs,
+            fast_vecs,
             next_slot,
+            fast_cursor,
+            fast_limit4,
             submitted,
             buckets,
         } = self;
-        let workers: usize = *worker_count;
-        if workers == 0 {
-            return false;
-        }
-        let slot: usize = *next_slot;
-        let bucket: &mut Vec<F> = unsafe { buckets.get_unchecked_mut(slot) };
-        let b_len: usize = bucket.len();
-        unsafe {
-            bucket.as_mut_ptr().add(b_len).write(job);
-            bucket.set_len(b_len + 1);
-        }
-        *submitted += 1;
-        let next: usize = slot + 1;
-        *next_slot = if next == workers { 0 } else { next };
-        if b_len + 1 == *chunk_size {
-            let mut full: Vec<F> = mem::replace(bucket, Vec::with_capacity(*chunk_size));
-            let task: InlineTask = if full.len() == 1 {
-                let single: F = unsafe {
-                    let item: F = ptr::read(full.as_ptr());
-                    full.set_len(0);
-                    item
-                };
-                InlineTask::new_raw(single)
+        let limit4: usize = *fast_limit4;
+        if limit4 != 0 {
+            let cur: usize = *fast_cursor;
+            let slot: usize = cur & 3;
+            let row: usize = cur >> 2;
+            unsafe {
+                (*fast_ptrs.get_unchecked(slot)).add(row).write(job);
+            }
+            let next_cur: usize = cur + 1;
+            if next_cur == limit4 {
+                *fast_cursor = 0;
+                *submitted += limit4;
+                Self::flush_fast_4w_full(queue, *tid, fast_ptrs, fast_vecs, limit4 >> 2);
             } else {
-                InlineTask::new_chunk(full)
-            };
-            queue.push_batch_task(*tid, slot, task);
+                *fast_cursor = next_cur;
+            }
+            return true;
         }
-        true
+        Self::push_general(
+            queue,
+            (*tid, *worker_count, *chunk_size),
+            (next_slot, submitted, buckets),
+            job,
+        )
     }
 
     /// Publishes all remaining buffered per-worker chunks into their worker rings.
@@ -2348,10 +2520,49 @@ where
         let Self {
             queue,
             tid,
+            chunk_size,
+            fast_ptrs,
+            fast_vecs,
+            fast_cursor,
+            fast_limit4,
             submitted,
             buckets,
             ..
         } = self;
+        if *fast_limit4 != 0 {
+            let cur: usize = *fast_cursor;
+            if cur > 0 {
+                let row: usize = cur >> 2;
+                let tail: usize = cur & 3;
+                let cap: usize = *chunk_size;
+                *fast_cursor = 0;
+                *submitted += cur;
+                let mut idx: usize = 0;
+                while idx < 4 {
+                    let count: usize = row + usize::from(idx < tail);
+                    if count > 0 {
+                        let mut active: Vec<F> =
+                            mem::replace(&mut fast_vecs[idx], Vec::with_capacity(cap));
+                        fast_ptrs[idx] = fast_vecs[idx].as_mut_ptr();
+                        unsafe {
+                            active.set_len(count);
+                        }
+                        if count == 1 {
+                            let single: F = unsafe {
+                                let item: F = ptr::read(active.as_ptr());
+                                active.set_len(0);
+                                item
+                            };
+                            queue.push_batch_task(*tid, idx, InlineTask::new_raw(single));
+                        } else {
+                            queue.push_batch_task(*tid, idx, InlineTask::new_chunk(active));
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+            return *submitted;
+        }
         for (idx, bucket) in buckets.iter_mut().enumerate() {
             let b_len: usize = bucket.len();
             if b_len == 1 {
@@ -2376,8 +2587,17 @@ where
     /// - `usize` - Total accepted job count.
     #[inline(always)]
     pub fn submitted(&self) -> usize {
-        let Self { submitted, .. } = self;
-        *submitted
+        let Self {
+            submitted,
+            fast_limit4,
+            fast_cursor,
+            ..
+        } = self;
+        if *fast_limit4 != 0 {
+            *submitted + *fast_cursor
+        } else {
+            *submitted
+        }
     }
 }
 
@@ -2560,6 +2780,31 @@ impl ThreadPool {
             return 0;
         }
         queue.enqueue_many(count, make_job)
+    }
+
+    /// Executes `job(idx)` for every `idx` in `0..count` across worker threads with zero per-job allocation.
+    ///
+    /// Splits `0..count` into balanced contiguous index ranges packed inline into one task per active worker,
+    /// isolating panics per index while eliminating chunk heap allocations entirely.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of indexed invocations (`0..count`).
+    /// - `F` - Cloneable static callback executed for every index in `0..count`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of indexed invocations accepted (`0` when `count == 0` or zero workers).
+    #[inline]
+    pub fn submit_many_static<F>(&self, count: usize, job: F) -> usize
+    where
+        F: Fn(usize) + Send + Sync + Clone + 'static,
+    {
+        let queue: &Arc<SharedQueue> = self.get_queue();
+        if queue.is_zero_workers() {
+            return 0;
+        }
+        queue.enqueue_many_static(count, job)
     }
 
     /// Executes a synchronous job with error handling in the thread pool.

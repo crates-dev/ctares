@@ -169,4 +169,26 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
         consec_cb.snapshot_at_ns(3_200).get_consecutive_failures(),
         1
     );
+    let cross_reset_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(consec_cfg).unwrap());
+    cross_reset_cb.record_success_at_ns(0);
+    cross_reset_cb.record_failure_at_ns(4);
+    assert_eq!(
+        cross_reset_cb.snapshot_at_ns(4).get_consecutive_failures(),
+        1
+    );
+    let cr_peer: Arc<CircuitBreaker> = Arc::clone(&cross_reset_cb);
+    thread::spawn(move || {
+        cr_peer.record_success_at_ns(8);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        cross_reset_cb.snapshot_at_ns(8).get_consecutive_failures(),
+        0
+    );
+    cross_reset_cb.record_failure_at_ns(12);
+    assert_eq!(
+        cross_reset_cb.snapshot_at_ns(12).get_consecutive_failures(),
+        1
+    );
 }

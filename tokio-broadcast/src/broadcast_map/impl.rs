@@ -2820,8 +2820,80 @@ where
         (sent, pending)
     }
 
+    /// Resolves and sends one pre-hashed message inside an active batch reader epoch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastShard<T>` - Target shard partition.
+    /// - `&PrehashedKey` - Pre-hashed topic key.
+    /// - `T` - Payload message to broadcast.
+    /// - `u64` - Hoisted calling thread token.
+    /// - `&mut BroadcastBatchGuard<'_>` - Active amortized batch reader guard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - `1` if delivered to at least one active receiver, otherwise `0`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn eval_batch_prehashed_one(
+        &self,
+        shard: &BroadcastShard<T>,
+        key: &PrehashedKey,
+        data: T,
+        tid: u64,
+        guard: &mut BroadcastBatchGuard<'_>,
+    ) -> usize {
+        if shard.writer_flag.load(Ordering::Relaxed) == 0 {
+            let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+            if let Some(sender) = table.get_by_prehashed(key) {
+                return usize::from(sender.send_with_tid(data, tid).is_ok());
+            }
+            return 0;
+        }
+        self.send_batch_prehashed_contended(key, data, guard)
+    }
+
+    /// Sends two pre-hashed messages together with overlapped Dekker biased-owner entry and
+    /// direct single-slot shard fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastMapStorage<T>` - Owning sharded map storage.
+    /// - `(&PrehashedKey, &PrehashedKey)` - Pair of pre-hashed topic keys.
+    /// - `(T, T)` - Pair of payload messages.
+    /// - `u64` - Hoisted calling thread token.
+    /// - `&mut BroadcastBatchGuard<'_>` - Active amortized batch reader guard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`0..=2`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn eval_batch_prehashed_pair(
+        &self,
+        map: &BroadcastMapStorage<T>,
+        keys: (&PrehashedKey, &PrehashedKey),
+        data: (T, T),
+        tid: u64,
+        guard: &mut BroadcastBatchGuard<'_>,
+    ) -> usize {
+        let (k0, k1): (&PrehashedKey, &PrehashedKey) = keys;
+        let (d0, d1): (T, T) = data;
+        let s0: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
+        let s1: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k1.shard_idx) };
+        if (s0.writer_flag.load(Ordering::Relaxed) | s1.writer_flag.load(Ordering::Relaxed)) == 0 {
+            let t0: &ShardStorage<T> = unsafe { &*s0.storage.get() };
+            let t1: &ShardStorage<T> = unsafe { &*s1.storage.get() };
+            if let (Some(c0), Some(c1)) = (t0.get_by_prehashed(k0), t1.get_by_prehashed(k1)) {
+                return Broadcast::send_pair_with_tid(c0, c1, d0, d1, tid);
+            }
+        }
+        self.eval_batch_prehashed_one(s0, k0, d0, tid, guard)
+            + self.eval_batch_prehashed_one(s1, k1, d1, tid, guard)
+    }
+
     /// Sends a batch of `(&PrehashedKey, message)` pairs while amortizing the thread's Dekker reader
-    /// fence, prefetching upcoming shards in registers, and coalescing consecutive identical-key runs.
+    /// fence, coalescing consecutive identical-key runs, and overlapping 2-way biased-owner commits.
     ///
     /// # Arguments
     ///
@@ -2845,65 +2917,149 @@ where
             return sent;
         };
         let mut iter: I::IntoIter = items.into_iter();
-        let Some((mut cur_key, mut cur_data)) = iter.next() else {
+        let Some((mut k0, mut d0)) = iter.next() else {
             return 0;
         };
         let map: &BroadcastMapStorage<T> = self.get();
         let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
-        let mut shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(cur_key.shard_idx) };
         loop {
-            let next_step: Option<(&'a PrehashedKey, T, &BroadcastShard<T>)> =
-                iter.next().map(|(nk, nd): (&'a PrehashedKey, T)| {
-                    let ns: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(nk.shard_idx) };
-                    unsafe {
-                        prefetch_l1(ns as *const BroadcastShard<T>);
-                    }
-                    (nk, nd, ns)
-                });
-            if shard.writer_flag.load(Ordering::Relaxed) == 0 {
-                let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
-                if let Some(sender) = table.get_by_prehashed(cur_key) {
-                    match next_step {
-                        None => {
-                            sent += usize::from(sender.send_with_tid(cur_data, tid).is_ok());
-                            break;
-                        }
-                        Some((next_key, next_data, ns)) => {
-                            if !ptr::eq(next_key, cur_key) {
-                                sent += usize::from(sender.send_with_tid(cur_data, tid).is_ok());
-                                cur_key = next_key;
-                                cur_data = next_data;
-                                shard = ns;
-                                continue;
-                            }
-                            let (run_sent, pending_next): (usize, Option<(&'a PrehashedKey, T)>) =
-                                Self::commit_burst_run_prehashed(
-                                    sender, cur_key, cur_data, next_data, &mut iter,
-                                );
+            let Some((k1, d1)) = iter.next() else {
+                let s0: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
+                sent += self.eval_batch_prehashed_one(s0, k0, d0, tid, &mut guard);
+                break;
+            };
+            if ptr::eq(k0, k1) {
+                let s0: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
+                let pending: Option<(&'a PrehashedKey, T)> =
+                    if s0.writer_flag.load(Ordering::Relaxed) == 0 {
+                        let table: &ShardStorage<T> = unsafe { &*s0.storage.get() };
+                        if let Some(sender) = table.get_by_prehashed(k0) {
+                            let (run_sent, run_pending): (usize, Option<(&'a PrehashedKey, T)>) =
+                                Self::commit_burst_run_prehashed(sender, k0, d0, d1, &mut iter);
                             sent += run_sent;
-                            match pending_next {
-                                Some((nk, nd)) => {
-                                    cur_key = nk;
-                                    cur_data = nd;
-                                    shard = unsafe { map.shards.get_unchecked(nk.shard_idx) };
-                                    continue;
+                            run_pending
+                        } else {
+                            let mut found: Option<(&'a PrehashedKey, T)> = None;
+                            for (rk, rd) in iter.by_ref() {
+                                if !ptr::eq(rk, k0) {
+                                    found = Some((rk, rd));
+                                    break;
                                 }
-                                None => break,
                             }
+                            found
+                        }
+                    } else {
+                        sent += self.send_batch_prehashed_contended(k0, d0, &mut guard);
+                        sent += self.send_batch_prehashed_contended(k1, d1, &mut guard);
+                        None
+                    };
+                let Some((nk, nd)) = pending.or_else(|| iter.next()) else {
+                    break;
+                };
+                k0 = nk;
+                d0 = nd;
+                continue;
+            }
+            sent += self.eval_batch_prehashed_pair(map, (k0, k1), (d0, d1), tid, &mut guard);
+            let Some((nk, nd)) = iter.next() else {
+                break;
+            };
+            k0 = nk;
+            d0 = nd;
+        }
+        sent
+    }
+
+    /// Sends a slice of `(&PrehashedKey, message)` pairs with amortized reader fencing, 2-way hardware
+    /// shard prefetching, overlapped 2-way biased-owner commits, and pointer-equality burst coalescing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&PrehashedKey, T)]` - Slice of `(prehashed_key, payload)` pairs cloned into matching channels.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to existing channels with at least one active receiver.
+    #[inline]
+    pub fn try_send_slice_prehashed(&self, items: &[(&PrehashedKey, T)]) -> usize {
+        let len: usize = items.len();
+        let slot_opt: Option<(u64, &ReaderSlot)> = if len >= 2 {
+            self.try_claim_batch_slot()
+        } else {
+            None
+        };
+        let Some((tid, slot)) = slot_opt else {
+            return self.try_send_batch_prehashed(
+                items
+                    .iter()
+                    .map(|(k, v): &(&PrehashedKey, T)| (*k, v.clone())),
+            );
+        };
+        let map: &BroadcastMapStorage<T> = self.get();
+        let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
+        let mut sent: usize = 0;
+        let mut i: usize = 0;
+        while i + 1 < len {
+            let (k0, d0): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i) };
+            let (k1, d1): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i + 1) };
+            if ptr::eq(*k0, *k1) {
+                let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
+                if shard.writer_flag.load(Ordering::Relaxed) == 0 {
+                    let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                    let mut run_end: usize = i + 2;
+                    while run_end < len && ptr::eq(*k0, unsafe { items.get_unchecked(run_end) }.0) {
+                        run_end += 1;
+                    }
+                    if let Some(sender) = table.get_by_prehashed(k0)
+                        && sender.has_receivers()
+                    {
+                        let mut chunk: StackChunk<T> = StackChunk::new();
+                        let mut j: usize = i;
+                        while j < run_end {
+                            unsafe {
+                                chunk.push_unchecked(items.get_unchecked(j).1.clone());
+                            }
+                            sent += 1;
+                            if chunk.len == SEND_BATCH_CHUNK {
+                                sender.commit_staged_chunk(&mut chunk);
+                            }
+                            j += 1;
+                        }
+                        if chunk.len > 0 {
+                            sender.commit_staged_chunk(&mut chunk);
                         }
                     }
+                    i = run_end;
+                    continue;
                 }
-            } else {
-                sent += self.send_batch_prehashed_contended(cur_key, cur_data, &mut guard);
             }
-            match next_step {
-                Some((nk, nd, ns)) => {
-                    cur_key = nk;
-                    cur_data = nd;
-                    shard = ns;
+            if i + 5 < len {
+                unsafe {
+                    prefetch_l1(
+                        map.shards
+                            .get_unchecked(items.get_unchecked(i + 4).0.shard_idx)
+                            as *const BroadcastShard<T>,
+                    );
+                    prefetch_l1(
+                        map.shards
+                            .get_unchecked(items.get_unchecked(i + 5).0.shard_idx)
+                            as *const BroadcastShard<T>,
+                    );
                 }
-                None => break,
             }
+            sent += self.eval_batch_prehashed_pair(
+                map,
+                (k0, k1),
+                (d0.clone(), d1.clone()),
+                tid,
+                &mut guard,
+            );
+            i += 2;
+        }
+        if i < len {
+            let (k, d): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i) };
+            let s: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k.shard_idx) };
+            sent += self.eval_batch_prehashed_one(s, k, d.clone(), tid, &mut guard);
         }
         sent
     }
@@ -3547,6 +3703,41 @@ where
         }
     }
 
+    /// Returns a direct cached-ring [`TopicHandle`] for `key` if it currently exists.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<TopicHandle<T>>` - Direct cached-ring handle if present.
+    #[inline(always)]
+    pub fn topic_handle<K>(&self, key: K) -> Option<TopicHandle<T>>
+    where
+        K: AsRef<str>,
+    {
+        self.get_channel(key).map(TopicHandle::from_channel)
+    }
+
+    /// Returns a direct cached-ring [`TopicHandle`] for `key`, creating the channel if absent.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key convertible to `str`.
+    /// - `usize` - Buffer capacity when creating a new channel.
+    ///
+    /// # Returns
+    ///
+    /// - `TopicHandle<T>` - Direct cached-ring handle referencing the existing or newly created channel.
+    #[inline(always)]
+    pub fn topic_handle_or_insert<K>(&self, key: K, capacity: usize) -> TopicHandle<T>
+    where
+        K: AsRef<str>,
+    {
+        TopicHandle::from_channel(self.get_or_insert(key, capacity))
+    }
+
     /// Collects a snapshot of all currently registered channel keys across all shards.
     ///
     /// # Returns
@@ -3753,6 +3944,135 @@ where
     }
 
     /// Returns the number of active receivers currently subscribed to this pinned channel.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active receiver count.
+    #[inline(always)]
+    pub fn receiver_count(&self) -> usize {
+        self.channel().receiver_count()
+    }
+}
+
+/// Debug formatting for [`TopicHandle`].
+impl<T> fmt::Debug for TopicHandle<T>
+where
+    T: BroadcastTrait,
+{
+    /// Formats the cached topic handle via its underlying [`Broadcast`] channel.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(DEBUG_TOPIC_HANDLE_NAME)
+            .field(DEBUG_FIELD_CHANNEL, self.channel())
+            .finish()
+    }
+}
+
+/// Direct cached-ring publish and subscribe operations for [`TopicHandle`].
+impl<T> TopicHandle<T>
+where
+    T: BroadcastTrait,
+{
+    /// Builds a [`TopicHandle`] wrapping `channel`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Broadcast<T>` - Shared broadcast channel handle.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Direct topic handle.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn from_channel(channel: Broadcast<T>) -> Self {
+        Self { channel }
+    }
+
+    /// Returns a reference to the underlying [`Broadcast`] sender handle.
+    ///
+    /// # Returns
+    ///
+    /// - `&Broadcast<T>` - Borrowed channel sender handle.
+    #[inline(always)]
+    pub fn channel(&self) -> &Broadcast<T> {
+        let Self { channel } = self;
+        channel
+    }
+
+    /// Consumes this handle and returns the underlying [`Broadcast`] sender.
+    ///
+    /// # Returns
+    ///
+    /// - `Broadcast<T>` - Owned channel sender handle.
+    #[inline(always)]
+    pub fn into_channel(self) -> Broadcast<T> {
+        let Self { channel } = self;
+        channel
+    }
+
+    /// Sends a single message directly to the cached channel without map lookup or shard fencing.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - Message payload to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, SendError<T>>` - Active receiver count on success or `SendError` if zero receivers.
+    #[inline(always)]
+    pub fn try_send(&self, data: T) -> Result<usize, SendError<T>> {
+        self.channel().send(data)
+    }
+
+    /// Broadcasts an iterator of messages directly to the pinned channel in 64-item lock commits.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator yielding messages to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to active receivers.
+    #[inline]
+    pub fn try_send_batch<I>(&self, items: I) -> usize
+    where
+        I: IntoIterator<Item = T>,
+    {
+        self.channel().send_batch(items)
+    }
+
+    /// Broadcasts a slice of messages directly to the pinned channel in 64-item lock commits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Slice of messages cloned into the channel ring buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`items.len()` if active receivers exist, else `0`).
+    #[inline]
+    pub fn try_send_slice(&self, items: &[T]) -> usize {
+        self.channel().send_slice(items)
+    }
+
+    /// Subscribes a new tracked receiver directly to the pinned channel.
+    ///
+    /// # Returns
+    ///
+    /// - `BroadcastReceiver<T>` - New tracked receiver handle.
+    #[inline(always)]
+    pub fn subscribe(&self) -> BroadcastReceiver<T> {
+        self.channel().subscribe()
+    }
+
+    /// Returns the number of active receivers currently subscribed to this channel.
     ///
     /// # Returns
     ///

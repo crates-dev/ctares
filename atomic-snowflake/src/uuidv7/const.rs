@@ -4,7 +4,10 @@ pub const UUID_STR_LEN: usize = 36;
 /// Lowercase hexadecimal ASCII digit lookup alphabet for SIMD vector table encoding.
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "ssse3", not(debug_assertions))
+    )
 ))]
 pub(crate) const HEX_LOWER_ALPHABET: &[u8; 16] = b"0123456789abcdef";
 
@@ -23,7 +26,10 @@ pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
 /// Single-register SIMD shuffle mask emitting bytes `0..16` of a hyphenated UUID from `hex0` (`0xff` zeros hyphen lanes).
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "ssse3", not(debug_assertions))
+    )
 ))]
 pub(crate) const UUID_ENC_SHUF0: [u8; 16] =
     [0, 1, 2, 3, 4, 5, 6, 7, 0xff, 8, 9, 10, 11, 0xff, 12, 13];
@@ -31,7 +37,10 @@ pub(crate) const UUID_ENC_SHUF0: [u8; 16] =
 /// Hyphen OR mask setting bytes 8 and 13 of a hyphenated UUID to `b'-'`.
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "ssse3", not(debug_assertions))
+    )
 ))]
 pub(crate) const UUID_ENC_HYPHEN0: [u8; 16] = [
     0,
@@ -78,7 +87,10 @@ pub(crate) const UUID_ENC_SHUF1: [u8; 16] = [
 /// Hyphen OR mask setting bytes 18 and 23 (lanes 2 and 7 of the second 16-byte vector) to `b'-'`.
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", target_feature = "ssse3")
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "ssse3", not(debug_assertions))
+    )
 ))]
 pub(crate) const UUID_ENC_HYPHEN1: [u8; 16] = [
     0,
@@ -99,14 +111,20 @@ pub(crate) const UUID_ENC_HYPHEN1: [u8; 16] = [
     0,
 ];
 
-/// SSSE3 `pshufb` mask extracting `hex0[14..16]` into lanes `0..2` of bytes `16..32`.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask extracting `hex0[14..16]` into lanes `0..2` of bytes `16..32`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ENC_SHUF1_A_X86: [u8; 16] = [
     14, 15, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
-/// SSSE3 `pshufb` mask placing `hex1[0..12]` into lanes `3..7` and `8..16` of bytes `16..32`.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+/// SSSE3/AVX2 `pshufb` mask placing `hex1[0..12]` into lanes `3..7` and `8..16` of bytes `16..32`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
+))]
 pub(crate) const UUID_ENC_SHUF1_B_X86: [u8; 16] =
     [0xff, 0xff, 0xff, 0, 1, 2, 3, 0xff, 4, 5, 6, 7, 8, 9, 10, 11];
 

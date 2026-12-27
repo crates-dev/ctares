@@ -1225,4 +1225,48 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
     assert_eq!(parsed_sf[3].as_u64(), u64::MAX);
     let sample_uuid: UuidV7 = UuidV7::from_u128(0x018f_1234_5678_7abc_8def_0123_4567_89ab);
     assert_eq!(UuidV7::from_bytes(sample_uuid.to_bytes()), sample_uuid);
+    let sf_edge_ids: Vec<SnowflakeId> = vec![
+        SnowflakeId::from_u64(10_000_000_000_000_000),
+        SnowflakeId::from_u64(99_999_999_999_999_999),
+        SnowflakeId::from_u64(100_000_000_000_000_000),
+        SnowflakeId::from_u64(999_999_999_999_999_999),
+        SnowflakeId::from_u64(1_000_000_000_000_000_000),
+        SnowflakeId::from_u64(9_999_999_999_999_999_999),
+        SnowflakeId::from_u64(10_000_000_000_000_000_000),
+        SnowflakeId::from_u64(u64::MAX),
+        SnowflakeId::from_u64(0),
+        SnowflakeId::from_u64(1_234_567_890_123_456_789),
+        SnowflakeId::from_u64(9_999_999_999_999_999),
+    ];
+    let mut sf_edge_out: Vec<u8> = Vec::new();
+    SnowflakeId::format_batch_into(&sf_edge_ids, &mut sf_edge_out);
+    let mut sf_edge_expected: String = String::new();
+    for id in &sf_edge_ids {
+        sf_edge_expected.push_str(&id.to_string());
+        sf_edge_expected.push('\n');
+    }
+    assert_eq!(sf_edge_out, sf_edge_expected.as_bytes());
+    let mut sf_even_out: Vec<u8> = Vec::new();
+    SnowflakeId::format_batch_into(&sf_edge_ids[..8], &mut sf_even_out);
+    let mut sf_even_expected: String = String::new();
+    for id in &sf_edge_ids[..8] {
+        sf_even_expected.push_str(&id.to_string());
+        sf_even_expected.push('\n');
+    }
+    assert_eq!(sf_even_out, sf_even_expected.as_bytes());
+    let mut uv_batch: Vec<UuidV7> = Vec::new();
+    for i in 0..9u128 {
+        uv_batch.push(UuidV7::from_u128(
+            sample_uuid.as_u128().wrapping_add(i * 0x1000_0001),
+        ));
+    }
+    let mut uv_out: Vec<u8> = Vec::new();
+    for n in 0..=9usize {
+        UuidV7::encode_batch_into(&uv_batch[..n], &mut uv_out);
+        let mut expected: Vec<u8> = Vec::new();
+        for u in &uv_batch[..n] {
+            expected.extend_from_slice(u.to_string().as_bytes());
+        }
+        assert_eq!(uv_out, expected);
+    }
 }

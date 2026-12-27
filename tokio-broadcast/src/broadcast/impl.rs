@@ -163,6 +163,44 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         }
     }
 
+    /// Issues the two-channel biased-owner entry sequence and returns the OR-ed `lock_flags` words.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - First channel inner state biased to the calling thread.
+    /// - `&BroadcastInner<T>` - Second distinct channel inner state biased to the calling thread.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Bitwise OR of both `lock_flags` words observed after setting `owner_active = 1`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn enter_biased_owner_pair(i0: &BroadcastInner<T>, i1: &BroadcastInner<T>) -> u32 {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            i0.owner_active.store(1, Ordering::Relaxed);
+            i1.owner_active.store(1, Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::Relaxed) | i1.lock_flags.load(Ordering::Relaxed)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            i0.owner_active.store(1, Ordering::Relaxed);
+            i1.owner_active.store(1, Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::Relaxed) | i1.lock_flags.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            i0.owner_active.store(1, Ordering::SeqCst);
+            i1.owner_active.store(1, Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::SeqCst) | i1.lock_flags.load(Ordering::SeqCst)
+        }
+    }
+
     /// Enters the zero-RMW biased single-producer Dekker section and reads `lock_flags`.
     ///
     /// # Returns
@@ -555,6 +593,81 @@ impl<T: BroadcastTrait> Broadcast<T> {
             inner.wake_waiters();
         }
         prev
+    }
+
+    /// Writes one message directly into an already-entered biased owner ring slot and advances `tail`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - Shared ring state whose biased owner section is currently active.
+    /// - `T` - Message payload to publish.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<T>` - Displaced slot value to drop outside the biased section, if any.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn write_biased_slot(inner: &BroadcastInner<T>, data: T) -> Option<T> {
+        let pos: u64 = inner.tail.load(Ordering::Relaxed);
+        let slot_ptr: *mut MaybeUninit<T> =
+            unsafe { inner.slots.get_unchecked((pos as usize) & inner.mask).get() };
+        let old: Option<T> = if mem::needs_drop::<T>() && pos >= inner.cap as u64 {
+            Some(unsafe { ptr::read(slot_ptr).assume_init() })
+        } else {
+            None
+        };
+        unsafe {
+            (*slot_ptr).write(data);
+        }
+        inner.tail.store(pos + 1, Ordering::Relaxed);
+        old
+    }
+
+    /// Sends two messages across two channels with zero register spilling and overlapped Dekker entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Broadcast<T>` - First target channel handle.
+    /// - `&Broadcast<T>` - Second target channel handle.
+    /// - `T` - First payload message.
+    /// - `T` - Second payload message.
+    /// - `u64` - Hoisted calling thread token from `current_thread_token()`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to channels with at least one active receiver (`0..=2`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn send_pair_with_tid(
+        c0: &Broadcast<T>,
+        c1: &Broadcast<T>,
+        d0: T,
+        d1: T,
+        tid: u64,
+    ) -> usize {
+        let i0: &BroadcastInner<T> = c0.get_inner();
+        let i1: &BroadcastInner<T> = c1.get_inner();
+        let distinct: bool = !ptr::eq(i0, i1);
+        let both_owned: bool = (i0.owner_tid.load(Ordering::Relaxed) == tid)
+            & (i1.owner_tid.load(Ordering::Relaxed) == tid);
+        let both_rx: bool =
+            (i0.rx_count.load(Ordering::Relaxed) != 0) & (i1.rx_count.load(Ordering::Relaxed) != 0);
+        if distinct & both_owned & both_rx {
+            let flags: u32 = BroadcastInner::<T>::enter_biased_owner_pair(i0, i1);
+            if (flags & FAST_BLOCK_MASK) == 0 {
+                let o0: Option<T> = Self::write_biased_slot(i0, d0);
+                let o1: Option<T> = Self::write_biased_slot(i1, d1);
+                i0.exit_biased_owner();
+                i1.exit_biased_owner();
+                drop(o0);
+                drop(o1);
+                return 2;
+            }
+            i0.exit_biased_owner();
+            i1.exit_biased_owner();
+        }
+        usize::from(c0.send_with_tid(d0, tid).is_ok())
+            + usize::from(c1.send_with_tid(d1, tid).is_ok())
     }
 
     /// Sends a message using a caller-hoisted thread token to eliminate repeated TLS/register reads in batch loops.

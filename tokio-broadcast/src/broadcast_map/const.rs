@@ -124,3 +124,9 @@ pub(crate) const BATCH_ENTRY_PREFETCH: usize = 4;
 
 /// Sentinel indicating no speculative slot index was resolved during Stage-2 prefetch.
 pub(crate) const SLOT_HINT_NONE: usize = usize::MAX;
+
+/// Debug struct name used by `TopicHandle` formatting.
+pub(crate) const DEBUG_TOPIC_HANDLE_NAME: &str = "TopicHandle";
+
+/// Debug field name for the underlying channel inside `TopicHandle`.
+pub(crate) const DEBUG_FIELD_CHANNEL: &str = "channel";

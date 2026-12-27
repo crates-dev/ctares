@@ -17,6 +17,16 @@ pub struct BroadcastTopic<T: BroadcastTrait> {
     pub(super) channel: Broadcast<T>,
 }
 
+/// Direct zero-probe cached handle to a single hot broadcast channel obtained from [`BroadcastMap`].
+///
+/// Eliminates repeated key hashing, reader-slot fencing, and shard probing while keeping the handle
+/// compact (a single pointer) for L1-resident hot sends.
+#[derive(Clone)]
+pub struct TopicHandle<T: BroadcastTrait> {
+    /// Underlying shared broadcast channel handle keeping the ring buffer alive.
+    pub(super) channel: Broadcast<T>,
+}
+
 /// Pre-hashed topic key eliminating repeated key hashing and shard index computation on hot sends.
 #[derive(Clone, Debug)]
 pub struct PrehashedKey {

@@ -86,6 +86,87 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
         1
     );
     pre_writer.join().unwrap();
+    let bar_pre_sl: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let m_ps: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+    let b_ps: Arc<Barrier> = Arc::clone(&bar_pre_sl);
+    let pre_sl_writer: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = m_ps.0.hash_and_shard("k-busy");
+        let _guard: BroadcastWriteGuard<'_, u64> = m_ps.0.write_shard(shard);
+        b_ps.wait();
+        thread::sleep(Duration::from_millis(50));
+    });
+    bar_pre_sl.wait();
+    let mut pre_sl_items: Vec<(&PrehashedKey, u64)> = Vec::with_capacity(20);
+    pre_sl_items.push((&pk_busy, 10u64));
+    pre_sl_items.push((&pk_busy, 11u64));
+    pre_sl_items.push((&pk_empty, 12u64));
+    pre_sl_items.push((&pk_missing, 13u64));
+    for idx in 0..16u64 {
+        let key: &PrehashedKey = if (idx & 1) == 0 { &pk_busy } else { &pk_empty };
+        pre_sl_items.push((key, 100 + idx));
+    }
+    assert_eq!(map.try_send_slice_prehashed(&pre_sl_items), 10);
+    pre_sl_writer.join().unwrap();
+    let bar_pre_burst: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let m_pb: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+    let b_pb: Arc<Barrier> = Arc::clone(&bar_pre_burst);
+    let pre_burst_writer: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = m_pb.0.hash_and_shard("k-busy");
+        let _guard: BroadcastWriteGuard<'_, u64> = m_pb.0.write_shard(shard);
+        b_pb.wait();
+        thread::sleep(Duration::from_millis(50));
+    });
+    bar_pre_burst.wait();
+    assert_eq!(
+        map.try_send_batch_prehashed([(&pk_busy, 1u64), (&pk_busy, 2u64)]),
+        2
+    );
+    pre_burst_writer.join().unwrap();
+    let pk_busy_dup: PrehashedKey = PrehashedKey::new("k-busy");
+    assert_eq!(
+        map.try_send_slice_prehashed(&[(&pk_busy, 1u64), (&pk_busy_dup, 2u64)]),
+        2
+    );
+    assert_eq!(
+        map.try_send_slice_prehashed(&[(&pk_busy, 1u64), (&pk_empty, 2u64), (&pk_busy, 3u64)]),
+        2
+    );
+    assert_eq!(map.try_send_slice_prehashed(&[(&pk_busy, 1u64)]), 1);
+    let drop_map: BroadcastMap<String> = BroadcastMap::new();
+    let _drx0: BroadcastReceiver<String> = drop_map.subscribe_or_insert("drop-0", 2);
+    let _drx1: BroadcastReceiver<String> = drop_map.subscribe_or_insert("drop-1", 2);
+    let dpk0: PrehashedKey = PrehashedKey::new("drop-0");
+    let dpk1: PrehashedKey = PrehashedKey::new("drop-1");
+    let drop_items: Vec<(&PrehashedKey, String)> = vec![
+        (&dpk0, String::from("a0")),
+        (&dpk1, String::from("b0")),
+        (&dpk0, String::from("a1")),
+        (&dpk1, String::from("b1")),
+        (&dpk0, String::from("a2")),
+        (&dpk1, String::from("b2")),
+        (&dpk0, String::from("a3")),
+        (&dpk1, String::from("b3")),
+    ];
+    assert_eq!(drop_map.try_send_slice_prehashed(&drop_items), 8);
+    let waiter_tx0: Broadcast<u64> = Broadcast::new(4);
+    let waiter_tx1: Broadcast<u64> = Broadcast::new(4);
+    let _wrx0: BroadcastReceiver<u64> = waiter_tx0.subscribe();
+    let _wrx1: BroadcastReceiver<u64> = waiter_tx1.subscribe();
+    let tid_now: u64 = current_thread_token();
+    assert_eq!(waiter_tx0.send_with_tid(1, tid_now).unwrap(), 1);
+    assert_eq!(waiter_tx1.send_with_tid(2, tid_now).unwrap(), 1);
+    let _: u32 = waiter_tx0
+        .get_inner()
+        .lock_flags
+        .fetch_or(WAITER_BIT, Ordering::SeqCst);
+    assert_eq!(
+        Broadcast::send_pair_with_tid(&waiter_tx0, &waiter_tx1, 3, 4, tid_now),
+        2
+    );
+    assert_eq!(
+        map.try_send_batch_prehashed([(&pk_missing, 1u64), (&pk_missing, 2u64), (&pk_busy, 3u64)]),
+        1
+    );
     let bar_run: Arc<Barrier> = Arc::new(Barrier::new(2));
     let m_rw: Arc<BroadcastMap<u64>> = Arc::clone(&map);
     let b_rw: Arc<Barrier> = Arc::clone(&bar_run);

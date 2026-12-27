@@ -163,3 +163,6 @@ pub(crate) const BATCH_SHARD_PREFETCH: usize = 8;
 
 /// Stage-2 lookahead distance for prefetching upcoming `keys` and `entries` slots on large batches.
 pub(crate) const BATCH_ENTRY_PREFETCH: usize = 4;
+
+/// Sentinel indicating no speculative shard slot index was recorded in [`PrehashedKey`].
+pub(crate) const SLOT_HINT_NONE: u32 = u32::MAX;
