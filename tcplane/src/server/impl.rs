@@ -182,7 +182,17 @@ impl Server {
     where
         H: AsRef<str>,
     {
-        format!("{}{}{}", host.as_ref(), COLON, port)
+        let host_bytes: &[u8] = host.as_ref().as_bytes();
+        let host_len: usize = host_bytes.len();
+        let mut out: Vec<u8> = Vec::with_capacity(host_len + 6);
+        let dst: *mut u8 = out.as_mut_ptr();
+        unsafe {
+            copy_nonoverlapping(host_bytes.as_ptr(), dst, host_len);
+            *dst.add(host_len) = COLON_BYTE;
+            let digits: usize = Context::write_u16_ascii(port, dst.add(host_len + 1));
+            out.set_len(host_len + 1 + digits);
+            String::from_utf8_unchecked(out)
+        }
     }
 
     /// Adds a typed hook to the server's hook list.

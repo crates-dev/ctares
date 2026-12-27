@@ -1589,16 +1589,21 @@ impl GlobSet {
         }
     }
 
-    /// Compiles a path-aware pattern string and inserts it into the set.
+    /// Compiles a path-aware pattern string and inserts it into the set, optionally deferring wildcard table sweeps.
     ///
     /// # Arguments
     ///
     /// - `&str` - Glob pattern string to compile and add.
+    /// - `Option<&mut DeferredWildMasks>` - Optional deferred wildcard mask accumulators.
     ///
     /// # Returns
     ///
     /// - `Result<(), GlobError>` - `Ok(())` on success or syntax error.
-    pub fn add_str(&mut self, pattern: &str) -> Result<(), GlobError> {
+    fn add_str_inner(
+        &mut self,
+        pattern: &str,
+        deferred: Option<&mut DeferredWildMasks>,
+    ) -> Result<(), GlobError> {
         if let Some(branch) = try_compile_simple_branch(pattern, true) {
             let pat_idx: usize = {
                 let Self { pattern_count, .. } = self;
@@ -1613,16 +1618,32 @@ impl GlobSet {
                 other => {
                     let Self { wildcard_count, .. } = self;
                     *wildcard_count += 1;
-                    self.add_wildcard_branch(other, true, false, pat_idx);
+                    self.add_wildcard_branch_inner(other, true, false, pat_idx, deferred);
                 }
             }
             return Ok(());
         }
-        self.add_pattern(GlobPattern::compile(pattern)?);
+        self.add_pattern_inner(GlobPattern::compile(pattern)?, deferred);
         Ok(())
     }
 
+    /// Compiles a path-aware pattern string and inserts it into the set.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Glob pattern string to compile and add.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), GlobError>` - `Ok(())` on success or syntax error.
+    pub fn add_str(&mut self, pattern: &str) -> Result<(), GlobError> {
+        self.add_str_inner(pattern, None)
+    }
+
     /// Compiles an iterator of path-aware glob patterns into a [`GlobSet`].
+    ///
+    /// Accumulates unconstrained (`None`) anchor bits per 64-branch block and flushes each 2 KB
+    /// table once with SIMD OR instead of repeating full-table sweeps per wildcard branch.
     ///
     /// # Arguments
     ///
@@ -1637,22 +1658,159 @@ impl GlobSet {
         S: AsRef<str>,
     {
         let mut set: Self = Self::new();
+        let mut deferred: DeferredWildMasks = DeferredWildMasks::default();
         for pat in patterns {
-            set.add_str(pat.as_ref())?;
+            set.add_str_inner(pat.as_ref(), Some(&mut deferred))?;
         }
+        Self::flush_deferred_wild_masks(&mut set, &deferred);
         Ok(set)
     }
 
-    /// Marks one byte constraint in a 256-entry anchor bitmask table.
+    /// ORs `bits` into every entry of a 256-entry `u64` anchor table using 4-way unrolled SIMD stores.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u64; 256]` - Target 256-entry anchor bitmask table.
+    /// - `u64` - Bitmask to OR into all 256 slots.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn or_all_256(table: &mut [u64; 256], bits: u64) {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        unsafe {
+            let ptr: *mut u64 = table.as_mut_ptr();
+            let vbits: uint64x2_t = vdupq_n_u64(bits);
+            let mut b: usize = 0;
+            while b < 256 {
+                let p: *mut u64 = ptr.add(b);
+                vst1q_u64(p, vorrq_u64(vld1q_u64(p), vbits));
+                vst1q_u64(p.add(2), vorrq_u64(vld1q_u64(p.add(2)), vbits));
+                vst1q_u64(p.add(4), vorrq_u64(vld1q_u64(p.add(4)), vbits));
+                vst1q_u64(p.add(6), vorrq_u64(vld1q_u64(p.add(6)), vbits));
+                b += 8;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(target_feature = "avx2")]
+        unsafe {
+            let ptr: *mut u64 = table.as_mut_ptr();
+            let vbits: __m256i = _mm256_set1_epi64x(bits as i64);
+            let mut b: usize = 0;
+            while b < 256 {
+                let p: *mut __m256i = ptr.add(b).cast::<__m256i>();
+                _mm256_storeu_si256(p, _mm256_or_si256(_mm256_loadu_si256(p), vbits));
+                _mm256_storeu_si256(
+                    p.add(1),
+                    _mm256_or_si256(_mm256_loadu_si256(p.add(1)), vbits),
+                );
+                _mm256_storeu_si256(
+                    p.add(2),
+                    _mm256_or_si256(_mm256_loadu_si256(p.add(2)), vbits),
+                );
+                _mm256_storeu_si256(
+                    p.add(3),
+                    _mm256_or_si256(_mm256_loadu_si256(p.add(3)), vbits),
+                );
+                b += 16;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(target_feature = "avx2"))]
+        #[cfg(target_feature = "sse2")]
+        unsafe {
+            let ptr: *mut u64 = table.as_mut_ptr();
+            let vbits: __m128i = _mm_set1_epi64x(bits as i64);
+            let mut b: usize = 0;
+            while b < 256 {
+                let p: *mut __m128i = ptr.add(b).cast::<__m128i>();
+                _mm_storeu_si128(p, _mm_or_si128(_mm_loadu_si128(p), vbits));
+                _mm_storeu_si128(p.add(1), _mm_or_si128(_mm_loadu_si128(p.add(1)), vbits));
+                _mm_storeu_si128(p.add(2), _mm_or_si128(_mm_loadu_si128(p.add(2)), vbits));
+                _mm_storeu_si128(p.add(3), _mm_or_si128(_mm_loadu_si128(p.add(3)), vbits));
+                b += 8;
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            let mut b: usize = 0;
+            while b < 256 {
+                table[b] |= bits;
+                b += 1;
+            }
+        }
+    }
+
+    /// Flushes accumulated deferred unconstrained anchor bits into block 0, overflow blocks, and summaries.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Self` - Target glob set under construction.
+    /// - `&DeferredWildMasks` - Accumulated deferred wild masks for block 0, overflow blocks, and summaries.
+    fn flush_deferred_wild_masks(set: &mut Self, deferred: &DeferredWildMasks) {
+        let Self {
+            first_masks,
+            second_masks,
+            penult_masks,
+            last_masks,
+            extra_masks,
+            extra_summaries,
+            ..
+        } = set;
+        let wild0: [u64; 4] = deferred.block0;
+        if wild0[0] != 0 {
+            Self::or_all_256(first_masks, wild0[0]);
+        }
+        if wild0[1] != 0 {
+            Self::or_all_256(second_masks, wild0[1]);
+        }
+        if wild0[2] != 0 {
+            Self::or_all_256(penult_masks, wild0[2]);
+        }
+        if wild0[3] != 0 {
+            Self::or_all_256(last_masks, wild0[3]);
+        }
+        for (block, w) in extra_masks.iter_mut().zip(deferred.extra.iter()) {
+            if w[0] != 0 {
+                Self::or_all_256(&mut block.first, w[0]);
+            }
+            if w[1] != 0 {
+                Self::or_all_256(&mut block.second, w[1]);
+            }
+            if w[2] != 0 {
+                Self::or_all_256(&mut block.penult, w[2]);
+            }
+            if w[3] != 0 {
+                Self::or_all_256(&mut block.last, w[3]);
+            }
+        }
+        for (summary, sw) in extra_summaries.iter_mut().zip(deferred.summary.iter()) {
+            if sw[0] != 0 {
+                Self::or_all_256(&mut summary.first, sw[0]);
+            }
+            if sw[1] != 0 {
+                Self::or_all_256(&mut summary.last, sw[1]);
+            }
+        }
+    }
+
+    /// Marks one byte constraint in a 256-entry anchor bitmask table, or defers `None` into `wild`.
     ///
     /// # Arguments
     ///
     /// - `&mut [u64; 256]` - Target 256-entry bitmask table.
+    /// - `Option<&mut u64>` - Optional deferred wild-mask accumulator for batch compilation.
     /// - `Option<u8>` - Optional required byte value (`None` allows every byte).
     /// - `u64` - Single bit identifying this branch within its 64-branch block.
     /// - `bool` - Whether ASCII letter matching is case-insensitive.
     #[inline]
-    fn set_byte_mask(table: &mut [u64; 256], req: Option<u8>, bit: u64, case_insensitive: bool) {
+    fn set_byte_mask(
+        table: &mut [u64; 256],
+        wild: Option<&mut u64>,
+        req: Option<u8>,
+        bit: u64,
+        case_insensitive: bool,
+    ) {
         match req {
             Some(byte) => {
                 table[byte as usize] |= bit;
@@ -1660,13 +1818,14 @@ impl GlobSet {
                     table[byte.to_ascii_uppercase() as usize] |= bit;
                 }
             }
-            None => {
-                let mut b: usize = 0;
-                while b < 256 {
-                    table[b] |= bit;
-                    b += 1;
+            None => match wild {
+                Some(acc) => {
+                    *acc |= bit;
                 }
-            }
+                None => {
+                    Self::or_all_256(table, bit);
+                }
+            },
         }
     }
 
@@ -1728,17 +1887,23 @@ impl GlobSet {
     /// - `(&mut [u64; 256], &mut [u64; 256])` - `(first, second)` leading byte mask tables.
     /// - `(&mut [u64; 256], &mut [u64; 256])` - `(penult, last)` trailing byte mask tables.
     /// - `(&mut u64, &mut u64, &mut u64)` - `(len1, empty, req_slash)` slots.
+    /// - `Option<&mut [u64; 4]>` - Optional deferred wild-mask accumulators for `(first, second, penult, last)`.
     /// - `u64` - Single bit identifying this branch within its 64-branch block.
     /// - `&CompiledBranch` - Compiled wildcard branch being indexed.
     /// - `bool` - Whether ASCII letter matching is case-insensitive.
+    ///
+    /// # Returns
+    ///
+    /// - `(Option<u8>, Option<u8>, bool)` - `(req_first, req_last, allows_len1)` for overflow summary reuse.
     fn record_anchor_bit(
         head_tables: (&mut [u64; 256], &mut [u64; 256]),
         tail_tables: (&mut [u64; 256], &mut [u64; 256]),
         slots: (&mut u64, &mut u64, &mut u64),
+        wild: Option<&mut [u64; 4]>,
         bit: u64,
         branch: &CompiledBranch,
         case_insensitive: bool,
-    ) {
+    ) -> (Option<u8>, Option<u8>, bool) {
         let (first_table, second_table): (&mut [u64; 256], &mut [u64; 256]) = head_tables;
         let (penult_table, last_table): (&mut [u64; 256], &mut [u64; 256]) = tail_tables;
         let (len1_slot, empty_slot, req_slash_slot): (&mut u64, &mut u64, &mut u64) = slots;
@@ -1750,10 +1915,35 @@ impl GlobSet {
             bool,
             bool,
         ) = branch_anchor_profile(branch);
-        Self::set_byte_mask(first_table, req_first, bit, case_insensitive);
-        Self::set_byte_mask(second_table, req_second, bit, case_insensitive);
-        Self::set_byte_mask(penult_table, req_penult, bit, case_insensitive);
-        Self::set_byte_mask(last_table, req_last, bit, case_insensitive);
+        if let Some(w) = wild {
+            Self::set_byte_mask(
+                first_table,
+                Some(&mut w[0]),
+                req_first,
+                bit,
+                case_insensitive,
+            );
+            Self::set_byte_mask(
+                second_table,
+                Some(&mut w[1]),
+                req_second,
+                bit,
+                case_insensitive,
+            );
+            Self::set_byte_mask(
+                penult_table,
+                Some(&mut w[2]),
+                req_penult,
+                bit,
+                case_insensitive,
+            );
+            Self::set_byte_mask(last_table, Some(&mut w[3]), req_last, bit, case_insensitive);
+        } else {
+            Self::set_byte_mask(first_table, None, req_first, bit, case_insensitive);
+            Self::set_byte_mask(second_table, None, req_second, bit, case_insensitive);
+            Self::set_byte_mask(penult_table, None, req_penult, bit, case_insensitive);
+            Self::set_byte_mask(last_table, None, req_last, bit, case_insensitive);
+        }
         if allows_len1 {
             *len1_slot |= bit;
         }
@@ -1763,6 +1953,7 @@ impl GlobSet {
         if req_slash {
             *req_slash_slot |= bit;
         }
+        (req_first, req_last, allows_len1)
     }
 
     /// Resolves an ASCII-lowercased view of `candidate` lazily on first case-insensitive branch,
@@ -1885,12 +2076,14 @@ impl GlobSet {
     /// - `bool` - Whether `*` and `?` stop at `/`.
     /// - `bool` - Whether matching is ASCII case-insensitive.
     /// - `usize` - Stable pattern index assigned by `GlobSet`.
-    fn add_wildcard_branch(
+    /// - `Option<&mut DeferredWildMasks>` - Optional deferred wildcard mask accumulators.
+    fn add_wildcard_branch_inner(
         &mut self,
         branch: CompiledBranch,
         path_aware: bool,
         case_insensitive: bool,
         pat_idx: usize,
+        deferred: Option<&mut DeferredWildMasks>,
     ) {
         let Self {
             dir1,
@@ -1962,10 +2155,13 @@ impl GlobSet {
                 None
             };
         if idx < 64 {
-            Self::record_anchor_bit(
+            let wild0: Option<&mut [u64; 4]> =
+                deferred.map(|d: &mut DeferredWildMasks| &mut d.block0);
+            let _: (Option<u8>, Option<u8>, bool) = Self::record_anchor_bit(
                 (first_masks, second_masks),
                 (penult_masks, last_masks),
                 (len1_mask, empty_mask, req_slash_mask),
+                wild0,
                 bit,
                 &branch,
                 case_insensitive,
@@ -1999,30 +2195,69 @@ impl GlobSet {
                 });
             }
             let block: &mut AnchorBlock = &mut extra_masks[block_idx];
-            Self::record_anchor_bit(
-                (&mut block.first, &mut block.second),
-                (&mut block.penult, &mut block.last),
-                (&mut block.len1, &mut block.empty, &mut block.req_slash),
-                bit,
-                &branch,
-                case_insensitive,
-            );
+            let (block_wild, sum_wild): (Option<&mut [u64; 4]>, Option<&mut [u64; 2]>) =
+                match deferred {
+                    Some(d) => {
+                        if block_idx >= d.extra.len() {
+                            d.extra.push([0u64; 4]);
+                        }
+                        if summary_idx >= d.summary.len() {
+                            d.summary.push([0u64; 2]);
+                        }
+                        (
+                            Some(&mut d.extra[block_idx]),
+                            Some(&mut d.summary[summary_idx]),
+                        )
+                    }
+                    None => (None, None),
+                };
+            let (req_first, req_last, allows_len1): (Option<u8>, Option<u8>, bool) =
+                Self::record_anchor_bit(
+                    (&mut block.first, &mut block.second),
+                    (&mut block.penult, &mut block.last),
+                    (&mut block.len1, &mut block.empty, &mut block.req_slash),
+                    block_wild,
+                    bit,
+                    &branch,
+                    case_insensitive,
+                );
             if let Some(bucket) = teddy_bucket {
                 block.teddy_slots[bucket] |= bit;
                 block.teddy_mask |= bit;
             }
             let summary_bit: u64 = 1u64 << (block_idx & 63);
             let summary: &mut ExtraBlockSummary = &mut extra_summaries[summary_idx];
-            let (req_first, _, _, req_last, allows_len1, _): (
-                Option<u8>,
-                Option<u8>,
-                Option<u8>,
-                Option<u8>,
-                bool,
-                bool,
-            ) = branch_anchor_profile(&branch);
-            Self::set_byte_mask(&mut summary.first, req_first, summary_bit, case_insensitive);
-            Self::set_byte_mask(&mut summary.last, req_last, summary_bit, case_insensitive);
+            if let Some(sw) = sum_wild {
+                Self::set_byte_mask(
+                    &mut summary.first,
+                    Some(&mut sw[0]),
+                    req_first,
+                    summary_bit,
+                    case_insensitive,
+                );
+                Self::set_byte_mask(
+                    &mut summary.last,
+                    Some(&mut sw[1]),
+                    req_last,
+                    summary_bit,
+                    case_insensitive,
+                );
+            } else {
+                Self::set_byte_mask(
+                    &mut summary.first,
+                    None,
+                    req_first,
+                    summary_bit,
+                    case_insensitive,
+                );
+                Self::set_byte_mask(
+                    &mut summary.last,
+                    None,
+                    req_last,
+                    summary_bit,
+                    case_insensitive,
+                );
+            }
             if allows_len1 {
                 summary.len1 |= summary_bit;
             }
@@ -2033,12 +2268,17 @@ impl GlobSet {
         branches.push((branch, path_aware, case_insensitive, pat_idx));
     }
 
-    /// Adds a compiled [`GlobPattern`] into the set.
+    /// Inserts a compiled [`GlobPattern`] into the set, optionally deferring wildcard table sweeps.
     ///
     /// # Arguments
     ///
     /// - `GlobPattern` - Compiled pattern to insert.
-    pub fn add_pattern(&mut self, pattern: GlobPattern) {
+    /// - `Option<&mut DeferredWildMasks>` - Optional deferred wildcard mask accumulators.
+    fn add_pattern_inner(
+        &mut self,
+        pattern: GlobPattern,
+        mut deferred: Option<&mut DeferredWildMasks>,
+    ) {
         let pat_idx: usize = {
             let Self { pattern_count, .. } = self;
             let idx: usize = *pattern_count;
@@ -2055,9 +2295,24 @@ impl GlobSet {
             let (pat_branches, path_aware, case_insensitive): (Vec<CompiledBranch>, bool, bool) =
                 pattern.into_compiled_parts();
             for branch in pat_branches {
-                self.add_wildcard_branch(branch, path_aware, case_insensitive, pat_idx);
+                self.add_wildcard_branch_inner(
+                    branch,
+                    path_aware,
+                    case_insensitive,
+                    pat_idx,
+                    deferred.as_deref_mut(),
+                );
             }
         }
+    }
+
+    /// Adds a compiled [`GlobPattern`] into the set.
+    ///
+    /// # Arguments
+    ///
+    /// - `GlobPattern` - Compiled pattern to insert.
+    pub fn add_pattern(&mut self, pattern: GlobPattern) {
+        self.add_pattern_inner(pattern, None);
     }
 
     /// Returns the total number of patterns stored in the set.

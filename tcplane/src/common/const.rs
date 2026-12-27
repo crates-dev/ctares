@@ -16,8 +16,8 @@ pub const DEFAULT_SOCKET_ADDR: SocketAddr =
 /// Request separator bytes for detecting end of request.
 pub const SPLIT_REQUEST_BYTES: &[u8] = b"\r\n\r\n";
 
-/// Colon symbol used in address formatting.
-pub(crate) const COLON: &str = ":";
+/// Colon byte used in address formatting.
+pub(crate) const COLON_BYTE: u8 = b':';
 
 /// Colon with space for display formatting.
 pub(crate) const COLON_SPACE: &str = ": ";

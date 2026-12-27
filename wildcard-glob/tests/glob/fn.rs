@@ -2643,3 +2643,42 @@ fn test_ci_direct_batch_and_is_match_bytes_anchors_r87() {
     assert!(pat_non_ascii.is_match_bytes("\u{00E9}x\u{00E9}".as_bytes()));
     assert!(!pat_non_ascii.is_match_bytes(b"\xFF\xFF"));
 }
+
+#[test]
+fn test_glob_set_compile_deferred_wild_masks_and_incremental_r90() {
+    let fixed_only: GlobSet = GlobSet::compile(["ab*cd", "ef*gh"]).unwrap();
+    assert!(fixed_only.is_match("ab123cd"));
+    assert!(!fixed_only.is_match("zz123cd"));
+    let fixed_overflow_pats: Vec<String> = (0..70usize)
+        .map(|i: usize| format!("aa*{i:02}*zz"))
+        .collect();
+    let fixed_overflow: GlobSet = GlobSet::compile(&fixed_overflow_pats).unwrap();
+    assert!(fixed_overflow.is_match("aa_69_zz"));
+    assert!(!fixed_overflow.is_match("bb_69_yy"));
+    let mut pats: Vec<String> = Vec::with_capacity(140);
+    for i in 0..64usize {
+        pats.push(format!("*blk0_{i:02}*"));
+    }
+    for i in 0..64usize {
+        pats.push(format!("aa*{i:02}*zz"));
+    }
+    for i in 0..12usize {
+        pats.push(format!("*blk2_{i:02}*"));
+    }
+    let compiled: GlobSet = GlobSet::compile(&pats).unwrap();
+    assert!(compiled.is_match("x_blk0_00_y"));
+    assert!(compiled.is_match("aa_31_zz"));
+    assert!(compiled.is_match("x_blk2_05_y"));
+    assert!(!compiled.is_match("nope"));
+    let mut inc: GlobSet = GlobSet::new();
+    for pat in &pats {
+        inc.add_str(pat).unwrap();
+    }
+    let ci_pat: GlobPattern = GlobPattern::compile_case_insensitive("*ci_tail*").unwrap();
+    inc.add_pattern(ci_pat);
+    assert!(inc.is_match("x_blk0_00_y"));
+    assert!(inc.is_match("aa_31_zz"));
+    assert!(inc.is_match("x_blk2_05_y"));
+    assert!(inc.is_match("foo_CI_TAIL_bar"));
+    assert!(!inc.is_match("nope"));
+}

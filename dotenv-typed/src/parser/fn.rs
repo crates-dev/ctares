@@ -944,94 +944,33 @@ unsafe fn neon_zero_mask_64(m: [uint8x16_t; 4], weights: uint8x16_t) -> u64 {
     }
 }
 
-/// Computes the 64-bit `non_plain_mask` for a 64-byte block known to contain at least one non-clean byte.
-///
-/// Fast-paths contiguous plain unquoted characters (`0x28..=0x7E` plus `\n`, covering URLs, paths,
-/// emails, dates, and symbols) in 3 NEON ALU ops per 16 bytes before falling back to the nibble LUT.
-///
-/// # Arguments
-///
-/// - `*const u8` - Pointer to at least 64 readable bytes.
-/// - `uint8x16_t` - Broadcast `\n` vector.
-/// - `uint8x16_t` - Broadcast `0x0F` low-nibble mask.
-/// - `uint8x16_t` - Broadcast `1` shift base vector.
-/// - `uint8x16_t` - Preloaded `NEON_BIT_WEIGHTS` vector.
-///
-/// # Returns
-///
-/// - `u64` - Bitmask with bit `i` set iff byte `i` is outside plain unquoted `.env` characters.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-unsafe fn scan_non_plain_64_neon(
-    ptr: *const u8,
-    v_lf: uint8x16_t,
-    m0f: uint8x16_t,
-    v_one: uint8x16_t,
-    weights: uint8x16_t,
-) -> u64 {
-    unsafe {
-        let v0: uint8x16_t = vld1q_u8(ptr);
-        let v1: uint8x16_t = vld1q_u8(ptr.add(16));
-        let v2: uint8x16_t = vld1q_u8(ptr.add(32));
-        let v3: uint8x16_t = vld1q_u8(ptr.add(48));
-        let v_lo: uint8x16_t = vdupq_n_u8(NEON_PLAIN_CONTIG_LO);
-        let v_span: uint8x16_t = vdupq_n_u8(NEON_PLAIN_CONTIG_SPAN);
-        let q0: uint8x16_t = vorrq_u8(vceqq_u8(v0, v_lf), vcleq_u8(vsubq_u8(v0, v_lo), v_span));
-        let q1: uint8x16_t = vorrq_u8(vceqq_u8(v1, v_lf), vcleq_u8(vsubq_u8(v1, v_lo), v_span));
-        let q2: uint8x16_t = vorrq_u8(vceqq_u8(v2, v_lf), vcleq_u8(vsubq_u8(v2, v_lo), v_span));
-        let q3: uint8x16_t = vorrq_u8(vceqq_u8(v3, v_lf), vcleq_u8(vsubq_u8(v3, v_lo), v_span));
-        if vminvq_u8(vandq_u8(vandq_u8(q0, q1), vandq_u8(q2, q3))) == 0xFF {
-            return 0;
-        }
-        let plain_lo: uint8x16_t = vld1q_u8(NEON_PLAIN_LO.as_ptr());
-        let p0: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(plain_lo, vandq_u8(v0, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0))),
-        );
-        let p1: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(plain_lo, vandq_u8(v1, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v1))),
-        );
-        let p2: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(plain_lo, vandq_u8(v2, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v2))),
-        );
-        let p3: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(plain_lo, vandq_u8(v3, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v3))),
-        );
-        if vminvq_u8(vandq_u8(vandq_u8(p0, p1), vandq_u8(p2, p3))) == 0xFF {
-            return 0;
-        }
-        neon_zero_mask_64([p0, p1, p2, p3], weights)
-    }
-}
-
-/// Scans 64 contiguous bytes in one NEON pass into `(lf_mask, eq_mask, non_clean_mask)`.
+/// Scans 64 contiguous bytes in one fused NEON pass into `(lf_mask, eq_mask, non_clean_mask, non_plain_mask)`.
 ///
 /// `non_clean_mask` has bit `i` set iff byte `i` is outside `[A-Za-z0-9_=\n]`; when all 64 bytes
-/// are clean, `non_clean_mask` is returned as `0` without executing a third movemask.
+/// are clean, returns `(lf, eq, 0, 0)` immediately. Otherwise reuses the already-computed nibble
+/// indices and high-nibble shift masks in registers to evaluate `non_plain_mask` with zero reloads.
 ///
 /// # Arguments
 ///
 /// - `*const u8` - Pointer to at least 64 readable bytes.
 /// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(v_lf, v_eq, m0f)` vectors.
-/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(v_one, clean_lo, weights)` vectors.
+/// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Preloaded `(v_one, clean_lo, plain_lo, weights)` vectors.
 ///
 /// # Returns
 ///
-/// - `(u64, u64, u64)` - `(lf_mask, eq_mask, non_clean_mask)`.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// - `(u64, u64, u64, u64)` - `(lf_mask, eq_mask, non_clean_mask, non_plain_mask)`.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 unsafe fn scan_block_64_neon(
     ptr: *const u8,
     delims: (uint8x16_t, uint8x16_t, uint8x16_t),
-    luts: (uint8x16_t, uint8x16_t, uint8x16_t),
-) -> (u64, u64, u64) {
+    luts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+) -> (u64, u64, u64, u64) {
     let (v_lf, v_eq, m0f): (uint8x16_t, uint8x16_t, uint8x16_t) = delims;
-    let (v_one, clean_lo, weights): (uint8x16_t, uint8x16_t, uint8x16_t) = luts;
+    let (v_one, clean_lo, plain_lo, weights): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+        luts;
     unsafe {
         let v0: uint8x16_t = vld1q_u8(ptr);
         let v1: uint8x16_t = vld1q_u8(ptr.add(16));
@@ -1052,28 +991,32 @@ unsafe fn scan_block_64_neon(
             ],
             weights,
         );
-        let c0: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(clean_lo, vandq_u8(v0, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0))),
-        );
-        let c1: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(clean_lo, vandq_u8(v1, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v1))),
-        );
-        let c2: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(clean_lo, vandq_u8(v2, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v2))),
-        );
-        let c3: uint8x16_t = vtstq_u8(
-            vqtbl1q_u8(clean_lo, vandq_u8(v3, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v3))),
-        );
-        let non_clean: u64 = if vminvq_u8(vandq_u8(vandq_u8(c0, c1), vandq_u8(c2, c3))) == 0xFF {
+        let lo0: uint8x16_t = vandq_u8(v0, m0f);
+        let lo1: uint8x16_t = vandq_u8(v1, m0f);
+        let lo2: uint8x16_t = vandq_u8(v2, m0f);
+        let lo3: uint8x16_t = vandq_u8(v3, m0f);
+        let hi0: uint8x16_t = vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0)));
+        let hi1: uint8x16_t = vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v1)));
+        let hi2: uint8x16_t = vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v2)));
+        let hi3: uint8x16_t = vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v3)));
+        let c0: uint8x16_t = vtstq_u8(vqtbl1q_u8(clean_lo, lo0), hi0);
+        let c1: uint8x16_t = vtstq_u8(vqtbl1q_u8(clean_lo, lo1), hi1);
+        let c2: uint8x16_t = vtstq_u8(vqtbl1q_u8(clean_lo, lo2), hi2);
+        let c3: uint8x16_t = vtstq_u8(vqtbl1q_u8(clean_lo, lo3), hi3);
+        if vminvq_u8(vandq_u8(vandq_u8(c0, c1), vandq_u8(c2, c3))) == 0xFF {
+            return (lf, eq, 0, 0);
+        }
+        let non_clean: u64 = neon_zero_mask_64([c0, c1, c2, c3], weights);
+        let p0: uint8x16_t = vtstq_u8(vqtbl1q_u8(plain_lo, lo0), hi0);
+        let p1: uint8x16_t = vtstq_u8(vqtbl1q_u8(plain_lo, lo1), hi1);
+        let p2: uint8x16_t = vtstq_u8(vqtbl1q_u8(plain_lo, lo2), hi2);
+        let p3: uint8x16_t = vtstq_u8(vqtbl1q_u8(plain_lo, lo3), hi3);
+        let non_plain: u64 = if vminvq_u8(vandq_u8(vandq_u8(p0, p1), vandq_u8(p2, p3))) == 0xFF {
             0
         } else {
-            neon_zero_mask_64([c0, c1, c2, c3], weights)
+            neon_zero_mask_64([p0, p1, p2, p3], weights)
         };
-        (lf, eq, non_clean)
+        (lf, eq, non_clean, non_plain)
     }
 }
 
@@ -2035,11 +1978,13 @@ where
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     let neon_delims: (uint8x16_t, uint8x16_t, uint8x16_t) =
         unsafe { (vdupq_n_u8(BYTE_LF), vdupq_n_u8(BYTE_EQ), vdupq_n_u8(0x0F)) };
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
         (
             vdupq_n_u8(1),
             vld1q_u8(NEON_CLEAN_LO.as_ptr()),
+            vld1q_u8(NEON_PLAIN_LO.as_ptr()),
             vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()),
         )
     };
@@ -2048,29 +1993,18 @@ where
     let mut carry_key_dirty: bool = false;
     let mut carry_plain_dirty: bool = false;
     while block_off + 64 <= total_len {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        let (lf_mask, eq_mask, non_clean_mask, non_plain_mask): (u64, u64, u64, u64) =
             unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
         #[cfg(target_arch = "x86_64")]
         let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
             unsafe { scan_block_64(ptr.add(block_off)) };
+        #[cfg(target_arch = "x86_64")]
         let non_plain_mask: u64 = if non_clean_mask == 0 {
             0
         } else {
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            unsafe {
-                scan_non_plain_64_neon(
-                    ptr.add(block_off),
-                    neon_delims.0,
-                    neon_delims.2,
-                    neon_luts.0,
-                    neon_luts.2,
-                )
-            }
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                scan_non_plain_64_sse2(ptr.add(block_off))
-            }
+            unsafe { scan_non_plain_64_sse2(ptr.add(block_off)) }
         };
         let mut rem_lf: u64 = lf_mask;
         while rem_lf != 0 {
@@ -2211,11 +2145,13 @@ where
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let neon_delims: (uint8x16_t, uint8x16_t, uint8x16_t) =
             unsafe { (vdupq_n_u8(BYTE_LF), vdupq_n_u8(BYTE_EQ), vdupq_n_u8(0x0F)) };
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
             (
                 vdupq_n_u8(1),
                 vld1q_u8(NEON_CLEAN_LO.as_ptr()),
+                vld1q_u8(NEON_PLAIN_LO.as_ptr()),
                 vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()),
             )
         };
@@ -2234,9 +2170,14 @@ where
                 out_ptr = next_ptr;
                 out_cap = next_cap;
             }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
-                unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            let (lf_mask, eq_mask, non_clean_mask, non_plain_mask): (
+                u64,
+                u64,
+                u64,
+                u64,
+            ) = unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
             #[cfg(target_arch = "x86_64")]
             let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
                 unsafe { scan_block_64(ptr.add(block_off)) };
@@ -2346,23 +2287,11 @@ where
                 block_off += 64;
                 continue;
             }
+            #[cfg(target_arch = "x86_64")]
             let non_plain_mask: u64 = if non_clean_mask == 0 {
                 0
             } else {
-                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                unsafe {
-                    scan_non_plain_64_neon(
-                        ptr.add(block_off),
-                        neon_delims.0,
-                        neon_delims.2,
-                        neon_luts.0,
-                        neon_luts.2,
-                    )
-                }
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    scan_non_plain_64_sse2(ptr.add(block_off))
-                }
+                unsafe { scan_non_plain_64_sse2(ptr.add(block_off)) }
             };
             if (non_plain_mask == 0) & !carry_plain_dirty {
                 if lf_mask == 0 {
@@ -2888,11 +2817,13 @@ pub(crate) fn parse_bytes_into_slice<'a>(
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let neon_delims: (uint8x16_t, uint8x16_t, uint8x16_t) =
             unsafe { (vdupq_n_u8(BYTE_LF), vdupq_n_u8(BYTE_EQ), vdupq_n_u8(0x0F)) };
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
             (
                 vdupq_n_u8(1),
                 vld1q_u8(NEON_CLEAN_LO.as_ptr()),
+                vld1q_u8(NEON_PLAIN_LO.as_ptr()),
                 vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()),
             )
         };
@@ -2910,9 +2841,14 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                 out_ptr = next_ptr;
                 out_cap = next_cap;
             }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
-                unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            let (lf_mask, eq_mask, non_clean_mask, non_plain_mask): (
+                u64,
+                u64,
+                u64,
+                u64,
+            ) = unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
             #[cfg(target_arch = "x86_64")]
             let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
                 unsafe { scan_block_64(ptr.add(block_off)) };
@@ -3002,23 +2938,11 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                 block_off += 64;
                 continue;
             }
+            #[cfg(target_arch = "x86_64")]
             let non_plain_mask: u64 = if non_clean_mask == 0 {
                 0
             } else {
-                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                unsafe {
-                    scan_non_plain_64_neon(
-                        ptr.add(block_off),
-                        neon_delims.0,
-                        neon_delims.2,
-                        neon_luts.0,
-                        neon_luts.2,
-                    )
-                }
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    scan_non_plain_64_sse2(ptr.add(block_off))
-                }
+                unsafe { scan_non_plain_64_sse2(ptr.add(block_off)) }
             };
             if (non_plain_mask == 0) & !carry_plain_dirty {
                 if lf_mask == 0 {
