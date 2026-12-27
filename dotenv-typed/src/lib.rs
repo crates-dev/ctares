@@ -30,7 +30,7 @@ use std::{
     fmt, fs, io,
     mem::MaybeUninit,
     path::Path,
-    ptr::copy_nonoverlapping,
+    ptr::{copy_nonoverlapping, read_unaligned},
     slice::from_raw_parts,
     str::{self, FromStr},
     sync::OnceLock,

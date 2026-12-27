@@ -608,6 +608,24 @@ impl EnvConfig {
         unsafe { s.get_unchecked(start..end) }
     }
 
+    /// Trims trailing ASCII whitespace only from an already left-trimmed byte slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Left-trimmed input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Right-trimmed byte slice.
+    #[inline(always)]
+    fn trim_end_bytes(bytes: &[u8]) -> &[u8] {
+        let mut end: usize = bytes.len();
+        while end > 0 && unsafe { *bytes.get_unchecked(end - 1) }.is_ascii_whitespace() {
+            end -= 1;
+        }
+        unsafe { bytes.get_unchecked(..end) }
+    }
+
     /// Parses an unsigned ASCII decimal integer directly from bytes without generic `FromStr` overhead.
     ///
     /// # Arguments
@@ -658,7 +676,28 @@ impl EnvConfig {
         if len <= 19 {
             let mut val: u64 = 0;
             let mut i: usize = 0;
-            while i + 4 <= len {
+            while i + 8 <= len {
+                let w: u64 = u64::from_le(unsafe { read_unaligned(ptr.add(i).cast::<u64>()) });
+                let bad8: u64 = (w.wrapping_sub(0x3030_3030_3030_3030)
+                    | w.wrapping_add(0x4646_4646_4646_4646))
+                    & 0x8080_8080_8080_8080;
+                if bad8 != 0 {
+                    return None;
+                }
+                let mut v: u64 = w.wrapping_sub(0x3030_3030_3030_3030);
+                v = (v & 0x00FF_00FF_00FF_00FF)
+                    .wrapping_mul(10)
+                    .wrapping_add((v >> 8) & 0x00FF_00FF_00FF_00FF);
+                v = (v & 0x0000_FFFF_0000_FFFF)
+                    .wrapping_mul(100)
+                    .wrapping_add((v >> 16) & 0x0000_FFFF_0000_FFFF);
+                v = (v & 0x0000_0000_FFFF_FFFF)
+                    .wrapping_mul(10_000)
+                    .wrapping_add(v >> 32);
+                val = val * 100_000_000 + v;
+                i += 8;
+            }
+            if i + 4 <= len {
                 let d0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(LOADER_BYTE_ZERO);
                 let d1: u8 = unsafe { *ptr.add(i + 1) }.wrapping_sub(LOADER_BYTE_ZERO);
                 let d2: u8 = unsafe { *ptr.add(i + 2) }.wrapping_sub(LOADER_BYTE_ZERO);
@@ -838,20 +877,18 @@ impl EnvConfig {
         let last: u8 = unsafe { *bytes.get_unchecked(len - 1) };
         let parsed: Option<Duration> = if last == LOADER_BYTE_S {
             if len >= 2 && unsafe { *bytes.get_unchecked(len - 2) } == LOADER_BYTE_M {
-                let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 2) });
-                Self::parse_u64_ascii(num.as_bytes()).map(Duration::from_millis)
+                let num: &[u8] = Self::trim_end_bytes(unsafe { bytes.get_unchecked(..len - 2) });
+                Self::parse_u64_ascii(num).map(Duration::from_millis)
             } else {
-                let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
-                Self::parse_u64_ascii(num.as_bytes()).map(Duration::from_secs)
+                let num: &[u8] = Self::trim_end_bytes(unsafe { bytes.get_unchecked(..len - 1) });
+                Self::parse_u64_ascii(num).map(Duration::from_secs)
             }
         } else if last == LOADER_BYTE_M {
-            let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
-            Self::parse_u64_ascii(num.as_bytes())
-                .map(|v: u64| Duration::from_secs(v.saturating_mul(60)))
+            let num: &[u8] = Self::trim_end_bytes(unsafe { bytes.get_unchecked(..len - 1) });
+            Self::parse_u64_ascii(num).map(|v: u64| Duration::from_secs(v.saturating_mul(60)))
         } else if last == LOADER_BYTE_H {
-            let num: &str = Self::trim_fast(unsafe { trimmed.get_unchecked(..len - 1) });
-            Self::parse_u64_ascii(num.as_bytes())
-                .map(|v: u64| Duration::from_secs(v.saturating_mul(3600)))
+            let num: &[u8] = Self::trim_end_bytes(unsafe { bytes.get_unchecked(..len - 1) });
+            Self::parse_u64_ascii(num).map(|v: u64| Duration::from_secs(v.saturating_mul(3600)))
         } else {
             Self::parse_u64_ascii(bytes).map(Duration::from_millis)
         };

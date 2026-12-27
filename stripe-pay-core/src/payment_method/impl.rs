@@ -57,9 +57,11 @@ impl FromStr for CardBrand {
     fn from_str(text: &str) -> Result<Self, StripeParseError> {
         let bytes: &[u8] = text.as_bytes();
         let brand: CardBrand = match bytes.len() {
-            3 if bytes == CARD_BRAND_JCB.as_bytes() => CardBrand::Jcb,
+            3 if u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]) == CARD_BRAND_JCB_U32 => {
+                CardBrand::Jcb
+            }
             4 => {
-                let w: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let w: u32 = u32::from_le(unsafe { read_unaligned(bytes.as_ptr().cast::<u32>()) });
                 if w == CARD_BRAND_VISA_U32 {
                     CardBrand::Visa
                 } else if w == CARD_BRAND_AMEX_U32 {
@@ -68,11 +70,18 @@ impl FromStr for CardBrand {
                     CardBrand::Other
                 }
             }
-            6 if bytes == CARD_BRAND_DINERS.as_bytes() => CardBrand::Diners,
+            6 => {
+                let ptr: *const u8 = bytes.as_ptr();
+                let lo: u32 = u32::from_le(unsafe { read_unaligned(ptr.cast::<u32>()) });
+                let hi: u16 = u16::from_le(unsafe { read_unaligned(ptr.add(4).cast::<u16>()) });
+                if lo == CARD_BRAND_DINERS_LO_U32 && hi == CARD_BRAND_DINERS_HI_U16 {
+                    CardBrand::Diners
+                } else {
+                    CardBrand::Other
+                }
+            }
             8 => {
-                let w: u64 = u64::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ]);
+                let w: u64 = u64::from_le(unsafe { read_unaligned(bytes.as_ptr().cast::<u64>()) });
                 if w == CARD_BRAND_DISCOVER_U64 {
                     CardBrand::Discover
                 } else if w == CARD_BRAND_UNIONPAY_U64 {
@@ -81,7 +90,16 @@ impl FromStr for CardBrand {
                     CardBrand::Other
                 }
             }
-            10 if bytes == CARD_BRAND_MASTERCARD.as_bytes() => CardBrand::Mastercard,
+            10 => {
+                let ptr: *const u8 = bytes.as_ptr();
+                let lo: u64 = u64::from_le(unsafe { read_unaligned(ptr.cast::<u64>()) });
+                let hi: u16 = u16::from_le(unsafe { read_unaligned(ptr.add(8).cast::<u16>()) });
+                if lo == CARD_BRAND_MASTERCARD_LO_U64 && hi == CARD_BRAND_MASTERCARD_HI_U16 {
+                    CardBrand::Mastercard
+                } else {
+                    CardBrand::Other
+                }
+            }
             _ => CardBrand::Other,
         };
         Ok(brand)

@@ -1569,3 +1569,45 @@ fn test_parse_bytes_into_simd_dquote_escapes_and_hash_comments_r81() {
     let unclosed_plain: &str = "DQ_UNCLOSED2=\"unclosed_0123456789_0123456789_plain";
     assert!(DotenvParser::parse_bytes_into(unclosed_plain.as_bytes(), &mut pairs).is_err());
 }
+
+#[test]
+fn test_duration_swar_8digit_and_trim_end_r93() {
+    let doc: &str = "\
+        D8=12345678ms\n\
+        D12=123456789012  s\n\
+        D16=1234567890123456ms\n\
+        D19=1234567890123456789\n\
+        DM=5  m\n\
+        DH=2  h\n\
+        BAD8=1234x678ms\n\
+        BAD12=12345678ab12ms\n\
+        BAD10=123456789xms\n";
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(doc).unwrap();
+    assert_eq!(
+        cfg.get_duration_or("D8", Duration::ZERO).unwrap(),
+        Duration::from_millis(12_345_678)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D12", Duration::ZERO).unwrap(),
+        Duration::from_secs(123_456_789_012)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D16", Duration::ZERO).unwrap(),
+        Duration::from_millis(1_234_567_890_123_456)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D19", Duration::ZERO).unwrap(),
+        Duration::from_millis(1_234_567_890_123_456_789)
+    );
+    assert_eq!(
+        cfg.get_duration_or("DM", Duration::ZERO).unwrap(),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        cfg.get_duration_or("DH", Duration::ZERO).unwrap(),
+        Duration::from_secs(7200)
+    );
+    assert!(cfg.get_duration_or("BAD8", Duration::ZERO).is_err());
+    assert!(cfg.get_duration_or("BAD12", Duration::ZERO).is_err());
+    assert!(cfg.get_duration_or("BAD10", Duration::ZERO).is_err());
+}

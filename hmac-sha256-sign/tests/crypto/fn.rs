@@ -1162,3 +1162,17 @@ fn test_hex_decode_neon_arith_and_swar_exp_r87() {
         );
     }
 }
+
+#[test]
+fn test_base64url_decode_bytes_and_into_capacity_r93() {
+    assert_eq!(Base64Url::decode_bytes(b"a"), None);
+    assert_eq!(Base64Url::decode_bytes(b"a="), None);
+    assert_eq!(Base64Url::decode_bytes(b"!!!!"), None);
+    assert_eq!(Base64Url::decode_bytes(b"YQ=="), Some(b"a".to_vec()));
+    assert_eq!(Base64Url::decode_bytes(b"YWI="), Some(b"ab".to_vec()));
+    assert_eq!(Base64Url::decode_bytes(b"YWJj"), Some(b"abc".to_vec()));
+    let mut reused: Vec<u8> = Vec::with_capacity(64);
+    assert!(Base64Url::decode_into(b"YWJj===", &mut reused));
+    assert_eq!(reused, b"abc");
+    assert!(!Base64Url::decode_into(b"a", &mut reused));
+}

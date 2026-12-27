@@ -13,6 +13,37 @@ impl UtcDateTime {
     /// - `Self` - Decomposed UTC civil date and time.
     #[inline(always)]
     pub const fn from_unix_secs(secs: i64) -> Self {
+        if secs >= 0 && (secs as u64) <= FAST_MAX_SECS_2099 {
+            let u: u64 = secs as u64;
+            let days32: u32 = (u / 86_400) as u32;
+            let sod: u32 = (u - (days32 as u64) * 86_400) as u32;
+            let d68: u32 = days32 + 671;
+            let n4: u32 = (d68 << 2) + 3;
+            let y_off: u32 = ((n4 as u64 * 2_939_745) >> 32) as u32;
+            let doy: u32 = (n4 - y_off * 1461) >> 2;
+            let mp: u32 = ((5 * doy + 2) * 1714) >> 18;
+            let day: u8 = (doy - (DAYS_BEFORE_MARCH_MONTH[mp as usize] as u32) + 1) as u8;
+            let month: u8 = if mp < 10 {
+                (mp + 3) as u8
+            } else {
+                (mp - 9) as u8
+            };
+            let year: i32 = (1968 + y_off + (mp >= 10) as u32) as i32;
+            let weekday: u8 = ((days32 + 4) % 7) as u8;
+            let hour: u8 = (sod / 3600) as u8;
+            let rem: u32 = sod - (hour as u32) * 3600;
+            let minute: u8 = (rem / 60) as u8;
+            let second: u8 = (rem - (minute as u32) * 60) as u8;
+            return Self {
+                year,
+                month,
+                day,
+                weekday,
+                hour,
+                minute,
+                second,
+            };
+        }
         let (days, sod): (i64, u32) = if secs >= 0 {
             let u: u64 = secs as u64;
             ((u / 86_400) as i64, (u % 86_400) as u32)
@@ -305,30 +336,24 @@ impl fmt::Display for UtcDateTime {
         let second: u8 = self.get_second();
         if (0..=9999).contains(&year) {
             let y: usize = year as usize;
-            let yh: usize = (y / 100) * 2;
-            let yl: usize = (y % 100) * 2;
-            let mo: usize = (month as usize) * 2;
-            let da: usize = (day as usize) * 2;
-            let hr: usize = (hour as usize) * 2;
-            let mi: usize = (minute as usize) * 2;
-            let se: usize = (second as usize) * 2;
+            let yh: u64 = u64::from(DIGIT_PAIRS_U16[y / 100]);
+            let yl: u64 = u64::from(DIGIT_PAIRS_U16[y % 100]);
+            let mo: u64 = u64::from(DIGIT_PAIRS_U16[month as usize]);
+            let da: u64 = u64::from(DIGIT_PAIRS_U16[day as usize]);
+            let hr: u64 = u64::from(DIGIT_PAIRS_U16[hour as usize]);
+            let mi: u64 = u64::from(DIGIT_PAIRS_U16[minute as usize]);
+            let se: u32 = u32::from(DIGIT_PAIRS_U16[second as usize]);
+            let w0: u64 =
+                yh + (yl << 16) + (u64::from(b'-') << 32) + (mo << 40) + (u64::from(b'-') << 56);
+            let w1: u64 =
+                da + (u64::from(b'T') << 16) + (hr << 24) + (u64::from(b':') << 40) + (mi << 48);
+            let w2: u32 = u32::from(b':') + (se << 8) + (u32::from(b'Z') << 24);
             let mut buf: MaybeUninit<[u8; 20]> = MaybeUninit::uninit();
             let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
-            let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
             let text: &str = unsafe {
-                copy_nonoverlapping(pairs.add(yh), dst, 2);
-                copy_nonoverlapping(pairs.add(yl), dst.add(2), 2);
-                *dst.add(4) = b'-';
-                copy_nonoverlapping(pairs.add(mo), dst.add(5), 2);
-                *dst.add(7) = b'-';
-                copy_nonoverlapping(pairs.add(da), dst.add(8), 2);
-                *dst.add(10) = b'T';
-                copy_nonoverlapping(pairs.add(hr), dst.add(11), 2);
-                *dst.add(13) = b':';
-                copy_nonoverlapping(pairs.add(mi), dst.add(14), 2);
-                *dst.add(16) = b':';
-                copy_nonoverlapping(pairs.add(se), dst.add(17), 2);
-                *dst.add(19) = b'Z';
+                write_unaligned(dst.cast::<u64>(), w0.to_le());
+                write_unaligned(dst.add(8).cast::<u64>(), w1.to_le());
+                write_unaligned(dst.add(16).cast::<u32>(), w2.to_le());
                 str::from_utf8_unchecked(from_raw_parts(dst.cast_const(), 20))
             };
             return f.write_str(text);

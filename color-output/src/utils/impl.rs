@@ -516,7 +516,7 @@ impl ColorPrinter {
             return;
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if len >= 64 {
+        if len >= 16 {
             Self::strip_ansi_from_esc(input, 0, out_str);
             return;
         }
@@ -549,7 +549,7 @@ impl ColorPrinter {
             return String::new();
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if len >= 64 {
+        if len >= 16 {
             let mut out: String = String::with_capacity(len);
             Self::strip_ansi_from_esc(input, 0, &mut out);
             return out;

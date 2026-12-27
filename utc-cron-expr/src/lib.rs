@@ -29,7 +29,7 @@ use std::{
     error::Error,
     fmt,
     mem::MaybeUninit,
-    ptr::{copy_nonoverlapping, read_unaligned},
+    ptr::{read_unaligned, write_unaligned},
     slice::from_raw_parts,
     str::{self, FromStr},
 };

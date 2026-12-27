@@ -121,6 +121,24 @@ impl GlobPattern {
                 branches: vec![branch],
             });
         }
+        if let Some(branches) = try_compile_simple_braces(compiled_input, path_aware)? {
+            let mut min_len: usize = usize::MAX;
+            for branch in &branches {
+                min_len = min_len.min(branch_min_len(branch));
+                Self::accumulate_anchor_masks(branch, &mut first_ascii, &mut last_ascii);
+            }
+            return Ok(Self {
+                source: source.to_owned(),
+                path_aware,
+                case_insensitive,
+                min_len,
+                first_ascii_lo: first_ascii.0,
+                first_ascii_hi: first_ascii.1,
+                last_ascii_lo: last_ascii.0,
+                last_ascii_hi: last_ascii.1,
+                branches,
+            });
+        }
         let expanded: Vec<String> = expand_braces(compiled_input)?;
         let mut branches: Vec<CompiledBranch> = Vec::with_capacity(expanded.len());
         let mut min_len: usize = usize::MAX;

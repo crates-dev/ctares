@@ -52,7 +52,7 @@ pub(crate) unsafe fn copy_short_le64(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
-/// Scans `bytes[start..]` for the next ASCII ESC (`0x1B`) byte using 32B/16B NEON/SSE2 SIMD.
+/// Scans `bytes[start..]` for the next ASCII ESC (`0x1B`) byte using 8-byte SWAR and scalar fallback.
 ///
 /// # Arguments
 ///
@@ -67,67 +67,15 @@ pub(crate) fn find_esc_simd(bytes: &[u8], start: usize) -> usize {
     let len: usize = bytes.len();
     let ptr: *const u8 = bytes.as_ptr();
     let mut i: usize = start;
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    unsafe {
-        let v_esc: uint8x16_t = vdupq_n_u8(ESC_BYTE);
-        while i + 32 <= len {
-            let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i)), v_esc);
-            let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i + 16)), v_esc);
-            if vmaxvq_u8(vorrq_u8(e0, e1)) != 0 {
-                let m0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(e0),
-                )));
-                if m0 != 0 {
-                    return i + ((m0.trailing_zeros() as usize) >> 2);
-                }
-                let m1: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(e1),
-                )));
-                return i + 16 + ((m1.trailing_zeros() as usize) >> 2);
-            }
-            i += 32;
+    #[cfg(target_endian = "little")]
+    while i + 8 <= len {
+        let w: u64 = u64::from_le(unsafe { read_unaligned(ptr.add(i).cast::<u64>()) });
+        let x: u64 = w ^ 0x1B1B_1B1B_1B1B_1B1B;
+        let hit: u64 = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if hit != 0 {
+            return i + ((hit.trailing_zeros() as usize) >> 3);
         }
-        while i + 16 <= len {
-            let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i)), v_esc);
-            let m0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                vreinterpretq_u16_u8(e0),
-            )));
-            if m0 != 0 {
-                return i + ((m0.trailing_zeros() as usize) >> 2);
-            }
-            i += 16;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let v_esc: __m128i = _mm_set1_epi8(ESC_BYTE as i8);
-        while i + 32 <= len {
-            let m0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128(ptr.add(i).cast::<__m128i>()),
-                v_esc,
-            ));
-            if m0 != 0 {
-                return i + (m0.trailing_zeros() as usize);
-            }
-            let m1: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>()),
-                v_esc,
-            ));
-            if m1 != 0 {
-                return i + 16 + (m1.trailing_zeros() as usize);
-            }
-            i += 32;
-        }
-        while i + 16 <= len {
-            let m0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_loadu_si128(ptr.add(i).cast::<__m128i>()),
-                v_esc,
-            ));
-            if m0 != 0 {
-                return i + (m0.trailing_zeros() as usize);
-            }
-            i += 16;
-        }
+        i += 8;
     }
     while i < len {
         if unsafe { *ptr.add(i) } == ESC_BYTE {

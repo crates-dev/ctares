@@ -27,4 +27,4 @@ use std::arch::x86_64::{
 };
 use std::ptr::copy_nonoverlapping;
 #[cfg(target_endian = "little")]
-use std::ptr::read_unaligned;
+use std::ptr::{read_unaligned, write_unaligned};

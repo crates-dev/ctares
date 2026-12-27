@@ -33,3 +33,14 @@ pub(crate) const VECTORED_WRITE_ZERO_MSG: &str = "failed to write whole vectored
 
 /// Maximum number of non-empty `IoSlice` buffers kept on the stack in `try_send_vectored`.
 pub(crate) const VECTORED_STACK_CAP: usize = 16;
+
+/// Precomputed two-digit ASCII decimal pairs for `00..=99`.
+pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Lowercase ASCII hexadecimal digit table for IPv6 hextet formatting.
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";

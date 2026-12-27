@@ -149,49 +149,54 @@ impl ElementConfig {
         ((has_ctrl | has_q) | has_b) != 0
     }
 
-    /// Reports whether `bytes` contains characters requiring JSON string escaping (`"`, `\`, or `< 0x20`).
+    /// Copies `bytes` directly to `dst` while simultaneously verifying no byte needs JSON escaping.
     ///
-    /// Uses 16-byte NEON/SSE2 SIMD scanning with overlapping tail loads for strings `>= 16` bytes
-    /// and SWAR 8-byte/4-byte checks for shorter strings.
+    /// Fuses NEON/SSE2 16-byte loads, stores, and escape detection into one single pass with a
+    /// single horizontal reduction at the end, avoiding a redundant scan pass over clean strings.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Raw UTF-8 bytes to scan.
+    /// - `&[u8]` - Raw UTF-8 input slice.
+    /// - `*mut u8` - Destination pointer with at least `bytes.len()` writable bytes.
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` if escaping is needed.
-    #[inline(always)]
-    fn needs_json_escape(bytes: &[u8]) -> bool {
+    /// - `bool` - `true` iff every byte was clean and written verbatim to `dst`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn copy_if_json_clean(bytes: &[u8], dst: *mut u8) -> bool {
         let len: usize = bytes.len();
-        let ptr: *const u8 = bytes.as_ptr();
-        let mut i: usize = 0;
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let src: *const u8 = bytes.as_ptr();
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
         if len >= 16 {
             unsafe {
                 let v_space: uint8x16_t = vdupq_n_u8(ASCII_PRINTABLE_MIN);
                 let v_quote: uint8x16_t = vdupq_n_u8(b'"');
                 let v_bslash: uint8x16_t = vdupq_n_u8(b'\\');
+                let mut acc: uint8x16_t = vdupq_n_u8(0);
+                let mut i: usize = 0;
                 while i + 16 <= len {
-                    let v: uint8x16_t = vld1q_u8(ptr.add(i));
+                    let v: uint8x16_t = vld1q_u8(src.add(i));
+                    vst1q_u8(dst.add(i), v);
                     let hit: uint8x16_t = vorrq_u8(
                         vcltq_u8(v, v_space),
                         vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash)),
                     );
-                    if vmaxvq_u8(hit) != 0 {
-                        return true;
-                    }
+                    acc = vorrq_u8(acc, hit);
                     i += 16;
                 }
                 if i < len {
-                    let v: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                    let tail: usize = len - 16;
+                    let v: uint8x16_t = vld1q_u8(src.add(tail));
+                    vst1q_u8(dst.add(tail), v);
                     let hit: uint8x16_t = vorrq_u8(
                         vcltq_u8(v, v_space),
                         vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash)),
                     );
-                    return vmaxvq_u8(hit) != 0;
+                    acc = vorrq_u8(acc, hit);
                 }
-                return false;
+                return vmaxvq_u8(acc) == 0;
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -200,53 +205,65 @@ impl ElementConfig {
                 let v_ctrl_max: __m128i = _mm_set1_epi8((ASCII_PRINTABLE_MIN - 1) as i8);
                 let v_quote: __m128i = _mm_set1_epi8(b'"' as i8);
                 let v_bslash: __m128i = _mm_set1_epi8(b'\\' as i8);
+                let mut acc: __m128i = _mm_set1_epi8(0);
+                let mut i: usize = 0;
                 while i + 16 <= len {
-                    let v: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                    let v: __m128i = _mm_loadu_si128(src.add(i).cast::<__m128i>());
+                    _mm_storeu_si128(dst.add(i).cast::<__m128i>(), v);
                     let is_ctrl: __m128i = _mm_cmpeq_epi8(_mm_max_epu8(v, v_ctrl_max), v_ctrl_max);
                     let hit: __m128i = _mm_or_si128(
                         is_ctrl,
                         _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
                     );
-                    if _mm_movemask_epi8(hit) != 0 {
-                        return true;
-                    }
+                    acc = _mm_or_si128(acc, hit);
                     i += 16;
                 }
                 if i < len {
-                    let v: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                    let tail: usize = len - 16;
+                    let v: __m128i = _mm_loadu_si128(src.add(tail).cast::<__m128i>());
+                    _mm_storeu_si128(dst.add(tail).cast::<__m128i>(), v);
                     let is_ctrl: __m128i = _mm_cmpeq_epi8(_mm_max_epu8(v, v_ctrl_max), v_ctrl_max);
                     let hit: __m128i = _mm_or_si128(
                         is_ctrl,
                         _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
                     );
-                    return _mm_movemask_epi8(hit) != 0;
+                    acc = _mm_or_si128(acc, hit);
                 }
-                return false;
+                return _mm_movemask_epi8(acc) == 0;
             }
         }
         #[cfg(target_endian = "little")]
-        {
+        unsafe {
             if len >= 8 {
-                let w0: u64 = unsafe { read_unaligned(ptr.cast::<u64>()) };
-                let w1: u64 = unsafe { read_unaligned(ptr.add(len - 8).cast::<u64>()) };
-                return Self::swar_needs_json_escape_u64(w0)
-                    || Self::swar_needs_json_escape_u64(w1);
+                let w0: u64 = read_unaligned(src.cast::<u64>());
+                let w1: u64 = read_unaligned(src.add(len - 8).cast::<u64>());
+                write_unaligned(dst.cast::<u64>(), w0);
+                write_unaligned(dst.add(len - 8).cast::<u64>(), w1);
+                return !Self::swar_needs_json_escape_u64(w0)
+                    && !Self::swar_needs_json_escape_u64(w1);
             }
             if len >= 4 {
-                let w0: u32 = unsafe { read_unaligned(ptr.cast::<u32>()) };
-                let w1: u32 = unsafe { read_unaligned(ptr.add(len - 4).cast::<u32>()) };
-                return Self::swar_needs_json_escape_u32(w0)
-                    || Self::swar_needs_json_escape_u32(w1);
+                let w0: u32 = read_unaligned(src.cast::<u32>());
+                let w1: u32 = read_unaligned(src.add(len - 4).cast::<u32>());
+                write_unaligned(dst.cast::<u32>(), w0);
+                write_unaligned(dst.add(len - 4).cast::<u32>(), w1);
+                return !Self::swar_needs_json_escape_u32(w0)
+                    && !Self::swar_needs_json_escape_u32(w1);
             }
         }
+        let mut i: usize = 0;
+        let mut clean: bool = true;
         while i < len {
-            let b: u8 = unsafe { *ptr.add(i) };
+            let b: u8 = unsafe { *src.add(i) };
+            unsafe {
+                *dst.add(i) = b;
+            }
             if b < ASCII_PRINTABLE_MIN || b == b'"' || b == b'\\' {
-                return true;
+                clean = false;
             }
             i += 1;
         }
-        false
+        clean
     }
 
     /// Writes one RFC 8259 JSON-escaped byte at `dst` and returns bytes written (`2` or `6`).
@@ -431,24 +448,52 @@ impl ElementConfig {
         }
     }
 
-    /// Writes `(prefix, secret, mid, locale, suffix)` into `out`, reusing its capacity with a SIMD fast path.
+    /// Cold fallback writing escaped `(prefix, secret, mid, locale, suffix)` into cleared `buf`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination UTF-8 byte buffer.
+    /// - `&[u8]` - Validated client secret bytes.
+    /// - `&[u8]` - Effective locale bytes.
+    /// - `(&[u8], &[u8], &[u8], usize)` - `(prefix, mid, suffix, fixed_len)`.
+    #[cold]
+    #[inline(never)]
+    fn write_options_escaped_slow(
+        buf: &mut Vec<u8>,
+        secret: &[u8],
+        locale: &[u8],
+        parts: (&[u8], &[u8], &[u8], usize),
+    ) {
+        let (prefix, mid, suffix, fixed_len): (&[u8], &[u8], &[u8], usize) = parts;
+        buf.clear();
+        buf.reserve(fixed_len + secret.len() + locale.len() + 16);
+        buf.extend_from_slice(prefix);
+        Self::push_json_escaped(buf, secret);
+        buf.extend_from_slice(mid);
+        Self::push_json_escaped(buf, locale);
+        buf.extend_from_slice(suffix);
+    }
+
+    /// Writes `(prefix, secret, mid, locale, suffix)` into `out` in a single fused SIMD copy-and-check pass.
     ///
     /// # Arguments
     ///
     /// - `&mut String` - Reusable destination buffer cleared before writing.
+    /// - `&str` - Client secret string.
+    /// - `&str` - Effective locale string.
     /// - `(&[u8], &[u8], &[u8], usize)` - `(prefix, mid, suffix, fixed_len)`.
     ///
     /// # Returns
     ///
     /// - `Result<(), ElementError>` - `Ok(())` or `MissingClientSecret` when unusable.
     #[inline(always)]
-    fn write_options_into(
-        &self,
+    fn write_options_parts_into(
         out: &mut String,
+        secret_str: &str,
+        locale_str: &str,
         parts: (&[u8], &[u8], &[u8], usize),
     ) -> Result<(), ElementError> {
         out.clear();
-        let secret_str: &str = self.get_client_secret();
         let secret: &[u8] = secret_str.as_bytes();
         if secret.is_empty()
             || (secret[0].wrapping_sub(ASCII_PRINTABLE_MIN + 1)
@@ -458,36 +503,34 @@ impl ElementConfig {
             return Err(ElementError::MissingClientSecret);
         }
         let (prefix, mid, suffix, fixed_len): (&[u8], &[u8], &[u8], usize) = parts;
-        let locale: &[u8] = self.effective_locale().as_bytes();
-        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
-        if Self::needs_json_escape(secret) || Self::needs_json_escape(locale) {
-            buf.reserve(fixed_len + secret.len() + locale.len() + 16);
-            buf.extend_from_slice(prefix);
-            Self::push_json_escaped(buf, secret);
-            buf.extend_from_slice(mid);
-            Self::push_json_escaped(buf, locale);
-            buf.extend_from_slice(suffix);
-            return Ok(());
-        }
+        let locale: &[u8] = locale_str.as_bytes();
         let total: usize = fixed_len + secret.len() + locale.len();
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
         if buf.capacity() < total {
             buf.reserve(total);
         }
         let dst: *mut u8 = buf.as_mut_ptr();
-        let mut offset: usize = 0;
         // SAFETY: `buf` has capacity `>= total` and all slices are valid UTF-8.
-        unsafe {
+        let all_clean: bool = unsafe {
+            let mut offset: usize = 0;
             copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
             offset += prefix.len();
-            copy_nonoverlapping(secret.as_ptr(), dst.add(offset), secret.len());
+            let secret_clean: bool = Self::copy_if_json_clean(secret, dst.add(offset));
             offset += secret.len();
             copy_nonoverlapping(mid.as_ptr(), dst.add(offset), mid.len());
             offset += mid.len();
-            copy_nonoverlapping(locale.as_ptr(), dst.add(offset), locale.len());
+            let locale_clean: bool = Self::copy_if_json_clean(locale, dst.add(offset));
             offset += locale.len();
             copy_nonoverlapping(suffix.as_ptr(), dst.add(offset), suffix.len());
-            buf.set_len(total);
+            secret_clean & locale_clean
+        };
+        if all_clean {
+            unsafe {
+                buf.set_len(total);
+            }
+            return Ok(());
         }
+        Self::write_options_escaped_slow(buf, secret, locale, parts);
         Ok(())
     }
 
@@ -504,8 +547,10 @@ impl ElementConfig {
     /// - `Result<(), ElementError>` - `Ok(())`, or `MissingClientSecret` when unusable.
     #[inline(always)]
     pub fn build_options_into(&self, out: &mut String) -> Result<(), ElementError> {
-        self.write_options_into(
+        Self::write_options_parts_into(
             out,
+            self.get_client_secret(),
+            self.effective_locale(),
             (
                 OPTIONS_PREFIX,
                 OPTIONS_MID,
@@ -528,14 +573,24 @@ impl ElementConfig {
     ///   `MissingClientSecret` when the configuration is unusable.
     #[inline(always)]
     pub fn build_options(&self) -> Result<String, ElementError> {
-        let secret_len: usize = self.get_client_secret().len();
-        let locale_len: usize = self.effective_locale().len();
-        let mut out: String = if secret_len > 0 {
-            String::with_capacity(OPTIONS_FIXED_LEN + secret_len + locale_len)
+        let secret_str: &str = self.get_client_secret();
+        let locale_str: &str = self.effective_locale();
+        let mut out: String = if !secret_str.is_empty() {
+            String::with_capacity(OPTIONS_FIXED_LEN + secret_str.len() + locale_str.len())
         } else {
             String::new()
         };
-        self.build_options_into(&mut out)?;
+        Self::write_options_parts_into(
+            &mut out,
+            secret_str,
+            locale_str,
+            (
+                OPTIONS_PREFIX,
+                OPTIONS_MID,
+                OPTIONS_SUFFIX,
+                OPTIONS_FIXED_LEN,
+            ),
+        )?;
         Ok(out)
     }
 
@@ -552,8 +607,10 @@ impl ElementConfig {
     /// - `Result<(), ElementError>` - `Ok(())`, or `MissingClientSecret` when unusable.
     #[inline(always)]
     pub fn build_options_json_into(&self, out: &mut String) -> Result<(), ElementError> {
-        self.write_options_into(
+        Self::write_options_parts_into(
             out,
+            self.get_client_secret(),
+            self.effective_locale(),
             (
                 JSON_OPTIONS_PREFIX,
                 JSON_OPTIONS_MID,
@@ -570,14 +627,24 @@ impl ElementConfig {
     /// - `Result<String, ElementError>` - Strict JSON payload, or `MissingClientSecret` when unusable.
     #[inline(always)]
     pub fn build_options_json(&self) -> Result<String, ElementError> {
-        let secret_len: usize = self.get_client_secret().len();
-        let locale_len: usize = self.effective_locale().len();
-        let mut out: String = if secret_len > 0 {
-            String::with_capacity(JSON_OPTIONS_FIXED_LEN + secret_len + locale_len)
+        let secret_str: &str = self.get_client_secret();
+        let locale_str: &str = self.effective_locale();
+        let mut out: String = if !secret_str.is_empty() {
+            String::with_capacity(JSON_OPTIONS_FIXED_LEN + secret_str.len() + locale_str.len())
         } else {
             String::new()
         };
-        self.build_options_json_into(&mut out)?;
+        Self::write_options_parts_into(
+            &mut out,
+            secret_str,
+            locale_str,
+            (
+                JSON_OPTIONS_PREFIX,
+                JSON_OPTIONS_MID,
+                JSON_OPTIONS_SUFFIX,
+                JSON_OPTIONS_FIXED_LEN,
+            ),
+        )?;
         Ok(out)
     }
 

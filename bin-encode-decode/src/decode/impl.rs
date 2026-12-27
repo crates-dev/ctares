@@ -3131,7 +3131,7 @@ impl Decode {
                 pos += 128;
                 out_len += 32;
             }
-            while pos + 64 <= in_len {
+            if pos + 64 <= in_len {
                 let q: uint8x16x4_t = vld4q_u8(in_ptr.add(pos));
                 let ok_c01: uint8x16_t = vandq_u8(vceqq_u8(q.0, vc0), vceqq_u8(q.1, vc0));
                 let v2: uint8x16_t = vsubq_u8(q.2, vc0);
@@ -3143,15 +3143,37 @@ impl Decode {
                 let v3: uint8x16_t = vsubq_u8(r3, v1);
                 let out_b: uint8x16_t = vorrq_u8(vshlq_n_u8::<6>(v2), v3);
                 let ok_all: uint8x16_t = vminq_u8(vandq_u8(ok_c01, ok_c2), vminq_u8(r3, out_b));
-                if vminvq_u8(ok_all) == 0 {
-                    break;
+                if vminvq_u8(ok_all) != 0 {
+                    vst1q_u8(out_ptr.add(out_len), out_b);
+                    ascii_v = vorrq_u8(ascii_v, out_b);
+                    pos += 64;
+                    out_len += 16;
                 }
-                vst1q_u8(out_ptr.add(out_len), out_b);
-                ascii_v = vorrq_u8(ascii_v, out_b);
-                pos += 64;
-                out_len += 16;
             }
-            (pos, out_len, vmaxvq_u8(ascii_v))
+            let mut ascii_or: u8 = vmaxvq_u8(ascii_v);
+            if pos + 32 <= in_len {
+                let vc0_8: uint8x8_t = vdup_n_u8(c0);
+                let v1_8: uint8x8_t = vdup_n_u8(1);
+                let v64_8: uint8x8_t = vdup_n_u8(64);
+                let q: uint8x8x4_t = vld4_u8(in_ptr.add(pos));
+                let ok_c01: uint8x8_t = vand_u8(vceq_u8(q.0, vc0_8), vceq_u8(q.1, vc0_8));
+                let v2: uint8x8_t = vsub_u8(q.2, vc0_8);
+                let ok_c2: uint8x8_t = vceq_u8(vshr_n_u8::<2>(v2), vdup_n_u8(0));
+                let r3: uint8x8_t = vorr_u8(
+                    vqtbl4_u8(tbl_lo, q.3),
+                    vqtbl4_u8(tbl_hi, vsub_u8(q.3, v64_8)),
+                );
+                let v3: uint8x8_t = vsub_u8(r3, v1_8);
+                let out_b: uint8x8_t = vorr_u8(vshl_n_u8::<6>(v2), v3);
+                let ok_all: uint8x8_t = vmin_u8(vand_u8(ok_c01, ok_c2), vmin_u8(r3, out_b));
+                if vminv_u8(ok_all) != 0 {
+                    vst1_u8(out_ptr.add(out_len), out_b);
+                    ascii_or |= vmaxv_u8(out_b);
+                    pos += 32;
+                    out_len += 8;
+                }
+            }
+            (pos, out_len, ascii_or)
         }
     }
 
@@ -3242,7 +3264,7 @@ impl Decode {
                 pos += 128;
                 out_len += 32;
             }
-            while pos + 64 <= in_len {
+            if pos + 64 <= in_len {
                 let q: uint8x16x4_t = vld4q_u8(in_ptr.add(pos));
                 let ok_c01: uint8x16_t = vandq_u8(vceqq_u8(q.0, vc0), vceqq_u8(q.1, vc0));
                 let r2: uint8x16_t = vorrq_u8(
@@ -3258,15 +3280,41 @@ impl Decode {
                 let v3: uint8x16_t = vsubq_u8(r3, v1);
                 let out_b: uint8x16_t = vorrq_u8(vshlq_n_u8::<6>(v2), v3);
                 let ok_all: uint8x16_t = vminq_u8(vandq_u8(ok_c01, ok_c2), vminq_u8(r3, out_b));
-                if vminvq_u8(ok_all) == 0 {
-                    break;
+                if vminvq_u8(ok_all) != 0 {
+                    vst1q_u8(out_ptr.add(out_len), out_b);
+                    ascii_v = vorrq_u8(ascii_v, out_b);
+                    pos += 64;
+                    out_len += 16;
                 }
-                vst1q_u8(out_ptr.add(out_len), out_b);
-                ascii_v = vorrq_u8(ascii_v, out_b);
-                pos += 64;
-                out_len += 16;
             }
-            (pos, out_len, vmaxvq_u8(ascii_v))
+            let mut ascii_or: u8 = vmaxvq_u8(ascii_v);
+            if pos + 32 <= in_len {
+                let vc0_8: uint8x8_t = vdup_n_u8(c0);
+                let v1_8: uint8x8_t = vdup_n_u8(1);
+                let v64_8: uint8x8_t = vdup_n_u8(64);
+                let q: uint8x8x4_t = vld4_u8(in_ptr.add(pos));
+                let ok_c01: uint8x8_t = vand_u8(vceq_u8(q.0, vc0_8), vceq_u8(q.1, vc0_8));
+                let r2: uint8x8_t = vorr_u8(
+                    vqtbl4_u8(tbl_lo, q.2),
+                    vqtbl4_u8(tbl_hi, vsub_u8(q.2, v64_8)),
+                );
+                let v2: uint8x8_t = vsub_u8(r2, v1_8);
+                let ok_c2: uint8x8_t = vceq_u8(vshr_n_u8::<2>(v2), vdup_n_u8(0));
+                let r3: uint8x8_t = vorr_u8(
+                    vqtbl4_u8(tbl_lo, q.3),
+                    vqtbl4_u8(tbl_hi, vsub_u8(q.3, v64_8)),
+                );
+                let v3: uint8x8_t = vsub_u8(r3, v1_8);
+                let out_b: uint8x8_t = vorr_u8(vshl_n_u8::<6>(v2), v3);
+                let ok_all: uint8x8_t = vmin_u8(vand_u8(ok_c01, ok_c2), vmin_u8(r3, out_b));
+                if vminv_u8(ok_all) != 0 {
+                    vst1_u8(out_ptr.add(out_len), out_b);
+                    ascii_or |= vmaxv_u8(out_b);
+                    pos += 32;
+                    out_len += 8;
+                }
+            }
+            (pos, out_len, ascii_or)
         }
     }
 
@@ -3335,36 +3383,34 @@ impl Decode {
                         }
                         let lut: &[u8; DECODE_LUT_LEN] = &cache.decode_lut;
                         #[cfg(target_arch = "aarch64")]
-                        if cache.all_contiguous && in_len >= 32 {
-                            let (done_pos, done_out, done_or): (usize, usize, u8) = unsafe {
-                                Self::decode_non64_ascii_contig_neon(cache.c0, bytes, out_ptr)
+                        if in_len >= 32 {
+                            let (done_pos, done_out, done_or): (usize, usize, u8) = if cache
+                                .all_contiguous
+                            {
+                                unsafe {
+                                    Self::decode_non64_ascii_contig_neon(cache.c0, bytes, out_ptr)
+                                }
+                            } else if cache.c2_contiguous {
+                                unsafe {
+                                    Self::decode_non64_ascii_c2_neon(
+                                        &cache.neon_tbl_lo,
+                                        &cache.neon_tbl_hi,
+                                        cache.c0,
+                                        bytes,
+                                        out_ptr,
+                                    )
+                                }
+                            } else {
+                                unsafe {
+                                    Self::decode_non64_ascii_neon(
+                                        &cache.neon_tbl_lo,
+                                        &cache.neon_tbl_hi,
+                                        cache.c0,
+                                        bytes,
+                                        out_ptr,
+                                    )
+                                }
                             };
-                            pos = done_pos;
-                            out_len = done_out;
-                            ascii_or = done_or;
-                        } else if in_len >= 64 {
-                            let (done_pos, done_out, done_or): (usize, usize, u8) =
-                                if cache.c2_contiguous {
-                                    unsafe {
-                                        Self::decode_non64_ascii_c2_neon(
-                                            &cache.neon_tbl_lo,
-                                            &cache.neon_tbl_hi,
-                                            cache.c0,
-                                            bytes,
-                                            out_ptr,
-                                        )
-                                    }
-                                } else {
-                                    unsafe {
-                                        Self::decode_non64_ascii_neon(
-                                            &cache.neon_tbl_lo,
-                                            &cache.neon_tbl_hi,
-                                            cache.c0,
-                                            bytes,
-                                            out_ptr,
-                                        )
-                                    }
-                                };
                             pos = done_pos;
                             out_len = done_out;
                             ascii_or = done_or;

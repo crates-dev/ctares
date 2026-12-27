@@ -407,7 +407,7 @@ impl Context {
         self.try_get_socket_addr().await.unwrap()
     }
 
-    /// Formats a `u16` in base-10 ASCII directly into `dst` and returns the byte count written.
+    /// Formats a `u16` in base-10 ASCII directly into `dst` via a two-digit lookup table.
     ///
     /// # Arguments
     ///
@@ -418,25 +418,48 @@ impl Context {
     ///
     /// - `usize` - Number of ASCII digit bytes written (`1..=5`).
     #[inline(always)]
-    pub(crate) unsafe fn write_u16_ascii(mut value: u16, dst: *mut u8) -> usize {
-        let mut tmp: [u8; 5] = [0u8; 5];
-        let mut pos: usize = 5;
-        loop {
-            pos -= 1;
-            tmp[pos] = b'0' + ((value % 10) as u8);
-            value /= 10;
-            if value == 0 {
-                break;
+    pub(crate) unsafe fn write_u16_ascii(value: u16, dst: *mut u8) -> usize {
+        let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
+        unsafe {
+            if value >= 10_000 {
+                let d0: u16 = value / 10_000;
+                let rem4: u16 = value - d0 * 10_000;
+                let hi: usize = ((rem4 / 100) as usize) * 2;
+                let lo: usize = ((rem4 % 100) as usize) * 2;
+                *dst = b'0' + (d0 as u8);
+                *dst.add(1) = *pairs.add(hi);
+                *dst.add(2) = *pairs.add(hi + 1);
+                *dst.add(3) = *pairs.add(lo);
+                *dst.add(4) = *pairs.add(lo + 1);
+                5
+            } else if value >= 1_000 {
+                let hi: usize = ((value / 100) as usize) * 2;
+                let lo: usize = ((value % 100) as usize) * 2;
+                *dst = *pairs.add(hi);
+                *dst.add(1) = *pairs.add(hi + 1);
+                *dst.add(2) = *pairs.add(lo);
+                *dst.add(3) = *pairs.add(lo + 1);
+                4
+            } else if value >= 100 {
+                let h: u16 = value / 100;
+                let lo: usize = ((value - h * 100) as usize) * 2;
+                *dst = b'0' + (h as u8);
+                *dst.add(1) = *pairs.add(lo);
+                *dst.add(2) = *pairs.add(lo + 1);
+                3
+            } else if value >= 10 {
+                let idx: usize = (value as usize) * 2;
+                *dst = *pairs.add(idx);
+                *dst.add(1) = *pairs.add(idx + 1);
+                2
+            } else {
+                *dst = b'0' + (value as u8);
+                1
             }
         }
-        let digits: usize = 5 - pos;
-        unsafe {
-            copy_nonoverlapping(tmp.as_ptr().add(pos), dst, digits);
-        }
-        digits
     }
 
-    /// Formats a `u8` in base-10 ASCII directly into `dst` and returns the byte count written.
+    /// Formats a `u8` in base-10 ASCII directly into `dst` via a two-digit lookup table.
     ///
     /// # Arguments
     ///
@@ -448,16 +471,19 @@ impl Context {
     /// - `usize` - Number of ASCII digit bytes written (`1..=3`).
     #[inline(always)]
     unsafe fn write_u8_ascii(value: u8, dst: *mut u8) -> usize {
+        let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
         unsafe {
             if value >= 100 {
-                *dst = b'0' + (value / 100);
-                let rem: u8 = value % 100;
-                *dst.add(1) = b'0' + (rem / 10);
-                *dst.add(2) = b'0' + (rem % 10);
+                let h: u8 = value / 100;
+                let rem: usize = ((value - h * 100) as usize) * 2;
+                *dst = b'0' + h;
+                *dst.add(1) = *pairs.add(rem);
+                *dst.add(2) = *pairs.add(rem + 1);
                 3
             } else if value >= 10 {
-                *dst = b'0' + (value / 10);
-                *dst.add(1) = b'0' + (value % 10);
+                let idx: usize = (value as usize) * 2;
+                *dst = *pairs.add(idx);
+                *dst.add(1) = *pairs.add(idx + 1);
                 2
             } else {
                 *dst = b'0' + value;
@@ -466,7 +492,128 @@ impl Context {
         }
     }
 
-    /// Formats a [`SocketAddr`] to an owned `String`, bypassing `fmt::Display` for IPv4 addresses.
+    /// Formats a 16-bit IPv6 hextet in lowercase hexadecimal without leading zeros directly into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - 16-bit IPv6 segment value.
+    /// - `*mut u8` - Destination pointer with at least 4 writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of lowercase ASCII hex digits written (`1..=4`).
+    #[inline(always)]
+    unsafe fn write_u16_hex(value: u16, dst: *mut u8) -> usize {
+        let hex: *const u8 = HEX_LOWER.as_ptr();
+        unsafe {
+            if value >= 0x1000 {
+                *dst = *hex.add(((value >> 12) & 0xF) as usize);
+                *dst.add(1) = *hex.add(((value >> 8) & 0xF) as usize);
+                *dst.add(2) = *hex.add(((value >> 4) & 0xF) as usize);
+                *dst.add(3) = *hex.add((value & 0xF) as usize);
+                4
+            } else if value >= 0x0100 {
+                *dst = *hex.add(((value >> 8) & 0xF) as usize);
+                *dst.add(1) = *hex.add(((value >> 4) & 0xF) as usize);
+                *dst.add(2) = *hex.add((value & 0xF) as usize);
+                3
+            } else if value >= 0x0010 {
+                *dst = *hex.add(((value >> 4) & 0xF) as usize);
+                *dst.add(1) = *hex.add((value & 0xF) as usize);
+                2
+            } else {
+                *dst = *hex.add((value & 0xF) as usize);
+                1
+            }
+        }
+    }
+
+    /// Formats an RFC 5952 IPv6 socket address (`[ip]:port`) into an exact-sized `String` without `fmt::Display`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv6Addr` - IPv6 address to format.
+    /// - `u16` - TCP port number.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Canonical `[ipv6]:port` string.
+    #[inline]
+    fn format_socket_addr_v6(ip: Ipv6Addr, port: u16) -> String {
+        let segs: [u16; 8] = ip.segments();
+        let mut stack: [MaybeUninit<u8>; 48] = [MaybeUninit::uninit(); 48];
+        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        let zero_head: bool = ((segs[0] | segs[1]) | (segs[2] | segs[3])) == 0 && segs[4] == 0;
+        let mut pos: usize = 1;
+        unsafe {
+            *base = b'[';
+            if zero_head && segs[5] == 0xFFFF {
+                let prefix: &[u8; 7] = b"::ffff:";
+                copy_nonoverlapping(prefix.as_ptr(), base.add(pos), 7);
+                pos += 7;
+                pos += Self::write_u8_ascii((segs[6] >> 8) as u8, base.add(pos));
+                *base.add(pos) = b'.';
+                pos += 1;
+                pos += Self::write_u8_ascii((segs[6] & 0xFF) as u8, base.add(pos));
+                *base.add(pos) = b'.';
+                pos += 1;
+                pos += Self::write_u8_ascii((segs[7] >> 8) as u8, base.add(pos));
+                *base.add(pos) = b'.';
+                pos += 1;
+                pos += Self::write_u8_ascii((segs[7] & 0xFF) as u8, base.add(pos));
+            } else {
+                let mut best_start: usize = 0;
+                let mut best_len: usize = 0;
+                let mut cur_start: usize = 0;
+                let mut cur_len: usize = 0;
+                let mut idx: usize = 0;
+                while idx < 8 {
+                    if segs[idx] == 0 {
+                        if cur_len == 0 {
+                            cur_start = idx;
+                        }
+                        cur_len += 1;
+                        if cur_len > best_len {
+                            best_start = cur_start;
+                            best_len = cur_len;
+                        }
+                    } else {
+                        cur_len = 0;
+                    }
+                    idx += 1;
+                }
+                if best_len < 2 {
+                    best_len = 0;
+                }
+                let mut i: usize = 0;
+                while i < 8 {
+                    if best_len > 0 && i == best_start {
+                        *base.add(pos) = COLON_BYTE;
+                        *base.add(pos + 1) = COLON_BYTE;
+                        pos += 2;
+                        i += best_len;
+                        continue;
+                    }
+                    if i > 0 && !(best_len > 0 && i == best_start + best_len) {
+                        *base.add(pos) = COLON_BYTE;
+                        pos += 1;
+                    }
+                    pos += Self::write_u16_hex(segs[i], base.add(pos));
+                    i += 1;
+                }
+            }
+            *base.add(pos) = b']';
+            *base.add(pos + 1) = COLON_BYTE;
+            pos += 2;
+            pos += Self::write_u16_ascii(port, base.add(pos));
+            let mut out: Vec<u8> = Vec::with_capacity(pos);
+            copy_nonoverlapping(base, out.as_mut_ptr(), pos);
+            out.set_len(pos);
+            String::from_utf8_unchecked(out)
+        }
+    }
+
+    /// Formats a [`SocketAddr`] to an owned `String`, bypassing `fmt::Display` for IPv4 and unscoped IPv6 addresses.
     ///
     /// # Arguments
     ///
@@ -477,29 +624,34 @@ impl Context {
     /// - `String` - Formatted `host:port` string.
     #[inline]
     fn format_socket_addr(addr: SocketAddr) -> String {
-        if let SocketAddr::V4(v4) = addr {
-            let octs: [u8; 4] = v4.ip().octets();
-            let mut out: Vec<u8> = Vec::with_capacity(21);
-            let dst: *mut u8 = out.as_mut_ptr();
-            unsafe {
-                let mut pos: usize = Self::write_u8_ascii(octs[0], dst);
-                *dst.add(pos) = b'.';
-                pos += 1;
-                pos += Self::write_u8_ascii(octs[1], dst.add(pos));
-                *dst.add(pos) = b'.';
-                pos += 1;
-                pos += Self::write_u8_ascii(octs[2], dst.add(pos));
-                *dst.add(pos) = b'.';
-                pos += 1;
-                pos += Self::write_u8_ascii(octs[3], dst.add(pos));
-                *dst.add(pos) = b':';
-                pos += 1;
-                pos += Self::write_u16_ascii(v4.port(), dst.add(pos));
-                out.set_len(pos);
-                return String::from_utf8_unchecked(out);
+        match addr {
+            SocketAddr::V4(v4) => {
+                let octs: [u8; 4] = v4.ip().octets();
+                let mut out: Vec<u8> = Vec::with_capacity(21);
+                let dst: *mut u8 = out.as_mut_ptr();
+                unsafe {
+                    let mut pos: usize = Self::write_u8_ascii(octs[0], dst);
+                    *dst.add(pos) = b'.';
+                    pos += 1;
+                    pos += Self::write_u8_ascii(octs[1], dst.add(pos));
+                    *dst.add(pos) = b'.';
+                    pos += 1;
+                    pos += Self::write_u8_ascii(octs[2], dst.add(pos));
+                    *dst.add(pos) = b'.';
+                    pos += 1;
+                    pos += Self::write_u8_ascii(octs[3], dst.add(pos));
+                    *dst.add(pos) = COLON_BYTE;
+                    pos += 1;
+                    pos += Self::write_u16_ascii(v4.port(), dst.add(pos));
+                    out.set_len(pos);
+                    String::from_utf8_unchecked(out)
+                }
             }
+            SocketAddr::V6(v6) if v6.scope_id() == 0 => {
+                Self::format_socket_addr_v6(*v6.ip(), v6.port())
+            }
+            SocketAddr::V6(_) => addr.to_string(),
         }
-        addr.to_string()
     }
 
     /// Gets the socket address as a string.
