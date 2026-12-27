@@ -17,7 +17,7 @@ pub(crate) const BASE62_STACK_CAP: usize = 11;
 pub(crate) const BASE62_RADIX_SQ: u64 = 3844;
 pub(crate) const BASE62_RADIX_QUAD: u64 = 14_776_336;
 pub(crate) const BASE62_RADIX_SIX: u64 = 56_800_235_584;
-pub(crate) const SNOWFLAKE_OWNER_BATCH: u64 = 512;
+pub(crate) const SNOWFLAKE_OWNER_BATCH: u64 = 4_096;
 pub(crate) const ZERO_STR: &str = "0";
 pub(crate) const ASCII_ZERO_BYTE: u8 = b'0';
 

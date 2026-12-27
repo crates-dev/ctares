@@ -524,4 +524,14 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     );
     fused_cb.force_open();
     assert_eq!(fused_cb.allow_and_record_success_batch(4), 0);
+    let rate_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_failure_rate_bps(Some(5_000))
+        .with_minimum_calls(4)
+        .with_window_ns(1_000_000_000);
+    let rate_cb: CircuitBreaker = CircuitBreaker::new(rate_cfg).unwrap();
+    rate_cb.record_success_at_ns(1_000);
+    rate_cb.record_success_at_ns(1_000);
+    rate_cb.record_failure_at_ns(1_000);
+    rate_cb.record_failure_at_ns(1_000);
+    assert_eq!(rate_cb.state(), CircuitState::Open);
 }

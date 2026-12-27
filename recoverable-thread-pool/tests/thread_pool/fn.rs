@@ -1036,12 +1036,15 @@ fn test_thread_pool_throughput_benchmark() {
     let static_small_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
     let static_small_ref: Arc<AtomicUsize> = Arc::clone(&static_small_done);
     assert_eq!(
-        pb4_pool.submit_many_static(2, move |_: usize| {
+        pb4_pool.submit_many_static(2, move |idx: usize| {
+            if idx == 0 {
+                panic!("expected small static range panic");
+            }
             static_small_ref.fetch_add(1, Ordering::Relaxed);
         }),
         2
     );
-    while static_small_done.load(Ordering::Acquire) < 2 {
+    while static_small_done.load(Ordering::Acquire) < 1 {
         yield_now();
     }
     reset_counters(&SP_COUNTERS);

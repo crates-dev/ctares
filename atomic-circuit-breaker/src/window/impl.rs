@@ -754,13 +754,13 @@ impl SlidingWindow {
     ///
     /// # Returns
     ///
-    /// - `(u16, Option<u64>, bool)` - Saturating consecutive failures, exact single-slot window total when known, and whether any successes exist.
+    /// - `(u16, Option<u64>)` - Saturating consecutive failures and exact single-slot window total when known.
     #[inline(always)]
     pub(crate) fn record_failure_at_epoch(
         &self,
         generation: u32,
         epoch: u64,
-    ) -> (u16, Option<u64>, bool) {
+    ) -> (u16, Option<u64>) {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
@@ -775,7 +775,7 @@ impl SlidingWindow {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
             let count: u64 = delta + 1;
             let consec: u16 = count.min(u64::from(u16::MAX)) as u16;
-            return (consec, Some(count), false);
+            return (consec, Some(count));
         }
         if fast_owner & ((flags & FLAG_EXPLICIT_OWNER_CONSEC) == FLAG_EXPLICIT_OWNER_CONSEC) {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
@@ -796,20 +796,19 @@ impl SlidingWindow {
             if (flags & FLAG_CONSEC_DIRTY) == 0 {
                 self.set_window_flags(FLAG_CONSEC_DIRTY);
             }
-            let has_successes: bool = (flags & FLAG_ANY_SUCCESS) != 0;
             if (flags & FLAG_SHARED_FAILURES) == 0 {
                 let fast_total: Option<u64> = (epoch == 0).then_some(delta + 1);
-                return (next_owner as u16, fast_total, has_successes);
+                return (next_owner as u16, fast_total);
             }
             let shared_cnt: u32 =
                 Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag);
             let consec: u16 = next_owner
                 .saturating_add(shared_cnt)
                 .min(u32::from(u16::MAX)) as u16;
-            return (consec, None, has_successes);
+            return (consec, None);
         }
         let consec: u16 = self.record_failure_general(generation, epoch, tid, owner, slot, cycle);
-        (consec, None, self.has_any_successes())
+        (consec, None)
     }
 
     /// Cold path handling failure ownership claim, epoch rollovers, implicit-to-explicit streak transition, and concurrent writers.
@@ -1045,7 +1044,7 @@ impl SlidingWindow {
     ///
     /// # Returns
     ///
-    /// - `(u16, Option<u64>, bool)` - Saturating consecutive failures, exact single-slot window total when known, and whether any successes exist.
+    /// - `(u16, Option<u64>)` - Saturating consecutive failures and exact single-slot window total when known.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn record_failure_batch_at_epoch(
@@ -1053,7 +1052,7 @@ impl SlidingWindow {
         generation: u32,
         epoch: u64,
         count: u64,
-    ) -> (u16, Option<u64>, bool) {
+    ) -> (u16, Option<u64>) {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
@@ -1068,7 +1067,7 @@ impl SlidingWindow {
             let next_count: u64 = delta.saturating_add(count).min(BUCKET_COUNT_MASK);
             atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
             let consec: u16 = next_count.min(u64::from(u16::MAX)) as u16;
-            return (consec, Some(next_count), false);
+            return (consec, Some(next_count));
         }
         if fast_owner & ((flags & FLAG_EXPLICIT_OWNER_CONSEC) == FLAG_EXPLICIT_OWNER_CONSEC) {
             let next_count: u64 = delta.saturating_add(count).min(BUCKET_COUNT_MASK);
@@ -1086,17 +1085,16 @@ impl SlidingWindow {
             if (flags & FLAG_CONSEC_DIRTY) == 0 {
                 self.set_window_flags(FLAG_CONSEC_DIRTY);
             }
-            let has_successes: bool = (flags & FLAG_ANY_SUCCESS) != 0;
             if (flags & FLAG_SHARED_FAILURES) == 0 {
                 let fast_total: Option<u64> = (epoch == 0).then_some(next_count);
-                return (next_owner as u16, fast_total, has_successes);
+                return (next_owner as u16, fast_total);
             }
             let shared_cnt: u32 =
                 Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag);
             let consec: u16 = next_owner
                 .saturating_add(shared_cnt)
                 .min(u32::from(u16::MAX)) as u16;
-            return (consec, None, has_successes);
+            return (consec, None);
         }
         let consec: u16 = self.record_failure_batch_general(
             generation,
@@ -1105,7 +1103,7 @@ impl SlidingWindow {
             (slot, cycle),
             count,
         );
-        (consec, None, self.has_any_successes())
+        (consec, None)
     }
 
     /// Cold path handling batch failure ownership claim, rollovers, streak transition, and concurrent writers.

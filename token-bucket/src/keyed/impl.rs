@@ -2069,7 +2069,8 @@ impl<K> LeaseState<K> {
         }
     }
 
-    /// Attempts to satisfy a unit-cost check directly from this lease before touching any shard.
+    /// Attempts to consume 1 unit from this thread-private lease without touching any shard lock or atomic
+    /// using an explicit key-equality predicate.
     ///
     /// # Arguments
     ///
@@ -2077,22 +2078,25 @@ impl<K> LeaseState<K> {
     /// - `&Q` - Borrowed lookup key.
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     /// - `u64` - Policy burst or window limit.
+    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
     ///
     /// # Returns
     ///
     /// - `Option<RateLimitDecision>` - Admitted decision if a cached permit was consumed.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn try_consume_prelock<Q>(
+    pub(crate) fn try_consume_prelock_with<Q, E>(
         &mut self,
         target_epoch: u32,
         lookup_key: &Q,
         now_ns: u64,
         limit: u64,
+        eq_key: E,
     ) -> Option<RateLimitDecision>
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
         let Self {
             anchor_ns,
@@ -2109,7 +2113,7 @@ impl<K> LeaseState<K> {
             & (*global_epoch == target_epoch)
             & (now_ns >= *anchor_ns)
             & (now_ns < *valid_until_ns);
-        if meta_hit && unsafe { key.assume_init_ref() }.borrow() == lookup_key {
+        if meta_hit && eq_key(unsafe { key.assume_init_ref() }, lookup_key) {
             let next_rem: u32 = rem - 1;
             *lease_word = (word & !LEASE_WORD_REM_MASK) | next_rem;
             let rem_units: u64 = *base_remaining + u64::from(next_rem);
@@ -2347,45 +2351,39 @@ impl<K> LeaseCache<K> {
         }
     }
 
-    /// Attempts a lock-free pre-shard lease hit across a 4-way set slice using its 32-byte hash-tag row.
+    /// Attempts a lock-free pre-shard lease hit inside a 4-way set slice using an explicit equality predicate.
     ///
     /// # Arguments
     ///
     /// - `&[u64; LEASE_CACHE_WAYS]` - 32-byte key-hash tag row for the 4 ways.
     /// - `&mut [LeaseState<K>]` - 4-way set slice.
-    /// - `u64` - Precomputed 64-bit key hash.
-    /// - `u32` - Observed low 32 bits of limiter `global_epoch`.
+    /// - `(u64, u32, u64, u64)` - Tuple of `(target_hash, target_epoch, now_ns, limit)`.
     /// - `&Q` - Borrowed lookup key.
-    /// - `u64` - Current monotonic timestamp in nanoseconds.
-    /// - `u64` - Policy burst or window limit.
+    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
     ///
     /// # Returns
     ///
     /// - `Option<RateLimitDecision>` - Admitted decision on hot-key lease hit.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn try_consume_in_set<Q>(
+    pub(crate) fn try_consume_in_set_with<Q, E>(
         tags: &[u64; LEASE_CACHE_WAYS],
         set: &mut [LeaseState<K>],
-        target_hash: u64,
-        target_epoch: u32,
+        meta: (u64, u32, u64, u64),
         lookup_key: &Q,
-        now_ns: u64,
-        limit: u64,
+        eq_key: E,
     ) -> Option<RateLimitDecision>
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
+        let (target_hash, target_epoch, now_ns, limit): (u64, u32, u64, u64) = meta;
         let mut way: usize = 0;
         while way < LEASE_CACHE_WAYS {
             if unsafe { *tags.get_unchecked(way) } == target_hash
-                && let Some(decision) = unsafe { set.get_unchecked_mut(way) }.try_consume_prelock(
-                    target_epoch,
-                    lookup_key,
-                    now_ns,
-                    limit,
-                )
+                && let Some(decision) = unsafe { set.get_unchecked_mut(way) }
+                    .try_consume_prelock_with(target_epoch, lookup_key, now_ns, limit, eq_key)
             {
                 return Some(decision);
             }
@@ -2394,7 +2392,7 @@ impl<K> LeaseCache<K> {
         None
     }
 
-    /// Attempts a lock-free pre-shard lease hit across the 4 inline ways.
+    /// Attempts a lock-free pre-shard lease hit across the 4 inline ways using an explicit equality predicate.
     ///
     /// # Arguments
     ///
@@ -2403,33 +2401,34 @@ impl<K> LeaseCache<K> {
     /// - `&Q` - Borrowed lookup key.
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     /// - `u64` - Policy burst or window limit.
+    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
     ///
     /// # Returns
     ///
     /// - `Option<RateLimitDecision>` - Admitted decision on hot-key lease hit.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn try_consume_inline<Q>(
+    pub(crate) fn try_consume_inline_with<Q, E>(
         &mut self,
         target_hash: u64,
         target_epoch: u32,
         lookup_key: &Q,
         now_ns: u64,
         limit: u64,
+        eq_key: E,
     ) -> Option<RateLimitDecision>
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
         let Self { hashes, slots, .. } = self;
-        Self::try_consume_in_set(
+        Self::try_consume_in_set_with(
             hashes,
             slots,
-            target_hash,
-            target_epoch,
+            (target_hash, target_epoch, now_ns, limit),
             lookup_key,
-            now_ns,
-            limit,
+            eq_key,
         )
     }
 
@@ -3876,33 +3875,36 @@ where
     /// # Arguments
     ///
     /// - `&mut LeaseCache<K>` - Calling thread's private lease cache.
-    /// - `u8` - Non-zero active lease cache mode bitmask.
-    /// - `u64` - Precomputed 64-bit key hash.
-    /// - `u32` - Observed low 32 bits of limiter `global_epoch`.
+    /// - `(u8, u64, u32, u64, u64)` - Tuple of `(mode, hash, global_epoch, now_ns, limit)`.
     /// - `&Q` - Borrowed key reference.
-    /// - `u64` - Monotonic timestamp in nanoseconds.
-    /// - `u64` - Configured policy limit.
+    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
     ///
     /// # Returns
     ///
     /// - `Option<RateLimitDecision>` - Fast lease-served decision if valid and non-empty.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    fn try_consume_cached_lease<Q>(
+    fn try_consume_cached_lease<Q, E>(
         lease_cache: &mut LeaseCache<K>,
-        mode: u8,
-        hash: u64,
-        global_epoch: u32,
+        meta: (u8, u64, u32, u64, u64),
         key: &Q,
-        now_ns: u64,
-        limit: u64,
+        eq_key: E,
     ) -> Option<RateLimitDecision>
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
+        E: Copy + Fn(&K, &Q) -> bool,
     {
+        let (mode, hash, global_epoch, now_ns, limit): (u8, u64, u32, u64, u64) = meta;
         if mode != LEASE_MODE_EXT {
-            return lease_cache.try_consume_inline(hash, global_epoch, key, now_ns, limit);
+            return lease_cache.try_consume_inline_with(
+                hash,
+                global_epoch,
+                key,
+                now_ns,
+                limit,
+                eq_key,
+            );
         }
         let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
             unsafe { lease_cache.get_mut_ext_parts_unchecked() };
@@ -3911,14 +3913,12 @@ where
         let set_tags: &[u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked(set_idx) };
         let set_slice: &mut [LeaseState<K>] =
             unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
-        LeaseCache::<K>::try_consume_in_set(
+        LeaseCache::<K>::try_consume_in_set_with(
             set_tags,
             set_slice,
-            hash,
-            global_epoch,
+            (hash, global_epoch, now_ns, limit),
             key,
-            now_ns,
-            limit,
+            eq_key,
         )
     }
 
@@ -4073,12 +4073,15 @@ where
                 && mode != 0
                 && let Some(decision) = Self::try_consume_cached_lease(
                     lease_cache,
-                    mode,
-                    hash,
-                    self.get_global_epoch().load(Ordering::Relaxed) as u32,
+                    (
+                        mode,
+                        hash,
+                        self.get_global_epoch().load(Ordering::Relaxed) as u32,
+                        now_ns,
+                        policy.limit(),
+                    ),
                     key,
-                    now_ns,
-                    policy.limit(),
+                    eq_key,
                 )
             {
                 return decision;
@@ -4753,16 +4756,219 @@ where
         );
     }
 
-    /// Internal batch evaluation accepting explicit single/pair hash closures, owned-key constructor, and key-equality predicate.
+    /// Cold miss/refill handler for a single key in [`Self::check_batch_lease_ext_with`].
     ///
     /// # Arguments
     ///
+    /// - `&ReaderSlot<K>` - Caller's exclusively owned reader slot.
+    /// - `&mut [LeaseState<K>]` - 4-way extended lease set slice for `key`.
+    /// - `&mut [u64; LEASE_CACHE_WAYS]` - 4-way hash tag row for `key`.
+    /// - `&mut u32` - Cached low 32 bits of limiter `global_epoch`, refreshed on miss.
+    /// - `(&Q, u64, u64)` - Tuple of `(key, key_hash, now_ns)`.
+    /// - `(M, E)` - Tuple of owned-key constructor and fast key-equality predicate.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Resolved admission decision.
+    #[cold]
+    #[inline(never)]
+    fn eval_batch_lease_miss_with<Q, M, E>(
+        &self,
+        reader_slot: &ReaderSlot<K>,
+        set_slice: &mut [LeaseState<K>],
+        set_tags: &mut [u64; LEASE_CACHE_WAYS],
+        cur_ge: &mut u32,
+        key_ctx: (&Q, u64, u64),
+        ops: (M, E),
+    ) -> RateLimitDecision
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        M: Copy + Fn(&Q) -> K,
+        E: Copy + Fn(&K, &Q) -> bool,
+    {
+        let (key, hash, now_ns): (&Q, u64, u64) = key_ctx;
+        let (make_owned, eq_key): (M, E) = ops;
+        let policy: &RateLimitPolicy = self.get_policy_ref();
+        let shard_idx: usize = ((hash >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
+        let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        let ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
+        *cur_ge = ge;
+        {
+            let guard: ShardReadGuard<'_, ShardMap<K>> =
+                shard.get_map().read_with_owned_slot(reader_slot);
+            if let Some(entry) = guard.get_by_hash_with(hash, key, eq_key) {
+                let target_way: Option<usize> =
+                    LeaseCache::<K>::find_bound_in_set(set_tags, set_slice, hash, key, ge)
+                        .or_else(|| LeaseCache::<K>::find_free_in_set(set_slice, now_ns));
+                if let Some(way) = target_way {
+                    let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
+                    let decision: RateLimitDecision =
+                        lease.refill_or_exact(policy, entry, ge, key, now_ns, make_owned);
+                    unsafe {
+                        *set_tags.get_unchecked_mut(way) =
+                            if lease.has_binding() { hash } else { 0 };
+                    }
+                    return decision;
+                }
+                let decision: RateLimitDecision =
+                    policy.check_n_atomic(entry.get_state(), now_ns, 1);
+                entry.touch(now_ns);
+                return decision;
+            }
+        }
+        self.check_n_at_ns_insert(shard, hash, key, now_ns, 1, make_owned)
+    }
+
+    /// Evaluates a high-capacity batch through the caller's thread-private 2048-slot extended lease cache
+    /// with 2-way parallel hashing and zero atomic RMWs or Dekker reader fences on lease hits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&ReaderSlot<K>` - Caller's exclusively owned reader slot.
     /// - `&[&Q]` - Slice of borrowed keys to evaluate in order.
     /// - `u64` - Monotonic timestamp in nanoseconds.
-    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
-    /// - `(H, P)` - Tuple of single-key hash closure and parallel 2-key hash closure.
-    /// - `M` - Owned-key constructor for cold fallback inserts.
-    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
+    /// - `&mut Vec<RateLimitDecision>` - Destination buffer with capacity `>= keys.len()`.
+    /// - `(H, P, M, E)` - Single hasher, 2-way pair hasher, owned-key constructor, and key equality predicate.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn check_batch_lease_ext_with<Q, H, P, M, E>(
+        &self,
+        reader_slot: &ReaderSlot<K>,
+        keys: &[&Q],
+        now_ns: u64,
+        out: &mut Vec<RateLimitDecision>,
+        key_ops: (H, P, M, E),
+    ) where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        H: Copy + Fn(&Q) -> u64,
+        P: Copy + Fn(&Q, &Q) -> (u64, u64),
+        M: Copy + Fn(&Q) -> K,
+        E: Copy + Fn(&K, &Q) -> bool,
+    {
+        let (hash_key, hash_pair, make_owned, eq_key): (H, P, M, E) = key_ops;
+        let lease_cache: &mut LeaseCache<K> = unsafe { &mut *reader_slot.get_lease_cache_ptr() };
+        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
+            if lease_cache.mode() == LEASE_MODE_EXT {
+                unsafe { lease_cache.get_mut_ext_parts_unchecked() }
+            } else {
+                lease_cache.promote_ext()
+            };
+        let mut cur_ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
+        let limit: u64 = self.get_policy_ref().limit();
+        let len: usize = keys.len();
+        let dst: *mut RateLimitDecision = out.as_mut_ptr();
+        let mut i: usize = 0;
+        while i + 1 < len {
+            let k0: &Q = unsafe { keys.get_unchecked(i) };
+            let k1: &Q = unsafe { keys.get_unchecked(i + 1) };
+            let (h0, h1): (u64, u64) = hash_pair(k0, k1);
+            let s0: usize = (h0 as usize) & EXT_LEASE_SET_MASK;
+            let s1: usize = (h1 as usize) & EXT_LEASE_SET_MASK;
+            let b0: usize = s0 * LEASE_CACHE_WAYS;
+            let b1: usize = s1 * LEASE_CACHE_WAYS;
+            unsafe {
+                ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(s1));
+                ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(b1));
+            }
+            let d0: RateLimitDecision = {
+                let tags0: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
+                let set0: &mut [LeaseState<K>] =
+                    unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) };
+                if let Some(dec) = LeaseCache::<K>::try_consume_in_set_with(
+                    tags0,
+                    set0,
+                    (h0, cur_ge, now_ns, limit),
+                    k0,
+                    eq_key,
+                ) {
+                    dec
+                } else {
+                    self.eval_batch_lease_miss_with(
+                        reader_slot,
+                        set0,
+                        tags0,
+                        &mut cur_ge,
+                        (k0, h0, now_ns),
+                        (make_owned, eq_key),
+                    )
+                }
+            };
+            let d1: RateLimitDecision = {
+                let tags1: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
+                let set1: &mut [LeaseState<K>] =
+                    unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) };
+                if let Some(dec) = LeaseCache::<K>::try_consume_in_set_with(
+                    tags1,
+                    set1,
+                    (h1, cur_ge, now_ns, limit),
+                    k1,
+                    eq_key,
+                ) {
+                    dec
+                } else {
+                    self.eval_batch_lease_miss_with(
+                        reader_slot,
+                        set1,
+                        tags1,
+                        &mut cur_ge,
+                        (k1, h1, now_ns),
+                        (make_owned, eq_key),
+                    )
+                }
+            };
+            unsafe {
+                dst.add(i).write(d0);
+                dst.add(i + 1).write(d1);
+            }
+            i += 2;
+        }
+        if i < len {
+            let k: &Q = unsafe { keys.get_unchecked(i) };
+            let h: u64 = hash_key(k);
+            let s: usize = (h as usize) & EXT_LEASE_SET_MASK;
+            let b: usize = s * LEASE_CACHE_WAYS;
+            let tags: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s) };
+            let set: &mut [LeaseState<K>] =
+                unsafe { ext_table.get_unchecked_mut(b..b + LEASE_CACHE_WAYS) };
+            let dec: RateLimitDecision = if let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
+                tags,
+                set,
+                (h, cur_ge, now_ns, limit),
+                k,
+                eq_key,
+            ) {
+                d
+            } else {
+                self.eval_batch_lease_miss_with(
+                    reader_slot,
+                    set,
+                    tags,
+                    &mut cur_ge,
+                    (k, h, now_ns),
+                    (make_owned, eq_key),
+                )
+            };
+            unsafe {
+                dst.add(i).write(dec);
+            }
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Implements the `check_batch_at_ns_into_with` operation on [`Self`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Q]` - Shared reference to a `[&Q]`.
+    /// - `u64` - A `u64` parameter.
+    /// - `&mut Vec<RateLimitDecision>` - Mutable reference to a `Vec<RateLimitDecision>` (mutated in place).
+    /// - `(H, P)` - A `(H, P)` parameter.
+    /// - `M` - A `M` parameter.
+    /// - `E` - A generic type parameter.
     fn check_batch_at_ns_into_with<Q, H, P, M, E>(
         &self,
         keys: &[&Q],
@@ -4800,6 +5006,16 @@ where
             for &key in keys {
                 out.push(self.check_n_at_ns_with(key, now_ns, 1, hash_key, make_owned, eq_key));
             }
+            return;
+        }
+        if len > LEASE_CACHE_WAYS && policy.limit() >= LEASE_MIN_CAPACITY {
+            self.check_batch_lease_ext_with(
+                reader_slot,
+                keys,
+                now_ns,
+                out,
+                (hash_key, hash_pair, make_owned, eq_key),
+            );
             return;
         }
         let mut batch_guard: BatchReaderGuard<'_> =
@@ -5062,12 +5278,15 @@ where
             if mode != 0
                 && let Some(decision) = Self::try_consume_cached_lease(
                     lease_cache,
-                    mode,
-                    hash,
-                    self.get_global_epoch().load(Ordering::Relaxed) as u32,
+                    (
+                        mode,
+                        hash,
+                        self.get_global_epoch().load(Ordering::Relaxed) as u32,
+                        now_ns,
+                        policy.limit(),
+                    ),
                     token.key(),
-                    now_ns,
-                    policy.limit(),
+                    eq_key,
                 )
             {
                 return decision;
@@ -5085,6 +5304,21 @@ where
                 if let Some(entry) =
                     map_ref.get_by_hint_or_hash_with(token.slot_hint, hash, token.key(), eq_key)
                 {
+                    if mode != 0 {
+                        let ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
+                        let (decision, _): (RateLimitDecision, bool) =
+                            Self::check_one_contended_with_lease(
+                                policy,
+                                shard,
+                                entry,
+                                lease_cache,
+                                (mode, map_ref.is_padded(), ge, hash, now_ns),
+                                token.key(),
+                                K::clone,
+                            );
+                        drop(_owned_guard);
+                        return decision;
+                    }
                     let decision: RateLimitDecision =
                         policy.check_n_atomic(entry.get_state(), now_ns, 1);
                     entry.touch(now_ns);
@@ -5263,14 +5497,232 @@ where
         }
     }
 
-    /// Internal batch evaluation for pre-hashed keys with hoisted policy dispatch and 2-stage hinted prefetching.
+    /// Cold miss/refill handler for a single pre-hashed token in [`Self::check_prehashed_batch_lease_ext_with`].
     ///
     /// # Arguments
     ///
+    /// - `&ReaderSlot<K>` - Caller's exclusively owned reader slot.
+    /// - `&mut [LeaseState<K>]` - 4-way extended lease set slice for `tok`.
+    /// - `&mut [u64; LEASE_CACHE_WAYS]` - 4-way hash tag row for `tok`.
+    /// - `&mut u32` - Cached low 32 bits of limiter `global_epoch`, refreshed on miss.
+    /// - `(&PrehashedKey<K>, u64, u64)` - Tuple of `(token, expected_seed, now_ns)`.
+    /// - `E` - Fast key-equality predicate comparing two `&K` references.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Resolved admission decision.
+    #[cold]
+    #[inline(never)]
+    fn eval_prehashed_lease_miss_with<E>(
+        &self,
+        reader_slot: &ReaderSlot<K>,
+        set_slice: &mut [LeaseState<K>],
+        set_tags: &mut [u64; LEASE_CACHE_WAYS],
+        cur_ge: &mut u32,
+        tok_ctx: (&PrehashedKey<K>, u64, u64),
+        eq_key: E,
+    ) -> RateLimitDecision
+    where
+        K: Clone,
+        E: Copy + Fn(&K, &K) -> bool,
+    {
+        let (tok, expected_seed, now_ns): (&PrehashedKey<K>, u64, u64) = tok_ctx;
+        if tok.limiter_seed != expected_seed {
+            return self.check_prehashed_n_at_ns_with(tok, now_ns, 1, eq_key);
+        }
+        let policy: &RateLimitPolicy = self.get_policy_ref();
+        let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(tok.shard_idx) };
+        let ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
+        *cur_ge = ge;
+        {
+            let guard: ShardReadGuard<'_, ShardMap<K>> =
+                shard.get_map().read_with_owned_slot(reader_slot);
+            if let Some(entry) =
+                guard.get_by_hint_or_hash_with(tok.slot_hint, tok.hash, tok.key(), eq_key)
+            {
+                let target_way: Option<usize> = LeaseCache::<K>::find_bound_in_set(
+                    set_tags,
+                    set_slice,
+                    tok.hash,
+                    tok.key(),
+                    ge,
+                )
+                .or_else(|| LeaseCache::<K>::find_free_in_set(set_slice, now_ns));
+                if let Some(way) = target_way {
+                    let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
+                    let decision: RateLimitDecision =
+                        lease.refill_or_exact(policy, entry, ge, tok.key(), now_ns, K::clone);
+                    unsafe {
+                        *set_tags.get_unchecked_mut(way) =
+                            if lease.has_binding() { tok.hash } else { 0 };
+                    }
+                    return decision;
+                }
+                let decision: RateLimitDecision =
+                    policy.check_n_atomic(entry.get_state(), now_ns, 1);
+                entry.touch(now_ns);
+                return decision;
+            }
+        }
+        self.check_prehashed_n_at_ns_with(tok, now_ns, 1, eq_key)
+    }
+
+    /// Evaluates a high-capacity pre-hashed key batch through the thread-private 2048-slot extended lease cache
+    /// with lookahead L1 prefetching and zero atomic RMWs or Dekker reader fences on lease hits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&ReaderSlot<K>` - Caller's exclusively owned reader slot.
     /// - `&[&PrehashedKey<K>]` - Slice of pre-hashed key tokens.
     /// - `u64` - Monotonic timestamp in nanoseconds.
-    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
+    /// - `&mut Vec<RateLimitDecision>` - Destination buffer with capacity `>= keys.len()`.
     /// - `E` - Fast key-equality predicate comparing two `&K` references.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn check_prehashed_batch_lease_ext_with<E>(
+        &self,
+        reader_slot: &ReaderSlot<K>,
+        keys: &[&PrehashedKey<K>],
+        now_ns: u64,
+        out: &mut Vec<RateLimitDecision>,
+        eq_key: E,
+    ) where
+        K: Clone,
+        E: Copy + Fn(&K, &K) -> bool,
+    {
+        let lease_cache: &mut LeaseCache<K> = unsafe { &mut *reader_slot.get_lease_cache_ptr() };
+        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
+            if lease_cache.mode() == LEASE_MODE_EXT {
+                unsafe { lease_cache.get_mut_ext_parts_unchecked() }
+            } else {
+                lease_cache.promote_ext()
+            };
+        let expected_seed: u64 = self.get_hasher().get_seed();
+        let mut cur_ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
+        let limit: u64 = self.get_policy_ref().limit();
+        let len: usize = keys.len();
+        let dst: *mut RateLimitDecision = out.as_mut_ptr();
+        let mut i: usize = 0;
+        while i + 1 < len {
+            let next_pf: usize = i + BATCH_ENTRY_PREFETCH;
+            if next_pf + 1 < len {
+                let pf0: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf) };
+                let pf1: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf + 1) };
+                let ps0: usize = (pf0.hash as usize) & EXT_LEASE_SET_MASK;
+                let ps1: usize = (pf1.hash as usize) & EXT_LEASE_SET_MASK;
+                unsafe {
+                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps0));
+                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps0 * LEASE_CACHE_WAYS));
+                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps1));
+                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps1 * LEASE_CACHE_WAYS));
+                }
+            }
+            let tok0: &PrehashedKey<K> = unsafe { keys.get_unchecked(i) };
+            let tok1: &PrehashedKey<K> = unsafe { keys.get_unchecked(i + 1) };
+            let s0: usize = (tok0.hash as usize) & EXT_LEASE_SET_MASK;
+            let s1: usize = (tok1.hash as usize) & EXT_LEASE_SET_MASK;
+            let b0: usize = s0 * LEASE_CACHE_WAYS;
+            let b1: usize = s1 * LEASE_CACHE_WAYS;
+            let d0: RateLimitDecision = {
+                let tags0: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
+                let set0: &mut [LeaseState<K>] =
+                    unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) };
+                if tok0.limiter_seed == expected_seed
+                    && let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
+                        tags0,
+                        set0,
+                        (tok0.hash, cur_ge, now_ns, limit),
+                        tok0.key(),
+                        eq_key,
+                    )
+                {
+                    d
+                } else {
+                    self.eval_prehashed_lease_miss_with(
+                        reader_slot,
+                        set0,
+                        tags0,
+                        &mut cur_ge,
+                        (tok0, expected_seed, now_ns),
+                        eq_key,
+                    )
+                }
+            };
+            let d1: RateLimitDecision = {
+                let tags1: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
+                let set1: &mut [LeaseState<K>] =
+                    unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) };
+                if tok1.limiter_seed == expected_seed
+                    && let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
+                        tags1,
+                        set1,
+                        (tok1.hash, cur_ge, now_ns, limit),
+                        tok1.key(),
+                        eq_key,
+                    )
+                {
+                    d
+                } else {
+                    self.eval_prehashed_lease_miss_with(
+                        reader_slot,
+                        set1,
+                        tags1,
+                        &mut cur_ge,
+                        (tok1, expected_seed, now_ns),
+                        eq_key,
+                    )
+                }
+            };
+            unsafe {
+                dst.add(i).write(d0);
+                dst.add(i + 1).write(d1);
+            }
+            i += 2;
+        }
+        if i < len {
+            let tok: &PrehashedKey<K> = unsafe { keys.get_unchecked(i) };
+            let set_idx: usize = (tok.hash as usize) & EXT_LEASE_SET_MASK;
+            let set_base: usize = set_idx * LEASE_CACHE_WAYS;
+            let set_tags: &mut [u64; LEASE_CACHE_WAYS] =
+                unsafe { ext_tags.get_unchecked_mut(set_idx) };
+            let set_slice: &mut [LeaseState<K>] =
+                unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
+            let dec: RateLimitDecision = if tok.limiter_seed == expected_seed
+                && let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
+                    set_tags,
+                    set_slice,
+                    (tok.hash, cur_ge, now_ns, limit),
+                    tok.key(),
+                    eq_key,
+                ) {
+                d
+            } else {
+                self.eval_prehashed_lease_miss_with(
+                    reader_slot,
+                    set_slice,
+                    set_tags,
+                    &mut cur_ge,
+                    (tok, expected_seed, now_ns),
+                    eq_key,
+                )
+            };
+            unsafe {
+                dst.add(i).write(dec);
+            }
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Implements the `check_prehashed_batch_at_ns_into_with` operation on [`Self`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&PrehashedKey<K>]` - Shared reference to a `[&PrehashedKey<K>]`.
+    /// - `u64` - A `u64` parameter.
+    /// - `&mut Vec<RateLimitDecision>` - Mutable reference to a `Vec<RateLimitDecision>` (mutated in place).
+    /// - `E` - A generic type parameter.
     fn check_prehashed_batch_at_ns_into_with<E>(
         &self,
         keys: &[&PrehashedKey<K>],
@@ -5303,6 +5755,10 @@ where
             return;
         }
         let policy: &RateLimitPolicy = self.get_policy_ref();
+        if len > LEASE_CACHE_WAYS && policy.limit() >= LEASE_MIN_CAPACITY {
+            self.check_prehashed_batch_lease_ext_with(reader_slot, keys, now_ns, out, eq_key);
+            return;
+        }
         let mut batch_guard: BatchReaderGuard<'_> =
             BatchReaderGuard::acquire(reader_slot.get_active());
         match policy {

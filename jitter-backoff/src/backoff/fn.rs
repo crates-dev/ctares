@@ -36,7 +36,79 @@ unsafe fn xoshiro128pp_step_neon(
     }
 }
 
-/// Fills `count` jittered delays in `half..(half + span)` on ARM64 NEON via dual 4-lane `xoshiro128++` and 32x32->64 Lemire multiply-high.
+/// Initializes one 4-lane ARM64 NEON `xoshiro128++` bank from `(lo_v, hi_v, off, salt)` and warms it by one step.
+///
+/// # Arguments
+///
+/// - `uint32x4_t` - Broadcast low 32 bits of caller seed.
+/// - `uint32x4_t` - Broadcast high 32 bits of caller seed.
+/// - `uint32x4_t` - Broadcast `1` ensuring non-zero initial state.
+/// - `&[u32; 4]` - Per-lane additive Weyl offsets.
+/// - `&[u32; 4]` - Per-lane XOR salts.
+///
+/// # Returns
+///
+/// - `(uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t)` - Warmed 4-vector `xoshiro128++` state.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn init_xoshiro_bank_neon(
+    lo_v: uint32x4_t,
+    hi_v: uint32x4_t,
+    one_v: uint32x4_t,
+    off: &[u32; 4],
+    salt: &[u32; 4],
+) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
+    unsafe {
+        let base: uint32x4_t = vaddq_u32(lo_v, vld1q_u32(off.as_ptr()));
+        let hi: uint32x4_t = veorq_u32(hi_v, vld1q_u32(salt.as_ptr()));
+        let mut s0: uint32x4_t = vorrq_u32(base, one_v);
+        let mut s1: uint32x4_t = hi;
+        let mut s2: uint32x4_t = veorq_u32(base, vshrq_n_u32::<13>(hi));
+        let mut s3: uint32x4_t = vaddq_u32(hi, vshlq_n_u32::<7>(base));
+        let _: uint32x4_t = xoshiro128pp_step_neon(&mut s0, &mut s1, &mut s2, &mut s3);
+        (s0, s1, s2, s3)
+    }
+}
+
+/// Scales 4 uniform `u32` lanes into `u64` delays in `half..(half + span)` and stores them to `dst`.
+///
+/// # Arguments
+///
+/// - `*mut u64` - Destination buffer for 4 `u64` delays.
+/// - `uint32x4_t` - Four uniform `u32` pseudo-random values.
+/// - `uint32x2_t` - Low 2-lane broadcast `span`.
+/// - `uint32x4_t` - 4-lane broadcast `span`.
+/// - `uint64x2_t` - Broadcast additive `half` offset (elided when `ADD_HALF == false`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn store_scaled_neon<const ADD_HALF: bool>(
+    dst: *mut u64,
+    r: uint32x4_t,
+    vspan_lo: uint32x2_t,
+    vspan_q: uint32x4_t,
+    vhalf: uint64x2_t,
+) {
+    unsafe {
+        let lo_scaled: uint64x2_t = vshrq_n_u64::<32>(vmull_u32(vget_low_u32(r), vspan_lo));
+        let hi_scaled: uint64x2_t = vshrq_n_u64::<32>(vmull_high_u32(r, vspan_q));
+        let o0: uint64x2_t = if ADD_HALF {
+            vaddq_u64(vhalf, lo_scaled)
+        } else {
+            lo_scaled
+        };
+        let o1: uint64x2_t = if ADD_HALF {
+            vaddq_u64(vhalf, hi_scaled)
+        } else {
+            hi_scaled
+        };
+        vst1q_u64(dst, o0);
+        vst1q_u64(dst.add(2), o1);
+    }
+}
+
+/// Fills `count` jittered delays in `half..(half + span)` on ARM64 NEON via 4-bank 16-lane `xoshiro128++`.
 ///
 /// # Arguments
 ///
@@ -48,7 +120,7 @@ unsafe fn xoshiro128pp_step_neon(
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) unsafe fn fill_jitter_neon_u32(
+pub(crate) unsafe fn fill_jitter_neon_u32<const ADD_HALF: bool>(
     dst: *mut u64,
     count: usize,
     seed: u64,
@@ -59,75 +131,108 @@ pub(crate) unsafe fn fill_jitter_neon_u32(
         let lo_v: uint32x4_t = vdupq_n_u32(seed as u32);
         let hi_v: uint32x4_t = vdupq_n_u32((seed >> 32) as u32);
         let one_v: uint32x4_t = vdupq_n_u32(1);
-        let off_a: uint32x4_t = vld1q_u32(NEON_SEED_OFF_A.as_ptr());
-        let salt_a: uint32x4_t = vld1q_u32(NEON_SEED_SALT_A.as_ptr());
-        let a_base: uint32x4_t = vaddq_u32(lo_v, off_a);
-        let a_hi: uint32x4_t = veorq_u32(hi_v, salt_a);
-        let mut a0: uint32x4_t = vorrq_u32(a_base, one_v);
-        let mut a1: uint32x4_t = a_hi;
-        let mut a2: uint32x4_t = veorq_u32(a_base, vshrq_n_u32::<13>(a_hi));
-        let mut a3: uint32x4_t = vaddq_u32(a_hi, vshlq_n_u32::<7>(a_base));
-        let _: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
+        let (mut a0, mut a1, mut a2, mut a3): (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) =
+            init_xoshiro_bank_neon(lo_v, hi_v, one_v, &NEON_SEED_OFF_A, &NEON_SEED_SALT_A);
         let vspan_q: uint32x4_t = vdupq_n_u32(span);
         let vspan_lo: uint32x2_t = vget_low_u32(vspan_q);
         let vhalf: uint64x2_t = vdupq_n_u64(half);
         let mut idx: usize = 0;
-        if count >= 8 {
-            let off_b: uint32x4_t = vld1q_u32(NEON_SEED_OFF_B.as_ptr());
-            let salt_b: uint32x4_t = vld1q_u32(NEON_SEED_SALT_B.as_ptr());
-            let b_base: uint32x4_t = vaddq_u32(lo_v, off_b);
-            let b_hi: uint32x4_t = veorq_u32(hi_v, salt_b);
-            let mut b0: uint32x4_t = vorrq_u32(b_base, one_v);
-            let mut b1: uint32x4_t = b_hi;
-            let mut b2: uint32x4_t = veorq_u32(b_base, vshrq_n_u32::<13>(b_hi));
-            let mut b3: uint32x4_t = vaddq_u32(b_hi, vshlq_n_u32::<7>(b_base));
-            let _: uint32x4_t = xoshiro128pp_step_neon(&mut b0, &mut b1, &mut b2, &mut b3);
-            while idx + 7 < count {
+        if count >= 16 {
+            let (mut b0, mut b1, mut b2, mut b3): (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) =
+                init_xoshiro_bank_neon(lo_v, hi_v, one_v, &NEON_SEED_OFF_B, &NEON_SEED_SALT_B);
+            let (mut c0, mut c1, mut c2, mut c3): (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) =
+                init_xoshiro_bank_neon(lo_v, hi_v, one_v, &NEON_SEED_OFF_C, &NEON_SEED_SALT_C);
+            let (mut d0, mut d1, mut d2, mut d3): (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) =
+                init_xoshiro_bank_neon(lo_v, hi_v, one_v, &NEON_SEED_OFF_D, &NEON_SEED_SALT_D);
+            while idx + 15 < count {
                 let ra: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
                 let rb: uint32x4_t = xoshiro128pp_step_neon(&mut b0, &mut b1, &mut b2, &mut b3);
-                let oa0: uint64x2_t = vaddq_u64(
-                    vhalf,
-                    vshrq_n_u64::<32>(vmull_u32(vget_low_u32(ra), vspan_lo)),
-                );
-                let oa1: uint64x2_t =
-                    vaddq_u64(vhalf, vshrq_n_u64::<32>(vmull_high_u32(ra, vspan_q)));
-                let ob0: uint64x2_t = vaddq_u64(
-                    vhalf,
-                    vshrq_n_u64::<32>(vmull_u32(vget_low_u32(rb), vspan_lo)),
-                );
-                let ob1: uint64x2_t =
-                    vaddq_u64(vhalf, vshrq_n_u64::<32>(vmull_high_u32(rb, vspan_q)));
-                vst1q_u64(dst.add(idx), oa0);
-                vst1q_u64(dst.add(idx + 2), oa1);
-                vst1q_u64(dst.add(idx + 4), ob0);
-                vst1q_u64(dst.add(idx + 6), ob1);
-                idx += 8;
+                let rc: uint32x4_t = xoshiro128pp_step_neon(&mut c0, &mut c1, &mut c2, &mut c3);
+                let rd: uint32x4_t = xoshiro128pp_step_neon(&mut d0, &mut d1, &mut d2, &mut d3);
+                store_scaled_neon::<ADD_HALF>(dst.add(idx), ra, vspan_lo, vspan_q, vhalf);
+                store_scaled_neon::<ADD_HALF>(dst.add(idx + 4), rb, vspan_lo, vspan_q, vhalf);
+                store_scaled_neon::<ADD_HALF>(dst.add(idx + 8), rc, vspan_lo, vspan_q, vhalf);
+                store_scaled_neon::<ADD_HALF>(dst.add(idx + 12), rd, vspan_lo, vspan_q, vhalf);
+                idx += 16;
             }
         }
         while idx + 3 < count {
             let ra: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
-            let oa0: uint64x2_t = vaddq_u64(
-                vhalf,
-                vshrq_n_u64::<32>(vmull_u32(vget_low_u32(ra), vspan_lo)),
-            );
-            let oa1: uint64x2_t = vaddq_u64(vhalf, vshrq_n_u64::<32>(vmull_high_u32(ra, vspan_q)));
-            vst1q_u64(dst.add(idx), oa0);
-            vst1q_u64(dst.add(idx + 2), oa1);
+            store_scaled_neon::<ADD_HALF>(dst.add(idx), ra, vspan_lo, vspan_q, vhalf);
             idx += 4;
         }
         if idx < count {
             let mut tail: [u64; 4] = [0u64; 4];
             let ra: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
-            let oa0: uint64x2_t = vaddq_u64(
-                vhalf,
-                vshrq_n_u64::<32>(vmull_u32(vget_low_u32(ra), vspan_lo)),
-            );
-            let oa1: uint64x2_t = vaddq_u64(vhalf, vshrq_n_u64::<32>(vmull_high_u32(ra, vspan_q)));
-            vst1q_u64(tail.as_mut_ptr(), oa0);
-            vst1q_u64(tail.as_mut_ptr().add(2), oa1);
+            store_scaled_neon::<ADD_HALF>(tail.as_mut_ptr(), ra, vspan_lo, vspan_q, vhalf);
             let mut k: usize = 0;
             while idx < count {
                 dst.add(idx).write(*tail.get_unchecked(k));
+                idx += 1;
+                k += 1;
+            }
+        }
+    }
+}
+
+/// Fills `count` decorrelated jitter delays on ARM64 NEON using 4-lane `xoshiro128++` entropy and 32x32->64 Lemire scaling.
+///
+/// # Arguments
+///
+/// - `*mut u64` - Destination buffer with capacity `>= count`.
+/// - `usize` - Number of samples to generate (`>= 1`).
+/// - `u64` - Caller PRNG seed.
+/// - `u64` - Lower delay bound (`initial_delay_ms <= cap`).
+/// - `u64` - Upper delay cap (`cap <= DECORR_FAST_MAX_CAP`).
+/// - `u64` - Initial previous delay (`base_ms`, clamped to `<= cap`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn fill_decorrelated_neon_u32(
+    dst: *mut u64,
+    count: usize,
+    seed: u64,
+    lo: u64,
+    cap: u64,
+    mut prev: u64,
+) {
+    unsafe {
+        let lo_v: uint32x4_t = vdupq_n_u32(seed as u32);
+        let hi_v: uint32x4_t = vdupq_n_u32((seed >> 32) as u32);
+        let one_v: uint32x4_t = vdupq_n_u32(1);
+        let (mut a0, mut a1, mut a2, mut a3): (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) =
+            init_xoshiro_bank_neon(lo_v, hi_v, one_v, &NEON_SEED_OFF_A, &NEON_SEED_SALT_A);
+        let lo_m1: u64 = lo.wrapping_sub(1);
+        let mut idx: usize = 0;
+        while idx + 3 < count {
+            let r: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
+            let r0: u64 = u64::from(vgetq_lane_u32::<0>(r));
+            let r1: u64 = u64::from(vgetq_lane_u32::<1>(r));
+            let r2: u64 = u64::from(vgetq_lane_u32::<2>(r));
+            let r3: u64 = u64::from(vgetq_lane_u32::<3>(r));
+            prev = (lo + ((r0 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            dst.add(idx).write(prev);
+            prev = (lo + ((r1 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            dst.add(idx + 1).write(prev);
+            prev = (lo + ((r2 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            dst.add(idx + 2).write(prev);
+            prev = (lo + ((r3 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            dst.add(idx + 3).write(prev);
+            idx += 4;
+        }
+        if idx < count {
+            let r: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
+            let lanes: [u32; 4] = [
+                vgetq_lane_u32::<0>(r),
+                vgetq_lane_u32::<1>(r),
+                vgetq_lane_u32::<2>(r),
+                vgetq_lane_u32::<3>(r),
+            ];
+            let mut k: usize = 0;
+            while idx < count {
+                let rv: u64 = u64::from(*lanes.get_unchecked(k));
+                prev = (lo + ((rv * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+                dst.add(idx).write(prev);
                 idx += 1;
                 k += 1;
             }
@@ -158,7 +263,7 @@ pub(crate) fn has_avx2() -> bool {
 /// - `u32` - Exclusive range span (`<= u32::MAX`).
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn fill_jitter_avx2_u32(
+pub(crate) unsafe fn fill_jitter_avx2_u32<const ADD_HALF: bool>(
     dst: *mut u64,
     count: usize,
     seed: u64,
@@ -216,12 +321,18 @@ pub(crate) unsafe fn fill_jitter_avx2_u32(
         s2 = _mm256_xor_si256(s2, t);
         s3 = _mm256_or_si256(_mm256_slli_epi32::<11>(s3), _mm256_srli_epi32::<21>(s3));
         let r_odd: __m256i = _mm256_srli_epi64::<32>(r);
-        let out_even: __m256i =
-            _mm256_add_epi64(vhalf, _mm256_srli_epi64::<32>(_mm256_mul_epu32(r, vspan)));
-        let out_odd: __m256i = _mm256_add_epi64(
-            vhalf,
-            _mm256_srli_epi64::<32>(_mm256_mul_epu32(r_odd, vspan)),
-        );
+        let ev_scaled: __m256i = _mm256_srli_epi64::<32>(_mm256_mul_epu32(r, vspan));
+        let od_scaled: __m256i = _mm256_srli_epi64::<32>(_mm256_mul_epu32(r_odd, vspan));
+        let out_even: __m256i = if ADD_HALF {
+            _mm256_add_epi64(vhalf, ev_scaled)
+        } else {
+            ev_scaled
+        };
+        let out_odd: __m256i = if ADD_HALF {
+            _mm256_add_epi64(vhalf, od_scaled)
+        } else {
+            od_scaled
+        };
         unsafe {
             _mm256_storeu_si256(dst.add(idx).cast::<__m256i>(), out_even);
             _mm256_storeu_si256(dst.add(idx + 4).cast::<__m256i>(), out_odd);
@@ -235,12 +346,18 @@ pub(crate) unsafe fn fill_jitter_avx2_u32(
             _mm256_or_si256(_mm256_slli_epi32::<7>(sum), _mm256_srli_epi32::<25>(sum));
         let r: __m256i = _mm256_add_epi32(rot7, s0);
         let r_odd: __m256i = _mm256_srli_epi64::<32>(r);
-        let out_even: __m256i =
-            _mm256_add_epi64(vhalf, _mm256_srli_epi64::<32>(_mm256_mul_epu32(r, vspan)));
-        let out_odd: __m256i = _mm256_add_epi64(
-            vhalf,
-            _mm256_srli_epi64::<32>(_mm256_mul_epu32(r_odd, vspan)),
-        );
+        let ev_scaled: __m256i = _mm256_srli_epi64::<32>(_mm256_mul_epu32(r, vspan));
+        let od_scaled: __m256i = _mm256_srli_epi64::<32>(_mm256_mul_epu32(r_odd, vspan));
+        let out_even: __m256i = if ADD_HALF {
+            _mm256_add_epi64(vhalf, ev_scaled)
+        } else {
+            ev_scaled
+        };
+        let out_odd: __m256i = if ADD_HALF {
+            _mm256_add_epi64(vhalf, od_scaled)
+        } else {
+            od_scaled
+        };
         unsafe {
             _mm256_storeu_si256(tail.as_mut_ptr().cast::<__m256i>(), out_even);
             _mm256_storeu_si256(tail.as_mut_ptr().add(4).cast::<__m256i>(), out_odd);
@@ -251,6 +368,93 @@ pub(crate) unsafe fn fill_jitter_avx2_u32(
                 k += 1;
             }
         }
+    }
+}
+
+/// Fills `count` decorrelated jitter delays on x86_64 AVX2 using 8-lane `xoshiro128++` entropy.
+///
+/// # Arguments
+///
+/// - `*mut u64` - Destination buffer with capacity `>= count`.
+/// - `usize` - Number of samples to generate (`>= 1`).
+/// - `u64` - Caller PRNG seed.
+/// - `u64` - Lower delay bound (`initial_delay_ms <= cap`).
+/// - `u64` - Upper delay cap (`cap <= DECORR_FAST_MAX_CAP`).
+/// - `u64` - Initial previous delay (`base_ms <= cap`).
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn fill_decorrelated_avx2_u32(
+    dst: *mut u64,
+    count: usize,
+    seed: u64,
+    lo: u64,
+    cap: u64,
+    mut prev: u64,
+) {
+    let lo_v: __m256i = _mm256_set1_epi32(seed as i32);
+    let hi_v: __m256i = _mm256_set1_epi32((seed >> 32) as i32);
+    let off_v: __m256i = _mm256_set_epi32(
+        0xf1bb_cdc8u32 as i32,
+        0x5384_540fu32 as i32,
+        0xb54c_da56u32 as i32,
+        0x1715_609du32 as i32,
+        0x78dd_e6e4u32 as i32,
+        0xdaa6_6d2bu32 as i32,
+        0x3c6e_f372u32 as i32,
+        0x9e37_79b9u32 as i32,
+    );
+    let salt_v: __m256i = _mm256_set_epi32(
+        0xa0b4_28dbu32 as i32,
+        0xe703_7ed1u32 as i32,
+        0x07bb_0142u32 as i32,
+        0x6c62_272eu32 as i32,
+        0x2722_0a95u32 as i32,
+        0x517c_c1b7u32 as i32,
+        0x94d0_49bbu32 as i32,
+        0xbf58_476du32 as i32,
+    );
+    let lane_mix: __m256i = _mm256_add_epi32(lo_v, off_v);
+    let lane_hi: __m256i = _mm256_xor_si256(hi_v, salt_v);
+    let mut s0: __m256i = _mm256_or_si256(lane_mix, _mm256_set1_epi32(1));
+    let mut s1: __m256i = lane_hi;
+    let mut s2: __m256i = _mm256_xor_si256(lane_mix, _mm256_srli_epi32::<13>(lane_hi));
+    let mut s3: __m256i = _mm256_add_epi32(lane_hi, _mm256_slli_epi32::<7>(lane_mix));
+    let warm_t: __m256i = _mm256_slli_epi32::<9>(s1);
+    s2 = _mm256_xor_si256(s2, s0);
+    s3 = _mm256_xor_si256(s3, s1);
+    s1 = _mm256_xor_si256(s1, s2);
+    s0 = _mm256_xor_si256(s0, s3);
+    s2 = _mm256_xor_si256(s2, warm_t);
+    s3 = _mm256_or_si256(_mm256_slli_epi32::<11>(s3), _mm256_srli_epi32::<21>(s3));
+    let lo_m1: u64 = lo.wrapping_sub(1);
+    let mut buf: [u32; 8] = [0u32; 8];
+    let mut idx: usize = 0;
+    while idx < count {
+        let sum: __m256i = _mm256_add_epi32(s0, s3);
+        let rot7: __m256i =
+            _mm256_or_si256(_mm256_slli_epi32::<7>(sum), _mm256_srli_epi32::<25>(sum));
+        let r: __m256i = _mm256_add_epi32(rot7, s0);
+        let t: __m256i = _mm256_slli_epi32::<9>(s1);
+        s2 = _mm256_xor_si256(s2, s0);
+        s3 = _mm256_xor_si256(s3, s1);
+        s1 = _mm256_xor_si256(s1, s2);
+        s0 = _mm256_xor_si256(s0, s3);
+        s2 = _mm256_xor_si256(s2, t);
+        s3 = _mm256_or_si256(_mm256_slli_epi32::<11>(s3), _mm256_srli_epi32::<21>(s3));
+        unsafe {
+            _mm256_storeu_si256(buf.as_mut_ptr().cast::<__m256i>(), r);
+        }
+        let take: usize = (count - idx).min(8);
+        let mut k: usize = 0;
+        while k < take {
+            let rv: u64 = u64::from(unsafe { *buf.get_unchecked(k) });
+            prev = (lo + ((rv * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            unsafe {
+                dst.add(idx + k).write(prev);
+            }
+            k += 1;
+        }
+        idx += take;
     }
 }
 

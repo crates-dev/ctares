@@ -2294,3 +2294,189 @@ fn test_prehashed_cached_lease_hit_and_miss_deterministic() {
             .is_allowed()
     );
 }
+
+#[test]
+fn test_ext_lease_batch_and_prefetch_full_coverage() {
+    let low_pad_lim: Arc<KeyedRateLimiter<InlineKey>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 500).unwrap()),
+            4_096,
+        )
+        .unwrap(),
+    );
+    let pad_keys: Vec<String> = (0..192usize)
+        .map(|i: usize| format!("low-pad-{i:03}"))
+        .collect();
+    let pad_refs: Vec<&str> = pad_keys.iter().map(String::as_str).collect();
+    for &k in &pad_refs {
+        let _: RateLimitDecision = low_pad_lim.check_str_at_ns(k, 0);
+    }
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut pad_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let l: Arc<KeyedRateLimiter<InlineKey>> = Arc::clone(&low_pad_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar);
+        pad_handles.push(thread::spawn(move || {
+            b.wait();
+            for step in 0..10_000u64 {
+                let _: RateLimitDecision = l.check_str_at_ns("low-pad-000", step);
+            }
+        }));
+    }
+    for h in pad_handles {
+        h.join().unwrap();
+    }
+    let mut low_out: Vec<RateLimitDecision> = Vec::with_capacity(192);
+    low_pad_lim.check_str_batch_at_ns_into(&pad_refs, 20_000, &mut low_out);
+    assert_eq!(low_out.len(), 192);
+    let low_col_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 500).unwrap()),
+        4_096,
+    )
+    .unwrap();
+    let col_keys: Vec<CollidingKey> = (0..40u32).map(CollidingKey).collect();
+    let col_refs: Vec<&CollidingKey> = col_keys.iter().collect();
+    for k in &col_keys {
+        let _: RateLimitDecision = low_col_lim.check_at_ns(k, 0);
+    }
+    let col_res: Vec<RateLimitDecision> = low_col_lim.check_batch_at_ns(&col_refs, 100);
+    assert_eq!(col_res.len(), 40);
+    let race_lim: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(500, 10_000_000).unwrap()),
+            4_096,
+        )
+        .unwrap(),
+    );
+    let race_keys: Arc<Vec<String>> = Arc::new(
+        (0..40usize)
+            .map(|i: usize| format!("race-pf-{i:02}"))
+            .collect(),
+    );
+    for k in race_keys.iter() {
+        let _: RateLimitDecision = race_lim.check_at_ns(k.as_str(), 10);
+    }
+    let r_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let w_lim: Arc<KeyedRateLimiter<String>> = Arc::clone(&race_lim);
+    let w_bar: Arc<Barrier> = Arc::clone(&r_bar);
+    let writer: JoinHandle<()> = thread::spawn(move || {
+        w_bar.wait();
+        for step in 0..200u64 {
+            let _: usize = w_lim.evict_older_than_ns(step);
+            let _: RateLimitDecision = w_lim.check_at_ns(&format!("race-ins-{step}"), 100 + step);
+        }
+    });
+    r_bar.wait();
+    let race_refs: Vec<&str> = race_keys.iter().map(String::as_str).collect();
+    let race_toks: Vec<PrehashedKey<String>> = race_refs
+        .iter()
+        .map(|k: &&str| race_lim.prehash(*k))
+        .collect();
+    let race_tok_refs: Vec<&PrehashedKey<String>> = race_toks.iter().collect();
+    let mut race_out: Vec<RateLimitDecision> = Vec::with_capacity(40);
+    for step in 0..400u64 {
+        race_lim.check_batch_at_ns_into(&race_refs, 100 + step, &mut race_out);
+        race_lim.check_prehashed_batch_at_ns_into(&race_tok_refs, 100 + step, &mut race_out);
+    }
+    writer.join().unwrap();
+    let owned_ins_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(500, 10_000_000).unwrap()),
+        256,
+    )
+    .unwrap();
+    assert!(owned_ins_lim.check_at_ns("owned-seed", 10).is_allowed());
+    let fresh_tok: PrehashedKey<String> = owned_ins_lim.prehash("owned-fresh");
+    assert!(
+        owned_ins_lim
+            .check_prehashed_at_ns(&fresh_tok, 10)
+            .is_allowed()
+    );
+    let heap_ctrl_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 500).unwrap()),
+        4_096,
+    )
+    .unwrap();
+    let heap_keys: Vec<String> = (0..2_100usize)
+        .map(|i: usize| format!("heap-ctrl-{i:05}"))
+        .collect();
+    let heap_refs: Vec<&str> = heap_keys.iter().map(String::as_str).collect();
+    let mut heap_out: Vec<RateLimitDecision> = Vec::with_capacity(2_100);
+    heap_ctrl_lim.check_batch_at_ns_into(&heap_refs, 1_000, &mut heap_out);
+    heap_ctrl_lim.check_batch_at_ns_into(&heap_refs, 2_000, &mut heap_out);
+    assert_eq!(heap_out.len(), 2_100);
+    let odd_lim: KeyedRateLimiter<InlineKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(1_024, 10_000_000_000).unwrap()),
+        256,
+    )
+    .unwrap();
+    let odd_keys: [&str; 5] = ["odd-0", "odd-1", "odd-2", "odd-3", "odd-4"];
+    let mut odd_out: Vec<RateLimitDecision> = Vec::with_capacity(5);
+    odd_lim.check_str_batch_at_ns_into(&odd_keys, 100, &mut odd_out);
+    odd_lim.check_str_batch_at_ns_into(&odd_keys, 100, &mut odd_out);
+    odd_lim.check_str_batch_at_ns_into(&odd_keys, 100, &mut odd_out);
+    assert_eq!(odd_out.len(), 5);
+    assert!(odd_out[4].is_allowed());
+    assert!(
+        odd_lim
+            .check_str_n_at_ns("odd-exhaust", 100, 1_000)
+            .is_allowed()
+    );
+    let ex_keys: [&str; 5] = ["odd-0", "odd-1", "odd-2", "odd-3", "odd-exhaust"];
+    odd_lim.check_str_batch_at_ns_into(&ex_keys, 100, &mut odd_out);
+    assert!(odd_out[4].is_allowed());
+    let pre_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(1_024, 10_000_000_000).unwrap()),
+        256,
+    )
+    .unwrap();
+    let other_pre_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(1_024, 10_000_000_000).unwrap()),
+        256,
+    )
+    .unwrap();
+    let p_toks: Vec<PrehashedKey<String>> = (0..5usize)
+        .map(|i: usize| pre_lim.prehash(&format!("pre-odd-{i}")))
+        .collect();
+    let p_refs: Vec<&PrehashedKey<String>> = p_toks.iter().collect();
+    let mut p_out: Vec<RateLimitDecision> = Vec::with_capacity(5);
+    pre_lim.check_prehashed_batch_at_ns_into(&p_refs, 100, &mut p_out);
+    pre_lim.check_prehashed_batch_at_ns_into(&p_refs, 100, &mut p_out);
+    pre_lim.check_prehashed_batch_at_ns_into(&p_refs, 100, &mut p_out);
+    assert_eq!(p_out.len(), 5);
+    assert!(p_out[4].is_allowed());
+    let bad0: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-0");
+    let bad1: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-1");
+    let bad4: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-4");
+    let mix_refs: [&PrehashedKey<String>; 5] = [&bad0, &bad1, &p_toks[2], &p_toks[3], &bad4];
+    pre_lim.check_prehashed_batch_at_ns_into(&mix_refs, 100, &mut p_out);
+    assert_eq!(p_out.len(), 5);
+    assert!(
+        pre_lim
+            .check_n_at_ns("pre-exhaust", 100, 1_000)
+            .is_allowed()
+    );
+    let ex_tok: PrehashedKey<String> = pre_lim.prehash("pre-exhaust");
+    let ex_pre_refs: [&PrehashedKey<String>; 5] =
+        [&p_toks[0], &p_toks[1], &p_toks[2], &p_toks[3], &ex_tok];
+    pre_lim.check_prehashed_batch_at_ns_into(&ex_pre_refs, 100, &mut p_out);
+    assert!(p_out[4].is_allowed());
+    let pre_col_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(1_024, 10_000_000_000).unwrap()),
+        256,
+    )
+    .unwrap();
+    let pc_keys: Vec<CollidingKey> = (0..6u32).map(CollidingKey).collect();
+    for k in &pc_keys {
+        assert!(pre_col_lim.check_at_ns(k, 100).is_allowed());
+    }
+    let pc_toks: Vec<PrehashedKey<CollidingKey>> = pc_keys
+        .iter()
+        .map(|k: &CollidingKey| pre_col_lim.prehash(k))
+        .collect();
+    let pc_refs: Vec<&PrehashedKey<CollidingKey>> = pc_toks.iter().collect();
+    let mut pc_out: Vec<RateLimitDecision> = Vec::with_capacity(6);
+    pre_col_lim.check_prehashed_batch_at_ns_into(&pc_refs, 100, &mut pc_out);
+    pre_col_lim.check_prehashed_batch_at_ns_into(&pc_refs, 100, &mut pc_out);
+    assert_eq!(pc_out.len(), 6);
+    assert!(pc_out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+}

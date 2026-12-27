@@ -128,13 +128,13 @@ pub(crate) const CTRL_LANE_SHIFT: u32 = 3;
 /// Number of fully-associative thread-private lease slots stored inside each `ReaderSlot`.
 pub(crate) const LEASE_CACHE_WAYS: usize = 4;
 
-/// Number of 4-way sets in the lazily allocated thread-private extended lease table (`512 * 4 = 2048` slots).
-pub(crate) const EXT_LEASE_SETS: usize = 512;
+/// Number of 4-way sets in the lazily allocated thread-private extended lease table (`1024 * 4 = 4096` slots).
+pub(crate) const EXT_LEASE_SETS: usize = 1024;
 
 /// Bitmask mapping key hashes into extended lease sets (`0..EXT_LEASE_SETS`).
 pub(crate) const EXT_LEASE_SET_MASK: usize = EXT_LEASE_SETS - 1;
 
-/// Total slots in the lazily allocated thread-private extended lease table (`2048 * 64B = 128 KiB`).
+/// Total slots in the lazily allocated thread-private extended lease table (`4096 * 64B = 256 KiB`).
 pub(crate) const EXT_LEASE_SLOTS: usize = EXT_LEASE_SETS * LEASE_CACHE_WAYS;
 
 /// CAS contention events before a compact shard auto-promotes its entries to 128-byte cache-line isolation.

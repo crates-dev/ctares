@@ -106,7 +106,7 @@ pub(crate) struct LeaseState<K> {
     pub(crate) key: MaybeUninit<K>,
 }
 
-/// 4-way inline + lazily allocated 2048-slot 4-way set-associative thread-private lease cache.
+/// 4-way inline + lazily allocated 4096-slot 4-way set-associative thread-private lease cache.
 pub(crate) struct LeaseCache<K> {
     /// Bitmask of inline ways with active bindings (`bit i` set iff `slots[i].entry_addr != 0`).
     pub(crate) active_mask: u8,
@@ -114,9 +114,9 @@ pub(crate) struct LeaseCache<K> {
     pub(crate) hashes: [u64; LEASE_CACHE_WAYS],
     /// Four inline fully-associative hot-key lease slots for small hot sets.
     pub(crate) slots: [LeaseState<K>; LEASE_CACHE_WAYS],
-    /// Lazily allocated 512-set x 4-way extended lease table activated when >4 keys contend.
+    /// Lazily allocated 1024-set x 4-way extended lease table activated when >4 keys contend.
     pub(crate) ext: Option<Box<[LeaseState<K>]>>,
-    /// Compact 16 KiB per-set hash tag matrix mirroring `ext` for single-line 4-way lookup.
+    /// Compact 32 KiB per-set hash tag matrix mirroring `ext` for single-line 4-way lookup.
     pub(crate) ext_hashes: Option<Box<[[u64; LEASE_CACHE_WAYS]]>>,
 }
 

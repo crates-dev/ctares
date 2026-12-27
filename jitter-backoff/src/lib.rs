@@ -12,8 +12,8 @@ pub use {backoff::*, budget::*, header::*};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
     uint32x2_t, uint32x4_t, uint64x2_t, vaddq_u32, vaddq_u64, vdupq_n_u32, vdupq_n_u64, veorq_u32,
-    vget_low_u32, vld1q_u32, vmull_high_u32, vmull_u32, vorrq_u32, vshlq_n_u32, vshrq_n_u32,
-    vshrq_n_u64, vsriq_n_u32, vst1q_u64,
+    vget_low_u32, vgetq_lane_u32, vld1q_u32, vmull_high_u32, vmull_u32, vorrq_u32, vshlq_n_u32,
+    vshrq_n_u32, vshrq_n_u64, vsriq_n_u32, vst1q_u64,
 };
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
 use std::arch::x86_64::{
