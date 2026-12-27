@@ -88,6 +88,77 @@ pub(crate) const IPV4_SHUFFLE_81: [[u8; 16]; 81] = {
     table
 };
 
+/// Multiplicative perfect-hash constant mapping all 81 valid 16-bit IPv4 `(dot_mask | (1 << ip_len))` patterns into 256 slots without collisions.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_PAT_HASH_MAGIC: u32 = 0x1F84_24BD;
+
+/// 256-entry L1-resident perfect-hash lookup table mapping `(dot_mask | (1 << ip_len))` to `(expected_pattern, slot)` for all 81 valid IPv4 layouts.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_PAT_LUT: [(u16, u8); 256] = {
+    let mut table: [(u16, u8); 256] = [(0u16, 0u8); 256];
+    let mut l0: usize = 1;
+    while l0 <= 3 {
+        let mut l1: usize = 1;
+        while l1 <= 3 {
+            let mut l2: usize = 1;
+            while l2 <= 3 {
+                let mut l3: usize = 1;
+                while l3 <= 3 {
+                    let d0: usize = l0;
+                    let d1: usize = l0 + 1 + l1;
+                    let d2: usize = l0 + 1 + l1 + 1 + l2;
+                    let ip_len: usize = l0 + l1 + l2 + l3 + 3;
+                    let mut pat: u16 = (1u32 << d0) as u16;
+                    pat |= (1u32 << d1) as u16;
+                    pat |= (1u32 << d2) as u16;
+                    pat |= (1u32 << ip_len) as u16;
+                    let slot: u8 = ((l0 - 1) * 27 + (l1 - 1) * 9 + (l2 - 1) * 3 + (l3 - 1)) as u8;
+                    let h: usize = ((pat as u32).wrapping_mul(IPV4_PAT_HASH_MAGIC) >> 24) as usize;
+                    table[h] = (pat, slot);
+                    l3 += 1;
+                }
+                l2 += 1;
+            }
+            l1 += 1;
+        }
+        l0 += 1;
+    }
+    table
+};
+
+/// 81-entry valid octet span table (`255 - min`) paired with `IPV4_MIN_81` for single-compare range validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_SPAN_81: [[u16; 8]; 81] = {
+    let mut table: [[u16; 8]; 81] = [[0u16; 8]; 81];
+    let spans: [u16; 3] = [255, 245, 155];
+    let mut l0: usize = 0;
+    while l0 < 3 {
+        let mut l1: usize = 0;
+        while l1 < 3 {
+            let mut l2: usize = 0;
+            while l2 < 3 {
+                let mut l3: usize = 0;
+                while l3 < 3 {
+                    let slot: usize = l0 * 27 + l1 * 9 + l2 * 3 + l3;
+                    table[slot][0] = spans[l0];
+                    table[slot][1] = spans[l1];
+                    table[slot][2] = spans[l2];
+                    table[slot][3] = spans[l3];
+                    table[slot][4] = spans[l0];
+                    table[slot][5] = spans[l1];
+                    table[slot][6] = spans[l2];
+                    table[slot][7] = spans[l3];
+                    l3 += 1;
+                }
+                l2 += 1;
+            }
+            l1 += 1;
+        }
+        l0 += 1;
+    }
+    table
+};
+
 /// 81-entry minimum valid octet value table (`0` for 1-digit, `10` for 2-digit, `100` for 3-digit) rejecting leading zeros branchlessly.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const IPV4_MIN_81: [[u16; 8]; 81] = {

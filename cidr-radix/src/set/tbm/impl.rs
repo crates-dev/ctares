@@ -4578,7 +4578,9 @@ impl<V> TbmTrie<V> {
                         )
                     };
                 }
-                let cur_or: u32 = (cur_e0 | cur_e1) | (cur_e2 | cur_e3);
+                let cur_lo: u32 = cur_e0 | cur_e1;
+                let cur_hi: u32 = cur_e2 | cur_e3;
+                let cur_or: u32 = cur_lo | cur_hi;
                 if (cur_or as i32) >= 0 {
                     unsafe {
                         Self::write_resolved_4(
@@ -4588,39 +4590,87 @@ impl<V> TbmTrie<V> {
                         );
                     }
                 } else {
-                    let es: [u32; 4] = [cur_e0, cur_e1, cur_e2, cur_e3];
-                    let mut ws: [u32; 4] = [0; 4];
-                    let mut all_inline: bool = true;
-                    let mut k: usize = 0;
-                    while k < 4 {
-                        let ce: u32 = es[k];
-                        if (ce as i32) >= 0 {
-                            ws[k] = ce;
-                        } else if (ce & TBM_L32_LEAF_FLAG) == 0 {
-                            let ext: u64 = unsafe {
-                                *dir_l32_ext_ptr.add((ce & TBM_L32_PAYLOAD_MASK) as usize)
-                            };
-                            if (ext as i64) >= 0 {
-                                let raw: u128 = to_u128(unsafe { *items.get_unchecked(i + k) });
-                                ws[k] = Self::eval_inline_leaf(ext, (raw >> 64) as u32);
+                    let leaf_lo: u32 = (cur_e0 & TBM_L32_LEAF_FLAG) | (cur_e1 & TBM_L32_LEAF_FLAG);
+                    let leaf_hi: u32 = (cur_e2 & TBM_L32_LEAF_FLAG) | (cur_e3 & TBM_L32_LEAF_FLAG);
+                    let leaf_any: u32 = leaf_lo | leaf_hi;
+                    if leaf_any == 0 {
+                        let x0: u64 = unsafe {
+                            *dir_l32_ext_ptr.add(if (cur_e0 as i32) < 0 {
+                                (cur_e0 & TBM_L32_PAYLOAD_MASK) as usize
                             } else {
-                                all_inline = false;
-                                break;
+                                0
+                            })
+                        };
+                        let x1: u64 = unsafe {
+                            *dir_l32_ext_ptr.add(if (cur_e1 as i32) < 0 {
+                                (cur_e1 & TBM_L32_PAYLOAD_MASK) as usize
+                            } else {
+                                0
+                            })
+                        };
+                        let x2: u64 = unsafe {
+                            *dir_l32_ext_ptr.add(if (cur_e2 as i32) < 0 {
+                                (cur_e2 & TBM_L32_PAYLOAD_MASK) as usize
+                            } else {
+                                0
+                            })
+                        };
+                        let x3: u64 = unsafe {
+                            *dir_l32_ext_ptr.add(if (cur_e3 as i32) < 0 {
+                                (cur_e3 & TBM_L32_PAYLOAD_MASK) as usize
+                            } else {
+                                0
+                            })
+                        };
+                        let x_lo: u64 = x0 | x1;
+                        let x_hi: u64 = x2 | x3;
+                        if ((x_lo | x_hi) as i64) >= 0 {
+                            let ws: [u32; 4] = [
+                                if (cur_e0 as i32) < 0 {
+                                    let raw: u128 = to_u128(unsafe { *items.get_unchecked(i) });
+                                    Self::eval_inline_leaf(x0, (raw >> 64) as u32)
+                                } else {
+                                    cur_e0
+                                },
+                                if (cur_e1 as i32) < 0 {
+                                    let raw: u128 = to_u128(unsafe { *items.get_unchecked(i + 1) });
+                                    Self::eval_inline_leaf(x1, (raw >> 64) as u32)
+                                } else {
+                                    cur_e1
+                                },
+                                if (cur_e2 as i32) < 0 {
+                                    let raw: u128 = to_u128(unsafe { *items.get_unchecked(i + 2) });
+                                    Self::eval_inline_leaf(x2, (raw >> 64) as u32)
+                                } else {
+                                    cur_e2
+                                },
+                                if (cur_e3 as i32) < 0 {
+                                    let raw: u128 = to_u128(unsafe { *items.get_unchecked(i + 3) });
+                                    Self::eval_inline_leaf(x3, (raw >> 64) as u32)
+                                } else {
+                                    cur_e3
+                                },
+                            ];
+                            unsafe {
+                                Self::write_resolved_4(values, ws, dst.add(i));
                             }
                         } else {
-                            all_inline = false;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    if all_inline {
-                        unsafe {
-                            Self::write_resolved_4(values, ws, dst.add(i));
+                            self.resolve_v6_quad_tagged_cold(
+                                items,
+                                i,
+                                [cur_e0, cur_e1, cur_e2, cur_e3],
+                                &to_u128,
+                                unsafe { dst.add(i) },
+                            );
                         }
                     } else {
-                        self.resolve_v6_quad_tagged_cold(items, i, es, &to_u128, unsafe {
-                            dst.add(i)
-                        });
+                        self.resolve_v6_quad_tagged_cold(
+                            items,
+                            i,
+                            [cur_e0, cur_e1, cur_e2, cur_e3],
+                            &to_u128,
+                            unsafe { dst.add(i) },
+                        );
                     }
                 }
                 i += 4;

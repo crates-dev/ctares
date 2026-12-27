@@ -540,6 +540,10 @@ impl JwtTlsScratch {
             batch_prefix_byte_off: 0,
             batch_prefix_inner_state: [0u32; 8],
             batch_max_sub_len: 0,
+            verify_prefix_bytes: [0u8; 96],
+            verify_blk0_state: [0u32; 8],
+            verify_blk1_state: [0u32; 8],
+            verify_prefix_blocks: 0,
             json_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
             payload_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
         }
@@ -671,6 +675,7 @@ impl JwtTlsScratch {
             #[cfg(any(target_feature = "sha2", target_os = "macos"))]
             hdr_w01_pre,
             batch_prefix_ready,
+            verify_prefix_blocks,
             ..
         } = self;
         let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_midstate(key_bytes);
@@ -700,6 +705,7 @@ impl JwtTlsScratch {
         }
         *hmac_ready = true;
         *batch_prefix_ready = false;
+        *verify_prefix_blocks = 0;
     }
 
     /// Formats a `usize` as ASCII decimal digits directly into a stack slice and returns bytes written.
@@ -890,34 +896,12 @@ impl JwtTlsScratch {
         #[cfg(target_arch = "aarch64")]
         #[cfg(target_endian = "little")]
         #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-        let verified: bool = {
-            let Self {
-                inner_state,
-                outer_state,
-                hdr_w01_pre,
-                ..
-            } = self;
-            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `message` starts with `HS256_HEADER_PREFIX`.
-            unsafe {
-                hmac_sha256_verify_b64_hdr_aarch64(
-                    inner_state,
-                    hdr_w01_pre,
-                    outer_state,
-                    message,
-                    sig_b64,
-                )
-            }
-        };
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target and `message` starts with `HS256_HEADER_PREFIX`.
+        let verified: bool =
+            unsafe { hmac_sha256_verify_b64_cached_aarch64(self, message, sig_b64) };
         #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
         #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-        let verified: bool = {
-            let Self {
-                inner_state,
-                outer_state,
-                ..
-            } = self;
-            hmac_sha256_verify_b64(inner_state, outer_state, message, sig_b64)
-        };
+        let verified: bool = hmac_sha256_verify_b64_cached_portable(self, message, sig_b64);
         if verified {
             return Ok(true);
         }
@@ -1086,55 +1070,79 @@ impl JwtTlsScratch {
     ) -> String {
         let sub_bytes: &[u8] = sub.as_bytes();
         let iss_bytes: &[u8] = iss.as_bytes();
-        if JSON_SUB_PREFIX.len()
-            + sub_bytes.len()
-            + JSON_ISS_PREFIX.len()
+        if JSON_ISS_FIRST_PREFIX.len()
             + iss_bytes.len()
             + JSON_TS_TAIL_BUF_LEN
+            + JSON_SUB_LAST_PREFIX.len()
+            + sub_bytes.len()
+            + JSON_SUB_LAST_SUFFIX.len()
             <= STACK_JSON_BUF_LEN
             && !Self::needs_json_escape(sub_bytes)
             && !Self::needs_json_escape(iss_bytes)
         {
-            let tail_hit: bool = {
-                let Self {
-                    last_exp,
-                    last_now,
-                    ts_tail_ready,
-                    ..
-                } = self;
-                *ts_tail_ready && ((*last_exp ^ exp) | (*last_now ^ now)) == 0
-            };
-            if !tail_hit {
-                self.set_ts_tail_slow(exp, now);
-            }
-            let tail_len: usize = {
-                let Self { ts_tail_len, .. } = self;
-                *ts_tail_len
-            };
-            let mut stack_json: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+            let (
+                prefix_inner_state,
+                outer_state,
+                prefix_byte_off,
+                b64_prefix_len,
+                rem_raw_len,
+                _,
+            ): ([u32; 8], [u32; 8], usize, usize, usize, usize) =
+                self.prepare_batch_prefix_template(iss_bytes, exp, now, key);
+            let tail_raw_len: usize = rem_raw_len + sub_bytes.len() + JSON_SUB_LAST_SUFFIX.len();
+            let tail_b64_len: usize = Self::b64url_encoded_len(tail_raw_len);
+            let signed_len: usize = b64_prefix_len + tail_b64_len;
+            let total_len: usize = signed_len + 1 + HS256_SIGNATURE_B64_LEN;
+            let mut tail_raw: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
                 [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-            let base_ptr: *mut u8 = stack_json.as_mut_ptr().cast::<u8>();
-            let mut off: usize = 0;
-            // SAFETY: Total written length is bounded by `STACK_JSON_BUF_LEN` and every byte in `0..off` is initialized.
-            let payload_slice: &[u8] = unsafe {
-                let Self { ts_tail_buf, .. } = self;
-                copy_nonoverlapping(JSON_SUB_PREFIX.as_ptr(), base_ptr, JSON_SUB_PREFIX.len());
-                off += JSON_SUB_PREFIX.len();
-                copy_short_bytes(sub_bytes.as_ptr(), base_ptr.add(off), sub_bytes.len());
-                off += sub_bytes.len();
+            let mut out: Vec<u8> = Vec::with_capacity(total_len);
+            let dst: *mut u8 = out.as_mut_ptr();
+            let Self {
+                batch_b64_prefix,
+                batch_rem_raw,
+                ..
+            } = self;
+            // SAFETY: `b64_prefix_len >= 37`, `tail_raw_len <= STACK_JSON_BUF_LEN`, and `out` has capacity `total_len`.
+            unsafe {
+                copy_prefix_bytes_inline(batch_b64_prefix.as_ptr(), dst, b64_prefix_len);
+                let tp: *mut u8 = tail_raw.as_mut_ptr().cast::<u8>();
+                let mut r: usize = 0;
+                while r < rem_raw_len {
+                    *tp.add(r) = *batch_rem_raw.get_unchecked(r);
+                    r += 1;
+                }
+                copy_short_bytes(sub_bytes.as_ptr(), tp.add(rem_raw_len), sub_bytes.len());
                 copy_nonoverlapping(
-                    JSON_ISS_PREFIX.as_ptr(),
-                    base_ptr.add(off),
-                    JSON_ISS_PREFIX.len(),
+                    JSON_SUB_LAST_SUFFIX.as_ptr(),
+                    tp.add(rem_raw_len + sub_bytes.len()),
+                    JSON_SUB_LAST_SUFFIX.len(),
                 );
-                off += JSON_ISS_PREFIX.len();
-                copy_short_bytes(iss_bytes.as_ptr(), base_ptr.add(off), iss_bytes.len());
-                off += iss_bytes.len();
-                copy_short_bytes(ts_tail_buf.as_ptr(), base_ptr.add(off), tail_len);
-                off += tail_len;
-                slice::from_raw_parts(base_ptr, off)
-            };
-            return self.finalize_hs256_slice(payload_slice, key);
+                let tail_slice: &[u8] = slice::from_raw_parts(tp, tail_raw_len);
+                b64url_encode_raw(tail_slice, dst.add(b64_prefix_len));
+                out.set_len(signed_len);
+                *dst.add(signed_len) = JWT_DOT_BYTE;
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_endian = "little")]
+                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                hmac_sha256_b64_into_prefixed_aarch64(
+                    &prefix_inner_state,
+                    &outer_state,
+                    &out,
+                    prefix_byte_off,
+                    dst.add(signed_len + 1),
+                );
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+                hmac_sha256_b64_into_prefixed_portable(
+                    &prefix_inner_state,
+                    &outer_state,
+                    &out,
+                    prefix_byte_off,
+                    dst.add(signed_len + 1),
+                );
+                out.set_len(total_len);
+                return String::from_utf8_unchecked(out);
+            }
         }
         self.encode_standard_hs256_slow(sub, iss, exp, now, key)
     }
@@ -3899,6 +3907,66 @@ impl JwtService {
         }
     }
 
+    /// Cold slow path decoding and validating a subject from an oversized or non-canonical JWT payload.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut JwtTlsScratch` - Thread-local scratch state providing the reusable payload buffer.
+    /// - `&[u8]` - Base64URL-encoded payload segment.
+    /// - `&Validation` - Active JWT validation settings.
+    /// - `u64` - Cached current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<String, JwtValidationError>>` - Extracted subject or validation error, or `None` to fall back.
+    #[cold]
+    #[inline(never)]
+    fn get_subject_payload_slow(
+        scratch: &mut JwtTlsScratch,
+        payload_b64: &[u8],
+        validation: &Validation,
+        now: u64,
+    ) -> Option<Result<String, JwtValidationError>> {
+        let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
+        payload_buf.clear();
+        if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
+            return None;
+        }
+        let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
+        if let Some((sub, iss, exp, _, nbf)) = parse_standard_claims_fast(payload_slice) {
+            let check_res: Result<(), JwtValidationError> =
+                JwtTlsScratch::validate_standard_claims(validation, now, exp, Some(nbf), sub, iss);
+            let result: Option<Result<String, JwtValidationError>> = match check_res {
+                Ok(()) => Some(Ok(sub.to_owned())),
+                Err(err) => Some(Err(err)),
+            };
+            scratch.trim_payload_buf();
+            return result;
+        }
+        if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
+            return None;
+        }
+        let parsed: BorrowedStandardValidate<'_> = match serde_json::from_slice(payload_slice) {
+            Ok(claims) => claims,
+            Err(_) => return None,
+        };
+        let _: usize = parsed.iat;
+        let check_res: Result<(), JwtValidationError> = JwtTlsScratch::validate_standard_claims(
+            validation,
+            now,
+            parsed.exp,
+            Some(parsed.nbf),
+            parsed.sub.as_ref(),
+            parsed.iss.as_ref(),
+        );
+        let result: Option<Result<String, JwtValidationError>> = match check_res {
+            Ok(()) => Some(Ok(parsed.sub.into_owned())),
+            Err(err) => Some(Err(err)),
+        };
+        scratch.trim_payload_buf();
+        result
+    }
+
     /// Non-generic core for extracting the subject from a JWT token slice.
     ///
     /// # Arguments
@@ -3908,6 +3976,7 @@ impl JwtService {
     /// # Returns
     ///
     /// - `Result<String, String>` - The subject on success, or an error message on failure.
+    #[inline]
     fn get_subject_from_token_str(&self, token_str: &str) -> Result<String, String> {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
@@ -3944,53 +4013,7 @@ impl JwtService {
                         };
                     }
                 }
-                let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
-                payload_buf.clear();
-                if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
-                    return None;
-                }
-                let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
-                if let Some((sub, iss, exp, _, nbf)) = parse_standard_claims_fast(payload_slice) {
-                    let check_res: Result<(), JwtValidationError> =
-                        JwtTlsScratch::validate_standard_claims(
-                            validation,
-                            now,
-                            exp,
-                            Some(nbf),
-                            sub,
-                            iss,
-                        );
-                    let result: Option<Result<String, JwtValidationError>> = match check_res {
-                        Ok(()) => Some(Ok(sub.to_owned())),
-                        Err(err) => Some(Err(err)),
-                    };
-                    scratch.trim_payload_buf();
-                    return result;
-                }
-                if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
-                    return None;
-                }
-                let parsed: BorrowedStandardValidate<'_> =
-                    match serde_json::from_slice(payload_slice) {
-                        Ok(claims) => claims,
-                        Err(_) => return None,
-                    };
-                let _: usize = parsed.iat;
-                let check_res: Result<(), JwtValidationError> =
-                    JwtTlsScratch::validate_standard_claims(
-                        validation,
-                        now,
-                        parsed.exp,
-                        Some(parsed.nbf),
-                        parsed.sub.as_ref(),
-                        parsed.iss.as_ref(),
-                    );
-                let result: Option<Result<String, JwtValidationError>> = match check_res {
-                    Ok(()) => Some(Ok(parsed.sub.into_owned())),
-                    Err(err) => Some(Err(err)),
-                };
-                scratch.trim_payload_buf();
-                result
+                Self::get_subject_payload_slow(scratch, payload_b64, validation, now)
             });
         if let Some(outcome) = fast_result {
             return outcome.map_err(|e: JwtValidationError| e.to_string());
@@ -4458,6 +4481,41 @@ impl JwtService {
         }
     }
 
+    /// Cold slow path decoding an oversized extra-claims payload via the reusable heap buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut JwtTlsScratch` - Thread-local scratch state providing the reusable payload buffer.
+    /// - `&[u8]` - Base64URL-encoded payload segment.
+    /// - `&Validation` - Active JWT validation settings.
+    /// - `u64` - Cached current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<ExtraJwtClaims, JwtValidationError>>` - Parsed extra claims or validation error, or `None` to fall back.
+    #[cold]
+    #[inline(never)]
+    fn validate_token_extra_payload_slow(
+        scratch: &mut JwtTlsScratch,
+        payload_b64: &[u8],
+        validation: &Validation,
+        now: u64,
+    ) -> Option<Result<ExtraJwtClaims, JwtValidationError>> {
+        let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
+        payload_buf.clear();
+        if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
+            return None;
+        }
+        let outcome: Option<Result<ExtraJwtClaims, JwtValidationError>> =
+            Self::parse_extra_claims_from_payload(
+                scratch.get_payload_buf().as_slice(),
+                validation,
+                now,
+            );
+        scratch.trim_payload_buf();
+        outcome
+    }
+
     /// Non-generic core for validating a JWT token slice and returning its extra claims.
     ///
     /// # Arguments
@@ -4467,6 +4525,7 @@ impl JwtService {
     /// # Returns
     ///
     /// - `Result<ExtraJwtClaims, JwtValidationError>` - The claims with extra fields on success, or a validation error on failure.
+    #[inline]
     fn validate_token_with_extra_claims_str(
         &self,
         token_str: &str,
@@ -4498,19 +4557,7 @@ impl JwtService {
                     };
                     return Self::parse_extra_claims_from_payload(payload_slice, validation, now);
                 }
-                let payload_buf: &mut Vec<u8> = scratch.get_mut_payload_buf();
-                payload_buf.clear();
-                if !JwtTlsScratch::b64url_decode_into(payload_b64, payload_buf) {
-                    return None;
-                }
-                let outcome: Option<Result<ExtraJwtClaims, JwtValidationError>> =
-                    Self::parse_extra_claims_from_payload(
-                        scratch.get_payload_buf().as_slice(),
-                        validation,
-                        now,
-                    );
-                scratch.trim_payload_buf();
-                outcome
+                Self::validate_token_extra_payload_slow(scratch, payload_b64, validation, now)
             });
         if let Some(outcome) = fast_result {
             return outcome;

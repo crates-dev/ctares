@@ -71,7 +71,6 @@ pub(crate) const YAML_FORBIDDEN_LUT: [u8; 256] = {
     }
     lut[b'\r' as usize] = 1;
     lut[b'\t' as usize] = 1;
-    lut[YAML_BYTE_HASH as usize] = 1;
     lut[YAML_BYTE_SQUOTE as usize] = 1;
     lut[YAML_BYTE_BACKSLASH as usize] = 1;
     lut[YAML_BYTE_DOLLAR as usize] = 1;

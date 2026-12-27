@@ -122,6 +122,75 @@ pub(crate) const SCALAR_KEY_BYTES: usize = 18;
 /// Stack byte buffer capacity for zero-allocation ASCII character n-gram hashing.
 pub(crate) const ASCII_NGRAM_STACK_CAP: usize = 64;
 
+/// Fixed 64-slot block size eligible for compact 128-byte `[u16; 64]` voting and NEON tree-max argmax.
+pub(crate) const VOTE_U16_BLOCK_SIZE: u16 = 64;
+
+/// Maximum feature count per list guaranteeing `u16` vote accumulation cannot overflow (`8192 * 6 < 65535`).
+pub(crate) const VOTE_U16_SAFE_MAX_FEATURES: usize = 8_192;
+
+/// Bit weights collapsing 64 equal-to-max byte lanes into a single `u64` bitmask via `vpaddq_u8`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const VOTE_BIT_WEIGHTS_16: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Flag in [`ASCII_CLASS_LUT`] marking bytes belonging to compound ASCII words.
+pub(crate) const ASCII_WORD_BIT: u8 = 1 << 0;
+
+/// Flag in [`ASCII_CLASS_LUT`] marking ASCII uppercase letters (`A..=Z`).
+pub(crate) const ASCII_UPPER_BIT: u8 = 1 << 1;
+
+/// Flag in [`ASCII_CLASS_LUT`] marking ASCII decimal digits (`0..=9`).
+pub(crate) const ASCII_DIGIT_BIT: u8 = 1 << 2;
+
+/// Flag in [`ASCII_CLASS_LUT`] marking compound separator bytes (`-` and `.`).
+pub(crate) const ASCII_SEP_BIT: u8 = 1 << 3;
+
+/// Flag in [`ASCII_CLASS_LUT`] marking outer word punctuation bytes (`'`, `-`, `.`).
+pub(crate) const ASCII_OUTER_BIT: u8 = 1 << 4;
+
+/// Flag in [`ASCII_CLASS_LUT`] marking ASCII bytes qualifying a token for character n-gram emission.
+pub(crate) const ASCII_NGRAM_OK_BIT: u8 = 1 << 5;
+
+/// Single-lookup 256-byte ASCII character classification table for zero-branch `scan_ascii`.
+pub(crate) const ASCII_CLASS_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0u8; 256];
+    let mut b: usize = 0;
+    while b < 128 {
+        let ch: u8 = b as u8;
+        let mut flags: u8 = 0;
+        if ch.is_ascii_lowercase() {
+            flags |= ASCII_WORD_BIT;
+            flags |= ASCII_NGRAM_OK_BIT;
+        } else if ch.is_ascii_uppercase() {
+            flags |= ASCII_WORD_BIT;
+            flags |= ASCII_UPPER_BIT;
+            flags |= ASCII_NGRAM_OK_BIT;
+        } else if ch.is_ascii_digit() {
+            flags |= ASCII_WORD_BIT;
+            flags |= ASCII_DIGIT_BIT;
+        } else if ch == b'_' {
+            flags |= ASCII_WORD_BIT;
+            flags |= ASCII_NGRAM_OK_BIT;
+        } else if ch == b'-' {
+            flags |= ASCII_WORD_BIT;
+            flags |= ASCII_SEP_BIT;
+            flags |= ASCII_OUTER_BIT;
+            flags |= ASCII_NGRAM_OK_BIT;
+        } else if ch == b'.' {
+            flags |= ASCII_WORD_BIT;
+            flags |= ASCII_SEP_BIT;
+            flags |= ASCII_OUTER_BIT;
+        } else if ch == b'\'' {
+            flags |= ASCII_WORD_BIT;
+            flags |= ASCII_OUTER_BIT;
+            flags |= ASCII_NGRAM_OK_BIT;
+        }
+        lut[b] = flags;
+        b += 1;
+    }
+    lut
+};
+
 /// Index separating sorted ASCII English stopwords from CJK stopwords in [`STOPWORDS`].
 pub(crate) const STOPWORD_ASCII_END: usize = 122;
 

@@ -625,27 +625,17 @@ impl Ipv4Cidr {
                 vandq_u8(is_dot, active),
                 vld1q_u8(IPV4_DOT_BIT_WEIGHTS.as_ptr()),
             );
-            let dot_mask: u32 = u32::from(vaddv_u8(vget_low_u8(dot_bits)))
-                | (u32::from(vaddv_u8(vget_high_u8(dot_bits))) << 8);
-            if dot_mask.count_ones() != 3 {
+            let p1: uint8x16_t = vpaddq_u8(dot_bits, dot_bits);
+            let p2: uint8x16_t = vpaddq_u8(p1, p1);
+            let p3: uint8x16_t = vpaddq_u8(p2, p2);
+            let dot_mask: u16 = vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0);
+            let pat: u16 = dot_mask | (1u16 << ip_len);
+            let h: usize = (u32::from(pat).wrapping_mul(IPV4_PAT_HASH_MAGIC) >> 24) as usize;
+            let (exp_pat, slot_u8): (u16, u8) = *IPV4_PAT_LUT.get_unchecked(h);
+            if exp_pat != pat {
                 return None;
             }
-            let d0: u32 = dot_mask.trailing_zeros();
-            let m1: u32 = dot_mask & (dot_mask - 1);
-            let d1: u32 = m1.trailing_zeros();
-            let d2: u32 = (m1 & (m1 - 1)).trailing_zeros();
-            let l0: u32 = d0;
-            let l1: u32 = d1.wrapping_sub(d0 + 1);
-            let l2: u32 = d2.wrapping_sub(d1 + 1);
-            let l3: u32 = (ip_len as u32).wrapping_sub(d2 + 1);
-            let k0: u32 = l0.wrapping_sub(1);
-            let k1: u32 = l1.wrapping_sub(1);
-            let k2: u32 = l2.wrapping_sub(1);
-            let k3: u32 = l3.wrapping_sub(1);
-            if k0.max(k1).max(k2.max(k3)) > 2 {
-                return None;
-            }
-            let slot: usize = (k0 * 27 + k1 * 9 + k2 * 3 + k3) as usize;
+            let slot: usize = usize::from(slot_u8);
             let shuf: uint8x16_t = vld1q_u8(IPV4_SHUFFLE_81.get_unchecked(slot).as_ptr());
             let aligned: uint8x16_t = vqtbl1q_u8(digits, shuf);
             let w_all: uint8x16_t = vld1q_u8(IPV4_DEC_WEIGHTS.as_ptr());
@@ -655,11 +645,9 @@ impl Ipv4Cidr {
             let pair_sum: uint16x8_t = vpaddq_u16(prod_lo, prod_hi);
             let octets: uint16x8_t = vpaddq_u16(pair_sum, pair_sum);
             let min_vec: uint16x8_t = vld1q_u16(IPV4_MIN_81.get_unchecked(slot).as_ptr());
-            let range_ok: uint16x8_t = vandq_u16(
-                vcleq_u16(octets, vdupq_n_u16(IPV4_MAX_OCTET as u16)),
-                vcgeq_u16(octets, min_vec),
-            );
-            if vminvq_u16(range_ok) == 0 {
+            let span_vec: uint16x8_t = vld1q_u16(IPV4_SPAN_81.get_unchecked(slot).as_ptr());
+            let bad: uint16x8_t = vcgtq_u16(vsubq_u16(octets, min_vec), span_vec);
+            if vmaxvq_u16(bad) != 0 {
                 return None;
             }
             let packed_be: u32 = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(octets)), 0);
