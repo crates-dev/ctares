@@ -23,6 +23,19 @@ thread_local! {
         })
     };
 
+    /// Thread-local 1-entry cache for non-64 ASCII charset validation and decode LUTs.
+    pub(crate) static NON64_ASCII_CACHE: UnsafeCell<Non64AsciiCache> = const {
+        UnsafeCell::new(Non64AsciiCache {
+            raw: Vec::new(),
+            c0: 0,
+            decode_lut: [INVALID_DECODE_VAL; DECODE_LUT_LEN],
+            #[cfg(target_arch = "aarch64")]
+            neon_tbl_lo: [0u8; 64],
+            #[cfg(target_arch = "aarch64")]
+            neon_tbl_hi: [0u8; 64],
+        })
+    };
+
     /// Thread-local 1-entry cache for Unicode charset encode/decode tables.
     pub(crate) static UNICODE_CHARSET_CACHE: UnsafeCell<UnicodeCharsetCache> = const {
         UnsafeCell::new(UnicodeCharsetCache {

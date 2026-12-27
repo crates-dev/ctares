@@ -28,6 +28,9 @@ pub(crate) const SWAR_LF: u64 = 0x0a0a_0a0a_0a0a_0a0a;
 /// SWAR broadcast mask for ASCII hash (`#`).
 pub(crate) const SWAR_HASH: u64 = 0x2323_2323_2323_2323;
 
+/// SWAR broadcast mask for ASCII closing brace (`}`).
+pub(crate) const SWAR_RBRACE: u64 = 0x7d7d_7d7d_7d7d_7d7d;
+
 /// SWAR broadcast mask for ASCII dollar (`$`).
 pub(crate) const SWAR_DOLLAR: u64 = 0x2424_2424_2424_2424;
 

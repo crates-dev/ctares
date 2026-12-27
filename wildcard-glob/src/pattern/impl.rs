@@ -357,13 +357,19 @@ impl GlobPattern {
     ///
     /// - `&[S]` - Candidate strings to test.
     /// - `&CompiledBranch` - Single compiled structural branch.
+    /// - `bool` - Whether single-segment wildcards exclude `/`.
     /// - `*mut bool` - Destination buffer with capacity `>= candidates.len()`.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` if handled directly, `false` to fall back to general matching.
     #[inline]
-    fn try_match_batch_cs_fast<S>(candidates: &[S], branch: &CompiledBranch, dst: *mut bool) -> bool
+    fn try_match_batch_cs_fast<S>(
+        candidates: &[S],
+        branch: &CompiledBranch,
+        path_aware: bool,
+        dst: *mut bool,
+    ) -> bool
     where
         S: AsRef<str>,
     {
@@ -708,6 +714,91 @@ impl GlobPattern {
                         *dst.add(i) = hit;
                     }
                     i += 1;
+                }
+                true
+            }
+            CompiledBranch::Tokens {
+                prefix,
+                suffix,
+                min_len,
+                tokens,
+                classes,
+                fixed_ops,
+                fixed_non_ascii_capable,
+                wild_anchors,
+            } => {
+                let pb: &[u8] = prefix.as_bytes();
+                let sb: &[u8] = suffix.as_bytes();
+                let p_len: usize = pb.len();
+                let s_len: usize = sb.len();
+                let min_l: usize = *min_len;
+                let p0: u8 = if p_len > 0 {
+                    unsafe { *pb.get_unchecked(0) }
+                } else {
+                    0
+                };
+                let sl: u8 = if s_len > 0 {
+                    unsafe { *sb.get_unchecked(s_len - 1) }
+                } else {
+                    0
+                };
+                let mut i: usize = 0;
+                if !fixed_ops.is_empty() {
+                    let non_asc: bool = *fixed_non_ascii_capable;
+                    while i < len {
+                        let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
+                        let b: &[u8] = s.as_bytes();
+                        let blen: usize = b.len();
+                        let hit: bool = (blen == min_l || (non_asc && blen > min_l))
+                            && (p_len == 0
+                                || (unsafe { *b.get_unchecked(0) } == p0
+                                    && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)))
+                            && (s_len == 0
+                                || (unsafe { *b.get_unchecked(blen - 1) } == sl
+                                    && bytes_eq_fast(
+                                        unsafe { b.get_unchecked(blen - s_len..) },
+                                        sb,
+                                    )))
+                            && match_fixed_ascii_ops(
+                                fixed_ops,
+                                classes,
+                                tokens,
+                                non_asc,
+                                unsafe { s.get_unchecked(p_len..blen - s_len) },
+                                path_aware,
+                            );
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i < len {
+                        let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
+                        let b: &[u8] = s.as_bytes();
+                        let blen: usize = b.len();
+                        let hit: bool = blen >= min_l
+                            && (p_len == 0
+                                || (unsafe { *b.get_unchecked(0) } == p0
+                                    && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)))
+                            && (s_len == 0
+                                || (unsafe { *b.get_unchecked(blen - 1) } == sl
+                                    && bytes_eq_fast(
+                                        unsafe { b.get_unchecked(blen - s_len..) },
+                                        sb,
+                                    )))
+                            && match_tokens_anchored(
+                                tokens,
+                                classes,
+                                wild_anchors,
+                                unsafe { s.get_unchecked(p_len..blen - s_len) },
+                                path_aware,
+                            );
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
                 }
                 true
             }
@@ -1156,7 +1247,7 @@ impl GlobPattern {
         }
         if branches.len() == 1 {
             let branch: &CompiledBranch = unsafe { branches.get_unchecked(0) };
-            if Self::try_match_batch_cs_fast(candidates, branch, dst) {
+            if Self::try_match_batch_cs_fast(candidates, branch, pa, dst) {
                 unsafe {
                     out.set_len(len);
                 }

@@ -73,6 +73,16 @@ pub(crate) const B64URL_32_IDX_C2: [u8; 16] = [
     2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
 
+/// NEON `vqtbl1q_u8` shuffle expanding 12 raw bytes into four 32-bit `[b1, b0, b2, b1]` lanes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_ENC12_SHUF: [u8; 16] = [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10];
+
+/// NEON `vqtbl1q_u8` shuffle packing four 24-bit big-endian lanes into 12 contiguous decoded bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_DEC16_PACK: [u8; 16] = [
+    2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
 /// CPUID feature information leaf used for runtime x86_64 SSSE3 detection.
 #[cfg(target_arch = "x86_64")]
 #[cfg(not(target_feature = "ssse3"))]

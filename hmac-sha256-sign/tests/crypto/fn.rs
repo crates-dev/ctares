@@ -1089,3 +1089,40 @@ fn test_fused_hmac_hex_b64_and_token_dot1_edges_r80() {
     let no_dot1: String = format!("nodotpayload.{fake_sig}");
     assert_eq!(codec.verify(&no_dot1, 0), None);
 }
+
+#[test]
+fn test_b64url_12_to_31_neon_and_decode32_r84() {
+    let mut enc: String = String::new();
+    let mut dec: Vec<u8> = Vec::new();
+    for len in 12usize..=24 {
+        let raw: Vec<u8> = (0..len)
+            .map(|i: usize| ((i * 37 + len * 13) & 255) as u8)
+            .collect();
+        enc.clear();
+        Base64Url::encode_into(&raw, &mut enc);
+        assert_eq!(enc, Base64Url::encode(&raw));
+        dec.clear();
+        assert!(Base64Url::decode_into(enc.as_bytes(), &mut dec));
+        assert_eq!(dec, raw);
+        let b: &[u8] = enc.as_bytes();
+        for pos in [0usize, 15, b.len() - 1] {
+            let mut bad: Vec<u8> = b.to_vec();
+            bad[pos] = b'!';
+            dec.clear();
+            assert!(!Base64Url::decode_into(&bad, &mut dec));
+        }
+    }
+    let codec: SignedTokenCodec = SignedTokenCodec::new(b"wave-25-b64url-neon-key");
+    let tok: String = codec.sign(b"0123456789abcdef", 1_900_000_000);
+    assert_eq!(
+        codec.verify(&tok, 1_800_000_000),
+        Some(b"0123456789abcdef".to_vec())
+    );
+    let sig_start: usize = tok.rfind('.').unwrap() + 1;
+    for off in [0usize, 16, 32, 42] {
+        let mut bad_tok: Vec<u8> = tok.as_bytes().to_vec();
+        bad_tok[sig_start + off] = b'!';
+        let bad_str: String = String::from_utf8(bad_tok).unwrap();
+        assert_eq!(codec.verify(&bad_str, 1_800_000_000), None);
+    }
+}

@@ -304,10 +304,9 @@ impl ColorContrast {
         if r.max(g).max(b) == 0 {
             return ColorType::Rgb(0, 0, 0);
         }
-        let scale_factor: f64 = 0.3;
-        let new_r: u8 = ((r as f64 * scale_factor) as u8).min(80);
-        let new_g: u8 = ((g as f64 * scale_factor) as u8).min(80);
-        let new_b: u8 = ((b as f64 * scale_factor) as u8).min(80);
+        let new_r: u8 = DARKEN_RGB_LUT[r as usize];
+        let new_g: u8 = DARKEN_RGB_LUT[g as usize];
+        let new_b: u8 = DARKEN_RGB_LUT[b as usize];
         let new_lum: f64 = Self::calculate_luminance(new_r, new_g, new_b);
         if Self::has_min_contrast_luminance(new_lum, bg_lum) {
             ColorType::Rgb(new_r, new_g, new_b)
@@ -329,10 +328,9 @@ impl ColorContrast {
     #[inline(always)]
     fn lighten_with_bg_lum(text_rgb: (u8, u8, u8), bg_lum: f64) -> ColorType {
         let (r, g, b): (u8, u8, u8) = text_rgb;
-        let scale_factor: f64 = 2.5;
-        let new_r: u8 = ((r as f64 * scale_factor) as u8).max(200);
-        let new_g: u8 = ((g as f64 * scale_factor) as u8).max(200);
-        let new_b: u8 = ((b as f64 * scale_factor) as u8).max(200);
+        let new_r: u8 = LIGHTEN_RGB_LUT[r as usize];
+        let new_g: u8 = LIGHTEN_RGB_LUT[g as usize];
+        let new_b: u8 = LIGHTEN_RGB_LUT[b as usize];
         let new_lum: f64 = Self::calculate_luminance(new_r, new_g, new_b);
         if Self::has_min_contrast_luminance(new_lum, bg_lum) {
             ColorType::Rgb(new_r, new_g, new_b)

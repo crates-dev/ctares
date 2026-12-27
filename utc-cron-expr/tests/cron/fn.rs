@@ -1517,3 +1517,89 @@ fn test_cron_cal_hourly_contiguous_simd_next_and_prev_r81() {
         }
     }
 }
+
+#[test]
+fn test_cron_minutely_hierarchical_simd_r84() {
+    let s_all: CronSchedule = CronSchedule::parse("0,5,10,20,30,40,50 * * * * *").unwrap();
+    let s_wk: CronSchedule = CronSchedule::parse("0,5,10,20,30,40,50 * 9-17 * * 1-5").unwrap();
+    let s_noncontig: CronSchedule =
+        CronSchedule::parse("0,5,10,15,20,25,30,35,40,45,50,55 0-20,25-59 0,2,4-10 * * 1,3,5")
+            .unwrap();
+    let s_cal_contig: CronSchedule =
+        CronSchedule::parse("0,5,10,20,30,40,50 * 9-17 1-15 * *").unwrap();
+    let s_cal_sparse: CronSchedule =
+        CronSchedule::parse("0,5,10,20,30,40,50 * 9-17 1,3,5,7,9 * *").unwrap();
+    let start_next: i64 = UtcDateTime::days_from_civil(2026, 1, 2) * 86_400 + 10 * 3_600 + 1815;
+    let start_prev: i64 = UtcDateTime::days_from_civil(2026, 1, 15) * 86_400 + 14 * 3_600 + 1815;
+    let mut batch: Vec<i64> = Vec::new();
+    for sched in [&s_all, &s_wk, &s_noncontig, &s_cal_contig, &s_cal_sparse] {
+        for &count in &[12usize, 600, 12_000] {
+            sched.next_n_after_into(start_next, count, &mut batch);
+            assert_eq!(batch.len(), count);
+            let mut cur: i64 = start_next;
+            let verify_n: usize = count.min(4_500);
+            for &ts in &batch[..verify_n] {
+                let exp: i64 = sched.next_after(cur).unwrap();
+                assert_eq!(ts, exp);
+                cur = ts;
+            }
+            if count > verify_n {
+                let last_prev: i64 = batch[count - 2];
+                assert_eq!(sched.next_after(last_prev).unwrap(), batch[count - 1]);
+            }
+            sched.prev_n_before_into(start_prev, count, &mut batch);
+            assert_eq!(batch.len(), count);
+            let mut pcur: i64 = start_prev;
+            for &ts in &batch[..verify_n] {
+                let exp: i64 = sched.prev_before(pcur).unwrap();
+                assert_eq!(ts, exp);
+                pcur = ts;
+            }
+            if count > verify_n {
+                let last_prev: i64 = batch[count - 2];
+                assert_eq!(sched.prev_before(last_prev).unwrap(), batch[count - 1]);
+            }
+        }
+    }
+    s_wk.next_n_after_into(start_next, 24_000, &mut batch);
+    assert_eq!(batch.len(), 24_000);
+    assert_eq!(sched_step_check(&s_wk, batch[23_998], true), batch[23_999]);
+    s_wk.prev_n_before_into(start_prev + 86_400 * 14, 24_000, &mut batch);
+    assert_eq!(batch.len(), 24_000);
+    assert_eq!(sched_step_check(&s_wk, batch[23_998], false), batch[23_999]);
+    s_all.next_n_after_into(start_next, 22_000, &mut batch);
+    assert_eq!(batch.len(), 22_000);
+    assert_eq!(sched_step_check(&s_all, batch[21_998], true), batch[21_999]);
+    s_all.prev_n_before_into(start_prev, 22_000, &mut batch);
+    assert_eq!(batch.len(), 22_000);
+    assert_eq!(
+        sched_step_check(&s_all, batch[21_998], false),
+        batch[21_999]
+    );
+    let start_short_fwd: i64 =
+        UtcDateTime::days_from_civil(2026, 1, 2) * 86_400 + 10 * 3_600 + 1815;
+    s_all.next_n_after_into(start_short_fwd, 16, &mut batch);
+    assert_eq!(batch.len(), 16);
+    let mut cur_s: i64 = start_short_fwd;
+    for &ts in &batch {
+        cur_s = s_all.next_after(cur_s).unwrap();
+        assert_eq!(ts, cur_s);
+    }
+    let start_short_prev: i64 =
+        UtcDateTime::days_from_civil(2026, 1, 15) * 86_400 + 14 * 3_600 + 1835;
+    s_all.prev_n_before_into(start_short_prev, 16, &mut batch);
+    assert_eq!(batch.len(), 16);
+    let mut pcur_s: i64 = start_short_prev;
+    for &ts in &batch {
+        pcur_s = s_all.prev_before(pcur_s).unwrap();
+        assert_eq!(ts, pcur_s);
+    }
+}
+
+fn sched_step_check(sched: &CronSchedule, ts: i64, forward: bool) -> i64 {
+    if forward {
+        sched.next_after(ts).unwrap()
+    } else {
+        sched.prev_before(ts).unwrap()
+    }
+}

@@ -240,6 +240,42 @@ impl Base64Url {
                     bad |= vmaxv_u8(err8);
                 }
                 &bytes[aligned..]
+            } else if blen >= 16 {
+                let aligned: usize = blen & !3;
+                let dst_base: *mut u8 = dst;
+                let src_base: *const u8 = bytes.as_ptr();
+                unsafe {
+                    let lo_ptr: *const u8 = B64URL_NEON_LO.as_ptr();
+                    let tbl_lo: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(lo_ptr),
+                        vld1q_u8(lo_ptr.add(16)),
+                        vld1q_u8(lo_ptr.add(32)),
+                        vld1q_u8(lo_ptr.add(48)),
+                    );
+                    let tbl_hi: uint8x16_t = vld1q_u8(B64URL_NEON_HI.as_ptr());
+                    let consts: (uint8x16_t, uint8x16_t, uint8x16_t) =
+                        (vdupq_n_u8(45), vdupq_n_u8(109), vdupq_n_u8(0x80));
+                    let pack: uint8x16_t = vld1q_u8(B64URL_DEC16_PACK.as_ptr());
+                    let mut err16: uint8x16_t = neon_b64url_decode_16_to_12(
+                        src_base, tbl_lo, tbl_hi, consts, pack, dst_base,
+                    );
+                    if aligned > 16 {
+                        let tail_src: usize = aligned - 16;
+                        let tail_dst: usize = (tail_src >> 2) * 3;
+                        let e1: uint8x16_t = neon_b64url_decode_16_to_12(
+                            src_base.add(tail_src),
+                            tbl_lo,
+                            tbl_hi,
+                            consts,
+                            pack,
+                            dst_base.add(tail_dst),
+                        );
+                        err16 = vorrq_u8(err16, e1);
+                    }
+                    dst = dst_base.add((aligned >> 2) * 3);
+                    bad |= vmaxvq_u8(err16);
+                }
+                &bytes[aligned..]
             } else {
                 bytes
             }
@@ -288,28 +324,34 @@ impl Base64Url {
                 bytes
             }
         };
-        let (blocks16, rest16): (&[[u8; 16]], &[u8]) = rest_after_simd.as_chunks::<16>();
-        for blk in blocks16 {
-            let mut g: usize = 0;
-            while g < 4 {
-                let off: usize = g * 4;
-                let a: u8 = B64URL_DECODE[blk[off] as usize];
-                let b: u8 = B64URL_DECODE[blk[off + 1] as usize];
-                let c: u8 = B64URL_DECODE[blk[off + 2] as usize];
-                let d: u8 = B64URL_DECODE[blk[off + 3] as usize];
-                bad |= (a | b) | (c | d);
-                unsafe {
-                    let d_off: usize = g * 3;
-                    *dst.add(d_off) = (a << 2) | (b >> 4);
-                    *dst.add(d_off + 1) = (b << 4) | (c >> 2);
-                    *dst.add(d_off + 2) = (c << 6) | d;
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let rest16: &[u8] = {
+            let (blocks16, rest16): (&[[u8; 16]], &[u8]) = rest_after_simd.as_chunks::<16>();
+            for blk in blocks16 {
+                let mut g: usize = 0;
+                while g < 4 {
+                    let off: usize = g * 4;
+                    let a: u8 = B64URL_DECODE[blk[off] as usize];
+                    let b: u8 = B64URL_DECODE[blk[off + 1] as usize];
+                    let c: u8 = B64URL_DECODE[blk[off + 2] as usize];
+                    let d: u8 = B64URL_DECODE[blk[off + 3] as usize];
+                    bad |= (a | b) | (c | d);
+                    unsafe {
+                        let d_off: usize = g * 3;
+                        *dst.add(d_off) = (a << 2) | (b >> 4);
+                        *dst.add(d_off + 1) = (b << 4) | (c >> 2);
+                        *dst.add(d_off + 2) = (c << 6) | d;
+                    }
+                    g += 1;
                 }
-                g += 1;
+                unsafe {
+                    dst = dst.add(12);
+                }
             }
-            unsafe {
-                dst = dst.add(12);
-            }
-        }
+            rest16
+        };
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let rest16: &[u8] = rest_after_simd;
         let (chunks, tail): (&[[u8; 4]], &[u8]) = rest16.as_chunks::<4>();
         for chunk in chunks {
             let a: u8 = B64URL_DECODE[chunk[0] as usize];

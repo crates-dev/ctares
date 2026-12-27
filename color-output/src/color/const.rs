@@ -712,3 +712,27 @@ pub(crate) const USE_PREFIX_LUT: [([u8; 32], u8); 162] = {
     }
     table
 };
+
+/// Precomputed darkened RGB channel values `((c as f64 * 0.3) as u8).min(80)` for `0..=255`.
+pub(crate) const DARKEN_RGB_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let scaled: u8 = ((i as f64) * 0.3) as u8;
+        table[i] = if scaled < 80 { scaled } else { 80 };
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed lightened RGB channel values `((c as f64 * 2.5) as u8).max(200)` for `0..=255`.
+pub(crate) const LIGHTEN_RGB_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let scaled: u8 = ((i as f64) * 2.5) as u8;
+        table[i] = if scaled > 200 { scaled } else { 200 };
+        i += 1;
+    }
+    table
+};

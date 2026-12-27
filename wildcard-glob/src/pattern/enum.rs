@@ -86,7 +86,7 @@ pub(crate) enum CompiledBranch {
         /// Index of a `**` step whose literal ends with `/` followed solely by single-segment `*` non-`/` steps (`usize::MAX` when absent).
         tail_split_idx: usize,
     },
-    /// General token sequence with pre-extracted literal prefix/suffix guards.
+    /// General token sequence with pre-extracted literal prefix/suffix guards and precomputed anchors.
     Tokens {
         /// Mandatory leading literal prefix (empty when none).
         prefix: String,
@@ -98,5 +98,11 @@ pub(crate) enum CompiledBranch {
         tokens: Vec<GlobToken>,
         /// Side table of compiled character classes referenced by `GlobToken::Class`.
         classes: Vec<CharClass>,
+        /// Compact fixed-width ASCII opcodes when `tokens` has no `*`/`**` and only ASCII literals (`0..128` literal, `128` any, `129 + cls` class).
+        fixed_ops: Vec<u16>,
+        /// Whether `fixed_ops` contains an `AnyChar` or character class capable of matching non-ASCII UTF-8 scalars.
+        fixed_non_ascii_capable: bool,
+        /// Pre-extracted `(token_idx, len, bytes)` ASCII literal anchors (`len <= 13`) following `Star`/`DoubleStar` tokens.
+        wild_anchors: Vec<(u16, u8, [u8; 13])>,
     },
 }

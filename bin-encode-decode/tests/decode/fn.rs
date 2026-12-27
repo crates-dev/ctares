@@ -891,3 +891,47 @@ fn test_decode_non64_ascii_neon_64b_and_error_lanes_r81() {
     let with_hi_str: String = String::from_utf8(with_hi).unwrap();
     let _: Result<(), DecodeError> = Decode::execute_into(cs_high_idx, &with_hi_str, &mut dec_hi);
 }
+
+#[test]
+fn test_non64_ascii_cache_and_long_charset_edges_r84() {
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    let bad_short: String = "A".repeat(80);
+    assert!(matches!(
+        Encode::execute_into(&bad_short, "abc", &mut enc),
+        Err(EncodeError::CharsetError)
+    ));
+    assert!(matches!(
+        Decode::execute_into(&bad_short, "AAAA", &mut dec),
+        Err(DecodeError::CharsetError)
+    ));
+    let bad_long: String = "A".repeat(300);
+    assert!(matches!(
+        Encode::execute_into(&bad_long, "abc", &mut enc),
+        Err(EncodeError::CharsetError)
+    ));
+    assert!(matches!(
+        Decode::execute_into(&bad_long, "AAAA", &mut dec),
+        Err(DecodeError::CharsetError)
+    ));
+    let mut cs_300: String =
+        String::from("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    cs_300.push_str(&"A".repeat(236));
+    let payload: String = "0123456789abcdef".repeat(16);
+    Encode::execute_into(&cs_300, &payload, &mut enc).unwrap();
+    Decode::execute_into(&cs_300, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload);
+    Decode::execute_into(&cs_300, "////", &mut dec).unwrap();
+    assert!(dec.is_empty());
+    let cs80: &str =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOP";
+    Encode::execute_into(cs80, &payload, &mut enc).unwrap();
+    Decode::execute_into(cs80, &enc, &mut dec).unwrap();
+    assert_eq!(dec, payload);
+    for bad_off in [0usize, 15, 64, 79, 127] {
+        let mut bad: Vec<u8> = enc.as_bytes().to_vec();
+        bad[bad_off] = b'~';
+        let bad_str: String = String::from_utf8(bad).unwrap();
+        let _: Result<(), DecodeError> = Decode::execute_into(cs80, &bad_str, &mut dec);
+    }
+}

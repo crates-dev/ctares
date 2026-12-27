@@ -2505,3 +2505,85 @@ fn test_glob_batch_contains_dstar_wild_anchors_and_set80_r81() {
         .collect();
     assert_eq!(out, set_exact_exp);
 }
+
+#[test]
+fn test_fixed_ascii_ops_and_anchored_tokens_batch_r84() {
+    let mut out: Vec<bool> = Vec::new();
+    let pat_fixed_ps: GlobPattern =
+        GlobPattern::compile("src/mod_[0-9][0-9]/file_??_[a-f].rs").unwrap();
+    let pat_fixed_no_p: GlobPattern = GlobPattern::compile("[0-Z][a-z]_ok.rs").unwrap();
+    let pat_fixed_no_s: GlobPattern =
+        GlobPattern::compile("src/[0-9]?[a-z\u{00E0}-\u{00FF}]").unwrap();
+    let pat_fixed_bare: GlobPattern = GlobPattern::compile("?_[a-z]").unwrap();
+    let cands_fixed: Vec<&str> = vec![
+        "src/mod_01/file_ab_c.rs",
+        "sXX/mod_01/file_ab_c.rs",
+        "src/mod_01/file_a/_c.rs",
+        "src/mod_01/file_\u{00E9}b_c.rs",
+        "src/mod_01/file_\u{00E9}_c.rs",
+        "src/mod_01/xile_ab_c.rs",
+        "src/mod_01/file_ab_z.rs",
+        "src/mod_01/file_ab_c.ts",
+        "5a_ok.rs",
+        "Za_ok.rs",
+        "src/0x\u{00E1}",
+        "src/0xa",
+        "a_b",
+        "\u{00E9}_b",
+        "\u{00E9}_Z",
+        "/_b",
+        "x",
+    ];
+    for pat in [
+        &pat_fixed_ps,
+        &pat_fixed_no_p,
+        &pat_fixed_no_s,
+        &pat_fixed_bare,
+    ] {
+        pat.match_batch_into(&cands_fixed, &mut out);
+        let exp: Vec<bool> = cands_fixed.iter().map(|s: &&str| pat.is_match(s)).collect();
+        assert_eq!(out, exp);
+    }
+    let pat_wild_bare: GlobPattern = GlobPattern::compile("*[0-9]*_[a-z]").unwrap();
+    let pat_wild_dstar_tail: GlobPattern = GlobPattern::compile("a/**/?[0-9]*").unwrap();
+    let pat_wild_dstar_anchor: GlobPattern = GlobPattern::compile("a/**/?[0-9]*_zz[a-z]").unwrap();
+    let pat_wild_star_miss: GlobPattern = GlobPattern::compile("a/?[0-9]*_zz[a-z]").unwrap();
+    let pat_wild_ps: GlobPattern = GlobPattern::compile("src/**/?[0-9]*_end.rs").unwrap();
+    let pat_wild_flat: GlobPattern = GlobPattern::compile_flat("a/*?[0-9]*_[/-z]?").unwrap();
+    let cands_wild: Vec<&str> = vec![
+        "pre0mid_a",
+        "pre0mid_Z",
+        "a/x0/y0z",
+        "a/x0/nohit",
+        "a/x0_no/y0_zzq",
+        "a/x0_no/y0_no",
+        "a/x0_no",
+        "a/x0_zza",
+        "ax/0_zza",
+        "a/x0/\u{00E9}0_zza",
+        "src/a/x0_end.rs",
+        "src/a/x0_bad.xs",
+        "sXX/a/x0_end.rs",
+        "a/foo/0bar_/z",
+    ];
+    for pat in [
+        &pat_wild_bare,
+        &pat_wild_dstar_tail,
+        &pat_wild_dstar_anchor,
+        &pat_wild_star_miss,
+        &pat_wild_ps,
+        &pat_wild_flat,
+    ] {
+        pat.match_batch_into(&cands_wild, &mut out);
+        let exp: Vec<bool> = cands_wild.iter().map(|s: &&str| pat.is_match(s)).collect();
+        assert_eq!(out, exp);
+    }
+    let pat_multi_utf8: GlobPattern = GlobPattern::compile("{[0-9]a,[a-z]b}").unwrap();
+    let cands_utf8: Vec<&str> = vec!["0a", "zb", "\u{00E9}a", "0\u{00E9}", "!a", "0!", "z"];
+    pat_multi_utf8.match_batch_into(&cands_utf8, &mut out);
+    let exp_utf8: Vec<bool> = cands_utf8
+        .iter()
+        .map(|s: &&str| pat_multi_utf8.is_match(s))
+        .collect();
+    assert_eq!(out, exp_utf8);
+}
