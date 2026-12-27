@@ -357,6 +357,54 @@ impl HmacSha256Key {
             {
                 let mut i: usize = 0;
                 #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_feature = "avx512f", not(debug_assertions)))]
+                {
+                    let use_avx512f: bool = {
+                        #[cfg(target_feature = "avx512f")]
+                        {
+                            true
+                        }
+                        #[cfg(not(target_feature = "avx512f"))]
+                        {
+                            has_x86_avx512f()
+                        }
+                    };
+                    if use_avx512f {
+                        let Self {
+                            inner_state,
+                            outer_state,
+                        } = self;
+                        while i + 16 <= len {
+                            let hex_batch: [[u8; SHA256_DIGEST_LEN]; 16] = unsafe {
+                                hmac_sha256_sign_batch_16_avx512(
+                                    inner_state,
+                                    outer_state,
+                                    [
+                                        messages[i],
+                                        messages[i + 1],
+                                        messages[i + 2],
+                                        messages[i + 3],
+                                        messages[i + 4],
+                                        messages[i + 5],
+                                        messages[i + 6],
+                                        messages[i + 7],
+                                        messages[i + 8],
+                                        messages[i + 9],
+                                        messages[i + 10],
+                                        messages[i + 11],
+                                        messages[i + 12],
+                                        messages[i + 13],
+                                        messages[i + 14],
+                                        messages[i + 15],
+                                    ],
+                                )
+                            };
+                            out.extend_from_slice(&hex_batch);
+                            i += 16;
+                        }
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
                 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
                 {
                     let use_avx2: bool = {
@@ -496,6 +544,61 @@ impl HmacSha256Key {
             #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
             {
                 let mut i: usize = 0;
+                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_feature = "avx512f", not(debug_assertions)))]
+                {
+                    let use_avx512f: bool = {
+                        #[cfg(target_feature = "avx512f")]
+                        {
+                            true
+                        }
+                        #[cfg(not(target_feature = "avx512f"))]
+                        {
+                            has_x86_avx512f()
+                        }
+                    };
+                    if use_avx512f {
+                        let Self {
+                            inner_state,
+                            outer_state,
+                        } = self;
+                        while i + 16 <= len {
+                            let hex_batch: [[u8; SHA256_DIGEST_LEN]; 16] = unsafe {
+                                hmac_sha256_sign_batch_16_avx512(
+                                    inner_state,
+                                    outer_state,
+                                    [
+                                        items[i].0,
+                                        items[i + 1].0,
+                                        items[i + 2].0,
+                                        items[i + 3].0,
+                                        items[i + 4].0,
+                                        items[i + 5].0,
+                                        items[i + 6].0,
+                                        items[i + 7].0,
+                                        items[i + 8].0,
+                                        items[i + 9].0,
+                                        items[i + 10].0,
+                                        items[i + 11].0,
+                                        items[i + 12].0,
+                                        items[i + 13].0,
+                                        items[i + 14].0,
+                                        items[i + 15].0,
+                                    ],
+                                )
+                            };
+                            let mut lane: usize = 0;
+                            while lane < 16 {
+                                out.push(Sha256::constant_time_eq(
+                                    &hex_batch[lane],
+                                    items[i + lane].1,
+                                ));
+                                lane += 1;
+                            }
+                            i += 16;
+                        }
+                    }
+                }
                 #[cfg(target_arch = "x86_64")]
                 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
                 {

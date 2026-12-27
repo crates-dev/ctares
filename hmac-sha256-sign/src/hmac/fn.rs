@@ -543,6 +543,29 @@ unsafe fn hmac_sha256_sign_quad_regs_aarch64(
     }
 }
 
+/// Computes a 16-byte XOR-OR difference vector between finalized NEON tag registers and 32 candidate bytes.
+///
+/// # Arguments
+///
+/// - `uint32x4_t` - Finalized `[a, b, c, d]` tag register.
+/// - `uint32x4_t` - Finalized `[e, f, g, h]` tag register.
+/// - `*const u8` - Pointer to 32 readable candidate tag bytes.
+///
+/// # Returns
+///
+/// - `uint8x16_t` - Zero vector iff all 32 bytes match.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn hmac_regs_diff_aarch64(abcd: uint32x4_t, efgh: uint32x4_t, ptr: *const u8) -> uint8x16_t {
+    unsafe {
+        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(abcd));
+        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(efgh));
+        let d0: uint8x16_t = veorq_u8(b0, vld1q_u8(ptr));
+        let d1: uint8x16_t = veorq_u8(b1, vld1q_u8(ptr.add(16)));
+        vorrq_u8(d0, d1)
+    }
+}
+
 /// Compares a finalized NEON `(abcd, efgh)` tag directly against a candidate slice in constant time.
 ///
 /// # Arguments
@@ -562,12 +585,11 @@ unsafe fn hmac_regs_eq_tag_aarch64(abcd: uint32x4_t, efgh: uint32x4_t, expected:
     }
     // SAFETY: Length check guarantees 32 readable bytes at `expected.as_ptr()`.
     unsafe {
-        let ptr: *const u8 = expected.as_ptr();
-        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(abcd));
-        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(efgh));
-        let d0: uint8x16_t = veorq_u8(b0, vld1q_u8(ptr));
-        let d1: uint8x16_t = veorq_u8(b1, vld1q_u8(ptr.add(16)));
-        black_box(vmaxvq_u8(vorrq_u8(d0, d1))) == 0
+        black_box(vmaxvq_u8(hmac_regs_diff_aarch64(
+            abcd,
+            efgh,
+            expected.as_ptr(),
+        ))) == 0
     }
 }
 
@@ -726,6 +748,8 @@ pub(crate) unsafe fn hmac_sha256_verify_batch_into_aarch64(
             vld1q_u32(outer_state.as_ptr().add(4)),
         );
         let dst: *mut bool = out.as_mut_ptr();
+        let zero_u8: uint8x16_t = vdupq_n_u8(0);
+        let one_u8: uint8x16_t = vdupq_n_u8(1);
         let mut i: usize = 0;
         while i + 4 <= len {
             let it0: (&[u8], &[u8]) = *items.get_unchecked(i);
@@ -738,14 +762,37 @@ pub(crate) unsafe fn hmac_sha256_verify_batch_into_aarch64(
                 [it0.0, it1.0, it2.0, it3.0],
                 k_ptr,
             );
-            dst.add(i)
-                .write(hmac_regs_eq_tag_aarch64(finals[0].0, finals[0].1, it0.1));
-            dst.add(i + 1)
-                .write(hmac_regs_eq_tag_aarch64(finals[1].0, finals[1].1, it1.1));
-            dst.add(i + 2)
-                .write(hmac_regs_eq_tag_aarch64(finals[2].0, finals[2].1, it2.1));
-            dst.add(i + 3)
-                .write(hmac_regs_eq_tag_aarch64(finals[3].0, finals[3].1, it3.1));
+            if (it0.1.len() == SHA256_DIGEST_LEN)
+                & (it1.1.len() == SHA256_DIGEST_LEN)
+                & (it2.1.len() == SHA256_DIGEST_LEN)
+                & (it3.1.len() == SHA256_DIGEST_LEN)
+            {
+                let d0: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[0].0, finals[0].1, it0.1.as_ptr());
+                let d1: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[1].0, finals[1].1, it1.1.as_ptr());
+                let d2: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[2].0, finals[2].1, it2.1.as_ptr());
+                let d3: uint8x16_t =
+                    hmac_regs_diff_aarch64(finals[3].0, finals[3].1, it3.1.as_ptr());
+                let p01: uint8x16_t = vpmaxq_u8(d0, d1);
+                let p23: uint8x16_t = vpmaxq_u8(d2, d3);
+                let q0: uint8x16_t = vpmaxq_u8(p01, p23);
+                let q1: uint8x16_t = vpmaxq_u8(q0, q0);
+                let q2: uint8x16_t = vpmaxq_u8(q1, q1);
+                let eq_bits: uint8x16_t = vandq_u8(vceqq_u8(q2, zero_u8), one_u8);
+                let packed: u32 = black_box(vgetq_lane_u32::<0>(vreinterpretq_u32_u8(eq_bits)));
+                write_unaligned(dst.add(i).cast::<u32>(), packed);
+            } else {
+                dst.add(i)
+                    .write(hmac_regs_eq_tag_aarch64(finals[0].0, finals[0].1, it0.1));
+                dst.add(i + 1)
+                    .write(hmac_regs_eq_tag_aarch64(finals[1].0, finals[1].1, it1.1));
+                dst.add(i + 2)
+                    .write(hmac_regs_eq_tag_aarch64(finals[2].0, finals[2].1, it2.1));
+                dst.add(i + 3)
+                    .write(hmac_regs_eq_tag_aarch64(finals[3].0, finals[3].1, it3.1));
+            }
             i += 4;
         }
         if i + 2 <= len {
@@ -1553,6 +1600,345 @@ pub(crate) unsafe fn hmac_sha256_sign_batch_8_avx2(
     let mut tags: [[u8; SHA256_DIGEST_LEN]; 8] = [[0u8; SHA256_DIGEST_LEN]; 8];
     let mut l: usize = 0;
     while l < 8 {
+        let mut wj: usize = 0;
+        while wj < 8 {
+            let b: [u8; 4] = out_words[wj][l].to_be_bytes();
+            let o: usize = wj * 4;
+            tags[l][o] = b[0];
+            tags[l][o + 1] = b[1];
+            tags[l][o + 2] = b[2];
+            tags[l][o + 3] = b[3];
+            wj += 1;
+        }
+        l += 1;
+    }
+    tags
+}
+
+/// Transposes sixteen 64-byte blocks from raw pointers into sixteen 16-lane big-endian AVX-512F word vectors.
+///
+/// # Arguments
+///
+/// - `[*const u8; 16]` - Sixteen pointers each referencing 64 readable bytes.
+///
+/// # Returns
+///
+/// - `[__m512i; 16]` - Transposed message schedule word vectors `W[0..16]`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx512f", not(debug_assertions)))]
+#[target_feature(enable = "avx512f")]
+unsafe fn load_16way_blocks_avx512(ptrs: [*const u8; 16]) -> [__m512i; 16] {
+    let mut w: [__m512i; 16] = [_mm512_set1_epi32(0); 16];
+    let mut word_idx: usize = 0;
+    while word_idx < 16 {
+        let off: usize = word_idx * 4;
+        // SAFETY: Caller guarantees 64 readable bytes at each pointer in `ptrs`.
+        unsafe {
+            w[word_idx] = _mm512_setr_epi32(
+                u32::from_be(ptrs[0].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[1].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[2].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[3].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[4].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[5].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[6].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[7].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[8].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[9].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[10].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[11].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[12].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[13].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[14].add(off).cast::<u32>().read_unaligned()) as i32,
+                u32::from_be(ptrs[15].add(off).cast::<u32>().read_unaligned()) as i32,
+            );
+        }
+        word_idx += 1;
+    }
+    w
+}
+
+/// Computes sixteen independent HMAC-SHA256 tags in parallel using a 16-lane transposed x86_64 AVX-512F kernel.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `[&[u8]; 16]` - Sixteen independent message slices.
+///
+/// # Returns
+///
+/// - `[[u8; SHA256_DIGEST_LEN]; 16]` - Sixteen finalized 32-byte HMAC-SHA256 tags.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx512f", not(debug_assertions)))]
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn hmac_sha256_sign_batch_16_avx512(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    messages: [&[u8]; 16],
+) -> [[u8; SHA256_DIGEST_LEN]; 16] {
+    let mut common_blocks: usize = usize::MAX;
+    let mut all_same_blocks: bool = true;
+    let mut all_short_tail: bool = true;
+    let first_blocks: usize = messages[0].len() / SHA256_BLOCK_LEN;
+    let mut lane: usize = 0;
+    while lane < 16 {
+        let blks: usize = messages[lane].len() / SHA256_BLOCK_LEN;
+        let rem: usize = messages[lane].len() - blks * SHA256_BLOCK_LEN;
+        if blks < common_blocks {
+            common_blocks = blks;
+        }
+        if blks != first_blocks {
+            all_same_blocks = false;
+        }
+        if rem >= 56 {
+            all_short_tail = false;
+        }
+        lane += 1;
+    }
+    let mut st: [__m512i; 8] = [
+        _mm512_set1_epi32(inner_state[0] as i32),
+        _mm512_set1_epi32(inner_state[1] as i32),
+        _mm512_set1_epi32(inner_state[2] as i32),
+        _mm512_set1_epi32(inner_state[3] as i32),
+        _mm512_set1_epi32(inner_state[4] as i32),
+        _mm512_set1_epi32(inner_state[5] as i32),
+        _mm512_set1_epi32(inner_state[6] as i32),
+        _mm512_set1_epi32(inner_state[7] as i32),
+    ];
+    let mut blk_idx: usize = 0;
+    while blk_idx < common_blocks {
+        let off: usize = blk_idx * SHA256_BLOCK_LEN;
+        let ptrs: [*const u8; 16] = unsafe {
+            [
+                messages[0].as_ptr().add(off),
+                messages[1].as_ptr().add(off),
+                messages[2].as_ptr().add(off),
+                messages[3].as_ptr().add(off),
+                messages[4].as_ptr().add(off),
+                messages[5].as_ptr().add(off),
+                messages[6].as_ptr().add(off),
+                messages[7].as_ptr().add(off),
+                messages[8].as_ptr().add(off),
+                messages[9].as_ptr().add(off),
+                messages[10].as_ptr().add(off),
+                messages[11].as_ptr().add(off),
+                messages[12].as_ptr().add(off),
+                messages[13].as_ptr().add(off),
+                messages[14].as_ptr().add(off),
+                messages[15].as_ptr().add(off),
+            ]
+        };
+        let mut w: [__m512i; 16] = unsafe { load_16way_blocks_avx512(ptrs) };
+        unsafe {
+            sha256_block_16way_avx512(&mut st, &mut w);
+        }
+        blk_idx += 1;
+    }
+    let prefix_common: u64 = (SHA256_BLOCK_LEN as u64)
+        .wrapping_add((common_blocks as u64).wrapping_mul(SHA256_BLOCK_LEN as u64));
+    let mut outer_w: [__m512i; 16] = [_mm512_set1_epi32(0); 16];
+    if all_same_blocks && all_short_tail {
+        let tail_off: usize = common_blocks * SHA256_BLOCK_LEN;
+        let mut bufs: [[u8; SHA256_BLOCK_LEN]; 16] = [[0u8; SHA256_BLOCK_LEN]; 16];
+        let mut l: usize = 0;
+        while l < 16 {
+            let rem: &[u8] = &messages[l][tail_off..];
+            bufs[l][..rem.len()].copy_from_slice(rem);
+            bufs[l][rem.len()] = 0x80;
+            let bits: u64 = prefix_common.wrapping_add(rem.len() as u64).wrapping_mul(8);
+            bufs[l][56..64].copy_from_slice(&bits.to_be_bytes());
+            l += 1;
+        }
+        let ptrs: [*const u8; 16] = [
+            bufs[0].as_ptr(),
+            bufs[1].as_ptr(),
+            bufs[2].as_ptr(),
+            bufs[3].as_ptr(),
+            bufs[4].as_ptr(),
+            bufs[5].as_ptr(),
+            bufs[6].as_ptr(),
+            bufs[7].as_ptr(),
+            bufs[8].as_ptr(),
+            bufs[9].as_ptr(),
+            bufs[10].as_ptr(),
+            bufs[11].as_ptr(),
+            bufs[12].as_ptr(),
+            bufs[13].as_ptr(),
+            bufs[14].as_ptr(),
+            bufs[15].as_ptr(),
+        ];
+        let mut w: [__m512i; 16] = unsafe { load_16way_blocks_avx512(ptrs) };
+        unsafe {
+            sha256_block_16way_avx512(&mut st, &mut w);
+        }
+        outer_w[0] = st[0];
+        outer_w[1] = st[1];
+        outer_w[2] = st[2];
+        outer_w[3] = st[3];
+        outer_w[4] = st[4];
+        outer_w[5] = st[5];
+        outer_w[6] = st[6];
+        outer_w[7] = st[7];
+    } else {
+        let mut transposed: [[u32; 16]; 8] = [[0u32; 16]; 8];
+        let mut w_i: usize = 0;
+        while w_i < 8 {
+            unsafe {
+                _mm512_storeu_si512(transposed[w_i].as_mut_ptr().cast::<__m512i>(), st[w_i]);
+            }
+            w_i += 1;
+        }
+        let tail_off: usize = common_blocks * SHA256_BLOCK_LEN;
+        let mut inner_digests: [[u8; SHA256_DIGEST_LEN]; 16] = [[0u8; SHA256_DIGEST_LEN]; 16];
+        let mut l: usize = 0;
+        while l < 16 {
+            let lane_st: [u32; 8] = [
+                transposed[0][l],
+                transposed[1][l],
+                transposed[2][l],
+                transposed[3][l],
+                transposed[4][l],
+                transposed[5][l],
+                transposed[6][l],
+                transposed[7][l],
+            ];
+            inner_digests[l] =
+                sha256_oneshot_from_state(lane_st, prefix_common, &messages[l][tail_off..]);
+            l += 1;
+        }
+        let mut wi: usize = 0;
+        while wi < 8 {
+            let o: usize = wi * 4;
+            outer_w[wi] = _mm512_setr_epi32(
+                u32::from_be_bytes([
+                    inner_digests[0][o],
+                    inner_digests[0][o + 1],
+                    inner_digests[0][o + 2],
+                    inner_digests[0][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[1][o],
+                    inner_digests[1][o + 1],
+                    inner_digests[1][o + 2],
+                    inner_digests[1][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[2][o],
+                    inner_digests[2][o + 1],
+                    inner_digests[2][o + 2],
+                    inner_digests[2][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[3][o],
+                    inner_digests[3][o + 1],
+                    inner_digests[3][o + 2],
+                    inner_digests[3][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[4][o],
+                    inner_digests[4][o + 1],
+                    inner_digests[4][o + 2],
+                    inner_digests[4][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[5][o],
+                    inner_digests[5][o + 1],
+                    inner_digests[5][o + 2],
+                    inner_digests[5][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[6][o],
+                    inner_digests[6][o + 1],
+                    inner_digests[6][o + 2],
+                    inner_digests[6][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[7][o],
+                    inner_digests[7][o + 1],
+                    inner_digests[7][o + 2],
+                    inner_digests[7][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[8][o],
+                    inner_digests[8][o + 1],
+                    inner_digests[8][o + 2],
+                    inner_digests[8][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[9][o],
+                    inner_digests[9][o + 1],
+                    inner_digests[9][o + 2],
+                    inner_digests[9][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[10][o],
+                    inner_digests[10][o + 1],
+                    inner_digests[10][o + 2],
+                    inner_digests[10][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[11][o],
+                    inner_digests[11][o + 1],
+                    inner_digests[11][o + 2],
+                    inner_digests[11][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[12][o],
+                    inner_digests[12][o + 1],
+                    inner_digests[12][o + 2],
+                    inner_digests[12][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[13][o],
+                    inner_digests[13][o + 1],
+                    inner_digests[13][o + 2],
+                    inner_digests[13][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[14][o],
+                    inner_digests[14][o + 1],
+                    inner_digests[14][o + 2],
+                    inner_digests[14][o + 3],
+                ]) as i32,
+                u32::from_be_bytes([
+                    inner_digests[15][o],
+                    inner_digests[15][o + 1],
+                    inner_digests[15][o + 2],
+                    inner_digests[15][o + 3],
+                ]) as i32,
+            );
+            wi += 1;
+        }
+    }
+    outer_w[8] = _mm512_set1_epi32(0x8000_0000u32 as i32);
+    outer_w[15] = _mm512_set1_epi32(768);
+    let mut out_st: [__m512i; 8] = [
+        _mm512_set1_epi32(outer_state[0] as i32),
+        _mm512_set1_epi32(outer_state[1] as i32),
+        _mm512_set1_epi32(outer_state[2] as i32),
+        _mm512_set1_epi32(outer_state[3] as i32),
+        _mm512_set1_epi32(outer_state[4] as i32),
+        _mm512_set1_epi32(outer_state[5] as i32),
+        _mm512_set1_epi32(outer_state[6] as i32),
+        _mm512_set1_epi32(outer_state[7] as i32),
+    ];
+    unsafe {
+        sha256_block_16way_avx512(&mut out_st, &mut outer_w);
+    }
+    let mut out_words: [[u32; 16]; 8] = [[0u32; 16]; 8];
+    let mut wi: usize = 0;
+    while wi < 8 {
+        unsafe {
+            _mm512_storeu_si512(out_words[wi].as_mut_ptr().cast::<__m512i>(), out_st[wi]);
+        }
+        wi += 1;
+    }
+    let mut tags: [[u8; SHA256_DIGEST_LEN]; 16] = [[0u8; SHA256_DIGEST_LEN]; 16];
+    let mut l: usize = 0;
+    while l < 16 {
         let mut wj: usize = 0;
         while wj < 8 {
             let b: [u8; 4] = out_words[wj][l].to_be_bytes();

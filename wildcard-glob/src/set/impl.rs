@@ -116,6 +116,7 @@ impl DirPrefixIndex {
             keys: Vec::new(),
             table: Vec::new(),
             first_bits: [0u64; 4],
+            second_bits: [0u64; 4],
             key_count: 0,
             min_key_len: usize::MAX,
             max_key_len: 0,
@@ -177,6 +178,7 @@ impl DirPrefixIndex {
             keys,
             table,
             first_bits,
+            second_bits,
             key_count,
             min_key_len,
             max_key_len,
@@ -186,6 +188,8 @@ impl DirPrefixIndex {
         let key_len: usize = key_slice.len();
         let b0: usize = key_slice[0] as usize;
         first_bits[b0 >> 6] |= 1u64 << (b0 & 63);
+        let b1: usize = key_slice[1] as usize;
+        second_bits[b1 >> 6] |= 1u64 << (b1 & 63);
         let key_hash: u64 = GlobSet::hash_prefix_bytes(key_slice);
         if table.is_empty() {
             Self::rehash(keys, table, 16);
@@ -245,6 +249,7 @@ impl DirPrefixIndex {
             keys,
             table,
             first_bits,
+            second_bits,
             min_key_len,
             max_key_len,
             ..
@@ -255,7 +260,8 @@ impl DirPrefixIndex {
             return None;
         }
         let b0: usize = unsafe { *bytes.get_unchecked(0) } as usize;
-        if (first_bits[b0 >> 6] & (1u64 << (b0 & 63))) == 0 {
+        let b1: usize = unsafe { *bytes.get_unchecked(1) } as usize;
+        if (((first_bits[b0 >> 6] >> (b0 & 63)) & (second_bits[b1 >> 6] >> (b1 & 63))) & 1) == 0 {
             return None;
         }
         let max_kl: usize = *max_key_len;
@@ -2053,40 +2059,132 @@ impl GlobSet {
                     (teddy_fold_lo1, teddy_fold_hi1),
                     (teddy_fold_lo2, teddy_fold_hi2),
                 );
-                let full_mask: u64 = u64::MAX >> (64 - branches.len());
-                let all_teddy: bool = t_mask == full_mask;
+                let has_dir: bool = has_dir1 || has_dir2;
                 let mut i: usize = 0;
-                while i < len {
-                    if i + 4 < len {
+                while i + 4 <= len {
+                    if i + 8 <= len {
                         unsafe {
                             Self::prefetch_l1(candidates.get_unchecked(i + 4).as_ref().as_ptr());
+                            Self::prefetch_l1(candidates.get_unchecked(i + 5).as_ref().as_ptr());
+                            Self::prefetch_l1(candidates.get_unchecked(i + 6).as_ref().as_ptr());
+                            Self::prefetch_l1(candidates.get_unchecked(i + 7).as_ref().as_ptr());
                         }
                     }
+                    let s0: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                    let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
+                    let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
+                    let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
+                    let e0: bool = (has_exact
+                        && s0.len() >= min_ex
+                        && s0.len() <= max_ex
+                        && exact.contains_key(s0))
+                        || (has_dir && self.match_dir_prefix(s0));
+                    let e1: bool = (has_exact
+                        && s1.len() >= min_ex
+                        && s1.len() <= max_ex
+                        && exact.contains_key(s1))
+                        || (has_dir && self.match_dir_prefix(s1));
+                    let e2: bool = (has_exact
+                        && s2.len() >= min_ex
+                        && s2.len() <= max_ex
+                        && exact.contains_key(s2))
+                        || (has_dir && self.match_dir_prefix(s2));
+                    let e3: bool = (has_exact
+                        && s3.len() >= min_ex
+                        && s3.len() <= max_ex
+                        && exact.contains_key(s3))
+                        || (has_dir && self.match_dir_prefix(s3));
+                    let m0: u64 = if e0 {
+                        0
+                    } else {
+                        Self::raw_anchor_mask(s0.as_bytes(), tables, flags)
+                    };
+                    let m1: u64 = if e1 {
+                        0
+                    } else {
+                        Self::raw_anchor_mask(s1.as_bytes(), tables, flags)
+                    };
+                    let m2: u64 = if e2 {
+                        0
+                    } else {
+                        Self::raw_anchor_mask(s2.as_bytes(), tables, flags)
+                    };
+                    let m3: u64 = if e3 {
+                        0
+                    } else {
+                        Self::raw_anchor_mask(s3.as_bytes(), tables, flags)
+                    };
+                    if ((m0 | m1) | (m2 | m3)) == 0 {
+                        unsafe {
+                            dst.add(i).write(e0);
+                            dst.add(i + 1).write(e1);
+                            dst.add(i + 2).write(e2);
+                            dst.add(i + 3).write(e3);
+                        }
+                    } else {
+                        let cands4: [&str; 4] = [s0, s1, s2, s3];
+                        let hits4: [bool; 4] = [e0, e1, e2, e3];
+                        let masks4: [u64; 4] = [m0, m1, m2, m3];
+                        let mut lane: usize = 0;
+                        while lane < 4 {
+                            let res: bool = if hits4[lane] {
+                                true
+                            } else {
+                                let mut m: u64 = masks4[lane];
+                                if m == 0 {
+                                    false
+                                } else if (m & t_mask) != 0 {
+                                    let s: &str = cands4[lane];
+                                    let hit8: u8 = hoisted.scan(s.as_bytes());
+                                    if hit8 == 0 {
+                                        m &= !t_mask;
+                                        m != 0
+                                            && self.eval_first_block_with_mask(
+                                                s,
+                                                m,
+                                                &mut stack_buf,
+                                                &mut heap_lower,
+                                            )
+                                    } else {
+                                        self.eval_first_block_with_hoisted_hit(
+                                            s,
+                                            m,
+                                            hit8,
+                                            &mut stack_buf,
+                                            &mut heap_lower,
+                                        )
+                                    }
+                                } else {
+                                    self.eval_first_block_with_mask(
+                                        cands4[lane],
+                                        m,
+                                        &mut stack_buf,
+                                        &mut heap_lower,
+                                    )
+                                }
+                            };
+                            unsafe {
+                                dst.add(i + lane).write(res);
+                            }
+                            lane += 1;
+                        }
+                    }
+                    i += 4;
+                }
+                while i < len {
                     let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
                     let matched: bool = if (has_exact
                         && s.len() >= min_ex
                         && s.len() <= max_ex
                         && exact.contains_key(s))
-                        || (has_dir2 && dir2.is_match(s, true))
-                        || (has_dir1 && dir1.is_match(s, false))
+                        || (has_dir && self.match_dir_prefix(s))
                     {
                         true
-                    } else if all_teddy {
-                        let hit8: u8 = hoisted.scan(s.as_bytes());
-                        if hit8 == 0 {
-                            false
-                        } else {
-                            self.eval_first_block_with_hoisted_hit(
-                                s,
-                                full_mask,
-                                hit8,
-                                &mut stack_buf,
-                                &mut heap_lower,
-                            )
-                        }
                     } else {
                         let mut m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
-                        if (m & t_mask) != 0 {
+                        if m == 0 {
+                            false
+                        } else if (m & t_mask) != 0 {
                             let hit8: u8 = hoisted.scan(s.as_bytes());
                             if hit8 == 0 {
                                 m &= !t_mask;
@@ -2107,13 +2205,7 @@ impl GlobSet {
                                 )
                             }
                         } else {
-                            m != 0
-                                && self.eval_first_block_with_mask(
-                                    s,
-                                    m,
-                                    &mut stack_buf,
-                                    &mut heap_lower,
-                                )
+                            self.eval_first_block_with_mask(s, m, &mut stack_buf, &mut heap_lower)
                         }
                     };
                     unsafe {
@@ -2304,6 +2396,20 @@ impl GlobSet {
         unsafe {
             out.set_len(len);
         }
+    }
+
+    /// Tests a batch of `candidates` against any pattern in this set into reusable `out` via vectorized 4-way anchor + SIMD Teddy filtering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Slice of candidate strings to evaluate.
+    /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
+    #[inline(always)]
+    pub fn matches_any_batch_into<S>(&self, candidates: &[S], out: &mut Vec<bool>)
+    where
+        S: AsRef<str>,
+    {
+        self.matches_batch_into(candidates, out);
     }
 
     /// Returns the lowest insertion index of any pattern matching `candidate`.

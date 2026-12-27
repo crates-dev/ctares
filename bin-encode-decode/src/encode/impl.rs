@@ -50,7 +50,8 @@ impl Encode {
         is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512bw")
     }
 
-    /// Vectorized 64-bytes-in -> 256-bytes-out encoder using x86_64 AVX-512 VBMI `vpermb` single-op 64B LUT.
+    /// Vectorized 128-bytes-in -> 512-bytes-out encoder using pure 512-bit x86_64 AVX-512 VBMI
+    /// `_mm512_permutexvar_epi8` and `_mm512_permutex2var_epi8`.
     ///
     /// # Arguments
     ///
@@ -60,8 +61,8 @@ impl Encode {
     /// - `*mut u8` - Output buffer pointer with capacity `>= len * 4`.
     #[cfg(target_arch = "x86_64")]
     #[cfg(any(target_feature = "avx512vbmi", not(debug_assertions)))]
-    #[target_feature(enable = "avx512vbmi,avx512bw,avx2")]
-    unsafe fn encode_avx512vbmi(
+    #[target_feature(enable = "avx512vbmi,avx512bw,avx512f")]
+    unsafe fn encode_avx512vbmi_impl<const C2_CONTIG: bool>(
         tbl_ptr: *const u8,
         in_ptr: *const u8,
         len: usize,
@@ -69,46 +70,130 @@ impl Encode {
     ) {
         unsafe {
             let tbl: __m512i = _mm512_loadu_si512(tbl_ptr.cast::<__m512i>());
-            let c0_vec: __m256i = _mm256_set1_epi8(*tbl_ptr as i8);
+            let c0_512: __m512i = _mm512_set1_epi8(*tbl_ptr as i8);
             let mask3: __m512i = _mm512_set1_epi8(3);
             let mask63: __m512i = _mm512_set1_epi8(SIX_BIT_MASK as i8);
+            let pair_lo_idx: __m512i =
+                _mm512_loadu_si512(VBMI_ENC_PAIR_LO.as_ptr().cast::<__m512i>());
+            let pair_hi_idx: __m512i =
+                _mm512_loadu_si512(VBMI_ENC_PAIR_HI.as_ptr().cast::<__m512i>());
+            let quad_lo_idx: __m512i =
+                _mm512_loadu_si512(VBMI_ENC_QUAD_LO.as_ptr().cast::<__m512i>());
+            let quad_hi_idx: __m512i =
+                _mm512_loadu_si512(VBMI_ENC_QUAD_HI.as_ptr().cast::<__m512i>());
             let mut idx: usize = 0;
-            loop {
+            while idx + 128 <= len {
+                let raw0: __m512i = _mm512_loadu_si512(in_ptr.add(idx).cast::<__m512i>());
+                let raw1: __m512i = _mm512_loadu_si512(in_ptr.add(idx + 64).cast::<__m512i>());
+                let b2_idx0: __m512i = _mm512_and_si512(_mm512_srli_epi16::<6>(raw0), mask3);
+                let b2_idx1: __m512i = _mm512_and_si512(_mm512_srli_epi16::<6>(raw1), mask3);
+                let (b2_0, b2_1): (__m512i, __m512i) = if C2_CONTIG {
+                    (
+                        _mm512_add_epi8(b2_idx0, c0_512),
+                        _mm512_add_epi8(b2_idx1, c0_512),
+                    )
+                } else {
+                    (
+                        _mm512_permutexvar_epi8(b2_idx0, tbl),
+                        _mm512_permutexvar_epi8(b2_idx1, tbl),
+                    )
+                };
+                let b3_0: __m512i = _mm512_permutexvar_epi8(_mm512_and_si512(raw0, mask63), tbl);
+                let b3_1: __m512i = _mm512_permutexvar_epi8(_mm512_and_si512(raw1, mask63), tbl);
+                let p0_lo: __m512i = _mm512_permutex2var_epi8(b2_0, pair_lo_idx, b3_0);
+                let p0_hi: __m512i = _mm512_permutex2var_epi8(b2_0, pair_hi_idx, b3_0);
+                let p1_lo: __m512i = _mm512_permutex2var_epi8(b2_1, pair_lo_idx, b3_1);
+                let p1_hi: __m512i = _mm512_permutex2var_epi8(b2_1, pair_hi_idx, b3_1);
+                let dst: *mut __m512i = out_ptr.add(idx * 4).cast::<__m512i>();
+                _mm512_storeu_si512(dst, _mm512_permutex2var_epi8(c0_512, quad_lo_idx, p0_lo));
+                _mm512_storeu_si512(
+                    dst.add(1),
+                    _mm512_permutex2var_epi8(c0_512, quad_hi_idx, p0_lo),
+                );
+                _mm512_storeu_si512(
+                    dst.add(2),
+                    _mm512_permutex2var_epi8(c0_512, quad_lo_idx, p0_hi),
+                );
+                _mm512_storeu_si512(
+                    dst.add(3),
+                    _mm512_permutex2var_epi8(c0_512, quad_hi_idx, p0_hi),
+                );
+                _mm512_storeu_si512(
+                    dst.add(4),
+                    _mm512_permutex2var_epi8(c0_512, quad_lo_idx, p1_lo),
+                );
+                _mm512_storeu_si512(
+                    dst.add(5),
+                    _mm512_permutex2var_epi8(c0_512, quad_hi_idx, p1_lo),
+                );
+                _mm512_storeu_si512(
+                    dst.add(6),
+                    _mm512_permutex2var_epi8(c0_512, quad_lo_idx, p1_hi),
+                );
+                _mm512_storeu_si512(
+                    dst.add(7),
+                    _mm512_permutex2var_epi8(c0_512, quad_hi_idx, p1_hi),
+                );
+                idx += 128;
+            }
+            while idx < len {
                 let off: usize = if idx + 64 <= len { idx } else { len - 64 };
                 let raw: __m512i = _mm512_loadu_si512(in_ptr.add(off).cast::<__m512i>());
                 let b2_idx: __m512i = _mm512_and_si512(_mm512_srli_epi16::<6>(raw), mask3);
-                let b3_idx: __m512i = _mm512_and_si512(raw, mask63);
-                let b2_512: __m512i = _mm512_permutexvar_epi8(b2_idx, tbl);
-                let b3_512: __m512i = _mm512_permutexvar_epi8(b3_idx, tbl);
-                let b2_lo: __m256i = _mm512_castsi512_si256(b2_512);
-                let b3_lo: __m256i = _mm512_castsi512_si256(b3_512);
-                let b23_lo0: __m256i = _mm256_unpacklo_epi8(b2_lo, b3_lo);
-                let b23_hi0: __m256i = _mm256_unpackhi_epi8(b2_lo, b3_lo);
-                let p0: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_lo0);
-                let p1: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_lo0);
-                let p2: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_hi0);
-                let p3: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_hi0);
-                let dst: *mut __m256i = out_ptr.add(off * 4).cast::<__m256i>();
-                _mm256_storeu_si256(dst, _mm256_permute2x128_si256::<0x20>(p0, p1));
-                _mm256_storeu_si256(dst.add(1), _mm256_permute2x128_si256::<0x20>(p2, p3));
-                _mm256_storeu_si256(dst.add(2), _mm256_permute2x128_si256::<0x31>(p0, p1));
-                _mm256_storeu_si256(dst.add(3), _mm256_permute2x128_si256::<0x31>(p2, p3));
-                let b2_hi: __m256i = _mm512_extracti64x4_epi64::<1>(b2_512);
-                let b3_hi: __m256i = _mm512_extracti64x4_epi64::<1>(b3_512);
-                let b23_lo1: __m256i = _mm256_unpacklo_epi8(b2_hi, b3_hi);
-                let b23_hi1: __m256i = _mm256_unpackhi_epi8(b2_hi, b3_hi);
-                let q0: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_lo1);
-                let q1: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_lo1);
-                let q2: __m256i = _mm256_unpacklo_epi16(c0_vec, b23_hi1);
-                let q3: __m256i = _mm256_unpackhi_epi16(c0_vec, b23_hi1);
-                _mm256_storeu_si256(dst.add(4), _mm256_permute2x128_si256::<0x20>(q0, q1));
-                _mm256_storeu_si256(dst.add(5), _mm256_permute2x128_si256::<0x20>(q2, q3));
-                _mm256_storeu_si256(dst.add(6), _mm256_permute2x128_si256::<0x31>(q0, q1));
-                _mm256_storeu_si256(dst.add(7), _mm256_permute2x128_si256::<0x31>(q2, q3));
+                let b2: __m512i = if C2_CONTIG {
+                    _mm512_add_epi8(b2_idx, c0_512)
+                } else {
+                    _mm512_permutexvar_epi8(b2_idx, tbl)
+                };
+                let b3: __m512i = _mm512_permutexvar_epi8(_mm512_and_si512(raw, mask63), tbl);
+                let p_lo: __m512i = _mm512_permutex2var_epi8(b2, pair_lo_idx, b3);
+                let p_hi: __m512i = _mm512_permutex2var_epi8(b2, pair_hi_idx, b3);
+                let dst: *mut __m512i = out_ptr.add(off * 4).cast::<__m512i>();
+                _mm512_storeu_si512(dst, _mm512_permutex2var_epi8(c0_512, quad_lo_idx, p_lo));
+                _mm512_storeu_si512(
+                    dst.add(1),
+                    _mm512_permutex2var_epi8(c0_512, quad_hi_idx, p_lo),
+                );
+                _mm512_storeu_si512(
+                    dst.add(2),
+                    _mm512_permutex2var_epi8(c0_512, quad_lo_idx, p_hi),
+                );
+                _mm512_storeu_si512(
+                    dst.add(3),
+                    _mm512_permutex2var_epi8(c0_512, quad_hi_idx, p_hi),
+                );
                 if off + 64 >= len {
                     break;
                 }
                 idx += 64;
+            }
+        }
+    }
+
+    /// Dispatches x86_64 AVX-512 VBMI 128B/iter encoding between contiguous-`c2` and general charsets.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AsciiCharsetCache` - Populated ASCII charset cache.
+    /// - `*const u8` - Input byte slice pointer.
+    /// - `usize` - Input byte length (`>= 64`).
+    /// - `*mut u8` - Output buffer pointer with capacity `>= len * 4`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx512vbmi", not(debug_assertions)))]
+    #[target_feature(enable = "avx512vbmi,avx512bw,avx512f")]
+    unsafe fn encode_avx512vbmi(
+        cache: &AsciiCharsetCache,
+        in_ptr: *const u8,
+        len: usize,
+        out_ptr: *mut u8,
+    ) {
+        if cache.c2_contiguous {
+            unsafe {
+                Self::encode_avx512vbmi_impl::<true>(cache.charset.as_ptr(), in_ptr, len, out_ptr);
+            }
+        } else {
+            unsafe {
+                Self::encode_avx512vbmi_impl::<false>(cache.charset.as_ptr(), in_ptr, len, out_ptr);
             }
         }
     }
@@ -429,6 +514,12 @@ impl Encode {
             while idx + 64 <= len {
                 let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
                 let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
+                let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
+                let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
+                let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
+                let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, mask63));
+                let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, mask63));
                 let b2_0: uint8x16_t = if C2_CONTIG {
                     vaddq_u8(vshrq_n_u8::<6>(raw0), c0_vec)
                 } else {
@@ -439,8 +530,16 @@ impl Encode {
                 } else {
                     vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw1))
                 };
-                let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, mask63));
-                let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, mask63));
+                let b2_2: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw2), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw2))
+                };
+                let b2_3: uint8x16_t = if C2_CONTIG {
+                    vaddq_u8(vshrq_n_u8::<6>(raw3), c0_vec)
+                } else {
+                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw3))
+                };
                 let dst0: *mut u8 = out_ptr.add(idx * 4);
                 let p0_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_0, b3_0));
                 let p0_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_0, b3_0));
@@ -475,20 +574,6 @@ impl Encode {
                     dst0.add(112),
                     vreinterpretq_u8_u16(vzip2q_u16(c0_u16, p1_hi)),
                 );
-                let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
-                let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
-                let b2_2: uint8x16_t = if C2_CONTIG {
-                    vaddq_u8(vshrq_n_u8::<6>(raw2), c0_vec)
-                } else {
-                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw2))
-                };
-                let b2_3: uint8x16_t = if C2_CONTIG {
-                    vaddq_u8(vshrq_n_u8::<6>(raw3), c0_vec)
-                } else {
-                    vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw3))
-                };
-                let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, mask63));
-                let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, mask63));
                 let p2_lo: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2_2, b3_2));
                 let p2_hi: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2_2, b3_2));
                 vst1q_u8(
@@ -635,7 +720,7 @@ impl Encode {
             };
             if use_vbmi {
                 unsafe {
-                    Self::encode_avx512vbmi(cache.charset.as_ptr(), in_ptr, len, out.as_mut_ptr());
+                    Self::encode_avx512vbmi(cache, in_ptr, len, out.as_mut_ptr());
                 }
                 idx = len;
             }

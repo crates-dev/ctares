@@ -1917,3 +1917,389 @@ pub(crate) fn parse_dotenv_into(content: &str, cfg: &mut EnvConfig) -> Result<()
     cfg.arena.push_str(content);
     parse_dotenv_into_sink(content, base, cfg)
 }
+
+/// Ensures `out` has capacity for at least `22` more borrowed `(key, value)` pairs on the cold growth path.
+///
+/// # Arguments
+///
+/// - `&mut Vec<(&'a [u8], &'a [u8])>` - Destination borrowed pair vector.
+/// - `usize` - Current initialized length to commit before reserving.
+///
+/// # Returns
+///
+/// - `(*mut (&'a [u8], &'a [u8]), usize)` - Refreshed `(as_mut_ptr, capacity)` pair.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_endian = "little")]
+#[cold]
+#[inline(never)]
+fn reserve_pairs_batch<'a>(
+    out: &mut Vec<(&'a [u8], &'a [u8])>,
+    cur_len: usize,
+) -> (*mut (&'a [u8], &'a [u8]), usize) {
+    unsafe {
+        out.set_len(cur_len);
+    }
+    out.reserve(cur_len.max(64));
+    (out.as_mut_ptr(), out.capacity())
+}
+
+/// Parses one general `.env` byte line into a borrowed `(key, value)` slice pair.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Full `.env` byte buffer.
+/// - `(usize, usize, usize)` - `(start, end, line_no)` bounds for the line without `\r`/`\n`.
+/// - `&mut Vec<(&'a [u8], &'a [u8])>` - Destination vector receiving the parsed pair.
+///
+/// # Returns
+///
+/// - `Result<(), EnvError>` - `Ok(())` on success or syntax error.
+#[inline]
+fn parse_bytes_line<'a>(
+    bytes: &'a [u8],
+    bounds: (usize, usize, usize),
+    out: &mut Vec<(&'a [u8], &'a [u8])>,
+) -> Result<(), EnvError> {
+    let (mut s, end, line_no): (usize, usize, usize) = bounds;
+    while s < end && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {
+        s += 1;
+    }
+    if s == end || unsafe { *bytes.get_unchecked(s) } == BYTE_HASH {
+        return Ok(());
+    }
+    let export_bytes: &[u8] = EXPORT_PREFIX.as_bytes();
+    if end - s >= export_bytes.len()
+        && unsafe { bytes.get_unchecked(s..s + export_bytes.len()) } == export_bytes
+    {
+        let mut after: usize = s + export_bytes.len();
+        while after < end && unsafe { *bytes.get_unchecked(after) }.is_ascii_whitespace() {
+            after += 1;
+        }
+        s = after;
+    }
+    let eq_pos: usize = find_byte_simd(
+        unsafe { bytes.get_unchecked(..end) },
+        s,
+        BYTE_EQ,
+        SWAR_LO * u64::from(BYTE_EQ),
+    );
+    if eq_pos == end {
+        return Err(EnvError::InvalidSyntax {
+            line: line_no,
+            detail: ERR_MISSING_EQ.to_owned(),
+        });
+    }
+    let mut key_end: usize = eq_pos;
+    while key_end > s && unsafe { *bytes.get_unchecked(key_end - 1) }.is_ascii_whitespace() {
+        key_end -= 1;
+    }
+    if key_end == s {
+        return Err(EnvError::InvalidSyntax {
+            line: line_no,
+            detail: ERR_INVALID_KEY.to_owned(),
+        });
+    }
+    let first_key_b: u8 = unsafe { *bytes.get_unchecked(s) };
+    if !(first_key_b.is_ascii_alphabetic() || first_key_b == BYTE_UNDERSCORE) {
+        return Err(EnvError::InvalidSyntax {
+            line: line_no,
+            detail: ERR_INVALID_KEY.to_owned(),
+        });
+    }
+    let mut ki: usize = s + 1;
+    while ki < key_end {
+        if !KEY_CONT_LUT[unsafe { *bytes.get_unchecked(ki) } as usize] {
+            return Err(EnvError::InvalidSyntax {
+                line: line_no,
+                detail: ERR_INVALID_KEY.to_owned(),
+            });
+        }
+        ki += 1;
+    }
+    let key: &'a [u8] = unsafe { bytes.get_unchecked(s..key_end) };
+    let mut val_pos: usize = eq_pos + 1;
+    while val_pos < end && unsafe { *bytes.get_unchecked(val_pos) }.is_ascii_whitespace() {
+        val_pos += 1;
+    }
+    if val_pos == end {
+        out.push((key, &[]));
+        return Ok(());
+    }
+    let lead: u8 = unsafe { *bytes.get_unchecked(val_pos) };
+    if lead == BYTE_SQUOTE {
+        let close_sq: usize = find_byte_simd(
+            unsafe { bytes.get_unchecked(..end) },
+            val_pos + 1,
+            BYTE_SQUOTE,
+            SWAR_SQUOTE,
+        );
+        if close_sq == end {
+            return Err(EnvError::InvalidSyntax {
+                line: line_no,
+                detail: ERR_UNCLOSED_QUOTE.to_owned(),
+            });
+        }
+        out.push((key, unsafe { bytes.get_unchecked(val_pos + 1..close_sq) }));
+        return Ok(());
+    }
+    if lead == BYTE_DQUOTE {
+        let mut scan: usize = val_pos + 1;
+        while scan < end {
+            let b: u8 = unsafe { *bytes.get_unchecked(scan) };
+            if b == BYTE_DQUOTE {
+                out.push((key, unsafe { bytes.get_unchecked(val_pos + 1..scan) }));
+                return Ok(());
+            }
+            if b == BYTE_BSLASH {
+                scan += 2;
+                continue;
+            }
+            scan += 1;
+        }
+        return Err(EnvError::InvalidSyntax {
+            line: line_no,
+            detail: ERR_UNCLOSED_QUOTE.to_owned(),
+        });
+    }
+    let mut val_end: usize = end;
+    let mut vi: usize = val_pos + 1;
+    while vi < end {
+        if unsafe { *bytes.get_unchecked(vi) } == BYTE_HASH
+            && unsafe { *bytes.get_unchecked(vi - 1) } == BYTE_SPACE
+        {
+            val_end = vi - 1;
+            break;
+        }
+        vi += 1;
+    }
+    while unsafe { *bytes.get_unchecked(val_end - 1) }.is_ascii_whitespace() {
+        val_end -= 1;
+    }
+    out.push((key, unsafe { bytes.get_unchecked(val_pos..val_end) }));
+    Ok(())
+}
+
+/// Scans raw `.env` bytes into borrowed `(&'a [u8], &'a [u8])` slices using 64-byte SIMD structural masks.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw `.env` byte buffer to borrow and scan.
+/// - `&mut Vec<(&'a [u8], &'a [u8])>` - Reusable destination vector cleared before populating.
+///
+/// # Returns
+///
+/// - `Result<(), EnvError>` - `Ok(())` on success or syntax error.
+#[inline]
+pub(crate) fn parse_bytes_into_slice<'a>(
+    bytes: &'a [u8],
+    out: &mut Vec<(&'a [u8], &'a [u8])>,
+) -> Result<(), EnvError> {
+    out.clear();
+    let total_len: usize = bytes.len();
+    if total_len == 0 {
+        return Ok(());
+    }
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut line_start: usize = 0;
+    let mut line_no: usize = 0;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
+    if total_len >= 64 {
+        let est: usize = (total_len / 24).max(22);
+        if out.capacity() < est {
+            out.reserve(est);
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let neon_delims: (uint8x16_t, uint8x16_t, uint8x16_t) =
+            unsafe { (vdupq_n_u8(BYTE_LF), vdupq_n_u8(BYTE_EQ), vdupq_n_u8(0x0F)) };
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+            (
+                vdupq_n_u8(1),
+                vld1q_u8(NEON_CLEAN_LO.as_ptr()),
+                vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()),
+            )
+        };
+        let mut block_off: usize = 0;
+        let mut carry_eq: usize = usize::MAX;
+        let mut carry_dirty: bool = false;
+        let mut out_ptr: *mut (&'a [u8], &'a [u8]) = out.as_mut_ptr();
+        let mut out_len: usize = 0;
+        let mut out_cap: usize = out.capacity();
+        while block_off + 64 <= total_len {
+            if out_len + 22 > out_cap {
+                let (next_ptr, next_cap): (*mut (&'a [u8], &'a [u8]), usize) =
+                    reserve_pairs_batch(out, out_len);
+                out_ptr = next_ptr;
+                out_cap = next_cap;
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
+                unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
+            #[cfg(target_arch = "x86_64")]
+            let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
+                unsafe { scan_block_64(ptr.add(block_off)) };
+            if (non_clean_mask == 0) & !carry_dirty {
+                if lf_mask == 0 {
+                    if carry_eq == usize::MAX && eq_mask != 0 {
+                        carry_eq = block_off + (eq_mask.trailing_zeros() as usize);
+                    }
+                    block_off += 64;
+                    continue;
+                }
+                let mut rem_lf: u64 = lf_mask;
+                let mut rem_eq: u64 = eq_mask;
+                let rel_end0: usize = rem_lf.trailing_zeros() as usize;
+                rem_lf &= rem_lf - 1;
+                line_no += 1;
+                let line_end0: usize = block_off + rel_end0;
+                let cur_start0: usize = line_start;
+                let prev_eq0: usize = carry_eq;
+                carry_eq = usize::MAX;
+                let rel_eq0: usize = rem_eq.trailing_zeros() as usize;
+                let eq_pos0: usize = if prev_eq0 != usize::MAX {
+                    prev_eq0
+                } else if rel_eq0 < rel_end0 {
+                    block_off + rel_eq0
+                } else {
+                    usize::MAX
+                };
+                rem_eq &= (!1u64) << rel_end0;
+                if eq_pos0 != usize::MAX
+                    && eq_pos0 > cur_start0
+                    && unsafe { *ptr.add(cur_start0) } > BYTE_ASCII_NINE
+                {
+                    unsafe {
+                        out_ptr.add(out_len).write((
+                            bytes.get_unchecked(cur_start0..eq_pos0),
+                            bytes.get_unchecked(eq_pos0 + 1..line_end0),
+                        ));
+                    }
+                    out_len += 1;
+                } else if cur_start0 < line_end0 {
+                    unsafe {
+                        out.set_len(out_len);
+                    }
+                    return Err(clean_line_syntax_err(line_no, eq_pos0 == usize::MAX));
+                }
+                let mut rel_start: usize = rel_end0 + 1;
+                while rem_lf != 0 {
+                    let r_end: usize = rem_lf.trailing_zeros() as usize;
+                    rem_lf &= rem_lf - 1;
+                    line_no += 1;
+                    let r_eq: usize = rem_eq.trailing_zeros() as usize;
+                    rem_eq &= (!1u64) << r_end;
+                    let r_start: usize = rel_start;
+                    rel_start = r_end + 1;
+                    let c_start: usize = block_off + r_start;
+                    let l_end: usize = block_off + r_end;
+                    if r_eq < r_end
+                        && r_eq > r_start
+                        && unsafe { *ptr.add(c_start) } > BYTE_ASCII_NINE
+                    {
+                        let eq_pos: usize = block_off + r_eq;
+                        unsafe {
+                            out_ptr.add(out_len).write((
+                                bytes.get_unchecked(c_start..eq_pos),
+                                bytes.get_unchecked(eq_pos + 1..l_end),
+                            ));
+                        }
+                        out_len += 1;
+                    } else if r_start < r_end {
+                        unsafe {
+                            out.set_len(out_len);
+                        }
+                        return Err(clean_line_syntax_err(line_no, r_eq >= r_end));
+                    }
+                }
+                line_start = block_off + rel_start;
+                if rem_eq != 0 {
+                    carry_eq = block_off + (rem_eq.trailing_zeros() as usize);
+                }
+                block_off += 64;
+                continue;
+            }
+            let mut rem_lf: u64 = lf_mask;
+            while rem_lf != 0 {
+                let rel_end: usize = rem_lf.trailing_zeros() as usize;
+                rem_lf &= rem_lf - 1;
+                line_no += 1;
+                let line_end: usize = block_off + rel_end;
+                let cur_start: usize = line_start;
+                line_start = line_end + 1;
+                let prev_eq: usize = carry_eq;
+                let prev_dirty: bool = carry_dirty;
+                carry_eq = usize::MAX;
+                carry_dirty = false;
+                let first_b: u8 = unsafe { *ptr.add(cur_start) };
+                let rel: usize = cur_start.saturating_sub(block_off);
+                let line_bits: u64 = ((1u64 << rel_end) - 1) & (u64::MAX << rel);
+                let line_eq: u64 = eq_mask & line_bits;
+                let block_eq: usize = if line_eq != 0 {
+                    block_off + (line_eq.trailing_zeros() as usize)
+                } else {
+                    usize::MAX
+                };
+                let eq_pos: usize = prev_eq.min(block_eq);
+                let line_dirty: bool = prev_dirty | ((non_clean_mask & line_bits) != 0);
+                if !line_dirty
+                    && eq_pos != usize::MAX
+                    && eq_pos > cur_start
+                    && first_b > BYTE_ASCII_NINE
+                {
+                    unsafe {
+                        out_ptr.add(out_len).write((
+                            bytes.get_unchecked(cur_start..eq_pos),
+                            bytes.get_unchecked(eq_pos + 1..line_end),
+                        ));
+                    }
+                    out_len += 1;
+                    continue;
+                }
+                if cur_start == line_end || first_b == BYTE_HASH {
+                    continue;
+                }
+                unsafe {
+                    out.set_len(out_len);
+                }
+                let clean_end: usize = if unsafe { *ptr.add(line_end - 1) } == BYTE_CR {
+                    line_end - 1
+                } else {
+                    line_end
+                };
+                parse_bytes_line(bytes, (cur_start, clean_end, line_no), out)?;
+                out_ptr = out.as_mut_ptr();
+                out_len = out.len();
+                out_cap = out.capacity();
+            }
+            let block_end: usize = block_off + 64;
+            if line_start < block_end {
+                let rel: usize = line_start.saturating_sub(block_off);
+                let tail_bits: u64 = u64::MAX << rel;
+                let tail_eq: u64 = eq_mask & tail_bits;
+                let next_eq: usize = if tail_eq != 0 {
+                    block_off + (tail_eq.trailing_zeros() as usize)
+                } else {
+                    usize::MAX
+                };
+                carry_eq = carry_eq.min(next_eq);
+                carry_dirty |= (non_clean_mask & tail_bits) != 0;
+            }
+            block_off = block_end;
+        }
+        unsafe {
+            out.set_len(out_len);
+        }
+    }
+    while line_start < total_len {
+        line_no += 1;
+        let mut line_end: usize = find_lf(bytes, line_start);
+        let next_line_start: usize = line_end + 1;
+        if line_end > line_start && unsafe { *bytes.get_unchecked(line_end - 1) } == BYTE_CR {
+            line_end -= 1;
+        }
+        parse_bytes_line(bytes, (line_start, line_end, line_no), out)?;
+        line_start = next_line_start;
+    }
+    Ok(())
+}

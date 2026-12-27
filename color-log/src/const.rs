@@ -40,6 +40,9 @@ pub(crate) const POINT_BYTE: u8 = b'.';
 /// Number of cache-line-isolated shards partitioning open append log file descriptors.
 pub(crate) const LOG_CACHE_SHARDS: usize = 16;
 
+/// Page-aligned capacity (8 KiB) of the per-thread ring buffer batching log writes.
+pub(crate) const TLS_LOG_RING_CAPACITY: usize = 8192;
+
 /// Maximum number of cached open append log file handles kept per shard.
 pub(crate) const MAX_SHARD_LOG_FILES: usize = 4;
 

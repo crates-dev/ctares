@@ -72,3 +72,18 @@ pub(crate) struct CachedLogFile {
     /// Cached append-mode file descriptor.
     pub(crate) file: File,
 }
+
+/// Cache-line-aligned thread-local ring buffer amortizing mutex locks and syscalls across log bursts.
+#[repr(align(64))]
+pub(crate) struct ThreadLogRingBuffer {
+    /// Page-aligned staging byte buffer.
+    pub(crate) buf: [u8; TLS_LOG_RING_CAPACITY],
+    /// Number of valid staged bytes in `buf`.
+    pub(crate) len: usize,
+    /// Target base log directory for currently staged bytes.
+    pub(crate) base_path: String,
+    /// Target level subdirectory for currently staged bytes.
+    pub(crate) dir: String,
+    /// Configured rotation size limit for currently staged bytes.
+    pub(crate) limit_file_size: usize,
+}

@@ -820,3 +820,119 @@ fn test_dotenv_lazy_index_duplicates_and_mutations() {
     assert_eq!(fp_view.len(), 1_001);
     assert_eq!(fp_view.keys().len(), 1_001);
 }
+
+#[test]
+fn test_parse_bytes_into_simd_and_all_edge_cases() {
+    let mut pairs: Vec<(&[u8], &[u8])> = Vec::new();
+    DotenvParser::parse_bytes_into(b"", &mut pairs).unwrap();
+    assert!(pairs.is_empty());
+    let mut clean_doc: String = String::new();
+    let mut i: usize = 0;
+    while i < 80 {
+        clean_doc.push_str(&format!("KEY_{i:02}=val_{i:02}\n"));
+        i += 1;
+    }
+    DotenvParser::parse_bytes_into(clean_doc.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 80);
+    assert_eq!(pairs[0], (b"KEY_00".as_slice(), b"val_00".as_slice()));
+    assert_eq!(pairs[79], (b"KEY_79".as_slice(), b"val_79".as_slice()));
+    DotenvParser::parse_bytes_into(clean_doc.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 80);
+    let mut tiny_cap: Vec<(&[u8], &[u8])> = Vec::new();
+    let dense: String = "A=1\n".repeat(40);
+    DotenvParser::parse_bytes_into(dense.as_bytes(), &mut tiny_cap).unwrap();
+    assert_eq!(tiny_cap.len(), 40);
+    let mixed: &str = concat!(
+        "# header comment\n",
+        "\n",
+        "   \n",
+        "export  EXP_KEY = 'single quoted' \r\n",
+        "DQ_KEY=\"hello \\\"world\\\"\"\n",
+        "EMPTY_VAL=\n",
+        "COMMENT_VAL=abc   # trailing comment\n",
+        "HASH_NO_SPACE=a#b\n",
+        "CLEAN_LINE=simple_value_123\n",
+        "TAIL_KEY=tail_val"
+    );
+    DotenvParser::parse_bytes_into(mixed.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 7);
+    assert_eq!(
+        pairs[0],
+        (b"EXP_KEY".as_slice(), b"single quoted".as_slice())
+    );
+    assert_eq!(
+        pairs[1],
+        (b"DQ_KEY".as_slice(), b"hello \\\"world\\\"".as_slice())
+    );
+    assert_eq!(pairs[2], (b"EMPTY_VAL".as_slice(), b"".as_slice()));
+    assert_eq!(pairs[3], (b"COMMENT_VAL".as_slice(), b"abc".as_slice()));
+    assert_eq!(pairs[4], (b"HASH_NO_SPACE".as_slice(), b"a#b".as_slice()));
+    assert_eq!(
+        pairs[5],
+        (b"CLEAN_LINE".as_slice(), b"simple_value_123".as_slice())
+    );
+    assert_eq!(pairs[6], (b"TAIL_KEY".as_slice(), b"tail_val".as_slice()));
+    let long_clean: String = format!(
+        "LONG_KEY_SPANNING_ONE_BLOCK={}\nA=1\n\nB=2\n",
+        "x".repeat(70)
+    );
+    DotenvParser::parse_bytes_into(long_clean.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 3);
+    let long_key_block: String = format!("{}=1\nB=2\n", "K".repeat(70));
+    DotenvParser::parse_bytes_into(long_key_block.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let dirty_carry: String = format!("# c\n{}K={}\n# next\nC=3\n", "A".repeat(62), "v".repeat(20));
+    DotenvParser::parse_bytes_into(dirty_carry.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let dirty_carry_eq: String = format!("# c\n{}={}\nC=3\n", "A".repeat(58), "v".repeat(20));
+    DotenvParser::parse_bytes_into(dirty_carry_eq.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let dirty_trailing_tail: String = format!("# c\nA=1\r\n{}B=2\n", " ".repeat(60));
+    DotenvParser::parse_bytes_into(dirty_trailing_tail.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let clean_block_empty_first: String = format!("\n{}", "A=1\n".repeat(20));
+    DotenvParser::parse_bytes_into(clean_block_empty_first.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 20);
+    let clean_block_empty_mid: String = format!("A=1\n\n{}", "B=2\n".repeat(20));
+    DotenvParser::parse_bytes_into(clean_block_empty_mid.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 21);
+    assert!(DotenvParser::parse_bytes_into(b"NO_EQUALS_LINE", &mut pairs).is_err());
+    assert!(DotenvParser::parse_bytes_into(b"=empty_key", &mut pairs).is_err());
+    assert!(DotenvParser::parse_bytes_into(b"1BAD=val", &mut pairs).is_err());
+    assert!(DotenvParser::parse_bytes_into(b"BAD-KEY=val", &mut pairs).is_err());
+    assert!(DotenvParser::parse_bytes_into(b"K='unclosed", &mut pairs).is_err());
+    assert!(DotenvParser::parse_bytes_into(b"K=\"unclosed", &mut pairs).is_err());
+    let clean_err_first_noeq: String = format!("NOEQ\n{}", "A=1\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(clean_err_first_noeq.as_bytes(), &mut pairs).is_err());
+    let clean_err_first_bad: String = format!("1BAD=1\n{}", "A=1\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(clean_err_first_bad.as_bytes(), &mut pairs).is_err());
+    let clean_err_mid_noeq: String = format!("A=1\nNOEQ\n{}", "B=2\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(clean_err_mid_noeq.as_bytes(), &mut pairs).is_err());
+    let clean_err_mid_bad: String = format!("A=1\n1BAD=1\n{}", "B=2\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(clean_err_mid_bad.as_bytes(), &mut pairs).is_err());
+    let crlf_tail: &[u8] = b"ONLY_CRLF=1\r\nTAIL=2\r";
+    DotenvParser::parse_bytes_into(crlf_tail, &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    DotenvParser::parse_bytes_into(b"_UNDER_KEY=1\nEMPTY_SP=   \n", &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0], (b"_UNDER_KEY".as_slice(), b"1".as_slice()));
+    assert_eq!(pairs[1], (b"EMPTY_SP".as_slice(), b"".as_slice()));
+    assert!(DotenvParser::parse_bytes_into(b"export   ", &mut pairs).is_err());
+    let span_two_clean: String = format!("LONG_VAL={}\nA=1\n", "x".repeat(140));
+    DotenvParser::parse_bytes_into(span_two_clean.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let clean_err_first_empty: String = format!("=v\n{}", "A=1\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(clean_err_first_empty.as_bytes(), &mut pairs).is_err());
+    let clean_err_mid_empty: String = format!("A=1\n=v\n{}", "B=2\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(clean_err_mid_empty.as_bytes(), &mut pairs).is_err());
+    let dirty_eq_empty: String = format!("#c\n=v\n{}", "A=1\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(dirty_eq_empty.as_bytes(), &mut pairs).is_err());
+    let dirty_digit_key: String = format!("#c\n1A=v\n{}", "A=1\n".repeat(20));
+    assert!(DotenvParser::parse_bytes_into(dirty_digit_key.as_bytes(), &mut pairs).is_err());
+    let dirty_exact_64: String = format!("# {}\n{}", "c".repeat(61), "A=1\n".repeat(16));
+    DotenvParser::parse_bytes_into(dirty_exact_64.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 16);
+    let dirty_carry_no_eq: String = format!("# c\n{}=1\n", "K".repeat(62));
+    DotenvParser::parse_bytes_into(dirty_carry_no_eq.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 1);
+}

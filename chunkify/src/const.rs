@@ -10,6 +10,15 @@ pub const CHUNKIFY_TOTAL_CHUNKS_HEADER: &str = "x-total-chunks";
 /// HTTP header name for original file name in chunking operations.
 pub const CHUNKIFY_FILE_NAME_HEADER: &str = "x-file-name";
 
+/// Default minimum chunk size (2 KiB) for [`GearChunker`].
+pub const DEFAULT_GEAR_MIN_SIZE: usize = 2048;
+
+/// Default average target chunk size (8 KiB) for [`GearChunker`].
+pub const DEFAULT_GEAR_AVG_SIZE: usize = 8192;
+
+/// Default maximum chunk size (32 KiB) for [`GearChunker`].
+pub const DEFAULT_GEAR_MAX_SIZE: usize = 32768;
+
 /// Buffer size in bytes used by the output `BufWriter` during chunk merges.
 pub(crate) const MERGE_WRITER_CAPACITY: usize = 64 * 1024;
 
@@ -64,3 +73,30 @@ pub(crate) const UTF8_LEAD_MIN_I8: i8 = -64;
 /// Maximum 64-byte unrolled iterations accumulated per `u8` NEON lane before horizontal reduction.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const UTF8_NEON_ACC_BATCH: usize = 255 * 64;
+
+/// Deterministic 256-entry 64-bit SplitMix64 Gear-hash lookup table for content-defined chunking.
+pub(crate) const GEAR_TABLE: [u64; 256] = {
+    let mut table: [u64; 256] = [0u64; 256];
+    let mut state: u64 = 0x243f_6a88_85a3_08d3;
+    let mut idx: usize = 0;
+    while idx < 256 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z: u64 = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        table[idx] = z ^ (z >> 31);
+        idx += 1;
+    }
+    table
+};
+
+/// Pre-shifted Gear table (`GEAR_TABLE[b] << 1`) enabling algebraic 2-byte pair-sum unrolling.
+pub(crate) const GEAR_TABLE_SHIFT1: [u64; 256] = {
+    let mut table: [u64; 256] = [0u64; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        table[idx] = GEAR_TABLE[idx].wrapping_shl(1);
+        idx += 1;
+    }
+    table
+};

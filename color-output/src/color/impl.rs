@@ -797,6 +797,18 @@ impl<'a> ColorOutputList<'a> {
         let Self(items) = self;
         write_styled_list(out, items);
     }
+
+    /// Renders a borrowed slice of [`ColorOutput`] segments into a reusable buffer via SIMD ANSI-escape batching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[ColorOutput<'_>]` - Ordered styled segments to format.
+    /// - `&mut String` - Destination buffer cleared and filled with concatenated ANSI-styled segments.
+    #[inline]
+    pub fn write_batch_ansi_into(items: &[ColorOutput<'_>], out: &mut String) {
+        out.clear();
+        write_styled_list(out, items);
+    }
 }
 
 impl<'a> Default for ColorOutputListBuilder<'a> {

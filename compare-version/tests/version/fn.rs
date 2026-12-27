@@ -529,3 +529,47 @@ fn test_matches_range_batch_into_and_benchmark() {
         "[bench compare-version] range_single={single_ns:.2}ns/item range_batch={batch_ns:.2}ns/item"
     );
 }
+
+#[test]
+fn test_sort_versions_in_place_radix_paths() {
+    let mut odd_passes: Vec<String> = (0..260u32)
+        .map(|i: u32| {
+            let x: u32 = i.wrapping_mul(2654435761) ^ 0x5A5A_A5A5;
+            format!("{}.{}.{}", (x >> 16) % 50, (x >> 8) % 100, x % 200)
+        })
+        .collect();
+    CompareVersion::sort_versions_in_place(&mut odd_passes).unwrap();
+    for pair in odd_passes.windows(2) {
+        assert!(
+            CompareVersion::compare_version(&pair[0], &pair[1]).unwrap() != VersionLevel::Greater
+        );
+    }
+    let mut even_passes: Vec<String> = (0..200u32)
+        .map(|i: u32| format!("{}.{}.{}", (i * 13) % 400, (i * 7) % 300, (i * 11) % 300))
+        .collect();
+    CompareVersion::sort_versions_in_place(&mut even_passes).unwrap();
+    for pair in even_passes.windows(2) {
+        assert!(
+            CompareVersion::compare_version(&pair[0], &pair[1]).unwrap() != VersionLevel::Greater
+        );
+    }
+    let mut all_same: Vec<&str> = vec!["1.2.3"; 140];
+    CompareVersion::sort_versions_in_place(&mut all_same).unwrap();
+    assert_eq!(all_same[0], "1.2.3");
+    let mut mixed_pre: Vec<String> = (0..140u32)
+        .map(|i: u32| {
+            if i == 100 {
+                String::from("1.0.0-alpha")
+            } else {
+                format!("1.{}.0", 140 - i)
+            }
+        })
+        .collect();
+    CompareVersion::sort_versions_in_place(&mut mixed_pre).unwrap();
+    assert_eq!(mixed_pre[0], "1.0.0-alpha");
+    let mut huge_same: Vec<&str> = vec!["1.2.3"; 65_536];
+    huge_same[0] = "1.2.4";
+    CompareVersion::sort_versions_in_place(&mut huge_same).unwrap();
+    assert_eq!(huge_same[0], "1.2.3");
+    assert_eq!(huge_same[65_535], "1.2.4");
+}

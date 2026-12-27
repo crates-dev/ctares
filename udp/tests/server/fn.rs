@@ -394,4 +394,96 @@ async fn test_server_run_all_paths() {
     let ctx_zc: Context = Context::new(&wrapped_sock, b"zero_copy_udp_packet", addr_local);
     assert_eq!(ctx_zc.with_request(|req: &[u8]| req.len()), 20);
     assert!(ctx_zc.with_request(|req: &[u8]| req == b"zero_copy_udp_packet"));
+    let peer_raw: UdpSocket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr: SocketAddr = peer_raw.local_addr().unwrap();
+    let peer_sock: ArcRwLockUdpSocket = ArcRwLockUdpSocket::from_socket(peer_raw);
+    assert_eq!(
+        wrapped_sock
+            .try_send_vectored_to(&[], peer_addr)
+            .await
+            .unwrap(),
+        0
+    );
+    let sent_small: usize = wrapped_sock
+        .try_send_vectored_to(&[b"hdr:", b"payload"], peer_addr)
+        .await
+        .unwrap();
+    assert_eq!(sent_small, 11);
+    sleep(Duration::from_millis(10)).await;
+    let mut h_buf: [u8; 4] = [0u8; 4];
+    let mut b_buf: [u8; 16] = [0u8; 16];
+    let mut extra_buf: [u8; 4] = [0u8; 4];
+    let (n_sc, from_addr): (usize, SocketAddr) = peer_sock
+        .try_recv_scatter_from(&mut [&mut h_buf, &mut b_buf, &mut extra_buf])
+        .await
+        .unwrap();
+    assert_eq!(n_sc, 11);
+    assert_eq!(from_addr, addr_local);
+    assert_eq!(&h_buf, b"hdr:");
+    assert_eq!(&b_buf[..7], b"payload");
+    let big_part_a: Vec<u8> = vec![b'A'; 900];
+    let big_part_b: Vec<u8> = vec![b'B'; 900];
+    let sent_big: usize = wrapped_sock
+        .try_send_vectored_to(&[big_part_a.as_slice(), big_part_b.as_slice()], peer_addr)
+        .await
+        .unwrap();
+    assert_eq!(sent_big, 1800);
+    let mut big_r0: Vec<u8> = vec![0u8; 1000];
+    let mut big_r1: Vec<u8> = vec![0u8; 1000];
+    let mut big_r2: Vec<u8> = vec![0u8; 100];
+    let (n_big, _): (usize, SocketAddr) = peer_sock
+        .try_recv_scatter_from(&mut [&mut big_r0, &mut big_r1, &mut big_r2])
+        .await
+        .unwrap();
+    assert_eq!(n_big, 1800);
+    assert!(big_r0[..900].iter().all(|&b: &u8| b == b'A'));
+    assert!(big_r0[900..1000].iter().all(|&b: &u8| b == b'B'));
+    assert!(big_r1[..800].iter().all(|&b: &u8| b == b'B'));
+    wrapped_sock
+        .try_send_vectored_to(&[b"single_fast"], peer_addr)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(10)).await;
+    let mut s_buf: [u8; 16] = [0u8; 16];
+    let (n_s1, _): (usize, SocketAddr) = peer_sock
+        .try_recv_scatter_from(&mut [&mut s_buf])
+        .await
+        .unwrap();
+    assert_eq!(&s_buf[..n_s1], b"single_fast");
+    let sender_async: ArcRwLockUdpSocket = wrapped_sock.clone();
+    let async_task: JoinHandle<()> = tokio::spawn(async move {
+        sleep(Duration::from_millis(10)).await;
+        let _: usize = sender_async
+            .try_send_vectored_to(&[b"a_", b"b"], peer_addr)
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(10)).await;
+        let _: usize = sender_async
+            .try_send_vectored_to(&[b"s_wait"], peer_addr)
+            .await
+            .unwrap();
+    });
+    let mut a0: [u8; 2] = [0u8; 2];
+    let mut a1: [u8; 4] = [0u8; 4];
+    let (n_a, _): (usize, SocketAddr) = peer_sock
+        .try_recv_scatter_from(&mut [&mut a0, &mut a1])
+        .await
+        .unwrap();
+    assert_eq!(n_a, 3);
+    assert_eq!(&a0, b"a_");
+    assert_eq!(&a1[..1], b"b");
+    let mut sw: [u8; 16] = [0u8; 16];
+    let (n_sw, _): (usize, SocketAddr) = peer_sock
+        .try_recv_scatter_from(&mut [&mut sw])
+        .await
+        .unwrap();
+    assert_eq!(&sw[..n_sw], b"s_wait");
+    async_task.await.unwrap();
+    let bad_ipv6_dest: SocketAddr = "[::1]:9".parse().unwrap();
+    assert!(
+        wrapped_sock
+            .try_send_vectored_to(&[b"fail"], bad_ipv6_dest)
+            .await
+            .is_err()
+    );
 }

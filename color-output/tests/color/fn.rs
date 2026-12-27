@@ -346,4 +346,63 @@ fn test_color_to_ansi_string_and_strip_ansi() {
     assert_eq!(reuse, rendered);
     list.write_ansi_into(&mut reuse);
     assert_eq!(reuse, list_ansi);
+    let empty_items: [ColorOutput<'_>; 0] = [];
+    ColorOutputList::write_batch_ansi_into(&empty_items, &mut reuse);
+    assert!(reuse.is_empty());
+    let mut b_a: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let mut b_b: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let mut b_c: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let mut b_d: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let mut b_e: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let mut b_f: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let mut b_g: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+    let long_seg: String = "X".repeat(70);
+    let items: [ColorOutput<'_>; 9] = [
+        *b_a.text("")
+            .color(ColorType::Use(Color::Green))
+            .bold(true)
+            .endl(false)
+            .get_output(),
+        *b_b.text("a")
+            .color(ColorType::Rgb(120, 200, 255))
+            .bg_color(ColorType::Rgb(10, 20, 30))
+            .bold(true)
+            .endl(true)
+            .get_output(),
+        *b_c.text("abcd")
+            .color(ColorType::Use(Color::Green))
+            .bold(true)
+            .endl(false)
+            .get_output(),
+        *b_d.text("01234567")
+            .color(ColorType::Rgb(120, 200, 255))
+            .bg_color(ColorType::Rgb(10, 20, 30))
+            .bold(true)
+            .endl(false)
+            .get_output(),
+        *b_e.text("0123456789abcdef")
+            .color(ColorType::Rgb(1, 2, 3))
+            .bg_color(ColorType::Use(Color::Default))
+            .bold(false)
+            .endl(false)
+            .get_output(),
+        *b_f.text("0123456789abcdef0123456789abcdef")
+            .color(ColorType::Rgb(100, 150, 200))
+            .bg_color(ColorType::Rgb(10, 20, 30))
+            .bold(true)
+            .endl(true)
+            .get_output(),
+        *b_g.text(&long_seg)
+            .color(ColorType::Use(Color::Cyan))
+            .endl(false)
+            .get_output(),
+        *b_e.get_output(),
+        *b_f.get_output(),
+    ];
+    ColorOutputList::write_batch_ansi_into(&items, &mut reuse);
+    let mut expected_concat: String = String::new();
+    for item in &items {
+        expected_concat.push_str(&item.to_ansi_string());
+    }
+    assert_eq!(reuse, expected_concat);
 }

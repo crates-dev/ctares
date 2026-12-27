@@ -10,6 +10,25 @@ where
 {
 }
 
+/// Flushes any staged bytes in [`ThreadLogRingBuffer`] to disk on thread exit.
+impl Drop for ThreadLogRingBuffer {
+    /// Drains remaining staged bytes before dropping thread-local storage.
+    fn drop(&mut self) {
+        let Self {
+            buf,
+            len,
+            base_path,
+            dir,
+            limit_file_size,
+        } = self;
+        if *len > 0 {
+            let flush_len: usize = *len;
+            *len = 0;
+            write_log_bytes(dir, base_path, *limit_file_size, &buf[..flush_len]);
+        }
+    }
+}
+
 /// Default implementation for FileLogger configuration.
 impl Default for FileLogger {
     /// Creates default FileLogger configuration.
@@ -360,6 +379,53 @@ impl FileLogger {
     #[inline(always)]
     pub fn common_log_lines_into(lines: &[&str], out: &mut String) {
         common_log_lines_into_slice(lines, out);
+    }
+
+    /// Formats uniform-width pre-split log records with timestamps directly into a reusable output buffer.
+    ///
+    /// Exploits constant output stride to eliminate upfront length summation and unroll four records
+    /// per iteration using fused 16-byte SIMD timestamp-body stores; falls back automatically to
+    /// [`FileLogger::common_log_lines_into`] when any record has a different length or trailing `\r`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Pre-split log records to format.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline(always)]
+    pub fn common_log_lines_fixed_width_into(lines: &[&str], out: &mut String) {
+        common_log_lines_fixed_width_into_slice(lines, out);
+    }
+
+    /// Stages pre-formatted log bytes into the page-aligned thread-local ring buffer, flushing automatically when full or switching targets.
+    ///
+    /// Amortizes sharded mutex acquisition and kernel write syscalls across high-rate multi-record bursts.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Subdirectory for the target log level (e.g. `self.get_info_dir()`).
+    /// - `&[u8]` - Pre-formatted log bytes to stage.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
+    pub fn write_buffered(&self, dir: &str, data: &[u8]) -> &Self {
+        if self.is_disable() || data.is_empty() {
+            return self;
+        }
+        write_log_buffered(dir, self.get_path(), self.get_limit_file_size(), data);
+        self
+    }
+
+    /// Flushes all bytes currently staged in the calling thread's page-aligned log ring buffer to disk.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to self for method chaining.
+    #[inline(always)]
+    pub fn flush_buffered(&self) -> &Self {
+        flush_thread_log_ring();
+        self
     }
 
     /// Writes multiple pre-formatted byte slices synchronously to `dir` using `IoSlice` vectored I/O.

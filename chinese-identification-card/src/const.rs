@@ -32,6 +32,12 @@ pub(crate) const MAX_BIRTH_YEAR: u16 = 2100;
 /// Masking byte used to redact birth-date digits (`6..14`).
 pub(crate) const MASK_BYTE: u8 = b'*';
 
+/// 16-byte SIMD selection mask with `0xFF` on birth-date bytes `6..14` and `0x00` elsewhere.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const MASK_SELECT_6_14: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00,
+];
+
 /// Inclusive start byte offset of redacted birth-date digits.
 pub(crate) const MASK_START: usize = 6;
 
@@ -41,8 +47,14 @@ pub(crate) const MASK_END: usize = 14;
 /// Days per calendar month in a non-leap year (`Jan..=Dec`).
 pub(crate) const DAYS_IN_MONTH: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-/// Alternating `(10, 1)` byte weights for NEON 2-digit pair packing via `vpaddlq_u8(vmulq_u8)`.
-#[cfg(target_arch = "aarch64")]
+/// Alternating `(10, 1)` byte weights for SIMD 2-digit pair packing.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", not(debug_assertions))
+    )
+))]
 pub(crate) const PAIR_WEIGHTS_16: [u8; 16] =
     [10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1];
 
@@ -57,7 +69,13 @@ pub(crate) const IDX_DATE_16: [u8; 16] =
     [3, 11, 19, 27, 4, 12, 20, 28, 5, 13, 21, 29, 6, 14, 22, 30];
 
 /// Padded 16-byte month-day lookup table returning `0` for out-of-range month indices (`>= 12`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", not(debug_assertions))
+    )
+))]
 pub(crate) const DAYS_IN_MONTH_16: [u8; 16] =
     [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 0, 0, 0, 0];
 

@@ -1364,3 +1364,53 @@ fn test_glob_pattern_match_batch_into_and_benchmark() {
         "[bench wildcard-glob] pattern_single={single_ns:.2}ns/item pattern_batch={batch_ns:.2}ns/item"
     );
 }
+
+#[test]
+fn test_glob_set_matches_any_batch_into_teddy_and_anchor_paths() {
+    let mut set: GlobSet = GlobSet::new();
+    for pat in [
+        "*.rs",
+        "*.toml",
+        "**foo**",
+        "a?z",
+        "exact.lock",
+        "src/**/*.json",
+        "assets/*.svg",
+    ] {
+        set.add_pattern(GlobPattern::compile(pat).unwrap());
+    }
+    let cands: [&str; 17] = [
+        "wrong_len0",
+        "wrong_len1",
+        "tmp/c.bin",
+        "none.md",
+        "exact.lock",
+        "assets/logo.svg",
+        "src/sub/data.json",
+        "a1z",
+        "src/sub/data.json",
+        "exact.lock",
+        "x_foo_y",
+        "a_nomatch_z",
+        "s",
+        "s",
+        "s",
+        "s",
+        "tail.rs",
+    ];
+    let mut out: Vec<bool> = Vec::new();
+    set.matches_any_batch_into(&cands, &mut out);
+    let expected: Vec<bool> = cands.iter().map(|s: &&str| set.is_match(s)).collect();
+    assert_eq!(out, expected);
+    let mut tail_set: GlobSet = GlobSet::new();
+    tail_set.add_pattern(GlobPattern::compile("**foo**").unwrap());
+    tail_set.add_pattern(GlobPattern::compile("a*").unwrap());
+    tail_set.add_pattern(GlobPattern::compile("assets/*.svg").unwrap());
+    let tail_cands: [&str; 3] = ["assets/a.svg", "z", "a"];
+    tail_set.matches_any_batch_into(&tail_cands, &mut out);
+    let expected_tail: Vec<bool> = tail_cands
+        .iter()
+        .map(|s: &&str| tail_set.is_match(s))
+        .collect();
+    assert_eq!(out, expected_tail);
+}

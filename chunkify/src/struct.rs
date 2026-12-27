@@ -59,3 +59,23 @@ pub struct ChunkStrategy<'a> {
 
 /// SIMD-accelerated UTF-8 character counting, boundary alignment, and chunk splitting namespace.
 pub struct Utf8Chunker;
+
+/// FastCDC normalized content-defined chunker using 2x-unrolled Gear-hash and SIMD multi-block fingerprinting.
+#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+pub struct GearChunker {
+    /// Minimum chunk length in bytes before boundary detection begins.
+    #[get(type(copy))]
+    pub(crate) min_size: usize,
+    /// Target average chunk length separating strict and relaxed normalization masks.
+    #[get(type(copy))]
+    pub(crate) avg_size: usize,
+    /// Hard upper bound on any emitted chunk length in bytes.
+    #[get(type(copy))]
+    pub(crate) max_size: usize,
+    /// Strict Gear-hash bitmask applied in `[min_size, avg_size)`.
+    #[get(type(copy))]
+    pub(crate) mask_s: u64,
+    /// Relaxed Gear-hash bitmask applied in `[avg_size, max_size)`.
+    #[get(type(copy))]
+    pub(crate) mask_l: u64,
+}

@@ -12,7 +12,7 @@ use std::{
 use tokio::{
     net::UdpSocket,
     sync::{Notify, RwLock},
-    task::{JoinError, yield_now},
+    task::{JoinError, JoinHandle, yield_now},
     time::{sleep, timeout},
 };
 use udp::*;
