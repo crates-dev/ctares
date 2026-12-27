@@ -652,3 +652,37 @@ fn test_matches_range_batch_4way_fallback_and_lazy_base_r59() {
     CompareVersion::matches_range_batch_into(&all_fallback_quad, "^1.2.3", &mut out).unwrap();
     assert_eq!(out, vec![true; 8]);
 }
+
+#[test]
+fn test_compare_packed_mixed_and_prerelease_sort_r69() {
+    assert_eq!(
+        CompareVersion::compare_version("1.2.3", "1.2.3-alpha").unwrap(),
+        VersionLevel::Less
+    );
+    assert_eq!(
+        CompareVersion::compare_version("2.0.0", "1.2.3-alpha").unwrap(),
+        VersionLevel::Greater
+    );
+    assert_eq!(
+        CompareVersion::compare_version("1.0.2", "1.2").unwrap(),
+        VersionLevel::Equal
+    );
+    assert!(CompareVersion::compare_version("1.2.3", "1.bad.0").is_err());
+    let mut large_pre: Vec<String> = Vec::with_capacity(70);
+    large_pre.push(String::from("2.0.0-beta"));
+    let mut i: u32 = 1;
+    while i < 70 {
+        if i.is_multiple_of(5) {
+            large_pre.push(format!("{}.{}.{}-alpha", (70 - i) % 9, i % 7, i % 5));
+        } else {
+            large_pre.push(format!("{}.{}.{}", (70 - i) % 9, i % 7, i % 5));
+        }
+        i += 1;
+    }
+    CompareVersion::sort_versions(&mut large_pre).unwrap();
+    for pair in large_pre.windows(2) {
+        assert!(
+            CompareVersion::compare_version(&pair[0], &pair[1]).unwrap() != VersionLevel::Greater
+        );
+    }
+}

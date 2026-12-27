@@ -54,6 +54,27 @@ impl<'a> Version<'a> {
         self.pre_release
     }
 
+    /// Reconstructs a numeric [`Version`] without pre-release from a packed 64-bit `(major << 42) | (minor << 21) | patch` key.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Packed monotonic 64-bit numeric semver key.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Reconstructed `Version` with `pre_release: None`.
+    #[inline(always)]
+    pub(crate) const fn from_packed_u64(packed: u64) -> Self {
+        let major: u32 = (packed >> PACKED_MAJOR_SHIFT) as u32;
+        let minor: u32 = ((packed >> PACKED_MINOR_SHIFT) & 0x1F_FFFF) as u32;
+        let patch: u32 = (packed & 0x1F_FFFF) as u32;
+        Self {
+            maj_min: Self::pack_maj_min(major, minor),
+            patch,
+            pre_release: None,
+        }
+    }
+
     /// Packs `(major, minor)` into a monotonic `u64` key.
     ///
     /// # Arguments
@@ -146,6 +167,20 @@ impl<'a> Version<'a> {
             return None;
         }
         let ptr: *const u8 = bytes.as_ptr();
+        if len == 5 {
+            let b0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
+            let b1: u8 = unsafe { *ptr.add(1) };
+            let b2: u8 = unsafe { *ptr.add(2) }.wrapping_sub(ASCII_ZERO);
+            let b3: u8 = unsafe { *ptr.add(3) };
+            let b4: u8 = unsafe { *ptr.add(4) }.wrapping_sub(ASCII_ZERO);
+            if (b1 == DOT_SEP) & (b3 == DOT_SEP) & (b0 <= 9) & (b2 <= 9) & (b4 <= 9) {
+                return Some((u64::from(b0), u64::from(b2), u64::from(b4)));
+            }
+            return None;
+        }
+        if unsafe { *ptr.add(len - 1) }.wrapping_sub(ASCII_ZERO) > 9 {
+            return None;
+        }
         let d0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
         if d0 > 9 {
             return None;
@@ -237,28 +272,22 @@ impl<'a> Version<'a> {
         }
         let patch_len: usize = len - i;
         let patch: u64 = match patch_len {
-            1 => {
+            1 => u64::from(unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO)),
+            2 => {
                 let p0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
                 if p0 > 9 {
                     return None;
                 }
-                u64::from(p0)
-            }
-            2 => {
-                let p0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
                 let p1: u8 = unsafe { *ptr.add(i + 1) }.wrapping_sub(ASCII_ZERO);
-                if (p0 > 9) | (p1 > 9) {
-                    return None;
-                }
                 u64::from(p0) * 10 + u64::from(p1)
             }
             3 => {
                 let p0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
                 let p1: u8 = unsafe { *ptr.add(i + 1) }.wrapping_sub(ASCII_ZERO);
-                let p2: u8 = unsafe { *ptr.add(i + 2) }.wrapping_sub(ASCII_ZERO);
-                if ((p0 > 9) | (p1 > 9)) | (p2 > 9) {
+                if (p0 > 9) | (p1 > 9) {
                     return None;
                 }
+                let p2: u8 = unsafe { *ptr.add(i + 2) }.wrapping_sub(ASCII_ZERO);
                 u64::from(p0) * 100 + u64::from(p1) * 10 + u64::from(p2)
             }
             4..=PACKED_MAX_DIGITS => {
@@ -327,58 +356,104 @@ impl<'a> Version<'a> {
                 });
             }
         }
-        let d0: u8 = unsafe { *bytes.get_unchecked(0) }.wrapping_sub(ASCII_ZERO);
+        let ptr: *const u8 = bytes.as_ptr();
+        let d0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
         if d0 > 9 {
             return Self::parse_slow(version);
         }
         let mut major: u32 = u32::from(d0);
-        let mut i: usize = 1;
-        loop {
-            if i >= len {
+        let mut i: usize;
+        let b1: u8 = unsafe { *ptr.add(1) };
+        if b1 == DOT_SEP {
+            i = 2;
+        } else {
+            let d1: u8 = b1.wrapping_sub(ASCII_ZERO);
+            if d1 > 9 {
                 return Self::parse_slow(version);
             }
-            let b: u8 = unsafe { *bytes.get_unchecked(i) };
-            if b == DOT_SEP {
-                i += 1;
-                break;
+            major = major * 10 + u32::from(d1);
+            let b2: u8 = unsafe { *ptr.add(2) };
+            if b2 == DOT_SEP {
+                i = 3;
+            } else {
+                let d2: u8 = b2.wrapping_sub(ASCII_ZERO);
+                if d2 > 9 {
+                    return Self::parse_slow(version);
+                }
+                major = major * 10 + u32::from(d2);
+                i = 3;
+                loop {
+                    if i >= len {
+                        return Self::parse_slow(version);
+                    }
+                    let b: u8 = unsafe { *ptr.add(i) };
+                    if b == DOT_SEP {
+                        i += 1;
+                        break;
+                    }
+                    let d: u8 = b.wrapping_sub(ASCII_ZERO);
+                    if d > 9 || i >= MAX_FAST_U32_DIGITS {
+                        return Self::parse_slow(version);
+                    }
+                    major = major * 10 + u32::from(d);
+                    i += 1;
+                }
             }
-            let d: u8 = b.wrapping_sub(ASCII_ZERO);
-            if d > 9 || i >= MAX_FAST_U32_DIGITS {
-                return Self::parse_slow(version);
-            }
-            major = major * 10 + u32::from(d);
-            i += 1;
         }
         if i >= len {
             return Self::parse_slow(version);
         }
-        let m0: u8 = unsafe { *bytes.get_unchecked(i) }.wrapping_sub(ASCII_ZERO);
+        let m0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
         if m0 > 9 {
             return Self::parse_slow(version);
         }
         let min_start: usize = i;
         let mut minor: u32 = u32::from(m0);
-        i += 1;
-        loop {
-            if i >= len {
-                return Self::parse_slow(version);
+        if i + 2 < len {
+            let mb1: u8 = unsafe { *ptr.add(i + 1) };
+            if mb1 == DOT_SEP {
+                i += 2;
+            } else {
+                let md1: u8 = mb1.wrapping_sub(ASCII_ZERO);
+                if md1 > 9 {
+                    return Self::parse_slow(version);
+                }
+                minor = minor * 10 + u32::from(md1);
+                let mb2: u8 = unsafe { *ptr.add(i + 2) };
+                if mb2 == DOT_SEP {
+                    i += 3;
+                } else {
+                    let md2: u8 = mb2.wrapping_sub(ASCII_ZERO);
+                    if md2 > 9 {
+                        return Self::parse_slow(version);
+                    }
+                    minor = minor * 10 + u32::from(md2);
+                    i += 3;
+                    loop {
+                        if i >= len {
+                            return Self::parse_slow(version);
+                        }
+                        let b: u8 = unsafe { *ptr.add(i) };
+                        if b == DOT_SEP {
+                            i += 1;
+                            break;
+                        }
+                        let d: u8 = b.wrapping_sub(ASCII_ZERO);
+                        if d > 9 || (i - min_start) >= MAX_FAST_U32_DIGITS {
+                            return Self::parse_slow(version);
+                        }
+                        minor = minor * 10 + u32::from(d);
+                        i += 1;
+                    }
+                }
             }
-            let b: u8 = unsafe { *bytes.get_unchecked(i) };
-            if b == DOT_SEP {
-                i += 1;
-                break;
-            }
-            let d: u8 = b.wrapping_sub(ASCII_ZERO);
-            if d > 9 || (i - min_start) >= MAX_FAST_U32_DIGITS {
-                return Self::parse_slow(version);
-            }
-            minor = minor * 10 + u32::from(d);
-            i += 1;
+        } else {
+            return Self::parse_slow(version);
         }
         if i >= len {
             return Self::parse_slow(version);
         }
-        let p0: u8 = unsafe { *bytes.get_unchecked(i) }.wrapping_sub(ASCII_ZERO);
+        let p0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
         if p0 > 9 {
             return Self::parse_slow(version);
         }
@@ -387,7 +462,7 @@ impl<'a> Version<'a> {
         i += 1;
         let mut pre_release: Option<&'a str> = None;
         while i < len {
-            let b: u8 = unsafe { *bytes.get_unchecked(i) };
+            let b: u8 = unsafe { *ptr.add(i) };
             let d: u8 = b.wrapping_sub(ASCII_ZERO);
             if d <= 9 {
                 if (i - patch_start) >= MAX_FAST_U32_DIGITS {
@@ -403,7 +478,7 @@ impl<'a> Version<'a> {
                 let mut scan: usize = len;
                 while scan > pre_start {
                     scan -= 1;
-                    if unsafe { *bytes.get_unchecked(scan) } == DOT_SEP {
+                    if unsafe { *ptr.add(scan) } == DOT_SEP {
                         last_dot = scan;
                         break;
                     }
@@ -411,7 +486,7 @@ impl<'a> Version<'a> {
                 if last_dot != 0 {
                     let tail_start: usize = last_dot + 1;
                     let mut dash: usize = tail_start;
-                    while dash < len && unsafe { *bytes.get_unchecked(dash) } != DASH_SEP {
+                    while dash < len && unsafe { *ptr.add(dash) } != DASH_SEP {
                         dash += 1;
                     }
                     let tail_patch: u32 = Self::parse_component_tag(
@@ -555,11 +630,20 @@ impl CompareVersion {
     /// - `Result<VersionLevel, VersionError>` - A `Result` indicating the comparison result on success, or a `VersionError` on failure.
     #[inline(always)]
     pub fn compare_version(version1: &str, version2: &str) -> Result<VersionLevel, VersionError> {
-        if let (Some(p1), Some(p2)) = (
-            Version::try_parse_packed_u64(version1),
-            Version::try_parse_packed_u64(version2),
-        ) {
-            return Ok(match p1.cmp(&p2) {
+        if let Some(p1) = Version::try_parse_packed_u64(version1) {
+            if let Some(p2) = Version::try_parse_packed_u64(version2) {
+                return Ok(match p1.cmp(&p2) {
+                    Ordering::Greater => VersionLevel::Greater,
+                    Ordering::Less => VersionLevel::Less,
+                    Ordering::Equal => VersionLevel::Equal,
+                });
+            }
+            let v1: Version<'_> = Version::from_packed_u64(p1);
+            let v2: Version<'_> = match Version::parse_fast(version2) {
+                Ok(v) => v,
+                Err(tag) => return Err(Version::tag_to_error(tag)),
+            };
+            return Ok(match Self::cmp_parsed(&v1, &v2) {
                 Ordering::Greater => VersionLevel::Greater,
                 Ordering::Less => VersionLevel::Less,
                 Ordering::Equal => VersionLevel::Equal,
@@ -717,14 +801,15 @@ impl CompareVersion {
         if first_byte != CARET_BYTE && first_byte != TILDE_BYTE {
             return Err(VersionError::InvalidRangeFormat);
         }
-        if let (Some(t), Some(b)) = (
-            Version::try_parse_packed_u64(version),
-            Version::try_parse_packed_u64(unsafe { range.get_unchecked(1..) }),
-        ) {
-            if first_byte == CARET_BYTE {
-                return Ok((t >> PACKED_MAJOR_SHIFT) == (b >> PACKED_MAJOR_SHIFT) && t >= b);
+        if let Some(t) = Version::try_parse_packed_u64(version) {
+            if let Some(b) = Version::try_parse_packed_u64(unsafe { range.get_unchecked(1..) }) {
+                if first_byte == CARET_BYTE {
+                    return Ok((t >> PACKED_MAJOR_SHIFT) == (b >> PACKED_MAJOR_SHIFT) && t >= b);
+                }
+                return Ok((t >> PACKED_MINOR_SHIFT) == (b >> PACKED_MINOR_SHIFT) && t >= b);
             }
-            return Ok((t >> PACKED_MINOR_SHIFT) == (b >> PACKED_MINOR_SHIFT) && t >= b);
+            let target: Version<'_> = Version::from_packed_u64(t);
+            return Self::matches_version_range_parsed(&target, range);
         }
         let target: Version<'_> = match Version::parse_fast(version) {
             Ok(v) => v,
@@ -943,11 +1028,6 @@ impl CompareVersion {
     /// - `Result<bool, VersionError>` - Match result or parse/range error.
     #[inline]
     pub fn matches_comparator(version: &str, comparator: &str) -> Result<bool, VersionError> {
-        if let Some(t_packed) = Version::try_parse_packed_u64(version)
-            && let Some(matched) = Self::matches_comparator_packed(t_packed, comparator)
-        {
-            return Ok(matched);
-        }
         let bytes: &[u8] = comparator.as_bytes();
         if bytes.is_empty() {
             return Err(VersionError::InvalidRangeFormat);
@@ -960,6 +1040,13 @@ impl CompareVersion {
             && first != LT_BYTE
         {
             return Err(VersionError::InvalidRangeFormat);
+        }
+        if let Some(t_packed) = Version::try_parse_packed_u64(version) {
+            if let Some(matched) = Self::matches_comparator_packed(t_packed, comparator) {
+                return Ok(matched);
+            }
+            let target: Version<'_> = Version::from_packed_u64(t_packed);
+            return Self::matches_comparator_parsed(&target, comparator);
         }
         let target: Version<'_> = Version::parse_fast(version).map_err(Version::tag_to_error)?;
         Self::matches_comparator_parsed(&target, comparator)
@@ -986,8 +1073,7 @@ impl CompareVersion {
                     Some(true) => {}
                     Some(false) => return Ok(false),
                     None => {
-                        let target: Version<'_> =
-                            Version::parse_fast(version).map_err(Version::tag_to_error)?;
+                        let target: Version<'_> = Version::from_packed_u64(t_packed);
                         for &rest_comp in &comparators[idx..] {
                             if !Self::matches_comparator_parsed(&target, rest_comp)? {
                                 return Ok(false);
@@ -1262,7 +1348,10 @@ impl CompareVersion {
                 Self::sort_and_permute_u64(versions, slice);
                 return Ok(());
             }
-        } else if len <= 65_535 {
+        } else if len <= 65_535
+            && Version::try_parse_u64_parts(unsafe { versions.get_unchecked(0) }.as_ref())
+                .is_some_and(|(maj, min, pat): (u64, u64, u64)| (((maj | pat) | min) >> 16) == 0)
+        {
             let done: bool = SORT_RADIX_SCRATCH.with(|cell: &UnsafeCell<(Vec<u64>, Vec<u64>)>| {
                 let (packed, scratch): &mut (Vec<u64>, Vec<u64>) = unsafe { &mut *cell.get() };
                 packed.clear();
@@ -1345,18 +1434,50 @@ impl CompareVersion {
         indexed.sort_by(|a: &(Version<'_>, usize), b: &(Version<'_>, usize)| {
             Self::cmp_parsed(&a.0, &b.0)
         });
-        let mut perm: Vec<usize> = indexed
-            .into_iter()
-            .map(|entry: (Version<'_>, usize)| entry.1)
-            .collect();
-        for i in 0..len {
-            let mut target: usize = perm[i];
-            while target < i {
-                target = perm[target];
+        SORT_RADIX_SCRATCH.with(|cell: &UnsafeCell<(Vec<u64>, Vec<u64>)>| {
+            let (perm, _): &mut (Vec<u64>, Vec<u64>) = unsafe { &mut *cell.get() };
+            perm.clear();
+            perm.extend(
+                indexed
+                    .into_iter()
+                    .map(|entry: (Version<'_>, usize)| entry.1 as u64),
+            );
+        });
+        SORT_RADIX_SCRATCH.with(|cell: &UnsafeCell<(Vec<u64>, Vec<u64>)>| {
+            let (perm, _): &mut (Vec<u64>, Vec<u64>) = unsafe { &mut *cell.get() };
+            let v_ptr: *mut T = versions.as_mut_ptr();
+            let mut i: usize = 0;
+            while i < len {
+                let p: u64 = unsafe { *perm.get_unchecked(i) };
+                if p == u64::MAX {
+                    i += 1;
+                    continue;
+                }
+                let mut src: usize = p as usize;
+                if src == i {
+                    unsafe {
+                        *perm.get_unchecked_mut(i) = u64::MAX;
+                    }
+                    i += 1;
+                    continue;
+                }
+                unsafe {
+                    let saved: T = read(v_ptr.add(i));
+                    let mut dst: usize = i;
+                    loop {
+                        *perm.get_unchecked_mut(dst) = u64::MAX;
+                        if src == i {
+                            write(v_ptr.add(dst), saved);
+                            break;
+                        }
+                        write(v_ptr.add(dst), read(v_ptr.add(src)));
+                        dst = src;
+                        src = *perm.get_unchecked(dst) as usize;
+                    }
+                }
+                i += 1;
             }
-            perm[i] = target;
-            versions.swap(i, target);
-        }
+        });
         Ok(())
     }
 

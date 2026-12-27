@@ -66,12 +66,28 @@ pub(crate) struct UnicodeCharsetCache {
     pub(crate) uniform_char_len: u8,
     /// Whether all 64 uniform-width symbols share the same leading `uniform_char_len - 1` UTF-8 bytes.
     pub(crate) uniform_single_prefix: bool,
+    /// Whether all 64 uniform-width symbols span exactly two distinct `uniform_char_len - 1`-byte UTF-8 prefixes.
+    pub(crate) uniform_dual_prefix: bool,
+    /// Trailing UTF-8 byte for each of the 64 uniform-width charset symbols (used by NEON single/dual-prefix encode).
+    pub(crate) single_prefix_enc_tail: [u8; CHARSET_LEN],
     /// Direct 64-entry decode LUT mapping `(last_utf8_byte & 0x3F)` to symbol index (`0xFF` = invalid).
     pub(crate) single_prefix_tail_lut: [u8; CHARSET_LEN],
+    /// Second distinct UTF-8 prefix bytes when `uniform_dual_prefix` is true.
+    pub(crate) dual_prefix_b: [u8; 4],
+    /// Per-symbol selector mask (`0x00` for prefix A, `0xFF` for prefix B) when `uniform_dual_prefix` is true.
+    pub(crate) dual_prefix_enc_is_b: [u8; CHARSET_LEN],
+    /// Direct 64-entry decode LUT for prefix A symbols when `uniform_dual_prefix` is true.
+    pub(crate) dual_prefix_tail_lut_a: [u8; CHARSET_LEN],
+    /// Direct 64-entry decode LUT for prefix B symbols when `uniform_dual_prefix` is true.
+    pub(crate) dual_prefix_tail_lut_b: [u8; CHARSET_LEN],
     /// Raw packed UTF-8 byte representations of `charset[0..4]` for zero-hash `c2` decoding.
     pub(crate) c2_raw_patterns: [u32; 4],
-    /// Precomputed 256-entry L1 encode LUT holding exact `[c0, c0, c2, c3]` UTF-8 bytes for uniform charsets.
+    /// Precomputed 256-entry L1 encode LUT holding exact `[c0, c0, c2, c3]` UTF-8 bytes.
     pub(crate) uniform_enc_lut: [[u8; 16]; DECODE_LUT_LEN],
+    /// Precomputed 256-entry encoded byte lengths for mixed-length (`uniform_char_len == 0`) charsets.
+    pub(crate) mixed_enc_lens: [u8; DECODE_LUT_LEN],
+    /// Direct 128-entry ASCII decode LUT for 1-byte symbols in mixed-length Unicode charsets.
+    pub(crate) mixed_ascii_lut: [u8; 128],
     /// Open-addressed raw-UTF8-to-position decode table for multi-page uniform Unicode charsets.
     pub(crate) raw_decode_table: [(u32, u32); UNICODE_HASH_SLOTS],
     /// Open-addressed Unicode scalar-to-position decode table.
