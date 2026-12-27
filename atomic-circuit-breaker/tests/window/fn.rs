@@ -122,6 +122,11 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
     ok_first_cb.record_success_at_ns(16);
     ok_first_cb.record_failure_batch_at_ns(3, 16);
     assert_eq!(ok_first_cb.snapshot_at_ns(16).get_window_failures(), 3);
+    let ok_ep0_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    ok_ep0_cb.record_success_at_ns(0);
+    ok_ep0_cb.record_failure_at_ns(0);
+    ok_ep0_cb.record_failure_batch_at_ns(2, 0);
+    assert_eq!(ok_ep0_cb.snapshot_at_ns(0).get_window_failures(), 3);
     let rate_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
         .with_consecutive_failure_threshold(None)
         .with_failure_rate_bps(Some(5_000))
@@ -191,4 +196,73 @@ fn test_window_power_of_two_stale_cycle_and_stale_generation() {
         cross_reset_cb.snapshot_at_ns(12).get_consecutive_failures(),
         1
     );
+    let fresh_batch_fail_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    fresh_batch_fail_cb.record_failure_batch_at_ns(3, 0);
+    fresh_batch_fail_cb.record_failure_batch_at_ns(4, 0);
+    assert_eq!(
+        fresh_batch_fail_cb.snapshot_at_ns(0).get_window_failures(),
+        7
+    );
+    let trip_batch_cb: CircuitBreaker = CircuitBreaker::new(consec_cfg).unwrap();
+    trip_batch_cb.record_failure_batch_at_ns(3, 0);
+    assert_eq!(trip_batch_cb.state(), CircuitState::Closed);
+    trip_batch_cb.record_failure_batch_at_ns(10, 0);
+    assert_eq!(trip_batch_cb.state(), CircuitState::Open);
+    fresh_batch_fail_cb.record_failure_batch_at_ns(2, 512);
+    fresh_batch_fail_cb.record_failure_batch_at_ns(1, 0);
+    assert_eq!(
+        fresh_batch_fail_cb
+            .snapshot_at_ns(512)
+            .get_window_failures(),
+        2
+    );
+    let fresh_batch_ok_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    fresh_batch_ok_cb.record_success_batch_at_ns(5, 0);
+    fresh_batch_ok_cb.record_success_batch_at_ns(6, 0);
+    fresh_batch_ok_cb.record_success_batch_at_ns(4, 512);
+    fresh_batch_ok_cb.record_success_batch_at_ns(2, 0);
+    assert_eq!(
+        fresh_batch_ok_cb.snapshot_at_ns(512).get_window_successes(),
+        4
+    );
+    let shared_batch_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(consec_cfg).unwrap());
+    shared_batch_cb.record_failure_batch_at_ns(2, 0);
+    let sb_peer: Arc<CircuitBreaker> = Arc::clone(&shared_batch_cb);
+    thread::spawn(move || {
+        sb_peer.record_failure_batch_at_ns(3, 0);
+        sb_peer.record_success_batch_at_ns(2, 16);
+        sb_peer.record_success_batch_at_ns(2, 16);
+    })
+    .join()
+    .unwrap();
+    shared_batch_cb.record_failure_batch_at_ns(1, 0);
+    shared_batch_cb.record_failure_batch_at_ns(2, 16);
+    shared_batch_cb.record_failure_batch_at_ns(1, 16);
+    assert_eq!(
+        shared_batch_cb
+            .snapshot_at_ns(16)
+            .get_consecutive_failures(),
+        4
+    );
+    let shared_ep0_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    shared_ep0_cb.record_failure_batch_at_ns(1, 0);
+    let se_peer: Arc<CircuitBreaker> = Arc::clone(&shared_ep0_cb);
+    thread::spawn(move || {
+        se_peer.record_failure_batch_at_ns(2, 0);
+    })
+    .join()
+    .unwrap();
+    shared_ep0_cb.record_failure_batch_at_ns(3, 1024);
+    shared_ep0_cb.record_failure_batch_at_ns(4, 1024);
+    assert_eq!(shared_ep0_cb.snapshot_at_ns(1024).get_window_failures(), 7);
+    let ep0_shared_first: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    ep0_shared_first.record_failure_batch_at_ns(2, 0);
+    let esf_peer: Arc<CircuitBreaker> = Arc::clone(&ep0_shared_first);
+    thread::spawn(move || {
+        esf_peer.record_failure_batch_at_ns(1, 0);
+    })
+    .join()
+    .unwrap();
+    ep0_shared_first.record_failure_batch_at_ns(3, 0);
+    assert_eq!(ep0_shared_first.snapshot_at_ns(0).get_window_failures(), 6);
 }

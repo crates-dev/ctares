@@ -32,6 +32,7 @@ use std::{
     ffi::OsString,
     fmt,
     mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
     str::FromStr,
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},

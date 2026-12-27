@@ -28,21 +28,22 @@ use std::arch::x86_64::{
     __m128i, _MM_HINT_T0, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_prefetch,
     _mm_set1_epi8, _mm_setzero_si128,
 };
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-use std::cell::Cell;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicBool;
 use std::{
     borrow::Borrow,
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     error::Error,
     fmt,
     hash::{BuildHasher, Hash, Hasher},
     hint::spin_loop,
     mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
-    ptr, str,
-    sync::atomic::{self, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    ptr, slice, str,
+    sync::{
+        Arc,
+        atomic::{self, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    },
     thread::yield_now,
     time::{Duration, Instant},
 };

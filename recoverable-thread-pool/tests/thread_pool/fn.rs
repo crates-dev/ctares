@@ -882,6 +882,94 @@ fn test_thread_pool_throughput_benchmark() {
     }
     let pb_mops: f64 = pb_tasks as f64 * 1_000.0 / pb_start.elapsed().as_nanos() as f64;
     reset_counters(&SP_COUNTERS);
+    let pbq_start: Instant = Instant::now();
+    {
+        let make_sp: fn(usize) -> _ = |stripe: usize| {
+            move || {
+                SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut pbq: ProducerBatch<'_, _> = pb4_pool.producer_batch();
+        let mut q_idx: usize = 0;
+        while q_idx < pb_tasks {
+            assert!(pbq.push_quad([
+                make_sp(q_idx & 15),
+                make_sp((q_idx + 1) & 15),
+                make_sp((q_idx + 2) & 15),
+                make_sp((q_idx + 3) & 15),
+            ]));
+            q_idx += 4;
+        }
+        assert_eq!(pbq.flush(), pb_tasks);
+    }
+    while sum_counters(&SP_COUNTERS) < pb_tasks {
+        yield_now();
+    }
+    let pbq_mops: f64 = pb_tasks as f64 * 1_000.0 / pbq_start.elapsed().as_nanos() as f64;
+    reset_counters(&SP_COUNTERS);
+    let pbfn_start: Instant = Instant::now();
+    {
+        let mut pbfn: ProducerBatch<'_, _> = pb4_pool.producer_batch();
+        assert_eq!(
+            pbfn.push_batch_fn(pb_tasks, |i: usize| {
+                let stripe: usize = i & 15;
+                move || {
+                    SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            pb_tasks
+        );
+        assert_eq!(pbfn.flush(), pb_tasks);
+    }
+    while sum_counters(&SP_COUNTERS) < pb_tasks {
+        yield_now();
+    }
+    let pbfn_mops: f64 = pb_tasks as f64 * 1_000.0 / pbfn_start.elapsed().as_nanos() as f64;
+    {
+        let d_edge: Arc<AtomicUsize> = Arc::clone(&pb4_done);
+        let make_edge = move || {
+            let dc: Arc<AtomicUsize> = Arc::clone(&d_edge);
+            move || {
+                dc.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut pb_edge: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(2);
+        assert_eq!(pb_edge.push_batch_fn(0, |_: usize| make_edge()), 0);
+        assert!(pb_edge.push(make_edge()));
+        assert_eq!(pb_edge.push_batch_fn(1, |_: usize| make_edge()), 1);
+        assert!(pb_edge.push_quad([make_edge(), make_edge(), make_edge(), make_edge()]));
+        assert_eq!(pb_edge.push_batch_fn(10, |_: usize| make_edge()), 10);
+        assert_eq!(pb_edge.push_batch_fn(5, |_: usize| make_edge()), 5);
+        assert_eq!(pb_edge.flush(), 21);
+    }
+    pb4_expected += 21;
+    let zero_pb_pool: ThreadPool = ThreadPool::new(0);
+    {
+        let make_nop: fn() -> fn() = || || {};
+        let mut zpb: ProducerBatch<'_, _> = zero_pb_pool.producer_batch();
+        assert!(!zpb.push_quad([make_nop(), make_nop(), make_nop(), make_nop()]));
+        assert_eq!(zpb.push_batch_fn(4, |_: usize| make_nop()), 0);
+    }
+    let two_pb_pool: ThreadPool = ThreadPool::new(2);
+    let two_pb_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    {
+        let d_two: Arc<AtomicUsize> = Arc::clone(&two_pb_done);
+        let make_two = move || {
+            let dc: Arc<AtomicUsize> = Arc::clone(&d_two);
+            move || {
+                dc.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut tpb: ProducerBatch<'_, _> = two_pb_pool.producer_batch_with_chunk_size(2);
+        assert_eq!(tpb.push_batch_fn(5, |_: usize| make_two()), 5);
+        assert!(tpb.push_quad([make_two(), make_two(), make_two(), make_two()]));
+        assert_eq!(tpb.flush(), 9);
+    }
+    while two_pb_done.load(Ordering::Acquire) < 9 {
+        yield_now();
+    }
+    drop(two_pb_pool);
+    reset_counters(&SP_COUNTERS);
     let sm_start: Instant = Instant::now();
     for _ in 0..batch_rounds {
         let _: usize = pb4_pool.submit_many(batch_chunk, |i: usize| {
@@ -1011,6 +1099,6 @@ fn test_thread_pool_throughput_benchmark() {
     }
     drop(sp_ovf_pool);
     println!(
-        "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s producer_batch_4w={pb_mops:.2}M/s submit_many_4w={sm_mops:.2}M/s submit_many_static_4w={sms_mops:.2}M/s"
+        "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s producer_batch_4w={pb_mops:.2}M/s producer_batch_quad_4w={pbq_mops:.2}M/s producer_batch_fn_4w={pbfn_mops:.2}M/s submit_many_4w={sm_mops:.2}M/s submit_many_static_4w={sms_mops:.2}M/s"
     );
 }

@@ -1999,3 +1999,156 @@ fn test_keyed_prehashed_key_token_direct_slot_and_cross_limiter_safety() {
         h.join().unwrap();
     }
 }
+
+#[test]
+fn test_key_handle_pinned_lease_epoch_invalidation_and_contention() {
+    let small_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000, 4).unwrap();
+    let small_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(small_cfg), 128).unwrap();
+    let cold_handle: KeyHandle<String> = small_lim.key_handle("cold-tenant");
+    assert_eq!(cold_handle.key().as_str(), "cold-tenant");
+    assert!(format!("{cold_handle:?}").contains("KeyHandle"));
+    assert_eq!(cold_handle.peek_at_ns(0).get_remaining(), 4);
+    assert!(cold_handle.check_at_ns(0).is_allowed());
+    assert!(cold_handle.check_n_at_ns(0, 2).is_allowed());
+    assert!(!cold_handle.check_n_at_ns(0, 2).is_allowed());
+    let live_handle: KeyHandle<String> = small_lim.key_handle("live-tenant");
+    assert!(live_handle.check().is_allowed());
+    assert!(live_handle.check_n(2).is_allowed());
+    assert!(live_handle.peek().is_allowed());
+    let warm_handle: KeyHandle<String> = small_lim.key_handle("cold-tenant");
+    let cloned_handle: KeyHandle<String> = warm_handle.clone();
+    assert_eq!(warm_handle.key(), cloned_handle.key());
+    assert!(warm_handle.peek_at_ns(10_000).is_allowed());
+    assert!(warm_handle.check_at_ns(10_000).is_allowed());
+    assert!(warm_handle.check_n_at_ns(10_000, 1).is_allowed());
+    assert!(warm_handle.check_n_at_ns(10_000, 2).is_allowed());
+    assert!(small_lim.remove("cold-tenant"));
+    assert_eq!(warm_handle.peek_at_ns(20_000).get_remaining(), 4);
+    assert!(warm_handle.check_at_ns(20_000).is_allowed());
+    let exhaust_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1_000_000, 1_024).unwrap();
+    let exhaust_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(exhaust_cfg), 64).unwrap();
+    assert!(exhaust_lim.check_n_at_ns("ex-key", 0, 1_000).is_allowed());
+    let exhaust_h: KeyHandle<String> = exhaust_lim.key_handle("ex-key");
+    assert!(exhaust_h.check_at_ns(0).is_allowed());
+    let high_cfg: GcraConfig = GcraConfig::from_emission_interval_ns(1, 10_000).unwrap();
+    let high_lim: KeyedRateLimiter<InlineKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(high_cfg), 256).unwrap();
+    let cold_inline_h: KeyHandle<InlineKey> = high_lim.key_handle_str("inline-cold");
+    assert!(cold_inline_h.check_at_ns(0).is_allowed());
+    let mut handles: Vec<KeyHandle<InlineKey>> = Vec::with_capacity(16);
+    for idx in 0..16usize {
+        let name: String = format!("tenant-{idx:02}");
+        assert!(high_lim.check_str_at_ns(name.as_str(), 0).is_allowed());
+        handles.push(high_lim.key_handle_str(name.as_str()));
+    }
+    for step in 0..150u64 {
+        for h in &handles {
+            assert!(h.check_at_ns(step).is_allowed());
+        }
+    }
+    let hot_only: KeyedRateLimiter<InlineKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(high_cfg), 64).unwrap();
+    assert!(hot_only.check_str_at_ns("single-hot", 0).is_allowed());
+    let single_h: KeyHandle<InlineKey> = hot_only.key_handle_str("single-hot");
+    for step in 0..140u64 {
+        assert!(single_h.check_at_ns(step).is_allowed());
+    }
+    let fw_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(100_000, 10_000_000_000).unwrap();
+    let fw_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::FixedWindow(fw_cfg), 128).unwrap();
+    assert!(fw_lim.check_at_ns("fw-hot", 100).is_allowed());
+    assert!(fw_lim.check_at_ns("fw-other", 100).is_allowed());
+    let fw_bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut fw_threads: Vec<JoinHandle<()>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let l: KeyedRateLimiter<String> = fw_lim.clone();
+        let b: Arc<Barrier> = Arc::clone(&fw_bar);
+        fw_threads.push(thread::spawn(move || {
+            let tok_hot: PrehashedKey<String> = l.prehash("fw-hot");
+            let tok_other: PrehashedKey<String> = l.prehash("fw-other");
+            b.wait();
+            for step in 0..1_000u64 {
+                assert!(l.check_at_ns("fw-hot", 100 + (step & 7)).is_allowed());
+                assert!(
+                    l.check_prehashed_at_ns(&tok_hot, 100 + (step & 7))
+                        .is_allowed()
+                );
+                if (step & 63) == 63 {
+                    assert!(
+                        l.check_prehashed_at_ns(&tok_other, 100 + (step & 7))
+                            .is_allowed()
+                    );
+                }
+            }
+        }));
+    }
+    for h in fw_threads {
+        h.join().unwrap();
+    }
+    let fw_h: KeyHandle<String> = fw_lim.key_handle("fw-hot");
+    let fw_tok: PrehashedKey<String> = fw_lim.prehash("fw-hot");
+    for step in 0..70u64 {
+        assert!(fw_h.check_at_ns(100 + step).is_allowed());
+        assert!(
+            fw_lim
+                .check_prehashed_at_ns(&fw_tok, 100 + step)
+                .is_allowed()
+        );
+    }
+    assert!(
+        fw_lim
+            .check_prehashed_at_ns(&fw_tok, 20_000_000_000)
+            .is_allowed()
+    );
+    assert!(fw_h.check_at_ns(20_000_000_000).is_allowed());
+    let shared_h: KeyHandle<InlineKey> = single_h.clone();
+    let peer: JoinHandle<()> = thread::spawn(move || {
+        for step in 200..280u64 {
+            assert!(shared_h.check_at_ns(step).is_allowed());
+        }
+    });
+    peer.join().unwrap();
+    let cont_lim: KeyedRateLimiter<BlockingEqKey> =
+        KeyedRateLimiter::new(RateLimitPolicy::Gcra(small_cfg), 64).unwrap();
+    let c_hold: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let c_entered: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let k1: BlockingEqKey = BlockingEqKey {
+        id: 1,
+        hold: Arc::clone(&c_hold),
+        entered: Arc::clone(&c_entered),
+    };
+    assert!(cont_lim.check_at_ns(&k1, 0).is_allowed());
+    let cont_h: KeyHandle<BlockingEqKey> = cont_lim.key_handle(&k1);
+    c_hold.store(true, Ordering::Release);
+    let c_lim_w: KeyedRateLimiter<BlockingEqKey> = cont_lim.clone();
+    let c_hold_r: Arc<AtomicBool> = Arc::clone(&c_hold);
+    let c_entered_r: Arc<AtomicUsize> = Arc::clone(&c_entered);
+    let c_lim_r: KeyedRateLimiter<BlockingEqKey> = cont_lim.clone();
+    let blocker: JoinHandle<()> = thread::spawn(move || {
+        let q: BlockingEqKey = BlockingEqKey {
+            id: 1,
+            hold: c_hold_r,
+            entered: c_entered_r,
+        };
+        assert!(c_lim_r.contains_key(&q));
+    });
+    while c_entered.load(Ordering::Acquire) == 0 {
+        thread::yield_now();
+    }
+    let writer: JoinHandle<()> = thread::spawn(move || {
+        c_lim_w.clear();
+    });
+    thread::sleep(Duration::from_millis(10));
+    let ch_thread: KeyHandle<BlockingEqKey> = cont_h.clone();
+    let reader_during_write: JoinHandle<()> = thread::spawn(move || {
+        assert!(ch_thread.check_at_ns(10).is_allowed());
+    });
+    thread::sleep(Duration::from_millis(15));
+    c_hold.store(false, Ordering::Release);
+    blocker.join().unwrap();
+    writer.join().unwrap();
+    reader_during_write.join().unwrap();
+    assert!(cont_h.check_at_ns(10_000).is_allowed());
+}

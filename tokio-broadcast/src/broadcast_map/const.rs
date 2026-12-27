@@ -125,6 +125,9 @@ pub(crate) const BATCH_ENTRY_PREFETCH: usize = 4;
 /// Sentinel indicating no speculative slot index was resolved during Stage-2 prefetch.
 pub(crate) const SLOT_HINT_NONE: usize = usize::MAX;
 
+/// Sentinel indicating a [`PrehashedKey`] does not hold a bound shard slot hint.
+pub(super) const PREHASHED_SLOT_NONE: u32 = u32::MAX;
+
 /// Debug struct name used by `TopicHandle` formatting.
 pub(crate) const DEBUG_TOPIC_HANDLE_NAME: &str = "TopicHandle";
 

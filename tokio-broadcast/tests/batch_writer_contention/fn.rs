@@ -150,11 +150,17 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
     assert_eq!(drop_map.try_send_slice_prehashed(&drop_items), 8);
     let waiter_tx0: Broadcast<u64> = Broadcast::new(4);
     let waiter_tx1: Broadcast<u64> = Broadcast::new(4);
+    let waiter_tx2: Broadcast<u64> = Broadcast::new(4);
+    let waiter_tx3: Broadcast<u64> = Broadcast::new(4);
     let _wrx0: BroadcastReceiver<u64> = waiter_tx0.subscribe();
     let _wrx1: BroadcastReceiver<u64> = waiter_tx1.subscribe();
+    let _wrx2: BroadcastReceiver<u64> = waiter_tx2.subscribe();
+    let _wrx3: BroadcastReceiver<u64> = waiter_tx3.subscribe();
     let tid_now: u64 = current_thread_token();
     assert_eq!(waiter_tx0.send_with_tid(1, tid_now).unwrap(), 1);
     assert_eq!(waiter_tx1.send_with_tid(2, tid_now).unwrap(), 1);
+    assert_eq!(waiter_tx2.send_with_tid(3, tid_now).unwrap(), 1);
+    assert_eq!(waiter_tx3.send_with_tid(4, tid_now).unwrap(), 1);
     let _: u32 = waiter_tx0
         .get_inner()
         .lock_flags
@@ -162,6 +168,26 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
     assert_eq!(
         Broadcast::send_pair_with_tid(&waiter_tx0, &waiter_tx1, 3, 4, tid_now),
         2
+    );
+    let _: u32 = waiter_tx0
+        .get_inner()
+        .lock_flags
+        .fetch_or(WAITER_BIT, Ordering::SeqCst);
+    assert_eq!(
+        Broadcast::send_quad_with_tid(
+            (&waiter_tx0, &waiter_tx1, &waiter_tx2, &waiter_tx3),
+            (5, 6, 7, 8),
+            tid_now,
+        ),
+        4
+    );
+    assert_eq!(
+        Broadcast::send_quad_with_tid(
+            (&waiter_tx0, &waiter_tx1, &waiter_tx0, &waiter_tx3),
+            (9, 10, 11, 12),
+            tid_now,
+        ),
+        4
     );
     assert_eq!(
         map.try_send_batch_prehashed([(&pk_missing, 1u64), (&pk_missing, 2u64), (&pk_busy, 3u64)]),

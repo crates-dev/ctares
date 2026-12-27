@@ -436,63 +436,55 @@ impl SnowflakeId {
         Ok(Self::from_u64(acc))
     }
 
-    /// Packs two validated 16-digit NEON digit vectors (`0..=9` per lane) into two 64-bit unsigned integers.
+    /// Packs 16 validated NEON decimal digits (`0..=9`) into a 64-bit integer using 6 single-vector NEON ops.
     ///
     /// # Arguments
     ///
-    /// - `uint8x16_t` - Sixteen validated decimal digits for the first string.
-    /// - `uint8x16_t` - Sixteen validated decimal digits for the second string.
-    /// - `uint8x16_t` - Constant vector of `10u8`.
-    /// - `uint16x8_t` - Constant vector of `100u16`.
-    /// - `uint32x4_t` - Constant vector of `10_000u32`.
+    /// - `uint8x16_t` - Validated 16-digit vector (`0..=9`).
+    /// - `uint8x16_t` - Alternating `[10, 1, ...]` byte weight vector.
+    /// - `uint16x8_t` - Alternating `[100, 1, ...]` `u16` weight vector.
+    /// - `uint32x4_t` - Alternating `[10_000, 1, ...]` `u32` weight vector.
     ///
     /// # Returns
     ///
-    /// - `(u64, u64)` - Parsed 16-digit integers `(val_a, val_b)`.
+    /// - `u64` - Parsed 16-digit unsigned integer (`0..10^16`).
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
-    unsafe fn pack_16_digits_pair_neon(
-        da: uint8x16_t,
-        db: uint8x16_t,
-        v10: uint8x16_t,
-        v100: uint16x8_t,
-        v10000: uint32x4_t,
-    ) -> (u64, u64) {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn pack_16_digits_neon(
+        digits: uint8x16_t,
+        m10: uint8x16_t,
+        m100: uint16x8_t,
+        m10000: uint32x4_t,
+    ) -> u64 {
         unsafe {
-            let even8: uint8x16_t = vuzp1q_u8(da, db);
-            let odd8: uint8x16_t = vuzp2q_u8(da, db);
-            let pairs_a: uint16x8_t = vmlal_u8(
-                vmovl_u8(vget_low_u8(odd8)),
-                vget_low_u8(even8),
-                vget_low_u8(v10),
-            );
-            let pairs_b: uint16x8_t = vmlal_high_u8(vmovl_high_u8(odd8), even8, v10);
-            let even16: uint16x8_t = vuzp1q_u16(pairs_a, pairs_b);
-            let odd16: uint16x8_t = vuzp2q_u16(pairs_a, pairs_b);
-            let quads_a: uint32x4_t = vmlal_u16(
-                vmovl_u16(vget_low_u16(odd16)),
-                vget_low_u16(even16),
-                vget_low_u16(v100),
-            );
-            let quads_b: uint32x4_t = vmlal_high_u16(vmovl_high_u16(odd16), even16, v100);
-            let even32: uint32x4_t = vuzp1q_u32(quads_a, quads_b);
-            let odd32: uint32x4_t = vuzp2q_u32(quads_a, quads_b);
-            let octs_a: uint64x2_t = vmlal_u32(
-                vmovl_u32(vget_low_u32(odd32)),
-                vget_low_u32(even32),
-                vget_low_u32(v10000),
-            );
-            let octs_b: uint64x2_t = vmlal_high_u32(vmovl_high_u32(odd32), even32, v10000);
-            let val_a: u64 = vgetq_lane_u64::<0>(octs_a) * POW10_8 + vgetq_lane_u64::<1>(octs_a);
-            let val_b: u64 = vgetq_lane_u64::<0>(octs_b) * POW10_8 + vgetq_lane_u64::<1>(octs_b);
-            (val_a, val_b)
+            let pairs: uint16x8_t = vpaddlq_u8(vmulq_u8(digits, m10));
+            let quads: uint32x4_t = vpaddlq_u16(vmulq_u16(pairs, m100));
+            let octs: uint64x2_t = vpaddlq_u32(vmulq_u32(quads, m10000));
+            vgetq_lane_u64::<0>(octs) * POW10_8 + vgetq_lane_u64::<1>(octs)
         }
     }
 
-    #[cfg(any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        all(target_arch = "x86_64", not(debug_assertions))
-    ))]
+    /// Evaluates the leading `len - 16` (`0..=3`) validated ASCII digits from a 4-byte little-endian prefix load.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Unaligned 4-byte ASCII prefix load (`ptr[0..4]`).
+    /// - `usize` - Total decimal string length in `16..=19`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Leading `0..=3` digit prefix value (`0..=999`).
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn parse_prefix_0_to_3(head_ascii: u32, len: usize) -> u64 {
+        let digits: u32 = head_ascii.wrapping_sub(ASCII_ZERO_U32);
+        let shifted: u64 = (u64::from(digits) << ((20 - len) * 8)) & 0xFFFF_FFFF;
+        ((shifted >> 8) & 0xFF) * 100 + ((shifted >> 16) & 0xFF) * 10 + (shifted >> 24)
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
     /// Appends `0..=3` trailing ASCII decimal digits from `ptr[16..len]` onto `prefix16`.
     ///
     /// # Arguments
@@ -504,7 +496,8 @@ impl SnowflakeId {
     /// # Returns
     ///
     /// - `Option<Self>` - Parsed Snowflake ID, or `None` if any tail byte is non-decimal.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn finish_tail_16_to_19(ptr: *const u8, len: usize, prefix16: u64) -> Option<Self> {
         let mut acc: u64 = prefix16;
         let mut pos: usize = 16;
@@ -941,6 +934,134 @@ impl SnowflakeId {
         cursor
     }
 
+    /// Splits one `>= 10^16` Snowflake ID into `(top_1_to_4_digits, packed_4x_u16_chunks)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Snowflake ID guaranteed `>= POW10_16`.
+    ///
+    /// # Returns
+    ///
+    /// - `(u32, i64)` - Leading `1..=4` digits (`1..=1844`) and four little-endian `u16` chunks (`0..=9999`).
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn split_16_tail_chunks(v: u64) -> (u32, i64) {
+        let q1: u64 = v / POW10_8;
+        let lo8: u32 = (v - q1 * POW10_8) as u32;
+        let top: u32 = (v / POW10_16) as u32;
+        let mid8: u32 = (q1 - u64::from(top) * POW10_8) as u32;
+        let mhi: u64 = u64::from(mid8 / 10_000);
+        let mlo: u64 = u64::from(mid8) - mhi * 10_000;
+        let lhi: u64 = u64::from(lo8 / 10_000);
+        let llo: u64 = u64::from(lo8) - lhi * 10_000;
+        let packed: i64 = (mhi | (mlo << 16) | (lhi << 32) | (llo << 48)) as i64;
+        (top, packed)
+    }
+
+    /// Formats a slice of Snowflake IDs on x86_64 AVX2 via 4-way vectorized `_mm256_mulhi_epu16`
+    /// reciprocal division with zero cross-lane shuffles and zero LUT lookups.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[SnowflakeId]` - Non-empty slice of Snowflake IDs to format.
+    /// - `*mut u8` - Destination pointer with at least `ids.len() * (U64_MAX_DEC_LEN + 1)` writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut u8` - End cursor pointer after the final written newline byte.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn format_batch_avx2(ids: &[SnowflakeId], mut cursor: *mut u8) -> *mut u8 {
+        let m100: __m256i = _mm256_set1_epi16(AVX2_DIV_100_MAGIC);
+        let v100: __m256i = _mm256_set1_epi16(100);
+        let m10: __m256i = _mm256_set1_epi16(AVX2_DIV_10_MAGIC);
+        let v10: __m256i = _mm256_set1_epi16(10);
+        let v30: __m256i = _mm256_set1_epi8(ASCII_ZERO_BYTE as i8);
+        let len: usize = ids.len();
+        let mut idx: usize = 0;
+        while idx + 3 < len {
+            let a: u64 = unsafe { ids.get_unchecked(idx) }.as_u64();
+            let b: u64 = unsafe { ids.get_unchecked(idx + 1) }.as_u64();
+            let c: u64 = unsafe { ids.get_unchecked(idx + 2) }.as_u64();
+            let d: u64 = unsafe { ids.get_unchecked(idx + 3) }.as_u64();
+            if (a >= POW10_16) & (b >= POW10_16) & (c >= POW10_16) & (d >= POW10_16) {
+                let (top_a, qa): (u32, i64) = Self::split_16_tail_chunks(a);
+                let (top_b, qb): (u32, i64) = Self::split_16_tail_chunks(b);
+                let (top_c, qc): (u32, i64) = Self::split_16_tail_chunks(c);
+                let (top_d, qd): (u32, i64) = Self::split_16_tail_chunks(d);
+                let chunks: __m256i = _mm256_set_epi64x(qd, qc, qb, qa);
+                let p_hi: __m256i = _mm256_srli_epi16(_mm256_mulhi_epu16(chunks, m100), 6);
+                let p_lo: __m256i = _mm256_sub_epi16(chunks, _mm256_mullo_epi16(p_hi, v100));
+                let pairs_ac: __m256i = _mm256_unpacklo_epi16(p_hi, p_lo);
+                let pairs_bd: __m256i = _mm256_unpackhi_epi16(p_hi, p_lo);
+                let tens_ac: __m256i = _mm256_mulhi_epu16(pairs_ac, m10);
+                let ones_ac: __m256i = _mm256_sub_epi16(pairs_ac, _mm256_mullo_epi16(tens_ac, v10));
+                let ascii_ac: __m256i =
+                    _mm256_add_epi8(_mm256_or_si256(tens_ac, _mm256_slli_epi16(ones_ac, 8)), v30);
+                let tens_bd: __m256i = _mm256_mulhi_epu16(pairs_bd, m10);
+                let ones_bd: __m256i = _mm256_sub_epi16(pairs_bd, _mm256_mullo_epi16(tens_bd, v10));
+                let ascii_bd: __m256i =
+                    _mm256_add_epi8(_mm256_or_si256(tens_bd, _mm256_slli_epi16(ones_bd, 8)), v30);
+                unsafe {
+                    let len_a: usize = Self::write_top_digits_ptr(top_a, cursor);
+                    _mm_storeu_si128(
+                        cursor.add(len_a).cast::<__m128i>(),
+                        _mm256_castsi256_si128(ascii_ac),
+                    );
+                    cursor.add(len_a + 16).write(b'\n');
+                    cursor = cursor.add(len_a + 17);
+                    let len_b: usize = Self::write_top_digits_ptr(top_b, cursor);
+                    _mm_storeu_si128(
+                        cursor.add(len_b).cast::<__m128i>(),
+                        _mm256_castsi256_si128(ascii_bd),
+                    );
+                    cursor.add(len_b + 16).write(b'\n');
+                    cursor = cursor.add(len_b + 17);
+                    let len_c: usize = Self::write_top_digits_ptr(top_c, cursor);
+                    _mm_storeu_si128(
+                        cursor.add(len_c).cast::<__m128i>(),
+                        _mm256_extracti128_si256::<1>(ascii_ac),
+                    );
+                    cursor.add(len_c + 16).write(b'\n');
+                    cursor = cursor.add(len_c + 17);
+                    let len_d: usize = Self::write_top_digits_ptr(top_d, cursor);
+                    _mm_storeu_si128(
+                        cursor.add(len_d).cast::<__m128i>(),
+                        _mm256_extracti128_si256::<1>(ascii_bd),
+                    );
+                    cursor.add(len_d + 16).write(b'\n');
+                    cursor = cursor.add(len_d + 17);
+                }
+                idx += 4;
+                continue;
+            }
+            break;
+        }
+        while idx < len {
+            let id: u64 = unsafe { ids.get_unchecked(idx) }.as_u64();
+            unsafe {
+                let n: usize = Self::format_u64_into_ptr(id, cursor);
+                cursor.add(n).write(b'\n');
+                cursor = cursor.add(n + 1);
+            }
+            idx += 1;
+        }
+        cursor
+    }
+
+    /// Returns `true` when the active x86_64 CPU supports AVX2 instructions at runtime.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether AVX2 batch kernels may execute on this host.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn has_avx2() -> bool {
+        is_x86_feature_detected!("avx2")
+    }
+
     /// Formats a slice of Snowflake IDs into newline-delimited decimal ASCII bytes in `out` with a single reserve.
     ///
     /// # Arguments
@@ -958,7 +1079,27 @@ impl SnowflakeId {
         let base: *mut u8 = out.as_mut_ptr();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let cursor: *mut u8 = unsafe { Self::format_batch_neon(ids, base) };
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+        let cursor: *mut u8 = if Self::has_avx2() {
+            unsafe { Self::format_batch_avx2(ids, base) }
+        } else {
+            let mut ptr: *mut u8 = base;
+            let mut idx: usize = 0;
+            while idx < len {
+                let id: u64 = unsafe { ids.get_unchecked(idx) }.as_u64();
+                unsafe {
+                    let n: usize = Self::format_u64_into_ptr(id, ptr);
+                    ptr.add(n).write(b'\n');
+                    ptr = ptr.add(n + 1);
+                }
+                idx += 1;
+            }
+            ptr
+        };
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "x86_64", not(debug_assertions))
+        )))]
         let cursor: *mut u8 = {
             let mut ptr: *mut u8 = base;
             let mut idx: usize = 0;
@@ -1001,7 +1142,7 @@ impl SnowflakeId {
         }
         out.reserve(len);
         #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
-        if is_x86_feature_detected!("avx2") {
+        if Self::has_avx2() {
             return unsafe { Self::parse_batch_avx2(inputs, out) };
         }
         let dst: *mut SnowflakeId = out.as_mut_ptr();
@@ -1009,9 +1150,9 @@ impl SnowflakeId {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         unsafe {
             let v30: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
-            let v10: uint8x16_t = vdupq_n_u8(10);
-            let v100: uint16x8_t = vdupq_n_u16(100);
-            let v10000: uint32x4_t = vdupq_n_u32(10_000);
+            let m10: uint8x16_t = vld1q_u8(NEON_MUL_10_1.as_ptr());
+            let m100: uint16x8_t = vld1q_u16(NEON_MUL_100_1.as_ptr());
+            let m10000: uint32x4_t = vld1q_u32(NEON_MUL_10000_1.as_ptr());
             while idx + 3 < len {
                 let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
                 let bb: &[u8] = inputs.get_unchecked(idx + 1).as_ref().as_bytes();
@@ -1021,46 +1162,45 @@ impl SnowflakeId {
                 let lb: usize = bb.len();
                 let lc: usize = bc.len();
                 let ld: usize = bd.len();
-                if ((la.wrapping_sub(16))
-                    | (lb.wrapping_sub(16))
-                    | (lc.wrapping_sub(16))
-                    | (ld.wrapping_sub(16)))
-                    >= 4
-                {
+                let ea: usize = la.wrapping_sub(16);
+                let eb: usize = lb.wrapping_sub(16);
+                let ec: usize = lc.wrapping_sub(16);
+                let ed: usize = ld.wrapping_sub(16);
+                if ((ea | eb) | (ec | ed)) >= 4 {
                     break;
                 }
                 let pa: *const u8 = ba.as_ptr();
                 let pb: *const u8 = bb.as_ptr();
                 let pc: *const u8 = bc.as_ptr();
                 let pd: *const u8 = bd.as_ptr();
-                let da: uint8x16_t = vsubq_u8(vld1q_u8(pa), v30);
-                let db: uint8x16_t = vsubq_u8(vld1q_u8(pb), v30);
-                let dc: uint8x16_t = vsubq_u8(vld1q_u8(pc), v30);
-                let dd: uint8x16_t = vsubq_u8(vld1q_u8(pd), v30);
-                if vmaxvq_u8(vmaxq_u8(vmaxq_u8(da, db), vmaxq_u8(dc, dd))) > 9 {
+                let ha: u32 = pa.cast::<u32>().read_unaligned();
+                let hb: u32 = pb.cast::<u32>().read_unaligned();
+                let hc: u32 = pc.cast::<u32>().read_unaligned();
+                let hd: u32 = pd.cast::<u32>().read_unaligned();
+                let heads: uint8x16_t = vreinterpretq_u8_u64(vcombine_u64(
+                    vcreate_u64(u64::from(ha) | (u64::from(hb) << 32)),
+                    vcreate_u64(u64::from(hc) | (u64::from(hd) << 32)),
+                ));
+                let dh: uint8x16_t = vsubq_u8(heads, v30);
+                let da: uint8x16_t = vsubq_u8(vld1q_u8(pa.add(ea)), v30);
+                let db: uint8x16_t = vsubq_u8(vld1q_u8(pb.add(eb)), v30);
+                let dc: uint8x16_t = vsubq_u8(vld1q_u8(pc.add(ec)), v30);
+                let dd: uint8x16_t = vsubq_u8(vld1q_u8(pd.add(ed)), v30);
+                if vmaxvq_u8(vmaxq_u8(vmaxq_u8(vmaxq_u8(da, db), vmaxq_u8(dc, dd)), dh)) > 9 {
                     break;
                 }
-                let (pre_a, pre_b): (u64, u64) =
-                    Self::pack_16_digits_pair_neon(da, db, v10, v100, v10000);
-                let (pre_c, pre_d): (u64, u64) =
-                    Self::pack_16_digits_pair_neon(dc, dd, v10, v100, v10000);
-                let (Some(sa), Some(sb), Some(sc), Some(sd)): (
-                    Option<Self>,
-                    Option<Self>,
-                    Option<Self>,
-                    Option<Self>,
-                ) = (
-                    Self::finish_tail_16_to_19(pa, la, pre_a),
-                    Self::finish_tail_16_to_19(pb, lb, pre_b),
-                    Self::finish_tail_16_to_19(pc, lc, pre_c),
-                    Self::finish_tail_16_to_19(pd, ld, pre_d),
-                ) else {
-                    break;
-                };
-                dst.add(idx).write(sa);
-                dst.add(idx + 1).write(sb);
-                dst.add(idx + 2).write(sc);
-                dst.add(idx + 3).write(sd);
+                let lo_a: u64 = Self::pack_16_digits_neon(da, m10, m100, m10000);
+                let lo_b: u64 = Self::pack_16_digits_neon(db, m10, m100, m10000);
+                let lo_c: u64 = Self::pack_16_digits_neon(dc, m10, m100, m10000);
+                let lo_d: u64 = Self::pack_16_digits_neon(dd, m10, m100, m10000);
+                let va: u64 = Self::parse_prefix_0_to_3(ha, la) * POW10_16 + lo_a;
+                let vb: u64 = Self::parse_prefix_0_to_3(hb, lb) * POW10_16 + lo_b;
+                let vc: u64 = Self::parse_prefix_0_to_3(hc, lc) * POW10_16 + lo_c;
+                let vd: u64 = Self::parse_prefix_0_to_3(hd, ld) * POW10_16 + lo_d;
+                dst.add(idx).write(Self::from_u64(va));
+                dst.add(idx + 1).write(Self::from_u64(vb));
+                dst.add(idx + 2).write(Self::from_u64(vc));
+                dst.add(idx + 3).write(Self::from_u64(vd));
                 idx += 4;
             }
         }

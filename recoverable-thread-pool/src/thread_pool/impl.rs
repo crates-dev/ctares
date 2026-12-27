@@ -2510,6 +2510,163 @@ where
         )
     }
 
+    /// Buffers 4 jobs in a single unrolled wave across the 4 worker lanes without scalar dispatch overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `[F; 4]` - Four synchronous jobs implementing `RecoverableFunction`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when all four jobs were accepted, or `false` on a zero-worker pool.
+    #[inline(always)]
+    pub fn push_quad(&mut self, jobs: [F; 4]) -> bool {
+        let [j0, j1, j2, j3]: [F; 4] = jobs;
+        let Self {
+            queue,
+            tid,
+            fast_ptrs,
+            fast_vecs,
+            fast_cursor,
+            fast_limit4,
+            submitted,
+            ..
+        } = self;
+        let limit4: usize = *fast_limit4;
+        let cur: usize = *fast_cursor;
+        if (limit4 != 0) & ((cur & 3) == 0) {
+            let row: usize = cur >> 2;
+            unsafe {
+                (*fast_ptrs.get_unchecked(0)).add(row).write(j0);
+                (*fast_ptrs.get_unchecked(1)).add(row).write(j1);
+                (*fast_ptrs.get_unchecked(2)).add(row).write(j2);
+                (*fast_ptrs.get_unchecked(3)).add(row).write(j3);
+            }
+            let next_cur: usize = cur + 4;
+            if next_cur == limit4 {
+                *fast_cursor = 0;
+                *submitted += limit4;
+                Self::flush_fast_4w_full(queue, *tid, fast_ptrs, fast_vecs, limit4 >> 2);
+            } else {
+                *fast_cursor = next_cur;
+            }
+            return true;
+        }
+        self.push_quad_fallback([j0, j1, j2, j3])
+    }
+
+    /// Cold fallback for `push_quad` on unaligned 4-worker cursors or non-4-worker pools.
+    ///
+    /// # Arguments
+    ///
+    /// - `[F; 4]` - Four synchronous jobs implementing `RecoverableFunction`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when accepted, or `false` on a zero-worker pool.
+    #[cold]
+    #[inline(never)]
+    fn push_quad_fallback(&mut self, jobs: [F; 4]) -> bool {
+        let [j0, j1, j2, j3]: [F; 4] = jobs;
+        if !self.push(j0) {
+            return false;
+        }
+        let _: bool = self.push(j1);
+        let _: bool = self.push(j2);
+        self.push(j3)
+    }
+
+    /// Generates and buffers `count` jobs in register-hoisted 4-lane waves without per-job dispatch overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of jobs to generate and buffer.
+    /// - `G` - Factory closure invoked with `0..count` producing each job.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of jobs accepted (`0` on a zero-worker pool, otherwise `count`).
+    #[inline]
+    pub fn push_batch_fn<G>(&mut self, count: usize, mut make_job: G) -> usize
+    where
+        G: FnMut(usize) -> F,
+    {
+        if count == 0 {
+            return 0;
+        }
+        let (limit4, workers): (usize, usize) = {
+            let Self {
+                fast_limit4,
+                worker_count,
+                ..
+            } = self;
+            (*fast_limit4, *worker_count)
+        };
+        if limit4 == 0 {
+            if workers == 0 {
+                return 0;
+            }
+            let mut idx: usize = 0;
+            while idx < count {
+                let _: bool = self.push(make_job(idx));
+                idx += 1;
+            }
+            return count;
+        }
+        let mut idx: usize = 0;
+        while idx < count
+            && ({
+                let Self { fast_cursor, .. } = self;
+                (*fast_cursor & 3) != 0
+            })
+        {
+            let _: bool = self.push(make_job(idx));
+            idx += 1;
+        }
+        let Self {
+            queue,
+            tid,
+            fast_ptrs,
+            fast_vecs,
+            fast_cursor,
+            submitted,
+            ..
+        } = self;
+        let chunk: usize = limit4 >> 2;
+        let mut cur: usize = *fast_cursor;
+        while count - idx >= 4 {
+            let row: usize = cur >> 2;
+            let rows_to_write: usize = ((count - idx) >> 2).min(chunk - row);
+            let p0: *mut F = unsafe { (*fast_ptrs.get_unchecked(0)).add(row) };
+            let p1: *mut F = unsafe { (*fast_ptrs.get_unchecked(1)).add(row) };
+            let p2: *mut F = unsafe { (*fast_ptrs.get_unchecked(2)).add(row) };
+            let p3: *mut F = unsafe { (*fast_ptrs.get_unchecked(3)).add(row) };
+            let mut r: usize = 0;
+            while r < rows_to_write {
+                unsafe {
+                    p0.add(r).write(make_job(idx));
+                    p1.add(r).write(make_job(idx + 1));
+                    p2.add(r).write(make_job(idx + 2));
+                    p3.add(r).write(make_job(idx + 3));
+                }
+                idx += 4;
+                r += 1;
+            }
+            cur += rows_to_write << 2;
+            if cur == limit4 {
+                cur = 0;
+                *submitted += limit4;
+                Self::flush_fast_4w_full(queue, *tid, fast_ptrs, fast_vecs, chunk);
+            }
+        }
+        *fast_cursor = cur;
+        while idx < count {
+            let _: bool = self.push(make_job(idx));
+            idx += 1;
+        }
+        count
+    }
+
     /// Publishes all remaining buffered per-worker chunks into their worker rings.
     ///
     /// # Returns

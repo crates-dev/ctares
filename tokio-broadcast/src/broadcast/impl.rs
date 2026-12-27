@@ -163,6 +163,59 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         }
     }
 
+    /// Issues the four-channel biased-owner entry sequence and returns the OR-ed `lock_flags` words.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&BroadcastInner<T>; 4]` - Four distinct channels biased to the calling thread.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Bitwise OR of all four `lock_flags` words observed after setting `owner_active = 1`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn enter_biased_owner_quad(inners: [&BroadcastInner<T>; 4]) -> u32 {
+        let [i0, i1, i2, i3]: [&BroadcastInner<T>; 4] = inners;
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            i0.owner_active.store(1, Ordering::Relaxed);
+            i1.owner_active.store(1, Ordering::Relaxed);
+            i2.owner_active.store(1, Ordering::Relaxed);
+            i3.owner_active.store(1, Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::Relaxed)
+                | i1.lock_flags.load(Ordering::Relaxed)
+                | i2.lock_flags.load(Ordering::Relaxed)
+                | i3.lock_flags.load(Ordering::Relaxed)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            i0.owner_active.store(1, Ordering::Relaxed);
+            i1.owner_active.store(1, Ordering::Relaxed);
+            i2.owner_active.store(1, Ordering::Relaxed);
+            i3.owner_active.store(1, Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::Relaxed)
+                | i1.lock_flags.load(Ordering::Relaxed)
+                | i2.lock_flags.load(Ordering::Relaxed)
+                | i3.lock_flags.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            i0.owner_active.store(1, Ordering::SeqCst);
+            i1.owner_active.store(1, Ordering::SeqCst);
+            i2.owner_active.store(1, Ordering::SeqCst);
+            i3.owner_active.store(1, Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::SeqCst)
+                | i1.lock_flags.load(Ordering::SeqCst)
+                | i2.lock_flags.load(Ordering::SeqCst)
+                | i3.lock_flags.load(Ordering::SeqCst)
+        }
+    }
+
     /// Issues the two-channel biased-owner entry sequence and returns the OR-ed `lock_flags` words.
     ///
     /// # Arguments
@@ -621,6 +674,71 @@ impl<T: BroadcastTrait> Broadcast<T> {
         }
         inner.tail.store(pos + 1, Ordering::Relaxed);
         old
+    }
+
+    /// Sends four messages across four channels with overlapped 4-way Dekker biased-owner entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&Broadcast<T>, &Broadcast<T>, &Broadcast<T>, &Broadcast<T>)` - Four target channel handles.
+    /// - `(T, T, T, T)` - Four payload messages.
+    /// - `u64` - Hoisted calling thread token from `current_thread_token()`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to channels with at least one active receiver (`0..=4`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn send_quad_with_tid(
+        channels: (&Broadcast<T>, &Broadcast<T>, &Broadcast<T>, &Broadcast<T>),
+        data: (T, T, T, T),
+        tid: u64,
+    ) -> usize {
+        let (c0, c1, c2, c3): (&Broadcast<T>, &Broadcast<T>, &Broadcast<T>, &Broadcast<T>) =
+            channels;
+        let (d0, d1, d2, d3): (T, T, T, T) = data;
+        let i0: &BroadcastInner<T> = c0.get_inner();
+        let i1: &BroadcastInner<T> = c1.get_inner();
+        let i2: &BroadcastInner<T> = c2.get_inner();
+        let i3: &BroadcastInner<T> = c3.get_inner();
+        let distinct: bool = !ptr::eq(i0, i1)
+            & !ptr::eq(i0, i2)
+            & !ptr::eq(i0, i3)
+            & !ptr::eq(i1, i2)
+            & !ptr::eq(i1, i3)
+            & !ptr::eq(i2, i3);
+        let all_owned: bool = (i0.owner_tid.load(Ordering::Relaxed) == tid)
+            & (i1.owner_tid.load(Ordering::Relaxed) == tid)
+            & (i2.owner_tid.load(Ordering::Relaxed) == tid)
+            & (i3.owner_tid.load(Ordering::Relaxed) == tid);
+        let all_rx: bool = (i0.rx_count.load(Ordering::Relaxed) != 0)
+            & (i1.rx_count.load(Ordering::Relaxed) != 0)
+            & (i2.rx_count.load(Ordering::Relaxed) != 0)
+            & (i3.rx_count.load(Ordering::Relaxed) != 0);
+        if distinct & all_owned & all_rx {
+            let flags: u32 = BroadcastInner::<T>::enter_biased_owner_quad([i0, i1, i2, i3]);
+            if (flags & FAST_BLOCK_MASK) == 0 {
+                let o0: Option<T> = Self::write_biased_slot(i0, d0);
+                let o1: Option<T> = Self::write_biased_slot(i1, d1);
+                let o2: Option<T> = Self::write_biased_slot(i2, d2);
+                let o3: Option<T> = Self::write_biased_slot(i3, d3);
+                i0.exit_biased_owner();
+                i1.exit_biased_owner();
+                i2.exit_biased_owner();
+                i3.exit_biased_owner();
+                drop(o0);
+                drop(o1);
+                drop(o2);
+                drop(o3);
+                return 4;
+            }
+            i0.exit_biased_owner();
+            i1.exit_biased_owner();
+            i2.exit_biased_owner();
+            i3.exit_biased_owner();
+        }
+        Self::send_pair_with_tid(c0, c1, d0, d1, tid)
+            + Self::send_pair_with_tid(c2, c3, d2, d3, tid)
     }
 
     /// Sends two messages across two channels with zero register spilling and overlapped Dekker entry.

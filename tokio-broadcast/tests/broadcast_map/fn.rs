@@ -409,6 +409,16 @@ fn test_broadcast_map_swar_groups_tombstones_rehash_and_race() {
             assert!(map.unsubscribe(&key).is_some());
         }
     }
+    for i in 800..1_600usize {
+        let key: String = format!("swar-key-{i}");
+        let pk: PrehashedKey = map.prehash_key(&key);
+        assert!(map.try_send_prehashed(&pk, i as u64).is_err());
+    }
+    for i in 0..800usize {
+        let miss: String = format!("swar-prehash-miss-{i}");
+        let pk: PrehashedKey = map.prehash_key(&miss);
+        assert_eq!(map.try_send_prehashed(&pk, i as u64).unwrap(), None);
+    }
     let compact_tomb_map: BroadcastMap<u64> = BroadcastMap::new();
     for i in 0..1_200usize {
         let key: String = format!("cmp-seed-{i}");
@@ -896,10 +906,10 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     for idx in 0..64usize {
         let name: String = format!("room-{idx:03}");
         pre_rxs.push(pre_map.subscribe_or_insert(&name, 64));
-        pre_keys.push(PrehashedKey::new(&name));
+        pre_keys.push(pre_map.prehash_key(&name));
     }
-    let pk_missing: PrehashedKey = PrehashedKey::new("missing-prehashed-key");
-    let pk_empty: PrehashedKey = PrehashedKey::new("empty-prehashed-key");
+    let pk_missing: PrehashedKey = pre_map.prehash_key("missing-prehashed-key");
+    let pk_empty: PrehashedKey = pre_map.prehash_key("empty-prehashed-key");
     let _: Option<Broadcast<u64>> = pre_map.insert("empty-prehashed-key", 8);
     assert_eq!(
         pre_map.try_send_prehashed(&pre_keys[0], 10).unwrap(),
@@ -1004,12 +1014,28 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     for idx in 0..512usize {
         let name: String = format!("pov-{idx:04}");
         pre_ov_rxs.push(pre_ov_map.subscribe_or_insert(&name, 8));
-        pre_ov_keys.push(PrehashedKey::new(&name));
+        pre_ov_keys.push(pre_ov_map.prehash_key(&name));
     }
-    let pre_ov_miss: PrehashedKey = PrehashedKey::new("pov-miss-9999");
+    let pre_ov_miss: PrehashedKey = pre_ov_map.prehash_key("pov-miss-9999");
     for k in &pre_ov_keys {
         assert_eq!(pre_ov_map.try_send_prehashed(k, 1).unwrap(), Some(1));
     }
+    let pre_ov_other: BroadcastMap<u64> = BroadcastMap::new();
+    assert_eq!(
+        pre_ov_other.try_send_prehashed(&pre_ov_keys[0], 1).unwrap(),
+        None
+    );
+    let pre_ov_stale: PrehashedKey = pre_ov_map.prehash_key("pov-0000");
+    assert!(pre_ov_map.unsubscribe("pov-0000").is_some());
+    assert_eq!(
+        pre_ov_map.try_send_prehashed(&pre_ov_stale, 1).unwrap(),
+        None
+    );
+    let _re_rx: BroadcastReceiver<u64> = pre_ov_map.subscribe_or_insert("pov-0000", 8);
+    assert_eq!(
+        pre_ov_map.try_send_prehashed(&pre_ov_stale, 1).unwrap(),
+        Some(1)
+    );
     assert_eq!(
         pre_ov_map.try_send_prehashed(&pre_ov_miss, 1).unwrap(),
         None

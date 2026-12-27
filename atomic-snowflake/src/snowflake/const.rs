@@ -68,9 +68,36 @@ pub(crate) const SWAR_QUAD_MASK: u64 = 0x0000_FFFF_0000_FFFF;
 /// Radix multiplier `10^8` for combining 8-digit SWAR decimal chunks.
 pub(crate) const POW10_8: u64 = 100_000_000;
 
-/// Radix multiplier `10^16` for parallel extraction of leading 1..=4 Snowflake decimal digits.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// Radix multiplier `10^16` for parallel extraction and combination of leading 1..=4 Snowflake decimal digits.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "x86_64", not(debug_assertions))
+))]
 pub(crate) const POW10_16: u64 = 10_000_000_000_000_000;
+
+/// Alternating `[10, 1]` byte weights folding 16 decimal digits into 8 `u16` pairs via `vmulq_u8` + `vpaddlq_u8`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_MUL_10_1: [u8; 16] = [10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1];
+
+/// Alternating `[100, 1]` `u16` weights folding 8 decimal pairs into 4 `u32` quads via `vmulq_u16` + `vpaddlq_u16`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_MUL_100_1: [u16; 8] = [100, 1, 100, 1, 100, 1, 100, 1];
+
+/// Alternating `[10_000, 1]` `u32` weights folding 4 decimal quads into 2 `u64` octs via `vmulq_u32` + `vpaddlq_u32`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_MUL_10000_1: [u32; 4] = [10_000, 1, 10_000, 1];
+
+/// Packed 4-byte ASCII `'0'` bias subtracted from leading 4-byte Snowflake prefixes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const ASCII_ZERO_U32: u32 = 0x3030_3030;
+
+/// Exact AVX2 `_mm256_mulhi_epu16` magic multiplier for `x / 100` (`>> 6`, valid for `0..=9999`).
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) const AVX2_DIV_100_MAGIC: i16 = 41_944u16 as i16;
+
+/// Exact AVX2 `_mm256_mulhi_epu16` magic multiplier for `p / 10` (`>> 0`, valid for `0..=99`).
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+pub(crate) const AVX2_DIV_10_MAGIC: i16 = 6_554;
 
 /// Exact NEON `vqdmulhq_s32` magic multiplier for `x / 10_000` (`>> 13`, valid for `0..10^8`).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

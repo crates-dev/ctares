@@ -528,14 +528,8 @@ impl SystemClock {
     pub fn time_millis_bytes() -> [u8; 23] {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, millisecond): (u64, u64) = cached_sec_and_subsec_ms(cache);
-            let mut out: MaybeUninit<[u8; DATETIME_MILLIS_BUF_LEN]> = MaybeUninit::uninit();
-            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
-            unsafe {
-                copy_non_overlapping_19(cache.datetime_dot_buf.bytes.as_ptr(), dst);
-                write_dot_three_digits_ptr(dst.add(DATETIME_BUF_LEN), millisecond);
-                out.assume_init()
-            }
+            refresh_time_millis_cache(cache);
+            cache.datetime_millis_buf.bytes
         })
     }
 
@@ -548,12 +542,14 @@ impl SystemClock {
     pub fn time_millis() -> String {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, millisecond): (u64, u64) = cached_sec_and_subsec_ms(cache);
+            refresh_time_millis_cache(cache);
             let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MILLIS_BUF_LEN);
-            let dst: *mut u8 = vec.as_mut_ptr();
             unsafe {
-                copy_non_overlapping_19(cache.datetime_dot_buf.bytes.as_ptr(), dst);
-                write_dot_three_digits_ptr(dst.add(DATETIME_BUF_LEN), millisecond);
+                copy_nonoverlapping(
+                    cache.datetime_millis_buf.bytes.as_ptr(),
+                    vec.as_mut_ptr(),
+                    DATETIME_MILLIS_BUF_LEN,
+                );
                 vec.set_len(DATETIME_MILLIS_BUF_LEN);
                 String::from_utf8_unchecked(vec)
             }
@@ -569,12 +565,8 @@ impl SystemClock {
     pub fn write_time_millis_into(dst: &mut [u8; 23]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, millisecond): (u64, u64) = cached_sec_and_subsec_ms(cache);
-            let dst_ptr: *mut u8 = dst.as_mut_ptr();
-            unsafe {
-                copy_non_overlapping_19(cache.datetime_dot_buf.bytes.as_ptr(), dst_ptr);
-                write_dot_three_digits_ptr(dst_ptr.add(DATETIME_BUF_LEN), millisecond);
-            }
+            refresh_time_millis_cache(cache);
+            *dst = cache.datetime_millis_buf.bytes;
         })
     }
 

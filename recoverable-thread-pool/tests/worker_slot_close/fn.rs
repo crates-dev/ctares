@@ -141,6 +141,16 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
     assert!(refresh_deque.steal_top().is_some());
     refresh_deque.push_bottom(InlineTask::new_raw(|| {}));
     assert_eq!(refresh_deque.len_approx(), 4);
+    let rollback_deque: ChaseLevDeque = ChaseLevDeque::with_capacity(8);
+    for _ in 0..6usize {
+        rollback_deque.push_bottom(InlineTask::new_raw(|| {}));
+    }
+    for _ in 0..4usize {
+        assert!(rollback_deque.steal_top().is_some());
+    }
+    let mut rollback_dst: Vec<InlineTask> = Vec::new();
+    assert!(rollback_deque.pop_batch_into(&mut rollback_dst, 8, 2));
+    assert_eq!(rollback_dst.len(), 1);
 }
 
 #[test]
@@ -169,6 +179,34 @@ fn test_inbox_swap_and_spin_flag_contention() {
     }
     assert_eq!(ran.load(Ordering::SeqCst), 6);
     assert!(!slot.drain_inbox_swap(&mut batch));
+    let empty_inbox_slot: WorkerSlot = WorkerSlot::new();
+    empty_inbox_slot.inbox.len.store(1, Ordering::Release);
+    assert!(!empty_inbox_slot.steal_peer_batch(&mut batch));
+    assert!(!empty_inbox_slot.drain_inbox_swap(&mut batch));
+    empty_inbox_slot.inbox.len.store(0, Ordering::Release);
+    let q_fallback: SharedQueue = SharedQueue::new(2);
+    let busy_tid: usize = SingleProducerLane::current_tid().wrapping_add(2) | 1;
+    q_fallback.slots[1]
+        .ring
+        .owner_tid
+        .store(busy_tid, Ordering::Relaxed);
+    let fallback_total: usize = SP_HOME_WARMUP_TASKS + 64;
+    for _ in 0..fallback_total {
+        q_fallback.enqueue(InlineTask::new_raw(|| {}));
+    }
+    let mut drained_fb: usize = 0;
+    let mut fb_buf: Vec<InlineTask> = Vec::new();
+    for slot_ref in q_fallback.slots.iter() {
+        while slot_ref.ring.drain_into(&mut fb_buf, false) {
+            drained_fb += fb_buf.len();
+            fb_buf.clear();
+        }
+        while slot_ref.drain_inbox_swap(&mut fb_buf) {
+            drained_fb += fb_buf.len();
+            fb_buf.clear();
+        }
+    }
+    assert_eq!(drained_fb, fallback_total);
     let flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
     let flag_c: Arc<AtomicBool> = Arc::clone(&flag);
     let releaser: JoinHandle<()> = thread::spawn(move || {

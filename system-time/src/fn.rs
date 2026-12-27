@@ -289,21 +289,39 @@ fn write_two_digits(buf: &mut [u8], pos: usize, value: u64) {
     buf[pos + 1] = DIGIT_PAIRS[idx + 1];
 }
 
-/// Writes `'.'` + three-digit decimal integer (`000`..=`999`) to raw pointer `dst` in one 32-bit store.
+/// Formats `value` (`0..=999`) into the 3 millisecond digit slots of `cache.datetime_millis_buf`.
 ///
 /// # Arguments
 ///
-/// - `*mut u8` - Destination pointer with at least 4 writable bytes.
-/// - `u64` - The value in `0..=999` to format.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) unsafe fn write_dot_three_digits_ptr(dst: *mut u8, value: u64) {
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+/// - `u64` - Sub-second milliseconds in `0..=999`.
+#[cold]
+#[inline(never)]
+fn update_millis_digits_cold(cache: &mut TimeFormatCache, value: u64) {
     let hundreds: u64 = (value * 41) >> 12;
     let rem: usize = (value - hundreds * 100) as usize;
+    let dst: *mut u8 = cache.datetime_millis_buf.bytes.as_mut_ptr();
     unsafe {
-        let pair: [u8; 2] = (*DIGIT_PAIRS_U16.as_ptr().add(rem)).to_ne_bytes();
-        let packed: u32 =
-            u32::from_ne_bytes([TIME_DOT, ASCII_ZERO + (hundreds as u8), pair[0], pair[1]]);
-        dst.cast::<u32>().write_unaligned(packed);
+        dst.add(DATETIME_DOT_BUF_LEN)
+            .write(ASCII_ZERO + (hundreds as u8));
+        dst.add(DATETIME_DOT_BUF_LEN + 1)
+            .cast::<u16>()
+            .write_unaligned(*DIGIT_PAIRS_U16.as_ptr().add(rem));
+    }
+    cache.cached_ms = value;
+}
+
+/// Ensures `cache.datetime_millis_buf` holds the current `YYYY-MM-DD HH:MM:SS.sss` ASCII bytes.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn refresh_time_millis_cache(cache: &mut TimeFormatCache) {
+    let (_, millisecond): (u64, u64) = cached_sec_and_subsec_ms(cache);
+    if cache.cached_ms != millisecond {
+        update_millis_digits_cold(cache, millisecond);
     }
 }
 
@@ -596,6 +614,9 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
         second,
     );
     cache.datetime_dot_buf.bytes[DATETIME_BUF_LEN] = TIME_DOT;
+    cache.datetime_millis_buf.bytes[..DATETIME_DOT_BUF_LEN]
+        .copy_from_slice(&cache.datetime_dot_buf.bytes);
+    cache.cached_ms = u64::MAX;
     cache
         .date_buf
         .bytes

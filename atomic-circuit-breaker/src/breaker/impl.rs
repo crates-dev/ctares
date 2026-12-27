@@ -810,9 +810,8 @@ impl CircuitBreaker {
         let tag: u64 = current >> STATE_SHIFT;
         if tag == STATE_CLOSED {
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            let window: &SlidingWindow = self.get_window();
-            window.record_success_batch(generation, now_ns, count);
-            window.clear_closed_consecutive(generation);
+            self.get_window()
+                .record_success_batch_and_clear_consec(generation, now_ns, count);
             return;
         }
         if tag == STATE_HALF_OPEN {
@@ -847,12 +846,17 @@ impl CircuitBreaker {
         let tag: u64 = current >> STATE_SHIFT;
         let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
         if tag == STATE_CLOSED {
-            let epoch: u64 = self.get_window().epoch_of(now_ns);
-            self.get_window()
-                .record_failure_batch_at_epoch(generation, epoch, count);
-            let add_consec: u16 = count.min(u64::from(u16::MAX)) as u16;
-            let new_consec: u16 = self.add_closed_consecutive(generation, add_consec);
-            if self.should_trip_closed_at_epoch(generation, new_consec, epoch, None) {
+            let window: &SlidingWindow = self.get_window();
+            let epoch: u64 = window.epoch_of(now_ns);
+            let (new_consec, fast_failures, has_successes): (u16, Option<u64>, bool) =
+                window.record_failure_batch_at_epoch(generation, epoch, count);
+            if let Some(f) = fast_failures
+                && !has_successes
+                && f.max(u64::from(new_consec)) < self.get_fast_no_trip_limit()
+            {
+                return;
+            }
+            if self.should_trip_closed_at_epoch(generation, new_consec, epoch, fast_failures) {
                 self.try_trip_to_open(generation, now_ns);
             }
             return;
@@ -860,21 +864,6 @@ impl CircuitBreaker {
         if tag == STATE_HALF_OPEN {
             self.try_trip_to_open(generation, now_ns);
         }
-    }
-
-    /// Implements the `add_closed_consecutive` operation on [`CircuitBreaker`].
-    ///
-    /// # Arguments
-    ///
-    /// - `u32` - A 32-bit unsigned integer (`u32`).
-    /// - `u16` - A `u16` parameter.
-    ///
-    /// # Returns
-    ///
-    /// - `u16` - A `u16` value.
-    #[inline(always)]
-    fn add_closed_consecutive(&self, target_gen: u32, delta: u16) -> u16 {
-        self.get_window().add_shared_consecutive(target_gen, delta)
     }
 
     /// Reads the current saturating consecutive failure streak for closed generation `generation`.

@@ -3344,6 +3344,51 @@ impl<K> KeyedShard<K> {
     }
 }
 
+unsafe impl<K: Send + Sync> Send for KeyedRateLimiter<K> {}
+
+unsafe impl<K: Send + Sync> Sync for KeyedRateLimiter<K> {}
+
+/// Shared reference-counted clone for [`KeyedRateLimiter`].
+impl<K> Clone for KeyedRateLimiter<K> {
+    /// Clones this limiter handle sharing the underlying shards and cached direct slice pointers.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Shared limiter handle.
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        let Self {
+            inner,
+            shards_ptr,
+            reader_slots_ptr,
+        } = self;
+        Self {
+            inner: Arc::clone(inner),
+            shards_ptr: *shards_ptr,
+            reader_slots_ptr: *reader_slots_ptr,
+        }
+    }
+}
+
+/// Debug formatting for [`KeyedRateLimiter`].
+impl<K> fmt::Debug for KeyedRateLimiter<K>
+where
+    K: fmt::Debug,
+{
+    /// Delegates debug formatting to the shared inner limiter state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
 /// Core 64-way sharded bounded rate-limiting operations for `KeyedRateLimiter`.
 impl<K> KeyedRateLimiter<K>
 where
@@ -3398,7 +3443,7 @@ where
             shard_vec.push(KeyedShard::new());
             idx += 1;
         }
-        Ok(Self {
+        let inner: Arc<KeyedLimiterInner<K>> = Arc::new(KeyedLimiterInner {
             policy,
             clock,
             hasher,
@@ -3408,6 +3453,13 @@ where
             reader_slots: reader_vec.into_boxed_slice(),
             overflow_readers: OverflowReaders::new(),
             shards: shard_vec.into_boxed_slice(),
+        });
+        let shards_ptr: *const KeyedShard<K> = inner.shards.as_ptr();
+        let reader_slots_ptr: *const ReaderSlot<K> = inner.reader_slots.as_ptr();
+        Ok(Self {
+            inner,
+            shards_ptr,
+            reader_slots_ptr,
         })
     }
 
@@ -3418,7 +3470,7 @@ where
     /// - `RateLimitPolicy` - Copy of the active policy.
     #[inline(always)]
     pub fn get_policy(&self) -> RateLimitPolicy {
-        self.policy
+        self.inner.policy
     }
 
     /// Returns a borrowed reference to the configured rate-limiting policy.
@@ -3428,7 +3480,7 @@ where
     /// - `&RateLimitPolicy` - Borrowed policy reference.
     #[inline(always)]
     pub(crate) fn get_policy_ref(&self) -> &RateLimitPolicy {
-        &self.policy
+        &self.inner.policy
     }
 
     /// Returns the embedded monotonic clock.
@@ -3438,7 +3490,7 @@ where
     /// - `&MonotonicClock` - Reference to the clock.
     #[inline(always)]
     pub fn get_clock(&self) -> &MonotonicClock {
-        &self.clock
+        &self.inner.clock
     }
 
     /// Returns the seeded internal hasher.
@@ -3448,7 +3500,7 @@ where
     /// - `&FastBuildHasher` - Reference to the build hasher.
     #[inline(always)]
     pub(crate) fn get_hasher(&self) -> &FastBuildHasher {
-        &self.hasher
+        &self.inner.hasher
     }
 
     /// Returns the caller-requested target entry capacity.
@@ -3458,7 +3510,7 @@ where
     /// - `usize` - Requested maximum entries.
     #[inline(always)]
     pub fn get_max_entries(&self) -> usize {
-        self.max_entries
+        self.inner.max_entries
     }
 
     /// Returns the hard entry capacity enforced per shard.
@@ -3468,7 +3520,7 @@ where
     /// - `usize` - Maximum entries per shard.
     #[inline(always)]
     pub fn get_per_shard_capacity(&self) -> usize {
-        self.per_shard_capacity
+        self.inner.per_shard_capacity
     }
 
     /// Returns the effective upper bound across all 64 shards (`64 * per_shard_capacity`).
@@ -3488,7 +3540,7 @@ where
     /// - `&AtomicUsize` - Reference to the total live entry counter.
     #[inline(always)]
     pub(crate) fn get_total_len(&self) -> &AtomicUsize {
-        &self.total_len
+        &self.inner.total_len
     }
 
     /// Returns the slice of 64 cache-line-isolated per-thread reader slots.
@@ -3498,7 +3550,7 @@ where
     /// - `&[ReaderSlot<K>]` - Reader slot slice.
     #[inline(always)]
     pub(crate) fn get_reader_slots(&self) -> &[ReaderSlot<K>] {
-        &self.reader_slots
+        unsafe { slice::from_raw_parts(self.reader_slots_ptr, READER_SLOT_COUNT) }
     }
 
     /// Returns the limiter-wide shared overflow reader counter.
@@ -3508,7 +3560,7 @@ where
     /// - `&OverflowReaders` - Overflow reader counter reference.
     #[inline(always)]
     pub(crate) fn get_overflow_readers(&self) -> &OverflowReaders {
-        &self.overflow_readers
+        &self.inner.overflow_readers
     }
 
     /// Returns `(thread_token, reader_slot)` for the calling OS thread with zero TLS calls on macOS ARM64.
@@ -3561,7 +3613,7 @@ where
     /// - `&[KeyedShard<K>]` - Shard slice.
     #[inline(always)]
     pub(crate) fn get_shards(&self) -> &[KeyedShard<K>] {
-        &self.shards
+        unsafe { slice::from_raw_parts(self.shards_ptr, KEYED_SHARD_COUNT) }
     }
 
     /// Computes `(hash, shard_index)` once for `key`, avoiding double hashing across shard and map.
@@ -4776,6 +4828,58 @@ where
         }
     }
 
+    /// Creates a direct owned shard-pinned [`KeyHandle`] for `key`.
+    ///
+    /// When `key` is currently tracked in this limiter, the returned handle pins its direct
+    /// atomic entry pointer and shard structural epoch so subsequent checks skip hashing,
+    /// `ShardMap` probing, and key equality until a structural write bumps the shard epoch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Q` - Borrowed key reference.
+    ///
+    /// # Returns
+    ///
+    /// - `KeyHandle<K>` - Owned direct handle bound to this limiter.
+    #[inline]
+    pub fn key_handle<Q>(&self, key: &Q) -> KeyHandle<K>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        let hash: u64 = self.get_hasher().hash_value(key);
+        let shard_idx: usize = ((hash >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
+        let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<K>> =
+            shard.read_map(reader_slot, self.get_overflow_readers(), tid);
+        let entry_ptr: *const KeyEntry = guard
+            .get_by_hash_with(hash, key, |stored: &K, query: &Q| stored.borrow() == query)
+            .map_or(ptr::null(), |e: &KeyEntry| e as *const KeyEntry);
+        let shard_epoch: u64 = if entry_ptr.is_null() {
+            0
+        } else {
+            shard.get_epoch().load(Ordering::Relaxed)
+        };
+        drop(guard);
+        let shard_ptr: *const KeyedShard<K> = shard as *const KeyedShard<K>;
+        KeyHandle {
+            limiter: self.clone(),
+            shard_ptr,
+            entry_ptr,
+            shard_epoch,
+            policy_limit: self.get_policy_ref().limit(),
+            anchor_ns: Cell::new(0),
+            valid_until_ns: Cell::new(0),
+            base_remaining: Cell::new(0),
+            reset_after_ns: Cell::new(0),
+            remaining_lease: Cell::new(0),
+            exact_window_reset: Cell::new(false),
+            hash,
+            key: key.to_owned(),
+        }
+    }
+
     /// Convenience alias for [`KeyedRateLimiter::prehash`] returning a [`KeyToken`].
     ///
     /// # Arguments
@@ -4834,6 +4938,22 @@ where
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(token.shard_idx) };
         let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
         if cost == 1 && reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid {
+            let lease_cache: &mut LeaseCache<K> =
+                unsafe { &mut *reader_slot.get_lease_cache_ptr() };
+            let mode: u8 = lease_cache.mode();
+            if mode != 0
+                && let Some(decision) = Self::try_consume_cached_lease(
+                    lease_cache,
+                    mode,
+                    hash,
+                    shard,
+                    token.key(),
+                    now_ns,
+                    policy.limit(),
+                )
+            {
+                return decision;
+            }
             let active: &AtomicU32 = reader_slot.get_active();
             let prev: u32 = active.load(Ordering::Relaxed);
             let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
@@ -5392,6 +5512,52 @@ impl KeyedRateLimiter<InlineKey> {
         self.check_prehashed_n_at_ns_with(key, now_ns, 1, InlineKey::eq_inline)
     }
 
+    /// Creates a direct owned shard-pinned [`KeyHandle<InlineKey>`] for `&str` key `key`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Borrowed UTF-8 key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `KeyHandle<InlineKey>` - Owned direct handle bound to this limiter.
+    #[inline]
+    pub fn key_handle_str(&self, key: &str) -> KeyHandle<InlineKey> {
+        let hash: u64 = self.get_hasher().hash_str(key);
+        let shard_idx: usize = ((hash >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
+        let shard: &KeyedShard<InlineKey> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        let (tid, reader_slot): (u64, &ReaderSlot<InlineKey>) = self.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<InlineKey>> =
+            shard.read_map(reader_slot, self.get_overflow_readers(), tid);
+        let entry_ptr: *const KeyEntry = guard
+            .get_by_hash_with(hash, key, |stored: &InlineKey, query: &str| {
+                stored.eq_bytes(query.as_bytes())
+            })
+            .map_or(ptr::null(), |e: &KeyEntry| e as *const KeyEntry);
+        let shard_epoch: u64 = if entry_ptr.is_null() {
+            0
+        } else {
+            shard.get_epoch().load(Ordering::Relaxed)
+        };
+        drop(guard);
+        let shard_ptr: *const KeyedShard<InlineKey> = shard as *const KeyedShard<InlineKey>;
+        KeyHandle {
+            limiter: self.clone(),
+            shard_ptr,
+            entry_ptr,
+            shard_epoch,
+            policy_limit: self.get_policy_ref().limit(),
+            anchor_ns: Cell::new(0),
+            valid_until_ns: Cell::new(0),
+            base_remaining: Cell::new(0),
+            reset_after_ns: Cell::new(0),
+            remaining_lease: Cell::new(0),
+            exact_window_reset: Cell::new(false),
+            hash,
+            key: InlineKey::from_str_slice(key),
+        }
+    }
+
     /// Checks and consumes 1 unit for each pre-hashed [`InlineKey`] token in `keys` at `now_ns` into `out`.
     ///
     /// # Arguments
@@ -5407,5 +5573,307 @@ impl KeyedRateLimiter<InlineKey> {
         out: &mut Vec<RateLimitDecision>,
     ) {
         self.check_prehashed_batch_at_ns_into_with(keys, now_ns, out, InlineKey::eq_inline);
+    }
+}
+
+unsafe impl<K: Send + Sync> Send for KeyHandle<K> {}
+
+/// Clone support for [`KeyHandle`].
+impl<K> Clone for KeyHandle<K>
+where
+    K: Clone,
+{
+    /// Clones this direct key handle with a fresh empty inline lease so clones never double-spend permits.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Cloned direct handle targeting the same key and shard.
+    #[inline]
+    fn clone(&self) -> Self {
+        let Self {
+            limiter,
+            shard_ptr,
+            entry_ptr,
+            shard_epoch,
+            policy_limit,
+            hash,
+            key,
+            ..
+        } = self;
+        Self {
+            limiter: limiter.clone(),
+            shard_ptr: *shard_ptr,
+            entry_ptr: *entry_ptr,
+            shard_epoch: *shard_epoch,
+            policy_limit: *policy_limit,
+            anchor_ns: Cell::new(0),
+            valid_until_ns: Cell::new(0),
+            base_remaining: Cell::new(0),
+            reset_after_ns: Cell::new(0),
+            remaining_lease: Cell::new(0),
+            exact_window_reset: Cell::new(false),
+            hash: *hash,
+            key: key.clone(),
+        }
+    }
+}
+
+/// Debug formatting for [`KeyHandle`].
+impl<K> fmt::Debug for KeyHandle<K>
+where
+    K: fmt::Debug,
+{
+    /// Formats key identity, pinned status, epoch, and remaining inline lease count.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyHandle")
+            .field("shard_epoch", &self.shard_epoch)
+            .field("pinned", &!self.entry_ptr.is_null())
+            .field("remaining_lease", &self.remaining_lease.get())
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+/// Zero-probe direct shard-pinned operations for [`KeyHandle`].
+impl<K> KeyHandle<K>
+where
+    K: Eq + Hash + Clone,
+{
+    /// Borrows the owned key associated with this handle.
+    ///
+    /// # Returns
+    ///
+    /// - `&K` - Reference to the owned key.
+    #[inline(always)]
+    pub fn key(&self) -> &K {
+        let Self { key, .. } = self;
+        key
+    }
+
+    /// Checks and consumes 1 unit for this pinned key using the limiter's embedded monotonic clock.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check(&self) -> RateLimitDecision {
+        let Self { limiter, .. } = self;
+        self.check_at_ns(limiter.get_clock().now_ns())
+    }
+
+    /// Checks and consumes `cost` units for this pinned key using the limiter's embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Number of quota units to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n(&self, cost: u64) -> RateLimitDecision {
+        let Self { limiter, .. } = self;
+        self.check_n_at_ns(limiter.get_clock().now_ns(), cost)
+    }
+
+    /// Checks and consumes 1 unit for this pinned key at explicit monotonic timestamp `now_ns`.
+    ///
+    /// Uses an inline epoch-validated permit lease on high-capacity limiters (`limit >= 1024`),
+    /// eliminating shard probing, key equality, reader-slot fences, and atomic RMWs on hits.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_at_ns(&self, now_ns: u64) -> RateLimitDecision {
+        let Self {
+            shard_ptr,
+            shard_epoch,
+            policy_limit,
+            anchor_ns,
+            valid_until_ns,
+            base_remaining,
+            reset_after_ns,
+            remaining_lease,
+            exact_window_reset,
+            ..
+        } = self;
+        let shard: &KeyedShard<K> = unsafe { &**shard_ptr };
+        let rem: u32 = remaining_lease.get();
+        let cur_epoch: u64 = shard.get_epoch().load(Ordering::Relaxed);
+        if (rem > 0)
+            & (cur_epoch == *shard_epoch)
+            & (now_ns >= anchor_ns.get())
+            & (now_ns < valid_until_ns.get())
+        {
+            let next_rem: u32 = rem - 1;
+            remaining_lease.set(next_rem);
+            let rem_units: u64 = base_remaining.get() + u64::from(next_rem);
+            let reset_ns: u64 = if exact_window_reset.get() {
+                valid_until_ns.get() - now_ns
+            } else {
+                reset_after_ns.get()
+            };
+            return RateLimitDecision::new(true, rem_units, reset_ns, 0, *policy_limit);
+        }
+        self.check_n_at_ns_cold(now_ns, 1)
+    }
+
+    /// Checks and consumes `cost` units for this pinned key at explicit monotonic timestamp `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of quota units to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_n_at_ns(&self, now_ns: u64, cost: u64) -> RateLimitDecision {
+        if cost == 1 {
+            return self.check_at_ns(now_ns);
+        }
+        self.check_n_at_ns_cold(now_ns, cost)
+    }
+
+    /// Cold pinned-entry refill and fallback path invoked on lease depletion, `cost != 1`, or epoch mismatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of quota units to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Resolved admission decision.
+    #[cold]
+    #[inline(never)]
+    fn check_n_at_ns_cold(&self, now_ns: u64, cost: u64) -> RateLimitDecision {
+        let Self {
+            limiter,
+            shard_ptr,
+            entry_ptr,
+            shard_epoch,
+            policy_limit,
+            anchor_ns,
+            valid_until_ns,
+            base_remaining,
+            reset_after_ns,
+            remaining_lease,
+            exact_window_reset,
+            hash,
+            key,
+        } = self;
+        let shard: &KeyedShard<K> = unsafe { &**shard_ptr };
+        let policy: &RateLimitPolicy = limiter.get_policy_ref();
+        if shard.get_epoch().load(Ordering::Relaxed) == *shard_epoch {
+            let (tid, reader_slot): (u64, &ReaderSlot<K>) = limiter.current_thread_reader();
+            let guard: ShardReadGuard<'_, ShardMap<K>> =
+                shard.read_map(reader_slot, limiter.get_overflow_readers(), tid);
+            if shard.get_epoch().load(Ordering::Relaxed) == *shard_epoch {
+                let entry: &KeyEntry = unsafe { &**entry_ptr };
+                if cost == 1 && *policy_limit >= LEASE_MIN_CAPACITY {
+                    let batch_decision: RateLimitDecision =
+                        policy.check_n_atomic(entry.get_state(), now_ns, LEASE_BATCH_SIZE);
+                    entry.touch(now_ns);
+                    if batch_decision.is_allowed() {
+                        let is_fixed_window: bool =
+                            matches!(policy, RateLimitPolicy::FixedWindow(_));
+                        let batch_rem: u64 = batch_decision.get_remaining();
+                        let batch_reset: u64 = batch_decision.get_reset_after_ns();
+                        let extra: u32 = (LEASE_BATCH_SIZE - 1) as u32;
+                        remaining_lease.set(extra);
+                        anchor_ns.set(now_ns);
+                        valid_until_ns.set(if is_fixed_window {
+                            now_ns.saturating_add(batch_reset)
+                        } else {
+                            now_ns.saturating_add(LEASE_MAX_DRIFT_NS)
+                        });
+                        base_remaining.set(batch_rem);
+                        reset_after_ns.set(batch_reset);
+                        exact_window_reset.set(is_fixed_window);
+                        return RateLimitDecision::new(
+                            true,
+                            batch_rem + u64::from(extra),
+                            batch_reset,
+                            0,
+                            *policy_limit,
+                        );
+                    }
+                    remaining_lease.set(0);
+                    return policy.check_n_atomic(entry.get_state(), now_ns, 1);
+                }
+                let decision: RateLimitDecision =
+                    policy.check_n_atomic(entry.get_state(), now_ns, cost);
+                entry.touch(now_ns);
+                return decision;
+            }
+            drop(guard);
+        }
+        remaining_lease.set(0);
+        limiter.check_n_at_ns_with(
+            key,
+            now_ns,
+            cost,
+            |_: &K| *hash,
+            K::clone,
+            |a: &K, b: &K| a == b,
+        )
+    }
+
+    /// Inspects availability for this pinned key using the embedded clock without mutating state.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Non-mutating availability snapshot.
+    #[inline(always)]
+    pub fn peek(&self) -> RateLimitDecision {
+        let Self { limiter, .. } = self;
+        self.peek_at_ns(limiter.get_clock().now_ns())
+    }
+
+    /// Inspects availability for this pinned key at `now_ns` without mutating state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Non-mutating availability snapshot.
+    #[inline(always)]
+    pub fn peek_at_ns(&self, now_ns: u64) -> RateLimitDecision {
+        let Self {
+            limiter,
+            shard_ptr,
+            shard_epoch,
+            entry_ptr,
+            key,
+            ..
+        } = self;
+        let shard: &KeyedShard<K> = unsafe { &**shard_ptr };
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = limiter.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<K>> =
+            shard.read_map(reader_slot, limiter.get_overflow_readers(), tid);
+        if shard.get_epoch().load(Ordering::Relaxed) == *shard_epoch {
+            return limiter
+                .get_policy_ref()
+                .peek_atomic(unsafe { &**entry_ptr }.get_state(), now_ns);
+        }
+        drop(guard);
+        limiter.peek_at_ns(key, now_ns)
     }
 }

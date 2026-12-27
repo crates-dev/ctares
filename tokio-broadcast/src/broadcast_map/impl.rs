@@ -182,6 +182,9 @@ impl PrehashedKey {
         Self {
             hash,
             shard_idx,
+            map_id: 0,
+            shard_epoch: 0,
+            slot_hint: PREHASHED_SLOT_NONE,
             key: SmallKey::from_slice(key_ref),
         }
     }
@@ -692,6 +695,55 @@ where
     #[inline(never)]
     fn get_by_hash_cold(&self, hash: u64, key: &str) -> Option<&Broadcast<T>> {
         self.get_by_hash(hash, key)
+    }
+
+    /// Locates the current slot index for `(hash, key)` inside this overflow table.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Slot index in `0..cap`, or `PREHASHED_SLOT_NONE` if absent.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn find_slot_index(&self, hash: u64, key: &str) -> u32 {
+        let Self {
+            cap,
+            inline_ctrl,
+            ctrl,
+            slots,
+            ..
+        } = self;
+        let cap_val: usize = *cap as usize;
+        let ctrl_ptr: *const u8 = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            inline_ctrl.as_ptr()
+        } else {
+            ctrl.as_ptr()
+        };
+        let mask: usize = cap_val - 1;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
+        let h2: u8 = Self::h2_tag(hash);
+        let key_bytes: &[u8] = key.as_bytes();
+        let mut group: usize = (hash as usize) & group_mask;
+        loop {
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut matches: CtrlMask = Self::match_byte_group(group_vec, h2);
+            while matches != 0 {
+                let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                matches &= matches - 1;
+                let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
+                if (slot.hash == hash) & slot.key.eq_bytes(key_bytes) {
+                    return idx as u32;
+                }
+            }
+            if Self::match_empty_group(group_vec) != 0 {
+                return PREHASHED_SLOT_NONE;
+            }
+            group = (group + CTRL_GROUP_WIDTH) & mask;
+        }
     }
 
     /// Looks up a channel starting from a Stage-2 speculative slot `hint`, falling back out-of-line on miss.
@@ -1256,6 +1308,69 @@ where
         None
     }
 
+    /// Resolves a channel directly from a verified epoch-bound slot hint with zero key comparison or probing.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Verified slot hint (`0..2` inline, `2 + idx` overflow table).
+    ///
+    /// # Returns
+    ///
+    /// - `&Broadcast<T>` - Direct reference to the bound channel sender.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn get_by_bound_hint(&self, slot_hint: u32) -> &Broadcast<T> {
+        let Self {
+            inline_slots,
+            overflow,
+            ..
+        } = self;
+        let idx: usize = slot_hint as usize;
+        if idx < 2 {
+            return &unsafe { inline_slots.get_unchecked(idx).assume_init_ref() }.value;
+        }
+        let table: &BroadcastShardTable<T> = unsafe { overflow.as_deref().unwrap_unchecked() };
+        &unsafe { table.slots.get_unchecked(idx - 2).assume_init_ref() }.value
+    }
+
+    /// Locates the current slot index for `(hash, key)` (`0..2` inline, `2 + idx` overflow, or `PREHASHED_SLOT_NONE`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&str` - Key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Bound slot hint or `PREHASHED_SLOT_NONE` if absent.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn find_slot_hint(&self, hash: u64, key: &str) -> u32 {
+        let Self {
+            inline_len,
+            inline_slots,
+            overflow,
+        } = self;
+        let key_bytes: &[u8] = key.as_bytes();
+        let n: usize = *inline_len as usize;
+        let mut idx: usize = 0;
+        while idx < n {
+            let slot: &BroadcastSlot<T> =
+                unsafe { inline_slots.get_unchecked(idx).assume_init_ref() };
+            if (slot.hash == hash) & slot.key.eq_bytes(key_bytes) {
+                return idx as u32;
+            }
+            idx += 1;
+        }
+        if let Some(table) = overflow {
+            let ov_idx: u32 = table.find_slot_index(hash, key);
+            if ov_idx != PREHASHED_SLOT_NONE {
+                return ov_idx + 2;
+            }
+        }
+        PREHASHED_SLOT_NONE
+    }
+
     /// Looks up a channel using a pre-hashed [`PrehashedKey`], avoiding key hashing and length branches.
     ///
     /// # Arguments
@@ -1657,8 +1772,18 @@ where
         Self {
             writer_flag: AtomicU32::new(0),
             count: AtomicUsize::new(0),
+            epoch: AtomicU64::new(1),
             storage: UnsafeCell::new(ShardStorage::new()),
         }
+    }
+
+    /// Advances the shard structural mutation epoch to invalidate cached bound [`PrehashedKey`] hints.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn bump_epoch(&self) {
+        let Self { epoch, .. } = self;
+        let next: u64 = epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
+        epoch.store(next, Ordering::Release);
     }
 
     /// Creates a new unlocked shard wrapping pre-populated `storage` and `len`.
@@ -1676,6 +1801,7 @@ where
         Self {
             writer_flag: AtomicU32::new(0),
             count: AtomicUsize::new(len),
+            epoch: AtomicU64::new(1),
             storage: UnsafeCell::new(storage),
         }
     }
@@ -2156,6 +2282,7 @@ where
     pub(super) fn new() -> Self {
         BroadcastShard::<T>::ensure_membarrier_registered();
         Self {
+            map_id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
             total_len: AtomicUsize::new(0),
             reader_slots: Box::new(array::from_fn(|_: usize| ReaderSlot::new())),
             overflow_readers: OverflowReaders::new(),
@@ -2294,6 +2421,7 @@ where
                 BroadcastShard::from_storage(storage_copy, shard_len)
             }));
         Self {
+            map_id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
             total_len: AtomicUsize::new(total),
             reader_slots: Box::new(array::from_fn(|_: usize| ReaderSlot::new())),
             overflow_readers: OverflowReaders::new(),
@@ -2395,11 +2523,54 @@ where
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
         let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         let prev: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast);
+        shard.bump_epoch();
         if prev.is_none() {
             shard.count.store(guard.len(), Ordering::Relaxed);
             map.total_len.fetch_add(1, Ordering::Relaxed);
         }
         prev
+    }
+
+    /// Pre-hashes `key` and binds its current `(shard_idx, slot_hint, shard_epoch)` against this map.
+    ///
+    /// Bound keys skip SWAR probing and key-equality checks on [`BroadcastMap::try_send_prehashed`],
+    /// [`BroadcastMap::try_send_batch_prehashed`], and [`BroadcastMap::try_send_slice_prehashed`] while
+    /// falling back safely across structural mutations or distinct map instances.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Topic key convertible to `str`.
+    ///
+    /// # Returns
+    ///
+    /// - `PrehashedKey` - Pre-hashed key carrying a bound shard slot hint when `key` exists in this map.
+    #[inline]
+    pub fn prehash_key<K>(&self, key: K) -> PrehashedKey
+    where
+        K: AsRef<str>,
+    {
+        let key_ref: &str = key.as_ref();
+        let hash: u64 = hash_bytes(HASH_SECRET_0, key_ref.as_bytes());
+        let shard_idx: usize = ((hash >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK;
+        let map: &BroadcastMapStorage<T> = self.get();
+        let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(shard_idx) };
+        let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+        let slot_hint: u32 = guard.find_slot_hint(hash, key_ref);
+        let shard_epoch: u64 = shard.epoch.load(Ordering::Relaxed);
+        drop(guard);
+        let (map_id, bound_epoch): (u64, u64) = if slot_hint != PREHASHED_SLOT_NONE {
+            (map.map_id, shard_epoch)
+        } else {
+            (0, 0)
+        };
+        PrehashedKey {
+            hash,
+            shard_idx,
+            map_id,
+            shard_epoch: bound_epoch,
+            slot_hint,
+            key: SmallKey::from_slice(key_ref),
+        }
     }
 
     /// Retrieves the number of active receivers for the broadcast channel associated with the given key.
@@ -2505,6 +2676,7 @@ where
         let broadcast: Broadcast<T> = Broadcast::new(capacity);
         let rx: BroadcastReceiver<T> = broadcast.subscribe();
         let _: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast);
+        shard.bump_epoch();
         shard.count.store(guard.len(), Ordering::Relaxed);
         map.total_len.fetch_add(1, Ordering::Relaxed);
         rx
@@ -2608,7 +2780,14 @@ where
                     prev,
                 };
                 let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
-                return match table.get_by_prehashed(key) {
+                let sender_opt: Option<&Broadcast<T>> = if (key.map_id == map.map_id)
+                    & (key.shard_epoch == shard.epoch.load(Ordering::Relaxed))
+                {
+                    Some(table.get_by_bound_hint(key.slot_hint))
+                } else {
+                    table.get_by_prehashed(key)
+                };
+                return match sender_opt {
                     Some(sender) => sender.send_with_tid(data, tid).map(Some),
                     None => Ok(None),
                 };
@@ -2820,6 +2999,31 @@ where
         (sent, pending)
     }
 
+    /// Resolves a pre-hashed key inside an already-validated unlocked shard using its bound slot hint first.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a BroadcastShard<T>` - Unlocked target shard partition.
+    /// - `u64` - Owning map instance identifier.
+    /// - `&PrehashedKey` - Pre-hashed topic key.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a Broadcast<T>>` - Matching channel reference if present.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn resolve_prehashed_in_shard<'a>(
+        shard: &'a BroadcastShard<T>,
+        map_id: u64,
+        key: &PrehashedKey,
+    ) -> Option<&'a Broadcast<T>> {
+        let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+        if (key.map_id == map_id) & (key.shard_epoch == shard.epoch.load(Ordering::Relaxed)) {
+            return Some(table.get_by_bound_hint(key.slot_hint));
+        }
+        table.get_by_prehashed(key)
+    }
+
     /// Resolves and sends one pre-hashed message inside an active batch reader epoch.
     ///
     /// # Arguments
@@ -2844,8 +3048,7 @@ where
         guard: &mut BroadcastBatchGuard<'_>,
     ) -> usize {
         if shard.writer_flag.load(Ordering::Relaxed) == 0 {
-            let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
-            if let Some(sender) = table.get_by_prehashed(key) {
+            if let Some(sender) = Self::resolve_prehashed_in_shard(shard, self.get().map_id, key) {
                 return usize::from(sender.send_with_tid(data, tid).is_ok());
             }
             return 0;
@@ -2853,8 +3056,57 @@ where
         self.send_batch_prehashed_contended(key, data, guard)
     }
 
+    /// Sends four pre-hashed messages together using bound slot hints and 4-way overlapped biased-owner commits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastMapStorage<T>` - Owning sharded map storage.
+    /// - `(&PrehashedKey, &PrehashedKey, &PrehashedKey, &PrehashedKey)` - Quad of pre-hashed topic keys.
+    /// - `(T, T, T, T)` - Quad of payload messages.
+    /// - `u64` - Hoisted calling thread token.
+    /// - `&mut BroadcastBatchGuard<'_>` - Active amortized batch reader guard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`0..=4`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn eval_batch_prehashed_quad(
+        &self,
+        map: &BroadcastMapStorage<T>,
+        keys: (&PrehashedKey, &PrehashedKey, &PrehashedKey, &PrehashedKey),
+        data: (T, T, T, T),
+        tid: u64,
+        guard: &mut BroadcastBatchGuard<'_>,
+    ) -> usize {
+        let (k0, k1, k2, k3): (&PrehashedKey, &PrehashedKey, &PrehashedKey, &PrehashedKey) = keys;
+        let (d0, d1, d2, d3): (T, T, T, T) = data;
+        let s0: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
+        let s1: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k1.shard_idx) };
+        let s2: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k2.shard_idx) };
+        let s3: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k3.shard_idx) };
+        if (s0.writer_flag.load(Ordering::Relaxed)
+            | s1.writer_flag.load(Ordering::Relaxed)
+            | s2.writer_flag.load(Ordering::Relaxed)
+            | s3.writer_flag.load(Ordering::Relaxed))
+            == 0
+        {
+            let map_id: u64 = map.map_id;
+            if let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
+                Self::resolve_prehashed_in_shard(s0, map_id, k0),
+                Self::resolve_prehashed_in_shard(s1, map_id, k1),
+                Self::resolve_prehashed_in_shard(s2, map_id, k2),
+                Self::resolve_prehashed_in_shard(s3, map_id, k3),
+            ) {
+                return Broadcast::send_quad_with_tid((c0, c1, c2, c3), (d0, d1, d2, d3), tid);
+            }
+        }
+        self.eval_batch_prehashed_pair(map, (k0, k1), (d0, d1), tid, guard)
+            + self.eval_batch_prehashed_pair(map, (k2, k3), (d2, d3), tid, guard)
+    }
+
     /// Sends two pre-hashed messages together with overlapped Dekker biased-owner entry and
-    /// direct single-slot shard fast path.
+    /// direct bound slot-hint lookup.
     ///
     /// # Arguments
     ///
@@ -2882,9 +3134,11 @@ where
         let s0: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
         let s1: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k1.shard_idx) };
         if (s0.writer_flag.load(Ordering::Relaxed) | s1.writer_flag.load(Ordering::Relaxed)) == 0 {
-            let t0: &ShardStorage<T> = unsafe { &*s0.storage.get() };
-            let t1: &ShardStorage<T> = unsafe { &*s1.storage.get() };
-            if let (Some(c0), Some(c1)) = (t0.get_by_prehashed(k0), t1.get_by_prehashed(k1)) {
+            let map_id: u64 = map.map_id;
+            if let (Some(c0), Some(c1)) = (
+                Self::resolve_prehashed_in_shard(s0, map_id, k0),
+                Self::resolve_prehashed_in_shard(s1, map_id, k1),
+            ) {
                 return Broadcast::send_pair_with_tid(c0, c1, d0, d1, tid);
             }
         }
@@ -2999,18 +3253,19 @@ where
         let mut guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
         let mut sent: usize = 0;
         let mut i: usize = 0;
-        while i + 1 < len {
+        while i + 3 < len {
             let (k0, d0): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i) };
             let (k1, d1): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i + 1) };
+            let (k2, d2): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i + 2) };
+            let (k3, d3): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i + 3) };
             if ptr::eq(*k0, *k1) {
                 let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
                 if shard.writer_flag.load(Ordering::Relaxed) == 0 {
-                    let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
                     let mut run_end: usize = i + 2;
                     while run_end < len && ptr::eq(*k0, unsafe { items.get_unchecked(run_end) }.0) {
                         run_end += 1;
                     }
-                    if let Some(sender) = table.get_by_prehashed(k0)
+                    if let Some(sender) = Self::resolve_prehashed_in_shard(shard, map.map_id, k0)
                         && sender.has_receivers()
                     {
                         let mut chunk: StackChunk<T> = StackChunk::new();
@@ -3033,7 +3288,7 @@ where
                     continue;
                 }
             }
-            if i + 5 < len {
+            if i + 7 < len {
                 unsafe {
                     prefetch_l1(
                         map.shards
@@ -3045,8 +3300,30 @@ where
                             .get_unchecked(items.get_unchecked(i + 5).0.shard_idx)
                             as *const BroadcastShard<T>,
                     );
+                    prefetch_l1(
+                        map.shards
+                            .get_unchecked(items.get_unchecked(i + 6).0.shard_idx)
+                            as *const BroadcastShard<T>,
+                    );
+                    prefetch_l1(
+                        map.shards
+                            .get_unchecked(items.get_unchecked(i + 7).0.shard_idx)
+                            as *const BroadcastShard<T>,
+                    );
                 }
             }
+            sent += self.eval_batch_prehashed_quad(
+                map,
+                (k0, k1, k2, k3),
+                (d0.clone(), d1.clone(), d2.clone(), d3.clone()),
+                tid,
+                &mut guard,
+            );
+            i += 4;
+        }
+        while i + 1 < len {
+            let (k0, d0): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i) };
+            let (k1, d1): &(&PrehashedKey, T) = unsafe { items.get_unchecked(i + 1) };
             sent += self.eval_batch_prehashed_pair(
                 map,
                 (k0, k1),
@@ -3537,6 +3814,7 @@ where
         let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         let removed: Option<Broadcast<T>> = guard.remove_by_hash(hash, key_ref);
         if removed.is_some() {
+            shard.bump_epoch();
             shard.count.store(guard.len(), Ordering::Relaxed);
             map.total_len.fetch_sub(1, Ordering::Relaxed);
         }
@@ -3660,6 +3938,7 @@ where
         }
         let broadcast: Broadcast<T> = Broadcast::new(capacity);
         let _: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast.clone());
+        shard.bump_epoch();
         shard.count.store(guard.len(), Ordering::Relaxed);
         map.total_len.fetch_add(1, Ordering::Relaxed);
         broadcast
@@ -3766,6 +4045,7 @@ where
             let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
             let prev_len: usize = guard.len();
             guard.clear();
+            shard.bump_epoch();
             shard.count.store(0, Ordering::Relaxed);
             map.total_len.fetch_sub(prev_len, Ordering::Relaxed);
         }
@@ -3794,6 +4074,7 @@ where
             drop(read_guard);
             let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
             let evicted: usize = guard.prune_empty();
+            shard.bump_epoch();
             shard.count.store(guard.len(), Ordering::Relaxed);
             map.total_len.fetch_sub(evicted, Ordering::Relaxed);
             removed += evicted;
@@ -3853,6 +4134,7 @@ where
         };
         if is_empty {
             let _: Option<Broadcast<T>> = guard.remove_by_hash(hash, key_ref);
+            shard.bump_epoch();
             shard.count.store(guard.len(), Ordering::Relaxed);
             map.total_len.fetch_sub(1, Ordering::Relaxed);
             return true;

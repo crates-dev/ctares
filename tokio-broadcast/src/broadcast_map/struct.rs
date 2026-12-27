@@ -34,6 +34,12 @@ pub struct PrehashedKey {
     pub(super) hash: u64,
     /// Precomputed shard partition index in `0..MAP_SHARD_COUNT`.
     pub(super) shard_idx: usize,
+    /// Originating [`BroadcastMap`] instance ID for bound slot-hint validation (`0` when unbound).
+    pub(super) map_id: u64,
+    /// Structural mutation epoch of the target shard when `slot_hint` was captured (`0` when unbound).
+    pub(super) shard_epoch: u64,
+    /// Bound slot index (`0..2` inline, `2 + idx` overflow, or `PREHASHED_SLOT_NONE`).
+    pub(super) slot_hint: u32,
     /// Compact inline-or-heap UTF-8 key bytes for exact collision verification.
     pub(super) key: SmallKey,
 }
@@ -101,6 +107,8 @@ pub(super) struct BroadcastShard<T: BroadcastTrait> {
     pub(super) writer_flag: AtomicU32,
     /// Atomic per-shard live channel count enabling O(1) empty-shard skipping.
     pub(super) count: AtomicUsize,
+    /// Monotonic structural mutation epoch invalidating bound [`PrehashedKey`] slot hints on writes.
+    pub(super) epoch: AtomicU64,
     /// Protected 2-slot inline + overflow shard storage.
     pub(super) storage: UnsafeCell<ShardStorage<T>>,
 }
@@ -141,6 +149,8 @@ pub(super) struct BroadcastBatchGuard<'a> {
 
 /// Fixed 64-shard concurrent map with cache-line-isolated per-thread reader slots.
 pub(super) struct BroadcastShardedMap<T: BroadcastTrait> {
+    /// Unique non-zero map instance identifier guarding bound [`PrehashedKey`] slot hints.
+    pub(super) map_id: u64,
     /// Atomic total live channel count across all shards for O(1) `len` / `is_empty`.
     pub(super) total_len: AtomicUsize,
     /// Fixed array of 32 cache-line-isolated per-thread reader slots.
