@@ -1409,3 +1409,31 @@ fn test_coverage_parallel_file_aggregation_and_incremental() {
     .unwrap();
     assert!(val_rep.get_files().is_empty());
 }
+
+#[test]
+fn test_round86_coverage_compact_parser_and_out_of_order_spans() {
+    let root: PathBuf = temp_dir().join("crate_cli_round86_cov");
+    let opts: CoverageOptions = CoverageOptions::default();
+    let file_a: String = root.join("src/r86.rs").to_string_lossy().into_owned();
+    let payload: String = format!(
+        "{{\"data\":[{{\"files\":[{{\"segments\":[[1,1,100000000000000000,true,true,false],[2,1,1000000000000000000,true,true,false],[3, 1,1,true,true,false],[4,1, 1,true,true,false],[5,1,1,true, true,false],[6,1,1,true,true, false],[7,1,1,true,false,false]],\"branches\":[[1,1,1,5,1,0,\"tail\"],[1,1,1,6,1,0 ],[1,2],[1, 2, 3, 4, 5, 6]],\"filename\":\"{file_a}\"}}],\"functions\":[{{\"count\":1000000000000000000,\"regions\":[[1,1,1,5,1,0,0,0,\"tail\"],[1,2],[1, 2, 3, 4, 5, 6, 7, 8],[1,1,1,5,1,0,0,0]],\"filenames\":[\"{file_a}\"]}}]}}]}}"
+    );
+    let rep: CoverageReport =
+        CoverageRunner::evaluate_llvm_cov_bytes(&root, payload.as_bytes(), &HashMap::new(), &opts)
+            .unwrap();
+    assert_eq!(rep.get_files().len(), 1);
+    assert_eq!(rep.get_full_lines().get_covered(), 6);
+    assert_eq!(rep.get_full_branches().get_total(), 6);
+    assert_eq!(rep.get_full_functions().get_covered(), 1);
+    let eof_long_num: &str = r#"{"data":[{"functions":[{"count":1000000000000000000"#;
+    assert!(matches!(
+        CoverageRunner::evaluate_llvm_cov_bytes(
+            &root,
+            eof_long_num.as_bytes(),
+            &HashMap::new(),
+            &opts
+        )
+        .unwrap_err(),
+        CoverageError::ReportParseFailed(_)
+    ));
+}

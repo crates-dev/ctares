@@ -658,9 +658,28 @@ impl<N> ConsistentHashRing<N> {
         let lo: usize = unsafe { *radix_offsets.get_unchecked(b) as usize };
         let hi: usize = unsafe { *radix_offsets.get_unchecked(b + 1) as usize };
         let m: usize = hi - lo;
+        if m == 0 {
+            return if hi == ring_len { 0 } else { hi };
+        }
         if m <= EYTZINGER_MIN_BUCKET {
-            let pos: usize = unsafe {
-                Self::linear_lower_bound_branchless::<false>(ring_hashes.as_ptr(), lo, hi, target)
+            let pos: usize = if lo + EYTZINGER_MIN_BUCKET <= ring_len {
+                unsafe {
+                    Self::linear_lower_bound_branchless::<true>(
+                        ring_hashes.as_ptr(),
+                        lo,
+                        hi,
+                        target,
+                    )
+                }
+            } else {
+                unsafe {
+                    Self::linear_lower_bound_branchless::<false>(
+                        ring_hashes.as_ptr(),
+                        lo,
+                        hi,
+                        target,
+                    )
+                }
             };
             return if pos < hi {
                 pos
@@ -3491,12 +3510,19 @@ impl<N> ConsistentHashRing<N> {
             return;
         }
         out.reserve(wanted);
+        let dst: *mut &'a N = out.as_mut_ptr();
+        let vals_ptr: *const N = values.as_ptr();
         let start_slot: usize = self.locate_slot(KetamaHasher::hash_bytes(key));
         let nodes_ptr: *const u32 = ring_nodes.as_ptr();
         let first_u32: u32 = unsafe { *nodes_ptr.add(start_slot) };
         let first_idx: usize = first_u32 as usize;
-        out.push(unsafe { values.get_unchecked(first_idx) });
+        unsafe {
+            dst.write(&*vals_ptr.add(first_idx));
+        }
         if wanted == 1 {
+            unsafe {
+                out.set_len(1);
+            }
             return;
         }
         let mut slot: usize = start_slot + 1;
@@ -3510,17 +3536,20 @@ impl<N> ConsistentHashRing<N> {
             loop {
                 let n: u32 = unsafe { *nodes_ptr.add(cur) };
                 if n != first_u32 && n != second_u32 {
-                    out.push(unsafe { values.get_unchecked(n as usize) });
+                    unsafe {
+                        dst.add(found).write(&*vals_ptr.add(n as usize));
+                    }
                     found += 1;
                     if found == wanted {
+                        unsafe {
+                            out.set_len(wanted);
+                        }
                         return;
                     }
                     second_u32 = n;
                 }
-                cur += 1;
-                if cur == ring_len {
-                    cur = 0;
-                }
+                let next_cur: usize = cur + 1;
+                cur = if next_cur == ring_len { 0 } else { next_cur };
             }
         }
         let mut found: usize = 1;
@@ -3531,13 +3560,16 @@ impl<N> ConsistentHashRing<N> {
                 let bit: u64 = 1u64 << node_idx;
                 if (seen & bit) == 0 {
                     seen |= bit;
-                    out.push(unsafe { values.get_unchecked(node_idx) });
+                    unsafe {
+                        dst.add(found).write(&*vals_ptr.add(node_idx));
+                    }
                     found += 1;
                 }
-                slot += 1;
-                if slot == ring_len {
-                    slot = 0;
-                }
+                let next_slot: usize = slot + 1;
+                slot = if next_slot == ring_len { 0 } else { next_slot };
+            }
+            unsafe {
+                out.set_len(wanted);
             }
             return;
         }
@@ -3550,13 +3582,16 @@ impl<N> ConsistentHashRing<N> {
                 let bit: u64 = 1u64 << (node_idx & 63);
                 if (*word & bit) == 0 {
                     *word |= bit;
-                    out.push(unsafe { values.get_unchecked(node_idx) });
+                    unsafe {
+                        dst.add(found).write(&*vals_ptr.add(node_idx));
+                    }
                     found += 1;
                 }
-                slot += 1;
-                if slot == ring_len {
-                    slot = 0;
-                }
+                let next_slot: usize = slot + 1;
+                slot = if next_slot == ring_len { 0 } else { next_slot };
+            }
+            unsafe {
+                out.set_len(wanted);
             }
             return;
         }
@@ -3577,14 +3612,15 @@ impl<N> ConsistentHashRing<N> {
                 if !duplicate {
                     unsafe {
                         *seen.get_unchecked_mut(found) = node_idx;
+                        dst.add(found).write(&*vals_ptr.add(node_idx));
                     }
-                    out.push(unsafe { values.get_unchecked(node_idx) });
                     found += 1;
                 }
-                slot += 1;
-                if slot == ring_len {
-                    slot = 0;
-                }
+                let next_slot: usize = slot + 1;
+                slot = if next_slot == ring_len { 0 } else { next_slot };
+            }
+            unsafe {
+                out.set_len(wanted);
             }
             return;
         }
@@ -3593,13 +3629,16 @@ impl<N> ConsistentHashRing<N> {
         while found < wanted {
             let node_idx: usize = unsafe { *nodes_ptr.add(slot) as usize };
             if seen.insert(node_idx) {
-                out.push(unsafe { values.get_unchecked(node_idx) });
+                unsafe {
+                    dst.add(found).write(&*vals_ptr.add(node_idx));
+                }
                 found += 1;
             }
-            slot += 1;
-            if slot == ring_len {
-                slot = 0;
-            }
+            let next_slot: usize = slot + 1;
+            slot = if next_slot == ring_len { 0 } else { next_slot };
+        }
+        unsafe {
+            out.set_len(wanted);
         }
     }
 

@@ -1723,10 +1723,27 @@ impl IpCidrSet {
             raw.truncate(write + 1);
             return raw;
         }
+        let first_start: u32 = raw[0].0;
+        let mut diff: u32 = 0;
+        for &(start, _) in &raw {
+            diff |= start ^ first_start;
+        }
+        if diff == 0 {
+            let mut max_end: u32 = raw[0].1;
+            for &(_, end) in &raw[1..] {
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+            raw[0] = (first_start, max_end);
+            raw.truncate(1);
+            return raw;
+        }
+        let shift: u32 = (32u32 - diff.leading_zeros()).saturating_sub(8);
         let mut counts: [u32; RADIX_BUCKET_COUNT] = [0u32; RADIX_BUCKET_COUNT];
         for &(start, _) in &raw {
             unsafe {
-                *counts.get_unchecked_mut((start >> IPV4_FIRST_OCTET_SHIFT) as usize) += 1;
+                *counts.get_unchecked_mut(((start >> shift) & 0xFF) as usize) += 1;
             }
         }
         let mut offsets: [usize; RADIX_BUCKET_COUNT] = [0usize; RADIX_BUCKET_COUNT];
@@ -1741,7 +1758,7 @@ impl IpCidrSet {
         let spare: &mut [MaybeUninit<(u32, u32)>] = buckets.spare_capacity_mut();
         let mut cursors: [usize; RADIX_BUCKET_COUNT] = offsets;
         for &range in &raw {
-            let bucket: usize = (range.0 >> IPV4_FIRST_OCTET_SHIFT) as usize;
+            let bucket: usize = ((range.0 >> shift) & 0xFF) as usize;
             unsafe {
                 let pos: usize = *cursors.get_unchecked(bucket);
                 *cursors.get_unchecked_mut(bucket) = pos + 1;

@@ -2996,3 +2996,24 @@ fn test_round83_coalesce_v6_radix_identical_and_overlap_coverage() {
     assert!(spread_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 3, 0, 0, 0, 1)));
     assert!(spread_set.v6_range_count() > 0);
 }
+
+#[test]
+fn test_round86_coalesce_v4_identical_start_coverage() {
+    let mut same_start: Vec<IpCidr> = Vec::with_capacity(600);
+    for i in 0..600_u32 {
+        let pfx: u8 = if i == 100 {
+            16
+        } else if i % 2 == 0 {
+            24
+        } else {
+            32
+        };
+        same_start.push(IpCidr::V4(
+            Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 0), pfx).unwrap(),
+        ));
+    }
+    let set: IpCidrSet = IpCidrSet::from_cidrs(&same_start);
+    assert_eq!(set.v4_range_count(), 1);
+    assert!(set.contains_v4(Ipv4Addr::new(10, 0, 255, 254)));
+    assert!(!set.contains_v4(Ipv4Addr::new(10, 1, 0, 0)));
+}

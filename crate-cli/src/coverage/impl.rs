@@ -232,34 +232,6 @@ impl<'a> JsonCursor<'a> {
         Ok(Cow::Owned(owned))
     }
 
-    /// Parses a JSON array of strings into `out`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Vec<Cow<'a, str>>` - Destination vector appended with parsed strings.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<(), CoverageError>` - `Ok(())` on valid string array, or `ReportParseFailed`.
-    pub(crate) fn parse_string_array(
-        &mut self,
-        out: &mut Vec<Cow<'a, str>>,
-    ) -> Result<(), CoverageError> {
-        self.expect_byte(JSON_LBRACKET)?;
-        let mut first: bool = true;
-        loop {
-            self.skip_ws();
-            if self.consume_if(JSON_RBRACKET) {
-                return Ok(());
-            }
-            if !first {
-                self.expect_byte(JSON_COMMA)?;
-            }
-            first = false;
-            out.push(self.parse_string()?);
-        }
-    }
-
     /// Returns the byte at the current cursor offset without advancing, or `None` at EOF.
     ///
     /// # Returns
@@ -287,10 +259,22 @@ impl<'a> JsonCursor<'a> {
             return Err(Self::syntax_err());
         }
         let Self { bytes, pos } = self;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
         let mut val: u64 = u64::from(first_digit);
-        *pos += 1;
+        let mut i: usize = *pos + 1;
+        let fast_end: usize = len.min(*pos + 18);
+        while i < fast_end {
+            let d: u8 = unsafe { *ptr.add(i) }.wrapping_sub(JSON_DIGIT_ZERO);
+            if d >= 10 {
+                *pos = i;
+                return Ok(val);
+            }
+            val = val * 10 + u64::from(d);
+            i += 1;
+        }
         loop {
-            let d: u8 = bytes[*pos].wrapping_sub(JSON_DIGIT_ZERO);
+            let d: u8 = bytes[i].wrapping_sub(JSON_DIGIT_ZERO);
             if d >= 10 {
                 break;
             }
@@ -298,9 +282,135 @@ impl<'a> JsonCursor<'a> {
                 .checked_mul(10)
                 .and_then(|v: u64| v.checked_add(u64::from(d)))
                 .ok_or_else(Self::syntax_err)?;
-            *pos += 1;
+            i += 1;
         }
+        *pos = i;
         Ok(val)
+    }
+
+    /// Consumes `expected` at `*pos` without skipping whitespace.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw JSON byte slice.
+    /// - `&mut usize` - Cursor offset advanced on match.
+    /// - `u8` - Required byte.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when matched and consumed.
+    #[inline(always)]
+    fn consume_compact_byte(bytes: &[u8], pos: &mut usize, expected: u8) -> bool {
+        if bytes.get(*pos) == Some(&expected) {
+            *pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Parses an unsigned integer (`<= 18` digits) directly at `*pos` without skipping whitespace.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw JSON byte slice.
+    /// - `&mut usize` - Cursor offset advanced past the parsed digits.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Parsed integer when `1..=18` ASCII digits are present, else `None`.
+    #[inline(always)]
+    fn parse_u64_compact(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+        let len: usize = bytes.len();
+        let start: usize = *pos;
+        let d0: u8 = bytes.get(start)?.wrapping_sub(JSON_DIGIT_ZERO);
+        if d0 >= 10 {
+            return None;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut val: u64 = u64::from(d0);
+        let mut i: usize = start + 1;
+        let fast_end: usize = len.min(start + 18);
+        while i < fast_end {
+            let d: u8 = unsafe { *ptr.add(i) }.wrapping_sub(JSON_DIGIT_ZERO);
+            if d >= 10 {
+                *pos = i;
+                return Some(val);
+            }
+            val = val * 10 + u64::from(d);
+            i += 1;
+        }
+        if bytes
+            .get(i)
+            .is_some_and(|b: &u8| b.wrapping_sub(JSON_DIGIT_ZERO) < 10)
+        {
+            return None;
+        }
+        *pos = i;
+        Some(val)
+    }
+
+    /// Parses a compact JSON boolean or `0`/`1` flag directly at `*pos` without skipping whitespace.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw JSON byte slice.
+    /// - `&mut usize` - Cursor offset advanced past the flag token.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<bool>` - Decoded flag value on compact hit, else `None`.
+    #[inline(always)]
+    fn parse_flag_compact(bytes: &[u8], pos: &mut usize) -> Option<bool> {
+        let i: usize = *pos;
+        match *bytes.get(i)? {
+            JSON_CHAR_T => {
+                if bytes[i..].starts_with(JSON_LIT_TRUE) {
+                    *pos = i + JSON_LIT_TRUE.len();
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            JSON_CHAR_F => {
+                if bytes[i..].starts_with(JSON_LIT_FALSE) {
+                    *pos = i + JSON_LIT_FALSE.len();
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => Self::parse_u64_compact(bytes, pos).map(|v: u64| v != 0),
+        }
+    }
+
+    /// Consumes trailing comma-separated unsigned integers until `]` on the compact fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw JSON byte slice.
+    /// - `&mut usize` - Cursor offset positioned at `,` or `]`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when closing `]` was consumed cleanly without whitespace or non-integers.
+    #[inline(always)]
+    fn finish_compact_u64_tail(bytes: &[u8], pos: &mut usize) -> bool {
+        loop {
+            match bytes.get(*pos).copied() {
+                Some(JSON_RBRACKET) => {
+                    *pos += 1;
+                    return true;
+                }
+                Some(JSON_COMMA) => {
+                    *pos += 1;
+                    if Self::parse_u64_compact(bytes, pos).is_none() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// Parses a boolean or unsigned-integer LLVM segment flag.
@@ -587,6 +697,35 @@ impl<'a> JsonCursor<'a> {
     /// - `Result<LlvmSegmentRow, CoverageError>` - Decoded compact segment row.
     #[inline]
     pub(crate) fn parse_segment_row(&mut self) -> Result<LlvmSegmentRow, CoverageError> {
+        {
+            let Self { bytes, pos } = self;
+            let mut cur: usize = *pos;
+            if Self::consume_compact_byte(bytes, &mut cur, JSON_LBRACKET)
+                && let Some(line) = Self::parse_u64_compact(bytes, &mut cur)
+                && Self::consume_compact_byte(bytes, &mut cur, JSON_COMMA)
+                && let Some(col) = Self::parse_u64_compact(bytes, &mut cur)
+                && Self::consume_compact_byte(bytes, &mut cur, JSON_COMMA)
+                && let Some(count) = Self::parse_u64_compact(bytes, &mut cur)
+                && Self::consume_compact_byte(bytes, &mut cur, JSON_COMMA)
+                && let Some(has_count) = Self::parse_flag_compact(bytes, &mut cur)
+                && Self::consume_compact_byte(bytes, &mut cur, JSON_COMMA)
+                && let Some(is_entry) = Self::parse_flag_compact(bytes, &mut cur)
+                && Self::consume_compact_byte(bytes, &mut cur, JSON_COMMA)
+                && let Some(is_gap) = Self::parse_flag_compact(bytes, &mut cur)
+                && Self::consume_compact_byte(bytes, &mut cur, JSON_RBRACKET)
+            {
+                *pos = cur;
+                return Ok(LlvmSegmentRow {
+                    line: line as usize,
+                    col: col as usize,
+                    count: count as usize,
+                    has_count,
+                    is_entry,
+                    is_gap,
+                    tuple_len: 6,
+                });
+            }
+        }
         self.skip_ws();
         if self.peek() == Some(JSON_QUOTE) {
             let _: (usize, usize, bool) = self.scan_string_bounds()?;
@@ -648,6 +787,35 @@ impl<'a> JsonCursor<'a> {
     pub(crate) fn parse_branch_row(
         &mut self,
     ) -> Result<Option<(CoverageSpanKey, usize, usize)>, CoverageError> {
+        {
+            let Self { bytes, pos } = self;
+            let mut cur: usize = *pos;
+            if Self::consume_compact_byte(bytes, &mut cur, JSON_LBRACKET) {
+                let mut vals: [usize; 6] = [0usize; 6];
+                let mut idx: usize = 0;
+                let mut ok: bool = true;
+                while idx < 6 {
+                    if idx > 0 && !Self::consume_compact_byte(bytes, &mut cur, JSON_COMMA) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(v) = Self::parse_u64_compact(bytes, &mut cur) else {
+                        ok = false;
+                        break;
+                    };
+                    vals[idx] = v as usize;
+                    idx += 1;
+                }
+                if ok && Self::finish_compact_u64_tail(bytes, &mut cur) {
+                    *pos = cur;
+                    return Ok(Some((
+                        (vals[0], vals[1], vals[2], vals[3]),
+                        vals[4],
+                        vals[5],
+                    )));
+                }
+            }
+        }
         self.skip_ws();
         if self.peek() == Some(JSON_QUOTE) {
             let _: (usize, usize, bool) = self.scan_string_bounds()?;
@@ -684,6 +852,41 @@ impl<'a> JsonCursor<'a> {
     pub(crate) fn parse_region_row(
         &mut self,
     ) -> Result<Option<(CoverageSpanKey, usize, usize, u64)>, CoverageError> {
+        {
+            let Self { bytes, pos } = self;
+            let mut cur: usize = *pos;
+            if Self::consume_compact_byte(bytes, &mut cur, JSON_LBRACKET) {
+                let mut vals: [u64; 8] = [0u64; 8];
+                let mut idx: usize = 0;
+                let mut ok: bool = true;
+                while idx < 8 {
+                    if idx > 0 && !Self::consume_compact_byte(bytes, &mut cur, JSON_COMMA) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(v) = Self::parse_u64_compact(bytes, &mut cur) else {
+                        ok = false;
+                        break;
+                    };
+                    vals[idx] = v;
+                    idx += 1;
+                }
+                if ok && Self::finish_compact_u64_tail(bytes, &mut cur) {
+                    *pos = cur;
+                    return Ok(Some((
+                        (
+                            vals[0] as usize,
+                            vals[1] as usize,
+                            vals[2] as usize,
+                            vals[3] as usize,
+                        ),
+                        vals[4] as usize,
+                        vals[5] as usize,
+                        vals[7],
+                    )));
+                }
+            }
+        }
         self.skip_ws();
         if self.peek() == Some(JSON_QUOTE) {
             let _: (usize, usize, bool) = self.scan_string_bounds()?;

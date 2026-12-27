@@ -25,7 +25,8 @@ pub(crate) use hash::{
 };
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) use hash::{
-    CBF_LANE_BASE_16, LANE_INDICES, SUB64_BIT_TABLE_16, SUB64_INACTIVE_FF_16, SUB128_ACTIVE_MASK_16,
+    CBF_INSERT_ACTIVE_U32, CBF_INSERT_SHIFT_LUT_8, CBF_LANE_BASE_16, LANE_INDICES,
+    SUB64_BIT_TABLE_16, SUB64_INACTIVE_FF_16, SUB128_ACTIVE_MASK_16,
 };
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -35,15 +36,16 @@ use std::arch::aarch64::{
     vand_u8, vandq_u8, vandq_u32, vandq_u64, vbic_u8, vbicq_u8, vbicq_u32, vbsl_u8, vceq_u8,
     vceqq_u8, vceqq_u32, vceqzq_u64, vcltq_u32, vcntq_u8, vcombine_u8, vdup_n_u8, vdup_n_u64,
     vdupq_n_f64, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, veor_u8, veorq_u8, veorq_u32,
-    vget_high_u8, vget_lane_u64, vget_low_u8, vgetq_lane_u32, vgetq_lane_u64, vld1_u8, vld1q_u8,
-    vld1q_u32, vld1q_u64, vmaxq_u8, vmaxvq_u32, vminq_u8, vminv_u8, vmulq_u32, vmvn_u8, vmvnq_u32,
-    vorr_u8, vorrq_u8, vorrq_u32, vorrq_u64, vpadalq_u32, vpaddlq_u8, vpaddlq_u16, vqtbl1q_u8,
-    vqtbl2_u8, vreinterpret_u8_u64, vreinterpret_u64_u8, vreinterpretq_f64_u32,
-    vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u64, vreinterpretq_u16_u32,
-    vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
-    vshlq_n_u16, vshlq_n_u32, vshlq_u32, vshr_n_u8, vshrq_n_u8, vshrq_n_u32, vst1q_u8, vst1q_u32,
-    vst1q_u64, vsub_u8, vsubq_u8, vsubq_u32, vsubw_u8, vtst_u8, vtstq_u8, vuzp1q_u8, vuzp1q_u16,
-    vuzp1q_u32, vuzp2q_u64, vzip1q_u16, vzip1q_u32, vzip2q_u16, vzip2q_u32,
+    vget_high_u8, vget_high_u16, vget_lane_u64, vget_low_u8, vget_low_u16, vgetq_lane_u32,
+    vgetq_lane_u64, vld1_u8, vld1q_u8, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxvq_u32, vminq_u8,
+    vminv_u8, vmovl_u8, vmovl_u16, vmulq_u32, vmvn_u8, vmvnq_u32, vorr_u8, vorrq_u8, vorrq_u32,
+    vorrq_u64, vpadalq_u32, vpaddlq_u8, vpaddlq_u16, vqtbl1q_u8, vqtbl2_u8, vreinterpret_u8_u64,
+    vreinterpret_u64_u8, vreinterpretq_f64_u32, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
+    vreinterpretq_u8_u64, vreinterpretq_u16_u32, vreinterpretq_u32_u8, vreinterpretq_u32_u16,
+    vreinterpretq_u32_u64, vreinterpretq_u64_u8, vshlq_n_u16, vshlq_n_u32, vshlq_u32, vshr_n_u8,
+    vshrq_n_u8, vshrq_n_u32, vst1q_u8, vst1q_u32, vst1q_u64, vsub_u8, vsubq_u8, vsubq_u32,
+    vsubw_u8, vtbl1_u8, vtst_u8, vtstq_u8, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32, vuzp2q_u64,
+    vzip1q_u16, vzip1q_u32, vzip2q_u16, vzip2q_u32,
 };
 #[cfg(target_arch = "aarch64")]
 #[cfg(any(target_feature = "aes", target_os = "macos"))]

@@ -167,12 +167,49 @@ impl Sdr {
         }
         let left: &[u16] = self.get_bits().as_slice();
         let right: &[u16] = other.get_bits().as_slice();
+        let a_len: usize = left.len();
+        let b_len: usize = right.len();
+        let a_ptr: *const u16 = left.as_ptr();
+        let b_ptr: *const u16 = right.as_ptr();
         let mut i: usize = 0;
         let mut j: usize = 0;
         let mut count: u32 = 0;
-        while i < left.len() && j < right.len() {
-            let a: u16 = left[i];
-            let b: u16 = right[j];
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if a_len >= 8 && b_len >= 8 {
+            let a_end: usize = a_len - 7;
+            let b_end: usize = b_len - 7;
+            unsafe {
+                let mut acc: uint16x8_t = vdupq_n_u16(0);
+                while i < a_end && j < b_end {
+                    let va: uint16x8_t = vld1q_u16(a_ptr.add(i));
+                    let vb: uint16x8_t = vld1q_u16(b_ptr.add(j));
+                    let a_max: u16 = *a_ptr.add(i + 7);
+                    let b_max: u16 = *b_ptr.add(j + 7);
+                    let m0: uint16x8_t =
+                        vorrq_u16(vceqq_u16(va, vb), vceqq_u16(va, vextq_u16::<1>(vb, vb)));
+                    let m1: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<2>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<3>(vb, vb)),
+                    );
+                    let m2: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<4>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<5>(vb, vb)),
+                    );
+                    let m3: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<6>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<7>(vb, vb)),
+                    );
+                    let hit: uint16x8_t = vorrq_u16(vorrq_u16(m0, m1), vorrq_u16(m2, m3));
+                    acc = vsubq_u16(acc, hit);
+                    i += usize::from(a_max <= b_max) << 3;
+                    j += usize::from(b_max <= a_max) << 3;
+                }
+                count = u32::from(vaddvq_u16(acc));
+            }
+        }
+        while i < a_len && j < b_len {
+            let a: u16 = unsafe { *a_ptr.add(i) };
+            let b: u16 = unsafe { *b_ptr.add(j) };
             count += u32::from(a == b);
             i += usize::from(a <= b);
             j += usize::from(a >= b);
