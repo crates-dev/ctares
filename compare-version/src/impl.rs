@@ -125,10 +125,10 @@ impl<'a> Version<'a> {
         s.parse::<u32>().map_err(|_: ParseIntError| err_tag)
     }
 
-    /// Attempts a single-pass branch-minimal parse of a numeric `major.minor.patch` string into `(major << 42) | (minor << 21) | patch`.
+    /// Attempts a single-pass unrolled scalar parse of a numeric `major.minor.patch` string into `(major, minor, patch)`.
     ///
-    /// Uses a direct 5-byte fast path for `"X.Y.Z"` and a tight scalar pass for longer numeric versions,
-    /// returning `None` for pre-release versions, non-3-part strings, components exceeding 6 digits, or invalid syntax.
+    /// Unrolls 1–3 digit `major`, `minor`, and `patch` components directly in scalar registers with zero
+    /// SIMD domain crossings, returning `None` for pre-release, non-3-part, >6-digit, or invalid inputs.
     ///
     /// # Arguments
     ///
@@ -136,53 +136,55 @@ impl<'a> Version<'a> {
     ///
     /// # Returns
     ///
-    /// - `Option<u64>` - Packed monotonic 64-bit semver key on fast-path hit, else `None`.
-    #[inline(always)]
-    pub(crate) fn try_parse_packed_u64(version: &str) -> Option<u64> {
+    /// - `Option<(u64, u64, u64)>` - Parsed `(major, minor, patch)` triple on fast-path hit, else `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_parse_u64_parts(version: &str) -> Option<(u64, u64, u64)> {
         let bytes: &[u8] = version.as_bytes();
         let len: usize = bytes.len();
         if !(5..=20).contains(&len) {
             return None;
         }
         let ptr: *const u8 = bytes.as_ptr();
-        if len == 5 {
-            let b0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
-            let b1: u8 = unsafe { *ptr.add(1) };
-            let b2: u8 = unsafe { *ptr.add(2) }.wrapping_sub(ASCII_ZERO);
-            let b3: u8 = unsafe { *ptr.add(3) };
-            let b4: u8 = unsafe { *ptr.add(4) }.wrapping_sub(ASCII_ZERO);
-            if (b1 == DOT_SEP) & (b3 == DOT_SEP) & (b0 <= 9) & (b2 <= 9) & (b4 <= 9) {
-                return Some(
-                    (u64::from(b0) << PACKED_MAJOR_SHIFT)
-                        | (u64::from(b2) << PACKED_MINOR_SHIFT)
-                        | u64::from(b4),
-                );
-            }
-            return None;
-        }
         let d0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO);
         if d0 > 9 {
             return None;
         }
         let mut major: u64 = u64::from(d0);
-        let mut i: usize = 1;
-        loop {
-            if i >= len {
+        let mut i: usize;
+        let b1: u8 = unsafe { *ptr.add(1) };
+        if b1 == DOT_SEP {
+            i = 2;
+        } else {
+            let d1: u8 = b1.wrapping_sub(ASCII_ZERO);
+            if d1 > 9 {
                 return None;
             }
-            let b: u8 = unsafe { *ptr.add(i) };
-            if b == DOT_SEP {
-                i += 1;
-                break;
+            major = major * 10 + u64::from(d1);
+            let b2: u8 = unsafe { *ptr.add(2) };
+            if b2 == DOT_SEP {
+                i = 3;
+            } else {
+                i = 2;
+                loop {
+                    if i >= len {
+                        return None;
+                    }
+                    let b: u8 = unsafe { *ptr.add(i) };
+                    if b == DOT_SEP {
+                        i += 1;
+                        break;
+                    }
+                    let d: u8 = b.wrapping_sub(ASCII_ZERO);
+                    if d > 9 || i >= PACKED_MAX_DIGITS {
+                        return None;
+                    }
+                    major = major * 10 + u64::from(d);
+                    i += 1;
+                }
             }
-            let d: u8 = b.wrapping_sub(ASCII_ZERO);
-            if d > 9 || i >= PACKED_MAX_DIGITS {
-                return None;
-            }
-            major = major * 10 + u64::from(d);
-            i += 1;
         }
-        if i >= len {
+        if i + 2 >= len {
             return None;
         }
         let m0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
@@ -191,36 +193,94 @@ impl<'a> Version<'a> {
         }
         let min_start: usize = i;
         let mut minor: u64 = u64::from(m0);
-        i += 1;
-        loop {
-            if i >= len {
+        let mb1: u8 = unsafe { *ptr.add(i + 1) };
+        if mb1 == DOT_SEP {
+            i += 2;
+        } else {
+            let md1: u8 = mb1.wrapping_sub(ASCII_ZERO);
+            if md1 > 9 {
                 return None;
             }
-            let b: u8 = unsafe { *ptr.add(i) };
-            if b == DOT_SEP {
-                i += 1;
-                break;
+            minor = minor * 10 + u64::from(md1);
+            let mb2: u8 = unsafe { *ptr.add(i + 2) };
+            if mb2 == DOT_SEP {
+                i += 3;
+            } else {
+                i += 2;
+                loop {
+                    if i >= len {
+                        return None;
+                    }
+                    let b: u8 = unsafe { *ptr.add(i) };
+                    if b == DOT_SEP {
+                        i += 1;
+                        break;
+                    }
+                    let d: u8 = b.wrapping_sub(ASCII_ZERO);
+                    if d > 9 || (i - min_start) >= PACKED_MAX_DIGITS {
+                        return None;
+                    }
+                    minor = minor * 10 + u64::from(d);
+                    i += 1;
+                }
             }
-            let d: u8 = b.wrapping_sub(ASCII_ZERO);
-            if d > 9 || (i - min_start) >= PACKED_MAX_DIGITS {
-                return None;
-            }
-            minor = minor * 10 + u64::from(d);
-            i += 1;
         }
         let patch_len: usize = len - i;
-        if patch_len == 0 || patch_len > PACKED_MAX_DIGITS {
-            return None;
-        }
-        let mut patch: u64 = 0;
-        while i < len {
-            let d: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
-            if d > 9 {
-                return None;
+        let patch: u64 = match patch_len {
+            1 => {
+                let p0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
+                if p0 > 9 {
+                    return None;
+                }
+                u64::from(p0)
             }
-            patch = patch * 10 + u64::from(d);
-            i += 1;
-        }
+            2 => {
+                let p0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
+                let p1: u8 = unsafe { *ptr.add(i + 1) }.wrapping_sub(ASCII_ZERO);
+                if (p0 > 9) | (p1 > 9) {
+                    return None;
+                }
+                u64::from(p0) * 10 + u64::from(p1)
+            }
+            3 => {
+                let p0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
+                let p1: u8 = unsafe { *ptr.add(i + 1) }.wrapping_sub(ASCII_ZERO);
+                let p2: u8 = unsafe { *ptr.add(i + 2) }.wrapping_sub(ASCII_ZERO);
+                if ((p0 > 9) | (p1 > 9)) | (p2 > 9) {
+                    return None;
+                }
+                u64::from(p0) * 100 + u64::from(p1) * 10 + u64::from(p2)
+            }
+            4..=PACKED_MAX_DIGITS => {
+                let mut acc: u64 = 0;
+                while i < len {
+                    let d: u8 = unsafe { *ptr.add(i) }.wrapping_sub(ASCII_ZERO);
+                    if d > 9 {
+                        return None;
+                    }
+                    acc = acc * 10 + u64::from(d);
+                    i += 1;
+                }
+                acc
+            }
+            _ => return None,
+        };
+        Some((major, minor, patch))
+    }
+
+    /// Attempts a single-pass unrolled scalar parse of a numeric `major.minor.patch` string into `(major << 42) | (minor << 21) | patch`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate version string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Packed monotonic 64-bit semver key on fast-path hit, else `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_parse_packed_u64(version: &str) -> Option<u64> {
+        let (major, minor, patch): (u64, u64, u64) = Self::try_parse_u64_parts(version)?;
         Some((major << PACKED_MAJOR_SHIFT) | (minor << PACKED_MINOR_SHIFT) | patch)
     }
 
@@ -882,7 +942,7 @@ impl CompareVersion {
         Ok(true)
     }
 
-    /// Packs a `(major << 42) | (minor << 21) | patch` key and `idx` (`< 65_536`) into one sortable `u64` when all components fit in `u16`.
+    /// Packs `(major, minor, patch)` directly with `idx` (`< 65_536`) into one sortable `u64` when all components fit in `u16`.
     ///
     /// # Arguments
     ///
@@ -892,12 +952,10 @@ impl CompareVersion {
     /// # Returns
     ///
     /// - `Option<u64>` - Monotonic `(major << 48) | (minor << 32) | (patch << 16) | idx`, or `None`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn try_pack_u48_with_idx(version: &str, idx: usize) -> Option<u64> {
-        let key: u64 = Version::try_parse_packed_u64(version)?;
-        let maj: u64 = key >> PACKED_MAJOR_SHIFT;
-        let min: u64 = (key >> PACKED_MINOR_SHIFT) & 0x1F_FFFF;
-        let pat: u64 = key & 0x1F_FFFF;
+        let (maj, min, pat): (u64, u64, u64) = Version::try_parse_u64_parts(version)?;
         let hi: u64 = (maj | pat) | min;
         if (hi >> 16) != 0 {
             return None;
@@ -905,73 +963,119 @@ impl CompareVersion {
         Some((maj << 48) | (min << 32) | (pat << 16) | (idx as u64))
     }
 
-    /// Performs adaptive 8-bit LSD radix sort over packed `(key48 << 16) | idx` entries, skipping unchanged byte lanes.
+    /// Executes one branchless 8-bit LSD radix scatter pass from `src` into `dst` using `counts` up to `limit`.
     ///
     /// # Arguments
     ///
-    /// - `&mut [u64]` - Source packed keys buffer of length `>= 1`.
+    /// - `&[u64]` - Source packed keys slice.
+    /// - `&mut [u64]` - Equal-length destination slice.
+    /// - `&[u16; 256]` - Exact byte-lane histogram for `shift`.
+    /// - `u32` - Bit shift (`16`, `24`, `32`, `40`, `48`, or `56`) selecting the key byte.
+    /// - `usize` - Exclusive upper bound on active bucket indices (`1..=256`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn lsd_scatter_pass(
+        src: &[u64],
+        dst: &mut [u64],
+        counts: &[u16; 256],
+        shift: u32,
+        limit: usize,
+    ) {
+        let mut cursors: [u16; 256] = [0u16; 256];
+        let mut sum: u32 = 0;
+        let mut c_idx: usize = 0;
+        while c_idx < limit {
+            unsafe {
+                *cursors.get_unchecked_mut(c_idx) = sum as u16;
+                sum += u32::from(*counts.get_unchecked(c_idx));
+            }
+            c_idx += 1;
+        }
+        let len: usize = src.len();
+        let mut i: usize = 0;
+        while i < len {
+            let v: u64 = unsafe { *src.get_unchecked(i) };
+            let b: usize = ((v >> shift) & 0xFF) as usize;
+            let pos: usize = unsafe {
+                let slot: &mut u16 = cursors.get_unchecked_mut(b);
+                let p: usize = usize::from(*slot);
+                *slot = slot.wrapping_add(1);
+                p
+            };
+            unsafe {
+                *dst.get_unchecked_mut(pos) = v;
+            }
+            i += 1;
+        }
+    }
+
+    /// Sorts packed `(key48 << 16) | idx` entries via branchless 8-bit LSD radix passes over varying key bytes.
+    ///
+    /// Uses precomputed low-byte histograms `(c_pat, c_min, c_maj)` collected during parsing to avoid extra
+    /// histogram read passes for common `< 256` semver components, bounds prefix sums by `or_keys`, and skips
+    /// any byte lane whose bits do not vary.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u64]` - Primary packed buffer (`len <= 65_535`).
     /// - `&mut [u64]` - Equal-length ping-pong scratch buffer.
-    /// - `u64` - Bitwise XOR of OR-mask and AND-mask over all packed keys (`or_keys ^ and_keys`).
+    /// - `(u64, u64)` - `(diff_keys, or_keys)` bitmasks over all packed keys.
+    /// - `(&[u16; 256], &[u16; 256], &[u16; 256])` - Precomputed `(c_pat, c_min, c_maj)` histograms.
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when the final sorted keys reside in `scratch`, `false` when they reside in `packed`.
+    /// - `bool` - `true` if final sorted keys reside in `dst`, `false` if they reside in `src`.
     #[inline]
-    fn radix_sort_u64_keys(packed: &mut [u64], scratch: &mut [u64], diff_keys: u64) -> bool {
-        let len: usize = packed.len();
-        let mut in_scratch: bool = false;
-        let shifts: [u32; 6] = [16, 24, 32, 40, 48, 56];
-        let mut s_idx: usize = 0;
-        while s_idx < 6 {
-            let shift: u32 = shifts[s_idx];
+    fn lsd_radix_sort_u64(
+        src: &mut [u64],
+        dst: &mut [u64],
+        masks: (u64, u64),
+        pre_counts: (&[u16; 256], &[u16; 256], &[u16; 256]),
+    ) -> bool {
+        let (diff_keys, or_keys): (u64, u64) = masks;
+        let (c_pat, c_min, c_maj): (&[u16; 256], &[u16; 256], &[u16; 256]) = pre_counts;
+        let len: usize = src.len();
+        let mut in_dst: bool = false;
+        let mut pass_idx: usize = 0;
+        while pass_idx < 6 {
+            let shift: u32 = 16 + (pass_idx as u32) * 8;
             if ((diff_keys >> shift) & 0xFF) != 0 {
-                let (src, dst): (&[u64], &mut [u64]) = if in_scratch {
-                    (&*scratch, &mut *packed)
-                } else {
-                    (&*packed, &mut *scratch)
+                let limit: usize = (((or_keys >> shift) & 0xFF) as usize) + 1;
+                let mut local_counts: [u16; 256] = [0u16; 256];
+                let counts: &[u16; 256] = match pass_idx {
+                    0 => c_pat,
+                    2 => c_min,
+                    4 => c_maj,
+                    _ => {
+                        let cur_in: &[u64] = if in_dst { dst } else { src };
+                        let mut i: usize = 0;
+                        while i < len {
+                            let b: usize =
+                                ((unsafe { *cur_in.get_unchecked(i) } >> shift) & 0xFF) as usize;
+                            unsafe {
+                                *local_counts.get_unchecked_mut(b) += 1;
+                            }
+                            i += 1;
+                        }
+                        &local_counts
+                    }
                 };
-                let mut counts: [u32; 256] = [0u32; 256];
-                let mut i: usize = 0;
-                while i < len {
-                    let b: usize = ((unsafe { *src.get_unchecked(i) } >> shift) & 0xFF) as usize;
-                    unsafe {
-                        *counts.get_unchecked_mut(b) += 1;
-                    }
-                    i += 1;
+                if in_dst {
+                    Self::lsd_scatter_pass(dst, src, counts, shift, limit);
+                } else {
+                    Self::lsd_scatter_pass(src, dst, counts, shift, limit);
                 }
-                let mut sum: u32 = 0;
-                let mut c_idx: usize = 0;
-                while c_idx < 256 {
-                    let c: u32 = unsafe { *counts.get_unchecked(c_idx) };
-                    unsafe {
-                        *counts.get_unchecked_mut(c_idx) = sum;
-                    }
-                    sum += c;
-                    c_idx += 1;
-                }
-                let mut j: usize = 0;
-                while j < len {
-                    let v: u64 = unsafe { *src.get_unchecked(j) };
-                    let b: usize = ((v >> shift) & 0xFF) as usize;
-                    let pos: usize = unsafe {
-                        let slot: &mut u32 = counts.get_unchecked_mut(b);
-                        let p: usize = *slot as usize;
-                        *slot = (p + 1) as u32;
-                        p
-                    };
-                    unsafe {
-                        *dst.get_unchecked_mut(pos) = v;
-                    }
-                    j += 1;
-                }
-                in_scratch = !in_scratch;
+                in_dst = !in_dst;
             }
-            s_idx += 1;
+            pass_idx += 1;
         }
-        in_scratch
+        in_dst
     }
 
-    /// Applies the permutation stored in the low 16 bits of sorted `packed` keys to `versions` in place.
+    /// Applies the permutation stored in the low 16 bits of sorted `packed` keys to `versions` via single-touch cycle moves.
+    ///
+    /// Uses `u64::MAX` as a visited sentinel (impossible for any `idx < 65_535`), touching each `versions[i]`
+    /// and `packed[i]` exactly once instead of double-moving via `swap` or chasing visited chains.
     ///
     /// # Arguments
     ///
@@ -980,17 +1084,35 @@ impl CompareVersion {
     #[inline]
     fn permute_from_packed_u64<T>(versions: &mut [T], packed: &mut [u64]) {
         let len: usize = versions.len();
+        let v_ptr: *mut T = versions.as_mut_ptr();
         let mut i: usize = 0;
         while i < len {
-            let mut target: usize = (unsafe { *packed.get_unchecked(i) } & 0xFFFF) as usize;
-            while target < i {
-                target = (unsafe { *packed.get_unchecked(target) } & 0xFFFF) as usize;
+            let p: u64 = unsafe { *packed.get_unchecked(i) };
+            if p == u64::MAX {
+                i += 1;
+                continue;
+            }
+            let mut src: usize = (p & 0xFFFF) as usize;
+            if src == i {
+                unsafe {
+                    *packed.get_unchecked_mut(i) = u64::MAX;
+                }
+                i += 1;
+                continue;
             }
             unsafe {
-                *packed.get_unchecked_mut(i) = target as u64;
-            }
-            if i != target {
-                versions.swap(i, target);
+                let saved: T = read(v_ptr.add(i));
+                let mut dst: usize = i;
+                loop {
+                    *packed.get_unchecked_mut(dst) = u64::MAX;
+                    if src == i {
+                        write(v_ptr.add(dst), saved);
+                        break;
+                    }
+                    write(v_ptr.add(dst), read(v_ptr.add(src)));
+                    dst = src;
+                    src = (*packed.get_unchecked(dst) & 0xFFFF) as usize;
+                }
             }
             i += 1;
         }
@@ -1011,8 +1133,8 @@ impl CompareVersion {
     /// Sorts a slice of version strings in ascending semantic order, parsing each version once.
     ///
     /// Uses a zero-allocation stack `[u64; 128]` single-word `(key48 << 16) | idx` fast path for up to
-    /// 128 numeric 3-part semver items (`major/minor/patch <= 65_535`), and an adaptive 8-bit LSD radix
-    /// sort over packed `u64` keys for `129..=65_535` items.
+    /// 128 numeric 3-part semver items (`major/minor/patch <= 65_535`), and a zero-allocation TLS-backed
+    /// fused-histogram 8-bit LSD radix sort over packed `u64` keys for `129..=65_535` items.
     ///
     /// # Arguments
     ///
@@ -1026,15 +1148,20 @@ impl CompareVersion {
         T: AsRef<str>,
     {
         let len: usize = versions.len();
-        if len <= 128 {
-            let mut stack: [MaybeUninit<u64>; 128] = [MaybeUninit::uninit(); 128];
+        if len <= 64 {
+            let mut stack: [MaybeUninit<u64>; 64] = [MaybeUninit::uninit(); 64];
             let mut all_packed: bool = true;
+            let mut already_sorted: bool = true;
+            let mut prev_key: u64 = 0;
             let mut idx: usize = 0;
             while idx < len {
                 if let Some(word) = Self::try_pack_u48_with_idx(
                     unsafe { versions.get_unchecked(idx) }.as_ref(),
                     idx,
                 ) {
+                    let key48: u64 = word >> 16;
+                    already_sorted &= key48 >= prev_key;
+                    prev_key = key48;
                     unsafe {
                         stack.get_unchecked_mut(idx).write(word);
                     }
@@ -1045,39 +1172,84 @@ impl CompareVersion {
                 }
             }
             if all_packed {
+                if already_sorted {
+                    return Ok(());
+                }
                 let slice: &mut [u64] =
                     unsafe { from_raw_parts_mut(stack.as_mut_ptr().cast::<u64>(), len) };
                 Self::sort_and_permute_u64(versions, slice);
                 return Ok(());
             }
         } else if len <= 65_535 {
-            let mut packed: Vec<u64> = Vec::with_capacity(len);
-            let mut all_packed: bool = true;
-            let mut or_keys: u64 = 0;
-            let mut and_keys: u64 = u64::MAX;
-            let mut idx: usize = 0;
-            while idx < len {
-                if let Some(word) = Self::try_pack_u48_with_idx(
-                    unsafe { versions.get_unchecked(idx) }.as_ref(),
-                    idx,
-                ) {
-                    or_keys |= word;
-                    and_keys &= word;
-                    packed.push(word);
-                    idx += 1;
-                } else {
-                    all_packed = false;
-                    break;
+            let done: bool = SORT_RADIX_SCRATCH.with(|cell: &UnsafeCell<(Vec<u64>, Vec<u64>)>| {
+                let (packed, scratch): &mut (Vec<u64>, Vec<u64>) = unsafe { &mut *cell.get() };
+                packed.clear();
+                if packed.capacity() < len {
+                    packed.reserve(len);
                 }
-            }
-            if all_packed {
-                let diff_keys: u64 = or_keys ^ and_keys;
-                let mut scratch: Vec<u64> = vec![0u64; len];
-                if Self::radix_sort_u64_keys(&mut packed, &mut scratch, diff_keys) {
-                    Self::permute_from_packed_u64(versions, &mut scratch);
-                } else {
-                    Self::permute_from_packed_u64(versions, &mut packed);
+                let mut c_pat: [u16; 256] = [0u16; 256];
+                let mut c_min: [u16; 256] = [0u16; 256];
+                let mut c_maj: [u16; 256] = [0u16; 256];
+                let mut all_packed: bool = true;
+                let mut already_sorted: bool = true;
+                let mut prev_key: u64 = 0;
+                let mut or_keys: u64 = 0;
+                let mut and_keys: u64 = u64::MAX;
+                let dst: *mut u64 = packed.as_mut_ptr();
+                let mut idx: usize = 0;
+                while idx < len {
+                    if let Some(word) = Self::try_pack_u48_with_idx(
+                        unsafe { versions.get_unchecked(idx) }.as_ref(),
+                        idx,
+                    ) {
+                        let key48: u64 = word >> 16;
+                        already_sorted &= key48 >= prev_key;
+                        prev_key = key48;
+                        or_keys |= word;
+                        and_keys &= word;
+                        unsafe {
+                            *c_pat.get_unchecked_mut(((word >> 16) & 0xFF) as usize) += 1;
+                            *c_min.get_unchecked_mut(((word >> 32) & 0xFF) as usize) += 1;
+                            *c_maj.get_unchecked_mut(((word >> 48) & 0xFF) as usize) += 1;
+                            dst.add(idx).write(word);
+                        }
+                        idx += 1;
+                    } else {
+                        all_packed = false;
+                        break;
+                    }
                 }
+                if !all_packed {
+                    return false;
+                }
+                if already_sorted {
+                    return true;
+                }
+                unsafe {
+                    packed.set_len(len);
+                }
+                if scratch.capacity() < len {
+                    scratch.clear();
+                    scratch.reserve(len);
+                }
+                let scratch_slice: &mut [u64] =
+                    unsafe { from_raw_parts_mut(scratch.as_mut_ptr(), len) };
+                let diff_keys: u64 = (or_keys ^ and_keys) & !0xFFFF;
+                let in_dst: bool = Self::lsd_radix_sort_u64(
+                    packed.as_mut_slice(),
+                    scratch_slice,
+                    (diff_keys, or_keys),
+                    (&c_pat, &c_min, &c_maj),
+                );
+                let sorted: &mut [u64] = if in_dst {
+                    scratch_slice
+                } else {
+                    packed.as_mut_slice()
+                };
+                Self::permute_from_packed_u64(versions, sorted);
+                true
+            });
+            if done {
                 return Ok(());
             }
         }

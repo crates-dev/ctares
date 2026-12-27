@@ -621,24 +621,23 @@ impl CronSchedule {
         Some((next_month_start + i64::from(matched_day - 1)) * 86_400 + first_hms_secs)
     }
 
-    /// Fills `dst[1..count]` with a constant signed stride using 8-way SIMD vector arithmetic.
+    /// Fills `dst[0..count]` with an arithmetic progression `first_ts + i * step` using 16-byte-aligned 8-way SIMD stores.
     ///
-    /// Uses 4x-unrolled NEON `vaddq_s64` (on `aarch64`) or SSE2 `_mm_add_epi64` (on `x86_64`) to
-    /// emit eight `i64` timestamps per iteration.
+    /// Starts at `dst[0]` so every 128-bit/256-bit SIMD store is naturally aligned to `Vec`'s allocation boundary
+    /// with zero cache-line-splitting unaligned stores.
     ///
     /// # Arguments
     ///
-    /// - `i64` - First already-written matching timestamp at `dst[0]`.
+    /// - `i64` - First matching timestamp written at `dst[0]`.
     /// - `i64` - Constant step in seconds between consecutive timestamps (positive or negative).
     /// - `usize` - Total number of entries to produce (`>= 2`).
     /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     unsafe fn fill_uniform_stride(first_ts: i64, step: i64, count: usize, dst: *mut i64) {
-        let mut written: usize = 1;
-        let mut base: i64 = first_ts;
+        let mut written: usize = 0;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        if count >= 9 {
+        if count >= 16 {
             let s2: i64 = step * 2;
             let s3: i64 = step * 3;
             let s4: i64 = step * 4;
@@ -646,32 +645,82 @@ impl CronSchedule {
             let s6: i64 = step * 6;
             let s7: i64 = step * 7;
             let s8: i64 = step * 8;
-            let init0: [i64; 2] = [first_ts + step, first_ts + s2];
-            let init1: [i64; 2] = [first_ts + s3, first_ts + s4];
-            let init2: [i64; 2] = [first_ts + s5, first_ts + s6];
-            let init3: [i64; 2] = [first_ts + s7, first_ts + s8];
+            let s16: i64 = step * 16;
+            let init0: [i64; 2] = [first_ts, first_ts + step];
+            let init1: [i64; 2] = [first_ts + s2, first_ts + s3];
+            let init2: [i64; 2] = [first_ts + s4, first_ts + s5];
+            let init3: [i64; 2] = [first_ts + s6, first_ts + s7];
             unsafe {
+                let vstep8: int64x2_t = vdupq_n_s64(s8);
+                let vstep16: int64x2_t = vdupq_n_s64(s16);
                 let mut v0: int64x2_t = vld1q_s64(init0.as_ptr());
                 let mut v1: int64x2_t = vld1q_s64(init1.as_ptr());
                 let mut v2: int64x2_t = vld1q_s64(init2.as_ptr());
                 let mut v3: int64x2_t = vld1q_s64(init3.as_ptr());
-                let vstep8: int64x2_t = vdupq_n_s64(s8);
-                while written + 8 <= count {
+                let mut v4: int64x2_t = vaddq_s64(v0, vstep8);
+                let mut v5: int64x2_t = vaddq_s64(v1, vstep8);
+                let mut v6: int64x2_t = vaddq_s64(v2, vstep8);
+                let mut v7: int64x2_t = vaddq_s64(v3, vstep8);
+                while written + 16 <= count {
                     vst1q_s64(dst.add(written), v0);
                     vst1q_s64(dst.add(written + 2), v1);
                     vst1q_s64(dst.add(written + 4), v2);
                     vst1q_s64(dst.add(written + 6), v3);
-                    v0 = vaddq_s64(v0, vstep8);
-                    v1 = vaddq_s64(v1, vstep8);
-                    v2 = vaddq_s64(v2, vstep8);
-                    v3 = vaddq_s64(v3, vstep8);
-                    base += s8;
+                    vst1q_s64(dst.add(written + 8), v4);
+                    vst1q_s64(dst.add(written + 10), v5);
+                    vst1q_s64(dst.add(written + 12), v6);
+                    vst1q_s64(dst.add(written + 14), v7);
+                    v0 = vaddq_s64(v0, vstep16);
+                    v1 = vaddq_s64(v1, vstep16);
+                    v2 = vaddq_s64(v2, vstep16);
+                    v3 = vaddq_s64(v3, vstep16);
+                    v4 = vaddq_s64(v4, vstep16);
+                    v5 = vaddq_s64(v5, vstep16);
+                    v6 = vaddq_s64(v6, vstep16);
+                    v7 = vaddq_s64(v7, vstep16);
+                    written += 16;
+                }
+                if written + 8 <= count {
+                    vst1q_s64(dst.add(written), v0);
+                    vst1q_s64(dst.add(written + 2), v1);
+                    vst1q_s64(dst.add(written + 4), v2);
+                    vst1q_s64(dst.add(written + 6), v3);
                     written += 8;
                 }
             }
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if count >= 16 {
+            let s2: i64 = step * 2;
+            let s3: i64 = step * 3;
+            let s4: i64 = step * 4;
+            let s8: i64 = step * 8;
+            let s16: i64 = step * 16;
+            unsafe {
+                let vstep4: __m256i = _mm256_set1_epi64x(s4);
+                let vstep8: __m256i = _mm256_set1_epi64x(s8);
+                let vstep16: __m256i = _mm256_set1_epi64x(s16);
+                let mut v0: __m256i =
+                    _mm256_set_epi64x(first_ts + s3, first_ts + s2, first_ts + step, first_ts);
+                let mut v1: __m256i = _mm256_add_epi64(v0, vstep4);
+                let mut v2: __m256i = _mm256_add_epi64(v0, vstep8);
+                let mut v3: __m256i = _mm256_add_epi64(v1, vstep8);
+                while written + 16 <= count {
+                    _mm256_storeu_si256(dst.add(written).cast::<__m256i>(), v0);
+                    _mm256_storeu_si256(dst.add(written + 4).cast::<__m256i>(), v1);
+                    _mm256_storeu_si256(dst.add(written + 8).cast::<__m256i>(), v2);
+                    _mm256_storeu_si256(dst.add(written + 12).cast::<__m256i>(), v3);
+                    v0 = _mm256_add_epi64(v0, vstep16);
+                    v1 = _mm256_add_epi64(v1, vstep16);
+                    v2 = _mm256_add_epi64(v2, vstep16);
+                    v3 = _mm256_add_epi64(v3, vstep16);
+                    written += 16;
+                }
+            }
+        }
         #[cfg(target_arch = "x86_64")]
-        if count >= 9 {
+        if written + 8 <= count {
+            let cur_base: i64 = first_ts + (written as i64) * step;
             let s2: i64 = step * 2;
             let s3: i64 = step * 3;
             let s4: i64 = step * 4;
@@ -680,10 +729,10 @@ impl CronSchedule {
             let s7: i64 = step * 7;
             let s8: i64 = step * 8;
             unsafe {
-                let mut v0: __m128i = _mm_set_epi64x(first_ts + s2, first_ts + step);
-                let mut v1: __m128i = _mm_set_epi64x(first_ts + s4, first_ts + s3);
-                let mut v2: __m128i = _mm_set_epi64x(first_ts + s6, first_ts + s5);
-                let mut v3: __m128i = _mm_set_epi64x(first_ts + s8, first_ts + s7);
+                let mut v0: __m128i = _mm_set_epi64x(cur_base + step, cur_base);
+                let mut v1: __m128i = _mm_set_epi64x(cur_base + s3, cur_base + s2);
+                let mut v2: __m128i = _mm_set_epi64x(cur_base + s5, cur_base + s4);
+                let mut v3: __m128i = _mm_set_epi64x(cur_base + s7, cur_base + s6);
                 let vstep8: __m128i = _mm_set1_epi64x(s8);
                 while written + 8 <= count {
                     _mm_storeu_si128(dst.add(written).cast::<__m128i>(), v0);
@@ -694,32 +743,32 @@ impl CronSchedule {
                     v1 = _mm_add_epi64(v1, vstep8);
                     v2 = _mm_add_epi64(v2, vstep8);
                     v3 = _mm_add_epi64(v3, vstep8);
-                    base += s8;
                     written += 8;
                 }
             }
         }
+        let mut base: i64 = first_ts + (written as i64) * step;
         let s2: i64 = step * 2;
         let s3: i64 = step * 3;
         let s4: i64 = step * 4;
         unsafe {
             while written + 4 <= count {
-                dst.add(written).write(base + step);
-                dst.add(written + 1).write(base + s2);
-                dst.add(written + 2).write(base + s3);
-                dst.add(written + 3).write(base + s4);
+                dst.add(written).write(base);
+                dst.add(written + 1).write(base + step);
+                dst.add(written + 2).write(base + s2);
+                dst.add(written + 3).write(base + s3);
                 base += s4;
                 written += 4;
             }
             while written < count {
-                base += step;
                 dst.add(written).write(base);
+                base += step;
                 written += 1;
             }
         }
     }
 
-    /// Streams `dst[..n]` as `day_base + offsets[..n]` using 4x-unrolled NEON/SSE2 `i64` vector additions.
+    /// Streams `dst[..n]` as `day_base + offsets[..n]` using 8x/4x-unrolled NEON/AVX2/SSE2 `i64` vector additions.
     ///
     /// # Arguments
     ///
@@ -734,21 +783,53 @@ impl CronSchedule {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         unsafe {
             let vbase: int64x2_t = vdupq_n_s64(day_base);
-            while k + 8 <= n {
+            while k + 16 <= n {
                 let o0: int64x2_t = vld1q_s64(offsets.add(k));
                 let o1: int64x2_t = vld1q_s64(offsets.add(k + 2));
                 let o2: int64x2_t = vld1q_s64(offsets.add(k + 4));
                 let o3: int64x2_t = vld1q_s64(offsets.add(k + 6));
+                let o4: int64x2_t = vld1q_s64(offsets.add(k + 8));
+                let o5: int64x2_t = vld1q_s64(offsets.add(k + 10));
+                let o6: int64x2_t = vld1q_s64(offsets.add(k + 12));
+                let o7: int64x2_t = vld1q_s64(offsets.add(k + 14));
                 vst1q_s64(dst.add(k), vaddq_s64(vbase, o0));
                 vst1q_s64(dst.add(k + 2), vaddq_s64(vbase, o1));
                 vst1q_s64(dst.add(k + 4), vaddq_s64(vbase, o2));
                 vst1q_s64(dst.add(k + 6), vaddq_s64(vbase, o3));
-                k += 8;
+                vst1q_s64(dst.add(k + 8), vaddq_s64(vbase, o4));
+                vst1q_s64(dst.add(k + 10), vaddq_s64(vbase, o5));
+                vst1q_s64(dst.add(k + 12), vaddq_s64(vbase, o6));
+                vst1q_s64(dst.add(k + 14), vaddq_s64(vbase, o7));
+                k += 16;
             }
             while k + 2 <= n {
                 let o0: int64x2_t = vld1q_s64(offsets.add(k));
                 vst1q_s64(dst.add(k), vaddq_s64(vbase, o0));
                 k += 2;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        unsafe {
+            let vbase: __m256i = _mm256_set1_epi64x(day_base);
+            while k + 16 <= n {
+                let o0: __m256i = _mm256_loadu_si256(offsets.add(k).cast::<__m256i>());
+                let o1: __m256i = _mm256_loadu_si256(offsets.add(k + 4).cast::<__m256i>());
+                let o2: __m256i = _mm256_loadu_si256(offsets.add(k + 8).cast::<__m256i>());
+                let o3: __m256i = _mm256_loadu_si256(offsets.add(k + 12).cast::<__m256i>());
+                _mm256_storeu_si256(dst.add(k).cast::<__m256i>(), _mm256_add_epi64(vbase, o0));
+                _mm256_storeu_si256(
+                    dst.add(k + 4).cast::<__m256i>(),
+                    _mm256_add_epi64(vbase, o1),
+                );
+                _mm256_storeu_si256(
+                    dst.add(k + 8).cast::<__m256i>(),
+                    _mm256_add_epi64(vbase, o2),
+                );
+                _mm256_storeu_si256(
+                    dst.add(k + 12).cast::<__m256i>(),
+                    _mm256_add_epi64(vbase, o3),
+                );
+                k += 16;
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -777,6 +858,154 @@ impl CronSchedule {
                 k += 1;
             }
         }
+    }
+
+    /// Streams periodic `i64` timestamps repeating every `period` entries (`8`, `10`, or `12`) with 16-byte-aligned SIMD stores.
+    ///
+    /// Expects `dst[0..period]` to already hold the first complete period so every SIMD load and store
+    /// starts on an even index aligned to `Vec`'s 16-byte allocation boundary.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut i64` - Destination buffer with `dst[0..period]` already initialized and capacity `>= count`.
+    /// - `usize` - Even repetition period (`8`, `10`, or `12`).
+    /// - `i64` - Exact signed second offset added per repetition period.
+    /// - `usize` - Total output count (`>= period`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of timestamps written (`<= count`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn stream_periodic_simd(
+        dst: *mut i64,
+        period: usize,
+        stride_secs: i64,
+        count: usize,
+    ) -> usize {
+        let mut written: usize = period;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let vstride: int64x2_t = vdupq_n_s64(stride_secs);
+            let mut v0: int64x2_t = vaddq_s64(vld1q_s64(dst), vstride);
+            let mut v1: int64x2_t = vaddq_s64(vld1q_s64(dst.add(2)), vstride);
+            let mut v2: int64x2_t = vaddq_s64(vld1q_s64(dst.add(4)), vstride);
+            let mut v3: int64x2_t = vaddq_s64(vld1q_s64(dst.add(6)), vstride);
+            if period == 8 {
+                while written + 8 <= count {
+                    vst1q_s64(dst.add(written), v0);
+                    vst1q_s64(dst.add(written + 2), v1);
+                    vst1q_s64(dst.add(written + 4), v2);
+                    vst1q_s64(dst.add(written + 6), v3);
+                    v0 = vaddq_s64(v0, vstride);
+                    v1 = vaddq_s64(v1, vstride);
+                    v2 = vaddq_s64(v2, vstride);
+                    v3 = vaddq_s64(v3, vstride);
+                    written += 8;
+                }
+            } else if period == 10 {
+                let mut v4: int64x2_t = vaddq_s64(vld1q_s64(dst.add(8)), vstride);
+                while written + 10 <= count {
+                    vst1q_s64(dst.add(written), v0);
+                    vst1q_s64(dst.add(written + 2), v1);
+                    vst1q_s64(dst.add(written + 4), v2);
+                    vst1q_s64(dst.add(written + 6), v3);
+                    vst1q_s64(dst.add(written + 8), v4);
+                    v0 = vaddq_s64(v0, vstride);
+                    v1 = vaddq_s64(v1, vstride);
+                    v2 = vaddq_s64(v2, vstride);
+                    v3 = vaddq_s64(v3, vstride);
+                    v4 = vaddq_s64(v4, vstride);
+                    written += 10;
+                }
+            } else {
+                let mut v4: int64x2_t = vaddq_s64(vld1q_s64(dst.add(8)), vstride);
+                let mut v5: int64x2_t = vaddq_s64(vld1q_s64(dst.add(10)), vstride);
+                while written + 12 <= count {
+                    vst1q_s64(dst.add(written), v0);
+                    vst1q_s64(dst.add(written + 2), v1);
+                    vst1q_s64(dst.add(written + 4), v2);
+                    vst1q_s64(dst.add(written + 6), v3);
+                    vst1q_s64(dst.add(written + 8), v4);
+                    vst1q_s64(dst.add(written + 10), v5);
+                    v0 = vaddq_s64(v0, vstride);
+                    v1 = vaddq_s64(v1, vstride);
+                    v2 = vaddq_s64(v2, vstride);
+                    v3 = vaddq_s64(v3, vstride);
+                    v4 = vaddq_s64(v4, vstride);
+                    v5 = vaddq_s64(v5, vstride);
+                    written += 12;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let vstride: __m128i = _mm_set1_epi64x(stride_secs);
+            let mut v0: __m128i = _mm_add_epi64(_mm_loadu_si128(dst.cast::<__m128i>()), vstride);
+            let mut v1: __m128i =
+                _mm_add_epi64(_mm_loadu_si128(dst.add(2).cast::<__m128i>()), vstride);
+            let mut v2: __m128i =
+                _mm_add_epi64(_mm_loadu_si128(dst.add(4).cast::<__m128i>()), vstride);
+            let mut v3: __m128i =
+                _mm_add_epi64(_mm_loadu_si128(dst.add(6).cast::<__m128i>()), vstride);
+            if period == 8 {
+                while written + 8 <= count {
+                    _mm_storeu_si128(dst.add(written).cast::<__m128i>(), v0);
+                    _mm_storeu_si128(dst.add(written + 2).cast::<__m128i>(), v1);
+                    _mm_storeu_si128(dst.add(written + 4).cast::<__m128i>(), v2);
+                    _mm_storeu_si128(dst.add(written + 6).cast::<__m128i>(), v3);
+                    v0 = _mm_add_epi64(v0, vstride);
+                    v1 = _mm_add_epi64(v1, vstride);
+                    v2 = _mm_add_epi64(v2, vstride);
+                    v3 = _mm_add_epi64(v3, vstride);
+                    written += 8;
+                }
+            } else if period == 10 {
+                let mut v4: __m128i =
+                    _mm_add_epi64(_mm_loadu_si128(dst.add(8).cast::<__m128i>()), vstride);
+                while written + 10 <= count {
+                    _mm_storeu_si128(dst.add(written).cast::<__m128i>(), v0);
+                    _mm_storeu_si128(dst.add(written + 2).cast::<__m128i>(), v1);
+                    _mm_storeu_si128(dst.add(written + 4).cast::<__m128i>(), v2);
+                    _mm_storeu_si128(dst.add(written + 6).cast::<__m128i>(), v3);
+                    _mm_storeu_si128(dst.add(written + 8).cast::<__m128i>(), v4);
+                    v0 = _mm_add_epi64(v0, vstride);
+                    v1 = _mm_add_epi64(v1, vstride);
+                    v2 = _mm_add_epi64(v2, vstride);
+                    v3 = _mm_add_epi64(v3, vstride);
+                    v4 = _mm_add_epi64(v4, vstride);
+                    written += 10;
+                }
+            } else {
+                let mut v4: __m128i =
+                    _mm_add_epi64(_mm_loadu_si128(dst.add(8).cast::<__m128i>()), vstride);
+                let mut v5: __m128i =
+                    _mm_add_epi64(_mm_loadu_si128(dst.add(10).cast::<__m128i>()), vstride);
+                while written + 12 <= count {
+                    _mm_storeu_si128(dst.add(written).cast::<__m128i>(), v0);
+                    _mm_storeu_si128(dst.add(written + 2).cast::<__m128i>(), v1);
+                    _mm_storeu_si128(dst.add(written + 4).cast::<__m128i>(), v2);
+                    _mm_storeu_si128(dst.add(written + 6).cast::<__m128i>(), v3);
+                    _mm_storeu_si128(dst.add(written + 8).cast::<__m128i>(), v4);
+                    _mm_storeu_si128(dst.add(written + 10).cast::<__m128i>(), v5);
+                    v0 = _mm_add_epi64(v0, vstride);
+                    v1 = _mm_add_epi64(v1, vstride);
+                    v2 = _mm_add_epi64(v2, vstride);
+                    v3 = _mm_add_epi64(v3, vstride);
+                    v4 = _mm_add_epi64(v4, vstride);
+                    v5 = _mm_add_epi64(v5, vstride);
+                    written += 12;
+                }
+            }
+        }
+        unsafe {
+            while written < count {
+                let prev: i64 = *dst.add(written - period);
+                dst.add(written).write(prev + stride_secs);
+                written += 1;
+            }
+        }
+        written
     }
 
     /// Fills `dst[1..count]` for multi-trigger weekday schedules (`<= 144` triggers/day, 5- or 6-field) via SIMD offset streaming.
@@ -962,7 +1191,10 @@ impl CronSchedule {
         }
     }
 
-    /// Fills `dst[1..count]` for single-HMS schedules restricted only by weekday mask via a 7-entry step LUT.
+    /// Fills `dst[1..count]` for single-HMS schedules restricted only by weekday mask via periodic SIMD streaming.
+    ///
+    /// Exploits the exact `604_800`-second weekly repetition period: computes the first `8..=12` occurrences
+    /// via a 7-entry step LUT and streams all remaining timestamps using 4..=6 parallel SIMD lanes.
     ///
     /// # Arguments
     ///
@@ -989,30 +1221,33 @@ impl CronSchedule {
             next_dows[d_idx] = (if nd >= 7 { nd - 7 } else { nd }) as u8;
             d_idx += 1;
         }
+        let k: usize = (w14 & ALL_WEEKDAYS_MASK).count_ones() as usize;
+        if k == 7 {
+            unsafe {
+                Self::fill_uniform_stride(cur_ts, 86_400, count, dst);
+            }
+            return;
+        }
+        let (period, weeks): (usize, i64) = match k {
+            1 => (8, 8),
+            2 => (8, 4),
+            3 => (12, 4),
+            4 => (8, 2),
+            5 => (10, 2),
+            _ => (12, 2),
+        };
         let mut d: usize = dow as usize;
         let mut written: usize = 1;
+        let seed_end: usize = period.min(count);
         unsafe {
-            while written + 4 <= count {
-                let t0: i64 = cur_ts + *step_secs.get_unchecked(d);
-                d = *next_dows.get_unchecked(d) as usize;
-                let t1: i64 = t0 + *step_secs.get_unchecked(d);
-                d = *next_dows.get_unchecked(d) as usize;
-                let t2: i64 = t1 + *step_secs.get_unchecked(d);
-                d = *next_dows.get_unchecked(d) as usize;
-                let t3: i64 = t2 + *step_secs.get_unchecked(d);
-                d = *next_dows.get_unchecked(d) as usize;
-                cur_ts = t3;
-                dst.add(written).write(t0);
-                dst.add(written + 1).write(t1);
-                dst.add(written + 2).write(t2);
-                dst.add(written + 3).write(t3);
-                written += 4;
-            }
-            while written < count {
+            while written < seed_end {
                 cur_ts += *step_secs.get_unchecked(d);
                 d = *next_dows.get_unchecked(d) as usize;
                 dst.add(written).write(cur_ts);
                 written += 1;
+            }
+            if written < count {
+                let _: usize = Self::stream_periodic_simd(dst, period, weeks * 604_800, count);
             }
         }
     }
@@ -1706,7 +1941,10 @@ impl CronSchedule {
         }
     }
 
-    /// Fills `dst[1..count]` backwards for single-HMS schedules restricted only by weekday mask via a 7-entry step LUT.
+    /// Fills `dst[1..count]` backwards for single-HMS schedules restricted only by weekday mask via periodic SIMD streaming.
+    ///
+    /// Exploits the exact `-604_800`-second weekly repetition period: computes the first `8..=12` occurrences
+    /// via a 7-entry step LUT and streams all remaining timestamps using 4..=6 parallel SIMD lanes.
     ///
     /// # Arguments
     ///
@@ -1738,30 +1976,33 @@ impl CronSchedule {
             }) as u8;
             d_idx += 1;
         }
+        let k: usize = (w14 & ALL_WEEKDAYS_MASK).count_ones() as usize;
+        if k == 7 {
+            unsafe {
+                Self::fill_uniform_stride(cur_ts, -86_400, count, dst);
+            }
+            return;
+        }
+        let (period, weeks): (usize, i64) = match k {
+            1 => (8, 8),
+            2 => (8, 4),
+            3 => (12, 4),
+            4 => (8, 2),
+            5 => (10, 2),
+            _ => (12, 2),
+        };
         let mut d: usize = dow as usize;
         let mut written: usize = 1;
+        let seed_end: usize = period.min(count);
         unsafe {
-            while written + 4 <= count {
-                let t0: i64 = cur_ts - *step_secs.get_unchecked(d);
-                d = *prev_dows.get_unchecked(d) as usize;
-                let t1: i64 = t0 - *step_secs.get_unchecked(d);
-                d = *prev_dows.get_unchecked(d) as usize;
-                let t2: i64 = t1 - *step_secs.get_unchecked(d);
-                d = *prev_dows.get_unchecked(d) as usize;
-                let t3: i64 = t2 - *step_secs.get_unchecked(d);
-                d = *prev_dows.get_unchecked(d) as usize;
-                cur_ts = t3;
-                dst.add(written).write(t0);
-                dst.add(written + 1).write(t1);
-                dst.add(written + 2).write(t2);
-                dst.add(written + 3).write(t3);
-                written += 4;
-            }
-            while written < count {
+            while written < seed_end {
                 cur_ts -= *step_secs.get_unchecked(d);
                 d = *prev_dows.get_unchecked(d) as usize;
                 dst.add(written).write(cur_ts);
                 written += 1;
+            }
+            if written < count {
+                let _: usize = Self::stream_periodic_simd(dst, period, -(weeks * 604_800), count);
             }
         }
     }

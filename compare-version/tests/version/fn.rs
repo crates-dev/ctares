@@ -572,4 +572,32 @@ fn test_sort_versions_in_place_radix_paths() {
     CompareVersion::sort_versions_in_place(&mut huge_same).unwrap();
     assert_eq!(huge_same[0], "1.2.3");
     assert_eq!(huge_same[65_535], "1.2.4");
+    let mut small_sorted: Vec<&str> = vec!["1.0.0", "1.0.1", "1.2.0", "2.0.0"];
+    CompareVersion::sort_versions_in_place(&mut small_sorted).unwrap();
+    assert_eq!(small_sorted, vec!["1.0.0", "1.0.1", "1.2.0", "2.0.0"]);
+    let mut small_sorted_owned: Vec<String> = vec![
+        String::from("1.0.0"),
+        String::from("1.0.1"),
+        String::from("2.0.0"),
+    ];
+    CompareVersion::sort_versions_in_place(&mut small_sorted_owned).unwrap();
+    assert_eq!(small_sorted_owned[0], "1.0.0");
+    let mut hi_byte_first: Vec<String> = (0..72u32)
+        .rev()
+        .map(|i: u32| format!("1.0.{}", i * 256))
+        .collect();
+    CompareVersion::sort_versions_in_place(&mut hi_byte_first).unwrap();
+    assert_eq!(hi_byte_first[0], "1.0.0");
+    assert_eq!(hi_byte_first[71], "1.0.18176");
+    let mut refs_unsorted: Vec<&str> = Vec::with_capacity(72);
+    let mut r_idx: usize = 0;
+    while r_idx < 72 {
+        refs_unsorted.push(if (r_idx & 1) == 0 { "2.0.0" } else { "1.0.0" });
+        r_idx += 1;
+    }
+    CompareVersion::sort_versions_in_place(&mut refs_unsorted).unwrap();
+    assert_eq!(refs_unsorted[0], "1.0.0");
+    assert_eq!(refs_unsorted[71], "2.0.0");
+    assert!(CompareVersion::compare_version("1.1234567.1", "1.0.0").is_ok());
+    assert!(CompareVersion::compare_version("1.12a.1", "1.0.0").is_err());
 }

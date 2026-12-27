@@ -47,9 +47,13 @@ pub(crate) struct ExtraBlockSummary {
     pub(crate) empty: u64,
 }
 
-/// Open-addressed hash slot mapping a static directory prefix (1-segment or 2-segment) to a branch chain.
+/// Open-addressed hash slot mapping a static directory prefix (1-segment or 2-segment) to an inline matcher or branch chain.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DirPrefixSlot {
+    /// Inline directory-prefix key bytes for keys of length `<= 16`, eliminating `keys` arena chases.
+    pub(crate) inline_key: [u8; 16],
+    /// Inline suffix bytes for single-branch fast matching (`<= 8` bytes), eliminating `String` heap chases.
+    pub(crate) inline_suf: [u8; 8],
     /// Start byte offset inside `DirPrefixIndex::keys` (`u32::MAX` when empty).
     pub(crate) key_start: u32,
     /// Byte length of the key inside `DirPrefixIndex::keys`.
@@ -62,6 +66,10 @@ pub(crate) struct DirPrefixSlot {
     pub(crate) last_mask: u64,
     /// 64-bit folded bitmask (`byte & 63`) of allowed penultimate bytes across branches in this slot.
     pub(crate) penult_mask: u64,
+    /// Inline fast-match tag (`0` = fallback to `branches`, `1..=5` = direct single-branch matcher).
+    pub(crate) fast_kind: u8,
+    /// Byte length of `inline_suf` (`0..=8`) when `fast_kind != 0`.
+    pub(crate) suf_len: u8,
 }
 
 /// Reusable O(1) open-addressed static directory-prefix dispatch table (1-segment or 2-segment).
@@ -69,12 +77,14 @@ pub(crate) struct DirPrefixSlot {
 pub(crate) struct DirPrefixIndex {
     /// Contiguous byte arena storing unique directory-prefix keys.
     pub(crate) keys: Vec<u8>,
-    /// Open-addressed power-of-two table mapping directory prefixes to `branches` chains.
+    /// Open-addressed power-of-two table mapping directory prefixes to inline slots and `branches` chains.
     pub(crate) table: Vec<DirPrefixSlot>,
     /// 256-bit prefilter of leading bytes present among keys in `table`.
     pub(crate) first_bits: [u64; 4],
     /// 256-bit prefilter of second bytes present among keys in `table`.
     pub(crate) second_bits: [u64; 4],
+    /// 256-bit 2-byte trailing suffix-pair hash prefilter across all branches in `table`.
+    pub(crate) all_last2_bits: [u64; 4],
     /// Union 64-bit folded bitmask (`byte & 63`) of allowed trailing bytes across all branches in `table`.
     pub(crate) all_last_mask: u64,
     /// Union 64-bit folded bitmask (`byte & 63`) of allowed penultimate bytes across all branches in `table`.
@@ -172,6 +182,8 @@ pub struct GlobSet {
     pub(crate) dir1: DirPrefixIndex,
     /// O(1) dispatch table for 2-segment static directory prefixes (e.g. `b"svc_042/api/"`).
     pub(crate) dir2: DirPrefixIndex,
+    /// 256-bit union 2-byte trailing suffix-pair hash filter across `exact`, `dir1`, and `dir2`.
+    pub(crate) dir_exact_last2: [u64; 4],
     /// Number of non-exact patterns inserted into this set.
     pub(crate) wildcard_count: usize,
     /// Total number of `add_pattern` calls made to assign stable pattern indices.

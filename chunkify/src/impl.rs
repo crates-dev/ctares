@@ -1195,17 +1195,17 @@ impl GearChunker {
         }
     }
 
-    /// Scans `ptr[start..limit]` with 4-byte word-loaded algebraic quad-sum Gear-hash for the first `(fp & mask) == 0`.
+    /// Scans `ptr[start..limit]` with 8-byte word-loaded algebraic oct-sum Gear-hash and tree-min threshold detection.
     ///
-    /// Loads 4 input bytes per `u32` and computes `pair01 = (g0 << 1) + g1`, `quad = (pair01 << 2) + pair23`,
-    /// and `fp4 = (fp << 4) + quad` from the single 2 KiB `GEAR_TABLE`, cutting memory loads in half.
+    /// Loads 8 input bytes per `u64`, computes `oct = (q03 << 4) + q47` off the `fp` critical path, and
+    /// tests `min(fp1..=fp8) < (!mask) + 1` in a single branchless reduction tree.
     ///
     /// # Arguments
     ///
     /// - `*const u8` - Base pointer to readable chunk data.
     /// - `usize` - Starting byte offset.
     /// - `usize` - Exclusive upper scan offset.
-    /// - `u64` - Cut-point bitmask.
+    /// - `u64` - Cut-point bitmask (`u64::MAX << (64 - bits)` with `1 <= bits <= 31`).
     /// - `&mut u64` - Rolling 64-bit Gear fingerprint updated in place.
     ///
     /// # Returns
@@ -1223,45 +1223,73 @@ impl GearChunker {
         let mut fp: u64 = *fp_ref;
         let mut pos: usize = start;
         let t0: *const u64 = GEAR_TABLE.as_ptr();
+        let threshold: u64 = (!mask).wrapping_add(1);
         unsafe {
-            while pos + 4 <= limit {
-                let w: u32 = u32::from_le(read_unaligned(ptr.add(pos).cast::<u32>()));
-                let g0: u64 = *t0.add((w & 0xFF) as usize);
-                let g1: u64 = *t0.add(((w >> 8) & 0xFF) as usize);
-                let g2: u64 = *t0.add(((w >> 16) & 0xFF) as usize);
-                let g3: u64 = *t0.add((w >> 24) as usize);
-                let pair01: u64 = (g0 << 1).wrapping_add(g1);
-                let pair23: u64 = (g2 << 1).wrapping_add(g3);
-                let quad: u64 = (pair01 << 2).wrapping_add(pair23);
+            while pos + 8 <= limit {
+                let g0: u64 = *t0.add(usize::from(*ptr.add(pos)));
+                let g1: u64 = *t0.add(usize::from(*ptr.add(pos + 1)));
+                let g2: u64 = *t0.add(usize::from(*ptr.add(pos + 2)));
+                let g3: u64 = *t0.add(usize::from(*ptr.add(pos + 3)));
+                let g4: u64 = *t0.add(usize::from(*ptr.add(pos + 4)));
+                let g5: u64 = *t0.add(usize::from(*ptr.add(pos + 5)));
+                let g6: u64 = *t0.add(usize::from(*ptr.add(pos + 6)));
+                let g7: u64 = *t0.add(usize::from(*ptr.add(pos + 7)));
+                let p01: u64 = (g0 << 1).wrapping_add(g1);
+                let p23: u64 = (g2 << 1).wrapping_add(g3);
+                let q03: u64 = (p01 << 2).wrapping_add(p23);
+                let p45: u64 = (g4 << 1).wrapping_add(g5);
+                let p67: u64 = (g6 << 1).wrapping_add(g7);
+                let q47: u64 = (p45 << 2).wrapping_add(p67);
+                let oct: u64 = (q03 << 4).wrapping_add(q47);
                 let fp1: u64 = (fp << 1).wrapping_add(g0);
-                let fp2: u64 = (fp << 2).wrapping_add(pair01);
+                let fp2: u64 = (fp << 2).wrapping_add(p01);
                 let fp3: u64 = (fp2 << 1).wrapping_add(g2);
-                let fp4: u64 = (fp << 4).wrapping_add(quad);
-                if (((fp1 & mask) == 0) | ((fp2 & mask) == 0))
-                    | (((fp3 & mask) == 0) | ((fp4 & mask) == 0))
-                {
-                    if (fp1 & mask) == 0 {
+                let fp4: u64 = (fp << 4).wrapping_add(q03);
+                let fp5: u64 = (fp4 << 1).wrapping_add(g4);
+                let fp6: u64 = (fp4 << 2).wrapping_add(p45);
+                let fp7: u64 = (fp6 << 1).wrapping_add(g6);
+                let fp8: u64 = (fp << 8).wrapping_add(oct);
+                let min_lo: u64 = fp1.min(fp2).min(fp3.min(fp4));
+                let min_hi: u64 = fp5.min(fp6).min(fp7.min(fp8));
+                if min_lo.min(min_hi) < threshold {
+                    if fp1 < threshold {
                         *fp_ref = fp1;
                         return Some(pos + 1);
                     }
-                    if (fp2 & mask) == 0 {
+                    if fp2 < threshold {
                         *fp_ref = fp2;
                         return Some(pos + 2);
                     }
-                    if (fp3 & mask) == 0 {
+                    if fp3 < threshold {
                         *fp_ref = fp3;
                         return Some(pos + 3);
                     }
-                    *fp_ref = fp4;
-                    return Some(pos + 4);
+                    if fp4 < threshold {
+                        *fp_ref = fp4;
+                        return Some(pos + 4);
+                    }
+                    if fp5 < threshold {
+                        *fp_ref = fp5;
+                        return Some(pos + 5);
+                    }
+                    if fp6 < threshold {
+                        *fp_ref = fp6;
+                        return Some(pos + 6);
+                    }
+                    if fp7 < threshold {
+                        *fp_ref = fp7;
+                        return Some(pos + 7);
+                    }
+                    *fp_ref = fp8;
+                    return Some(pos + 8);
                 }
-                fp = fp4;
-                pos += 4;
+                fp = fp8;
+                pos += 8;
             }
             while pos < limit {
                 let b: usize = usize::from(*ptr.add(pos));
                 fp = (fp << 1).wrapping_add(*t0.add(b));
-                if (fp & mask) == 0 {
+                if fp < threshold {
                     *fp_ref = fp;
                     return Some(pos + 1);
                 }
@@ -1356,7 +1384,7 @@ impl GearChunker {
         }
     }
 
-    /// Continues a 64-bit Gear-hash fingerprint over `data` using 4-byte word-loaded algebraic quad sums.
+    /// Continues a 64-bit Gear-hash fingerprint over `data` using 8-byte word-loaded algebraic oct sums.
     ///
     /// # Arguments
     ///
@@ -1374,14 +1402,20 @@ impl GearChunker {
         let t0: *const u64 = GEAR_TABLE.as_ptr();
         let mut pos: usize = 0;
         unsafe {
-            while pos + 4 <= len {
-                let w: u32 = u32::from_le(read_unaligned(ptr.add(pos).cast::<u32>()));
-                let pair01: u64 = (*t0.add((w & 0xFF) as usize) << 1)
+            while pos + 8 <= len {
+                let w: u64 = u64::from_le(read_unaligned(ptr.add(pos).cast::<u64>()));
+                let p01: u64 = (*t0.add((w & 0xFF) as usize) << 1)
                     .wrapping_add(*t0.add(((w >> 8) & 0xFF) as usize));
-                let pair23: u64 = (*t0.add(((w >> 16) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add((w >> 24) as usize));
-                fp = (fp << 4).wrapping_add((pair01 << 2).wrapping_add(pair23));
-                pos += 4;
+                let p23: u64 = (*t0.add(((w >> 16) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w >> 24) & 0xFF) as usize));
+                let p45: u64 = (*t0.add(((w >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w >> 40) & 0xFF) as usize));
+                let p67: u64 = (*t0.add(((w >> 48) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add((w >> 56) as usize));
+                let q03: u64 = (p01 << 2).wrapping_add(p23);
+                let q47: u64 = (p45 << 2).wrapping_add(p67);
+                fp = (fp << 8).wrapping_add((q03 << 4).wrapping_add(q47));
+                pos += 8;
             }
             while pos < len {
                 let b: usize = usize::from(*ptr.add(pos));
@@ -1406,10 +1440,198 @@ impl GearChunker {
         Self::fingerprint_from(0, data)
     }
 
-    /// Computes Gear-hash fingerprints for four blocks simultaneously via 4-way word-loaded quad-sum ILP.
+    /// Computes Gear-hash fingerprints for eight blocks simultaneously via 8-way 8-byte oct-sum ILP.
     ///
-    /// Loads 4 bytes per `u32` per stream and indexes only the 2 KiB `GEAR_TABLE`, cutting memory
-    /// loads by 38% while keeping all four `u64` accumulators in scalar registers.
+    /// Loads 8 bytes per `u64` per stream across 8 independent accumulators, cutting input loads per byte
+    /// in half while saturating wide L1 load ports and integer ALUs.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&[u8]; 8]` - Eight independent input byte slices.
+    ///
+    /// # Returns
+    ///
+    /// - `[u64; 8]` - Exact 64-bit Gear fingerprints for all eight blocks.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn fingerprint_oct_ilp(blocks: [&[u8]; 8]) -> [u64; 8] {
+        let c03: usize = blocks[0]
+            .len()
+            .min(blocks[1].len())
+            .min(blocks[2].len())
+            .min(blocks[3].len());
+        let c47: usize = blocks[4]
+            .len()
+            .min(blocks[5].len())
+            .min(blocks[6].len())
+            .min(blocks[7].len());
+        let common: usize = c03.min(c47);
+        let p0: *const u8 = blocks[0].as_ptr();
+        let p1: *const u8 = blocks[1].as_ptr();
+        let p2: *const u8 = blocks[2].as_ptr();
+        let p3: *const u8 = blocks[3].as_ptr();
+        let p4: *const u8 = blocks[4].as_ptr();
+        let p5: *const u8 = blocks[5].as_ptr();
+        let p6: *const u8 = blocks[6].as_ptr();
+        let p7: *const u8 = blocks[7].as_ptr();
+        let t0: *const u64 = GEAR_TABLE.as_ptr();
+        let mut f0: u64 = 0;
+        let mut f1: u64 = 0;
+        let mut f2: u64 = 0;
+        let mut f3: u64 = 0;
+        let mut f4: u64 = 0;
+        let mut f5: u64 = 0;
+        let mut f6: u64 = 0;
+        let mut f7: u64 = 0;
+        let mut pos: usize = 0;
+        unsafe {
+            while pos + 8 <= common {
+                let w0: u64 = u64::from_le(read_unaligned(p0.add(pos).cast::<u64>()));
+                let w1: u64 = u64::from_le(read_unaligned(p1.add(pos).cast::<u64>()));
+                let w2: u64 = u64::from_le(read_unaligned(p2.add(pos).cast::<u64>()));
+                let w3: u64 = u64::from_le(read_unaligned(p3.add(pos).cast::<u64>()));
+                let w4: u64 = u64::from_le(read_unaligned(p4.add(pos).cast::<u64>()));
+                let w5: u64 = u64::from_le(read_unaligned(p5.add(pos).cast::<u64>()));
+                let w6: u64 = u64::from_le(read_unaligned(p6.add(pos).cast::<u64>()));
+                let w7: u64 = u64::from_le(read_unaligned(p7.add(pos).cast::<u64>()));
+                let lo0: u64 = (((*t0.add((w0 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w0 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w0 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w0 >> 24) & 0xFF) as usize)),
+                    );
+                let hi0: u64 = (((*t0.add(((w0 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w0 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w0 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w0 >> 56) as usize)),
+                    );
+                let lo1: u64 = (((*t0.add((w1 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w1 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w1 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w1 >> 24) & 0xFF) as usize)),
+                    );
+                let hi1: u64 = (((*t0.add(((w1 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w1 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w1 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w1 >> 56) as usize)),
+                    );
+                let lo2: u64 = (((*t0.add((w2 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w2 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w2 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w2 >> 24) & 0xFF) as usize)),
+                    );
+                let hi2: u64 = (((*t0.add(((w2 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w2 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w2 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w2 >> 56) as usize)),
+                    );
+                let lo3: u64 = (((*t0.add((w3 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w3 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w3 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w3 >> 24) & 0xFF) as usize)),
+                    );
+                let hi3: u64 = (((*t0.add(((w3 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w3 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w3 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w3 >> 56) as usize)),
+                    );
+                let lo4: u64 = (((*t0.add((w4 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w4 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w4 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w4 >> 24) & 0xFF) as usize)),
+                    );
+                let hi4: u64 = (((*t0.add(((w4 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w4 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w4 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w4 >> 56) as usize)),
+                    );
+                let lo5: u64 = (((*t0.add((w5 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w5 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w5 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w5 >> 24) & 0xFF) as usize)),
+                    );
+                let hi5: u64 = (((*t0.add(((w5 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w5 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w5 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w5 >> 56) as usize)),
+                    );
+                let lo6: u64 = (((*t0.add((w6 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w6 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w6 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w6 >> 24) & 0xFF) as usize)),
+                    );
+                let hi6: u64 = (((*t0.add(((w6 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w6 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w6 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w6 >> 56) as usize)),
+                    );
+                let lo7: u64 = (((*t0.add((w7 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w7 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w7 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w7 >> 24) & 0xFF) as usize)),
+                    );
+                let hi7: u64 = (((*t0.add(((w7 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w7 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w7 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w7 >> 56) as usize)),
+                    );
+                f0 = (f0 << 8).wrapping_add((lo0 << 4).wrapping_add(hi0));
+                f1 = (f1 << 8).wrapping_add((lo1 << 4).wrapping_add(hi1));
+                f2 = (f2 << 8).wrapping_add((lo2 << 4).wrapping_add(hi2));
+                f3 = (f3 << 8).wrapping_add((lo3 << 4).wrapping_add(hi3));
+                f4 = (f4 << 8).wrapping_add((lo4 << 4).wrapping_add(hi4));
+                f5 = (f5 << 8).wrapping_add((lo5 << 4).wrapping_add(hi5));
+                f6 = (f6 << 8).wrapping_add((lo6 << 4).wrapping_add(hi6));
+                f7 = (f7 << 8).wrapping_add((lo7 << 4).wrapping_add(hi7));
+                pos += 8;
+            }
+        }
+        [
+            Self::fingerprint_from(f0, &blocks[0][pos..]),
+            Self::fingerprint_from(f1, &blocks[1][pos..]),
+            Self::fingerprint_from(f2, &blocks[2][pos..]),
+            Self::fingerprint_from(f3, &blocks[3][pos..]),
+            Self::fingerprint_from(f4, &blocks[4][pos..]),
+            Self::fingerprint_from(f5, &blocks[5][pos..]),
+            Self::fingerprint_from(f6, &blocks[6][pos..]),
+            Self::fingerprint_from(f7, &blocks[7][pos..]),
+        ]
+    }
+
+    /// Computes Gear-hash fingerprints for four blocks simultaneously via 4-way 8-byte oct-sum ILP.
+    ///
+    /// Loads 8 bytes per `u64` per stream and indexes only the 2 KiB `GEAR_TABLE`.
     ///
     /// # Arguments
     ///
@@ -1437,32 +1659,72 @@ impl GearChunker {
         let mut f3: u64 = 0;
         let mut pos: usize = 0;
         unsafe {
-            while pos + 4 <= common {
-                let w0: u32 = u32::from_le(read_unaligned(p0.add(pos).cast::<u32>()));
-                let w1: u32 = u32::from_le(read_unaligned(p1.add(pos).cast::<u32>()));
-                let w2: u32 = u32::from_le(read_unaligned(p2.add(pos).cast::<u32>()));
-                let w3: u32 = u32::from_le(read_unaligned(p3.add(pos).cast::<u32>()));
-                let q0_01: u64 = (*t0.add((w0 & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add(((w0 >> 8) & 0xFF) as usize));
-                let q0_23: u64 = (*t0.add(((w0 >> 16) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add((w0 >> 24) as usize));
-                let q1_01: u64 = (*t0.add((w1 & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add(((w1 >> 8) & 0xFF) as usize));
-                let q1_23: u64 = (*t0.add(((w1 >> 16) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add((w1 >> 24) as usize));
-                let q2_01: u64 = (*t0.add((w2 & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add(((w2 >> 8) & 0xFF) as usize));
-                let q2_23: u64 = (*t0.add(((w2 >> 16) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add((w2 >> 24) as usize));
-                let q3_01: u64 = (*t0.add((w3 & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add(((w3 >> 8) & 0xFF) as usize));
-                let q3_23: u64 = (*t0.add(((w3 >> 16) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add((w3 >> 24) as usize));
-                f0 = (f0 << 4).wrapping_add((q0_01 << 2).wrapping_add(q0_23));
-                f1 = (f1 << 4).wrapping_add((q1_01 << 2).wrapping_add(q1_23));
-                f2 = (f2 << 4).wrapping_add((q2_01 << 2).wrapping_add(q2_23));
-                f3 = (f3 << 4).wrapping_add((q3_01 << 2).wrapping_add(q3_23));
-                pos += 4;
+            while pos + 8 <= common {
+                let w0: u64 = u64::from_le(read_unaligned(p0.add(pos).cast::<u64>()));
+                let w1: u64 = u64::from_le(read_unaligned(p1.add(pos).cast::<u64>()));
+                let w2: u64 = u64::from_le(read_unaligned(p2.add(pos).cast::<u64>()));
+                let w3: u64 = u64::from_le(read_unaligned(p3.add(pos).cast::<u64>()));
+                let a0: u64 = (((*t0.add((w0 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w0 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w0 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w0 >> 24) & 0xFF) as usize)),
+                    );
+                let b0: u64 = (((*t0.add(((w0 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w0 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w0 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w0 >> 56) as usize)),
+                    );
+                let a1: u64 = (((*t0.add((w1 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w1 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w1 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w1 >> 24) & 0xFF) as usize)),
+                    );
+                let b1: u64 = (((*t0.add(((w1 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w1 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w1 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w1 >> 56) as usize)),
+                    );
+                let a2: u64 = (((*t0.add((w2 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w2 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w2 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w2 >> 24) & 0xFF) as usize)),
+                    );
+                let b2: u64 = (((*t0.add(((w2 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w2 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w2 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w2 >> 56) as usize)),
+                    );
+                let a3: u64 = (((*t0.add((w3 & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w3 >> 8) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w3 >> 16) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add(((w3 >> 24) & 0xFF) as usize)),
+                    );
+                let b3: u64 = (((*t0.add(((w3 >> 32) & 0xFF) as usize) << 1)
+                    .wrapping_add(*t0.add(((w3 >> 40) & 0xFF) as usize)))
+                    << 2)
+                    .wrapping_add(
+                        (*t0.add(((w3 >> 48) & 0xFF) as usize) << 1)
+                            .wrapping_add(*t0.add((w3 >> 56) as usize)),
+                    );
+                f0 = (f0 << 8).wrapping_add((a0 << 4).wrapping_add(b0));
+                f1 = (f1 << 8).wrapping_add((a1 << 4).wrapping_add(b1));
+                f2 = (f2 << 8).wrapping_add((a2 << 4).wrapping_add(b2));
+                f3 = (f3 << 8).wrapping_add((a3 << 4).wrapping_add(b3));
+                pos += 8;
             }
         }
         [
@@ -1475,8 +1737,8 @@ impl GearChunker {
 
     /// Computes 64-bit Gear-hash fingerprints for a batch of blocks into reusable `out`.
     ///
-    /// Processes four blocks in parallel with 4-byte algebraic quad-sum ILP, matching
-    /// [`GearChunker::fingerprint`] bit for bit.
+    /// Processes eight blocks in parallel with 4-byte quad-sum ILP, then four-block oct-sum tails,
+    /// matching [`GearChunker::fingerprint`] bit for bit.
     ///
     /// # Arguments
     ///
@@ -1494,6 +1756,31 @@ impl GearChunker {
         }
         let dst: *mut u64 = out.as_mut_ptr();
         let mut i: usize = 0;
+        while i + 8 <= len {
+            let oct: [u64; 8] = unsafe {
+                Self::fingerprint_oct_ilp([
+                    *blocks.get_unchecked(i),
+                    *blocks.get_unchecked(i + 1),
+                    *blocks.get_unchecked(i + 2),
+                    *blocks.get_unchecked(i + 3),
+                    *blocks.get_unchecked(i + 4),
+                    *blocks.get_unchecked(i + 5),
+                    *blocks.get_unchecked(i + 6),
+                    *blocks.get_unchecked(i + 7),
+                ])
+            };
+            unsafe {
+                dst.add(i).write(oct[0]);
+                dst.add(i + 1).write(oct[1]);
+                dst.add(i + 2).write(oct[2]);
+                dst.add(i + 3).write(oct[3]);
+                dst.add(i + 4).write(oct[4]);
+                dst.add(i + 5).write(oct[5]);
+                dst.add(i + 6).write(oct[6]);
+                dst.add(i + 7).write(oct[7]);
+            }
+            i += 8;
+        }
         while i + 4 <= len {
             let quad: [u64; 4] = unsafe {
                 Self::fingerprint_quad_ilp([
