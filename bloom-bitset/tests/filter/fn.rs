@@ -974,3 +974,29 @@ fn test_round53_flat_batch_k8_stride28_and_stride32_coverage() {
     assert_eq!(bf8.insert_flat_batch(&flat32, &offs32), 24);
     assert_eq!(bf8.contains_flat_batch(&flat32, &offs32), vec![true; 24]);
 }
+
+#[test]
+fn test_round58_counting_l2_short_9_to_16_and_large_half_count_coverage() {
+    let mut cbf_small: CountingBloomFilter = CountingBloomFilter::with_slots(4_096, 5);
+    let keys_owned: Vec<String> = (0..43_u32).map(|i: u32| format!("key12_{i:06}")).collect();
+    let key_refs: Vec<&[u8]> = keys_owned.iter().map(String::as_bytes).collect();
+    for &k in &key_refs[..20] {
+        cbf_small.insert(k);
+    }
+    let mut out_small: Vec<bool> = Vec::new();
+    cbf_small.contains_batch_into(&key_refs, &mut out_small);
+    assert_eq!(out_small.len(), 43);
+    for (idx, &hit) in out_small.iter().enumerate() {
+        assert_eq!(hit, cbf_small.contains(key_refs[idx]));
+    }
+    let mut cbf_large: CountingBloomFilter = CountingBloomFilter::with_slots(2_621_440, 5);
+    for &k in &key_refs[..20] {
+        cbf_large.insert(k);
+    }
+    let mut out_large: Vec<bool> = Vec::new();
+    cbf_large.contains_batch_into(&key_refs, &mut out_large);
+    assert_eq!(out_large.len(), 43);
+    for (idx, &hit) in out_large.iter().enumerate() {
+        assert_eq!(hit, cbf_large.contains(key_refs[idx]));
+    }
+}

@@ -119,6 +119,54 @@ pub(crate) const BLOCK_SALT_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Fixed byte length of a `(block_idx: u16, bucket: i128)` scalar hash buffer.
 pub(crate) const SCALAR_KEY_BYTES: usize = 18;
 
+/// Stack byte buffer capacity for zero-allocation ASCII character n-gram hashing.
+pub(crate) const ASCII_NGRAM_STACK_CAP: usize = 64;
+
+/// Index separating sorted ASCII English stopwords from CJK stopwords in [`STOPWORDS`].
+pub(crate) const STOPWORD_ASCII_END: usize = 122;
+
+/// Maximum byte length of any ASCII English stopword in [`STOPWORDS`].
+pub(crate) const STOPWORD_ASCII_MAX_LEN: usize = 10;
+
+/// Per-initial-letter `[start, end)` slice bounds into the ASCII prefix of [`STOPWORDS`].
+pub(crate) const STOPWORD_ASCII_RANGES: [(usize, usize); 26] = [
+    (0, 12),
+    (12, 21),
+    (21, 23),
+    (23, 29),
+    (29, 30),
+    (30, 33),
+    (0, 0),
+    (33, 46),
+    (46, 54),
+    (54, 55),
+    (0, 0),
+    (0, 0),
+    (55, 62),
+    (62, 63),
+    (63, 76),
+    (0, 0),
+    (0, 0),
+    (0, 0),
+    (76, 83),
+    (83, 99),
+    (99, 102),
+    (102, 103),
+    (103, 117),
+    (0, 0),
+    (117, 122),
+    (0, 0),
+];
+
+/// Minimum byte length of any English negation word in [`EN_NEGATION_WORDS`].
+pub(crate) const EN_NEGATION_MIN_LEN: usize = 2;
+
+/// Maximum byte length of any English negation word in [`EN_NEGATION_WORDS`].
+pub(crate) const EN_NEGATION_MAX_LEN: usize = 9;
+
+/// Bitmask of lowercase ASCII initial letters (`a..=z`) present in [`EN_NEGATION_WORDS`].
+pub(crate) const EN_NEGATION_FIRST_MASK: u32 = 0x0044_318D;
+
 /// Sorted lowercase English and Chinese stopwords and question words (excludes `"go"` and negations).
 pub(crate) const STOPWORDS: [&str; 164] = [
     "a",

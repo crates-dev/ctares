@@ -267,25 +267,51 @@ pub(crate) fn parse_fast_json_value(
                 }
                 *pos += 1;
                 let idx: usize = arena.node_len;
-                arena.nodes[idx] = FastJsonNode::Array(0, 0, 2);
+                arena.nodes[idx] = FastJsonNode::Array(0, 0, 2, 0);
                 arena.node_len = idx + 1;
                 return Some((idx as u16, 2, false));
             }
-            let first_item: usize = arena.item_len;
-            let mut count: usize = 0;
+            let mut local_items: [MaybeUninit<(u16, u32, u32)>; JSON_FAST_MAX_ITEMS] =
+                [MaybeUninit::uninit(); JSON_FAST_MAX_ITEMS];
+            let mut local_count: usize = 0;
             let mut flat_len: u32 = 2;
+            let mut force_break: bool = false;
+            let mut all_multi_obj: bool = true;
+            let mut all_multi_arr: bool = true;
+            let mut all_numbers: bool = true;
             loop {
-                if arena.item_len >= JSON_FAST_MAX_ITEMS {
+                if local_count >= JSON_FAST_MAX_ITEMS {
                     return None;
                 }
-                let (s, e): (u32, u32) = parse_fast_json_scalar(bytes, pos)?;
-                if count > 0 {
+                let (val_idx, val_flat, val_break): (u16, u32, bool) =
+                    parse_fast_json_value(bytes, pos, depth + 1, arena)?;
+                let (span_s, span_e): (u32, u32) = match arena.nodes[val_idx as usize] {
+                    FastJsonNode::Scalar(s, e, is_num) => {
+                        all_multi_obj = false;
+                        all_multi_arr = false;
+                        all_numbers &= is_num;
+                        (s, e)
+                    }
+                    FastJsonNode::Object(_, c, _, _) => {
+                        all_multi_obj &= c > 1;
+                        all_multi_arr = false;
+                        all_numbers = false;
+                        (0, 0)
+                    }
+                    FastJsonNode::Array(_, c, _, _) => {
+                        all_multi_obj = false;
+                        all_multi_arr &= c > 1;
+                        all_numbers = false;
+                        (0, 0)
+                    }
+                };
+                if local_count > 0 {
                     flat_len = flat_len.saturating_add(2);
                 }
-                flat_len = flat_len.saturating_add(e - s);
-                arena.items[arena.item_len] = (s, e);
-                arena.item_len += 1;
-                count += 1;
+                flat_len = flat_len.saturating_add(val_flat);
+                force_break |= val_break;
+                local_items[local_count].write((val_idx, span_s, span_e));
+                local_count += 1;
                 let _: bool = skip_fast_json_ws(bytes, pos)?;
                 if *pos >= len {
                     return None;
@@ -304,57 +330,81 @@ pub(crate) fn parse_fast_json_value(
                 }
                 return None;
             }
+            if arena.node_len >= JSON_FAST_MAX_NODES {
+                return None;
+            }
+            if local_count > 1 && (all_multi_obj || all_multi_arr) {
+                force_break = true;
+            }
+            let first_item: usize = arena.item_len;
+            for copy_idx in 0..local_count {
+                // SAFETY: `local_items[0..local_count]` were initialized in the loop above.
+                arena.items[first_item + copy_idx] = unsafe { local_items[copy_idx].assume_init() };
+            }
+            arena.item_len = first_item + local_count;
+            let flags: u8 = u8::from(force_break) | (u8::from(all_numbers) << 1);
             let idx: usize = arena.node_len;
-            arena.nodes[idx] = FastJsonNode::Array(first_item as u16, count as u16, flat_len);
+            arena.nodes[idx] =
+                FastJsonNode::Array(first_item as u16, local_count as u16, flat_len, flags);
             arena.node_len = idx + 1;
-            Some((idx as u16, flat_len, false))
+            Some((idx as u16, flat_len, force_break))
         }
         _ => {
+            let first_byte: u8 = bytes[*pos];
+            let is_num: bool = first_byte == JSON_BYTE_MINUS || first_byte.is_ascii_digit();
             let (s, e): (u32, u32) = parse_fast_json_scalar(bytes, pos)?;
             let idx: usize = arena.node_len;
-            arena.nodes[idx] = FastJsonNode::Scalar(s, e);
+            arena.nodes[idx] = FastJsonNode::Scalar(s, e, is_num);
             arena.node_len = idx + 1;
             Some((idx as u16, e - s, false))
         }
     }
 }
 
-/// Writes a parsed fast-path JSON node into `out` matching Prettier 3.7.4 (`tabWidth: 2`, `bracketSpacing: true`, `objectWrap: "preserve"`).
+/// Writes a parsed fast-path JSON node into `out` matching Prettier 3.7.4 (`json` or `json-stringify` dialect).
 ///
 /// # Arguments
 ///
 /// - `&str` - Original JSON source text.
 /// - `u16` - Node index in `arena.nodes`.
-/// - `usize` - Current indentation column width.
-/// - `usize` - Current line column at the start of this value.
-/// - `usize` - Effective maximum print width (`width - 1` when followed by a same-line comma).
+/// - `(usize, usize, usize)` - Layout tuple `(indent, col, avail_width)`.
+/// - `bool` - When `true`, expands every non-empty object and array (`json-stringify` dialect).
 /// - `&FastJsonArena` - Stack-allocated flat AST arena.
 /// - `&mut String` - Destination formatted buffer.
 pub(crate) fn write_fast_json_node(
     input: &str,
     node_idx: u16,
-    indent: usize,
-    col: usize,
-    avail_width: usize,
+    layout: (usize, usize, usize),
+    always_expand: bool,
     arena: &FastJsonArena,
     out: &mut String,
 ) {
+    let (indent, col, avail_width): (usize, usize, usize) = layout;
     match arena.nodes[node_idx as usize] {
-        FastJsonNode::Scalar(s, e) => out.push_str(&input[(s as usize)..(e as usize)]),
-        FastJsonNode::Array(first, count, flat_len) => {
+        FastJsonNode::Scalar(s, e, _) => out.push_str(&input[(s as usize)..(e as usize)]),
+        FastJsonNode::Array(first, count, flat_len, flags) => {
             if count == 0 {
                 out.push_str(JSON_EMPTY_ARRAY);
                 return;
             }
-            let slice: &[(u32, u32)] =
+            let force_break: bool = (flags & 1) != 0;
+            let all_numbers: bool = (flags & 2) != 0;
+            let slice: &[(u16, u32, u32)] =
                 &arena.items[(first as usize)..(first as usize + count as usize)];
-            if col + (flat_len as usize) <= avail_width {
+            if !always_expand && !force_break && col + (flat_len as usize) <= avail_width {
                 out.push('[');
-                for (i, &(s, e)) in slice.iter().enumerate() {
+                for (i, &(child_idx, _, _)) in slice.iter().enumerate() {
                     if i > 0 {
                         out.push_str(JSON_COMMA_SPACE);
                     }
-                    out.push_str(&input[(s as usize)..(e as usize)]);
+                    write_fast_json_node(
+                        input,
+                        child_idx,
+                        (indent, col, usize::MAX),
+                        false,
+                        arena,
+                        out,
+                    );
                 }
                 out.push(']');
                 return;
@@ -362,10 +412,47 @@ pub(crate) fn write_fast_json_node(
             let child_indent: usize = indent + PRETTIER_TAB_WIDTH;
             out.push_str(JSON_EXPANDED_ARR_OPEN);
             let last_idx: usize = slice.len() - 1;
-            for (i, &(s, e)) in slice.iter().enumerate() {
+            if !always_expand && all_numbers {
                 push_spaces(out, child_indent);
-                out.push_str(&input[(s as usize)..(e as usize)]);
-                if i < last_idx {
+                let mut line_col: usize = child_indent;
+                for (i, &(_, s, e)) in slice.iter().enumerate() {
+                    let token: &str = &input[(s as usize)..(e as usize)];
+                    let is_non_last: bool = i < last_idx;
+                    let needed: usize = token.len() + usize::from(is_non_last);
+                    if i > 0 {
+                        if line_col + 1 + needed <= PRETTIER_PRINT_WIDTH {
+                            out.push(' ');
+                            line_col += 1;
+                        } else {
+                            out.push(TEXT_LF);
+                            push_spaces(out, child_indent);
+                            line_col = child_indent;
+                        }
+                    }
+                    out.push_str(token);
+                    if is_non_last {
+                        out.push(',');
+                    }
+                    line_col += needed;
+                }
+                out.push(TEXT_LF);
+                push_spaces(out, indent);
+                out.push(']');
+                return;
+            }
+            for (i, &(child_idx, _, _)) in slice.iter().enumerate() {
+                push_spaces(out, child_indent);
+                let is_non_last: bool = i < last_idx;
+                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
+                write_fast_json_node(
+                    input,
+                    child_idx,
+                    (child_indent, child_indent, child_avail),
+                    always_expand,
+                    arena,
+                    out,
+                );
+                if is_non_last {
                     out.push(',');
                 }
                 out.push(TEXT_LF);
@@ -380,7 +467,7 @@ pub(crate) fn write_fast_json_node(
             }
             let slice: &[(u32, u32, u16)] =
                 &arena.entries[(first as usize)..(first as usize + count as usize)];
-            if !force_break && col + (flat_len as usize) <= avail_width {
+            if !always_expand && !force_break && col + (flat_len as usize) <= avail_width {
                 out.push_str(JSON_INLINE_OBJ_OPEN);
                 for (i, &(ks, ke, val_idx)) in slice.iter().enumerate() {
                     if i > 0 {
@@ -388,7 +475,14 @@ pub(crate) fn write_fast_json_node(
                     }
                     out.push_str(&input[(ks as usize)..(ke as usize)]);
                     out.push_str(JSON_COLON_SPACE);
-                    write_fast_json_node(input, val_idx, indent, col, usize::MAX, arena, out);
+                    write_fast_json_node(
+                        input,
+                        val_idx,
+                        (indent, col, usize::MAX),
+                        false,
+                        arena,
+                        out,
+                    );
                 }
                 out.push_str(JSON_INLINE_OBJ_CLOSE);
                 return;
@@ -407,9 +501,8 @@ pub(crate) fn write_fast_json_node(
                 write_fast_json_node(
                     input,
                     val_idx,
-                    child_indent,
-                    child_col,
-                    child_avail,
+                    (child_indent, child_col, child_avail),
+                    always_expand,
                     arena,
                     out,
                 );
@@ -424,16 +517,17 @@ pub(crate) fn write_fast_json_node(
     }
 }
 
-/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON without comments, trailing commas, or escapes.
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON (`json` or `json-stringify` dialect).
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw JSON source text.
+/// - `bool` - When `true`, always expands non-empty containers (`json-stringify` dialect).
 ///
 /// # Returns
 ///
 /// - `Option<String>` - Formatted JSON output on fast-path hit, or `None` to fall back to `tidy::json::format`.
-pub(crate) fn try_format_json_fast(input: &str) -> Option<String> {
+pub(crate) fn try_format_json_fast(input: &str, always_expand: bool) -> Option<String> {
     let bytes: &[u8] = input.as_bytes();
     if bytes.is_empty() || bytes.len() > JSON_FAST_MAX_BYTES {
         return None;
@@ -455,9 +549,8 @@ pub(crate) fn try_format_json_fast(input: &str) -> Option<String> {
         write_fast_json_node(
             input,
             root_idx,
-            0,
-            0,
-            PRETTIER_PRINT_WIDTH,
+            (0, 0, PRETTIER_PRINT_WIDTH),
+            always_expand,
             &arena,
             &mut out,
         );

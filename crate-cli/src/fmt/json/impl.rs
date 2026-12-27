@@ -13,7 +13,7 @@ impl JsonFormatter {
     /// - `Result<String, io::Error>` - Formatted JSON text, or an invalid-data I/O error on syntax failure.
     #[inline]
     pub fn format_json(input: &str) -> Result<String, io::Error> {
-        if let Some(fast) = try_format_json_fast(input) {
+        if let Some(fast) = try_format_json_fast(input, false) {
             return Ok(fast);
         }
         tidy::json::format(input, &VSCODE_JSON_OPTIONS).map_err(|_: tidy::Error| {
@@ -32,6 +32,9 @@ impl JsonFormatter {
     /// - `Result<String, io::Error>` - Expanded JSON text, or an invalid-data I/O error on syntax failure.
     #[inline]
     pub fn format_json_stringify(input: &str) -> Result<String, io::Error> {
+        if let Some(fast) = try_format_json_fast(input, true) {
+            return Ok(fast);
+        }
         tidy::json::format(input, &VSCODE_JSON_STRINGIFY_OPTIONS).map_err(|_: tidy::Error| {
             io::Error::new(ErrorKind::InvalidData, ERROR_JSON_PARSE_FAILED)
         })

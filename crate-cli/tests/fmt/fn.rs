@@ -1378,7 +1378,7 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
     big_str.push_str("\"}");
     assert!(JsonFormatter::format_json(&big_str).is_ok());
     let mut many_entries: String = String::from("{");
-    for idx in 0..66 {
+    for idx in 0..258 {
         if idx > 0 {
             many_entries.push(',');
         }
@@ -1387,14 +1387,14 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
     many_entries.push('}');
     assert!(JsonFormatter::format_json(&many_entries).is_ok());
     let mut two_half_objs: String = String::from("{\"a\":{");
-    for idx in 0..33 {
+    for idx in 0..129 {
         if idx > 0 {
             two_half_objs.push(',');
         }
         two_half_objs.push_str(&format!("\"a{idx}\":1"));
     }
     two_half_objs.push_str("},\"b\":{");
-    for idx in 0..33 {
+    for idx in 0..129 {
         if idx > 0 {
             two_half_objs.push(',');
         }
@@ -1403,14 +1403,14 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
     two_half_objs.push_str("}}");
     assert!(JsonFormatter::format_json(&two_half_objs).is_ok());
     let mut many_nodes: String = String::from("{\"a\":{");
-    for idx in 0..31 {
+    for idx in 0..127 {
         if idx > 0 {
             many_nodes.push(',');
         }
         many_nodes.push_str(&format!("\"n{idx}\":[]"));
     }
     many_nodes.push_str("},\"b\":{");
-    for idx in 0..33 {
+    for idx in 0..129 {
         if idx > 0 {
             many_nodes.push(',');
         }
@@ -1419,7 +1419,7 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
     many_nodes.push_str("}}");
     assert!(JsonFormatter::format_json(&many_nodes).is_ok());
     let mut many_items: String = String::from("[");
-    for idx in 0..66 {
+    for idx in 0..258 {
         if idx > 0 {
             many_items.push(',');
         }
@@ -1427,11 +1427,74 @@ fn test_fmt_json_fast_and_fallback_full_coverage() {
     }
     many_items.push(']');
     assert!(JsonFormatter::format_json(&many_items).is_ok());
-    let deep_obj: &str =
-        "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":1}}}}}}}}}";
+    let mut two_half_arrs: String = String::from("[[");
+    for idx in 0..129 {
+        if idx > 0 {
+            two_half_arrs.push(',');
+        }
+        two_half_arrs.push_str(&idx.to_string());
+    }
+    two_half_arrs.push_str("],[");
+    for idx in 0..129 {
+        if idx > 0 {
+            two_half_arrs.push(',');
+        }
+        two_half_arrs.push_str(&idx.to_string());
+    }
+    two_half_arrs.push_str("]]");
+    assert!(JsonFormatter::format_json(&two_half_arrs).is_ok());
+    let deep_obj: &str = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":{\"k\":{\"l\":{\"m\":1}}}}}}}}}}}}}";
     assert!(JsonFormatter::format_json(deep_obj).is_ok());
-    let deep_arr: &str = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":[1]}}}}}}}}";
+    let deep_arr: &str = "[[[[[[[[[[[[[1]]]]]]]]]]]]]";
     assert!(JsonFormatter::format_json(deep_arr).is_ok());
+    let nested_parity_cases: [&str; 13] = [
+        "[[1,2],[3,4]]",
+        "[{\"a\":1},{\"b\":2}]",
+        "[{\"a\":1,\"b\":\"hello\"},{\"c\":[1,2,3],\"d\":{\"e\":true,\"f\":null}}]",
+        "[\n{\n\"a\":1\n},\n{\"b\":2}\n]",
+        "{\"items\":[{\"id\":1,\"tags\":[\"alpha\",\"beta\"]},{\"id\":2,\"tags\":[]}],\"meta\":{\"ok\":true,\"empty\":{}}}",
+        "{\"matrix\":[[1,2,3,4,5,6,7,8,9,10],[11,12,13,14,15,16,17,18,19,20],[21,22,23,24,25,26,27,28,29,30]]}",
+        "{\"long_array\":[{\"name\":\"service-alpha\",\"port\":8080,\"enabled\":true},{\"name\":\"service-beta\",\"port\":8081,\"enabled\":false}]}",
+        "[{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"j\":10}]",
+        "[[]]",
+        "[{}]",
+        "{\"a\":[{\"b\":[1,2,3]}]}",
+        "{\"name\":\"demo\",\"version\":\"1.0.0\",\"scripts\":{\"build\":\"tsc\",\"test\":\"vitest\"},\"keywords\":[\"a\",\"b\"],\"deps\":{}}",
+        "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40]",
+    ];
+    let mut exact_256_obj: String = String::from("{");
+    for idx in 0..256 {
+        if idx > 0 {
+            exact_256_obj.push(',');
+        }
+        exact_256_obj.push_str(&format!("\"k{idx}\":{idx}"));
+    }
+    exact_256_obj.push('}');
+    assert!(JsonFormatter::format_json(&exact_256_obj).is_ok());
+    let mut exact_256_arr: String = String::from("[");
+    for idx in 0..256 {
+        if idx > 0 {
+            exact_256_arr.push(',');
+        }
+        exact_256_arr.push_str(&idx.to_string());
+    }
+    exact_256_arr.push(']');
+    assert!(JsonFormatter::format_json(&exact_256_arr).is_ok());
+    let mut json_opts: Options = tidy::Options::default().json;
+    json_opts.dialect = Dialect::Json;
+    json_opts.width = 80;
+    json_opts.tab_width = 2;
+    json_opts.object_wrap = ObjectWrap::Preserve;
+    let mut stringify_opts: Options = json_opts.clone();
+    stringify_opts.dialect = Dialect::Stringify;
+    for case in nested_parity_cases {
+        let got_json: String = JsonFormatter::format_json(case).unwrap();
+        let exp_json: String = format(case, &json_opts).unwrap();
+        assert_eq!(got_json, exp_json, "json mismatch for: {case}");
+        let got_str: String = JsonFormatter::format_json_stringify(case).unwrap();
+        let exp_str: String = format(case, &stringify_opts).unwrap();
+        assert_eq!(got_str, exp_str, "stringify mismatch for: {case}");
+    }
     let json_fallback_cases: [&str; 38] = [
         "",
         "   ",

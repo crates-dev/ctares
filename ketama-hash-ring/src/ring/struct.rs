@@ -28,8 +28,8 @@ pub struct ConsistentHashRing<N> {
     pub(crate) ring_packed: Vec<u64>,
     /// Compact 32-bit `(key20 << 12) | node_idx` ring entries with a trailing wrap-around sentinel (`values.len() <= 4096`).
     pub(crate) ring_packed32: Vec<u32>,
-    /// Single-lookup inline radix table (`>= 0`: `(key39 << 24) | (node_gt << 12) | node_le` for buckets with `<= 1` vnode; `< 0`: `(1 << 63) | (lo << 32) | hi` overflow).
-    pub(crate) radix_inline: Vec<u64>,
+    /// Single-lookup 32-bit inline radix table (`>= 0`: `(key7 << 24) | (node_gt << 12) | node_le` for buckets with `<= 1` vnode; `< 0`: `(1 << 31) | (count << 24) | lo` overflow).
+    pub(crate) radix_inline: Vec<u32>,
     /// Per-radix-bucket 1-indexed Eytzinger BFS keys (`(hash << 12) | node_idx` when `values.len() <= 4096`, else raw `hash`).
     pub(crate) eytzinger_keys: Vec<u64>,
     /// Fallback physical node index parallel to `eytzinger_keys` (populated only when `values.len() > 4096`).

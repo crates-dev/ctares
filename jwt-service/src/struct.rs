@@ -234,6 +234,11 @@ pub(crate) struct JwtTlsScratch {
     pub(crate) inner_state: [u32; 8],
     /// Precomputed outer `SHA256(key ^ opad)` 8-word midstate.
     pub(crate) outer_state: [u32; 8],
+    /// Precomputed 8-round SHA-256 state for the constant 32-byte HS256 header prefix (`aarch64`).
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    pub(crate) hdr_w01_pre: Sha256W01Pre,
     /// Cached `exp` timestamp for the formatted JSON tail.
     pub(crate) last_exp: usize,
     /// Cached `iat`/`nbf` timestamp for the formatted JSON tail.

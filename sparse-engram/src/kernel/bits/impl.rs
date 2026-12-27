@@ -730,21 +730,149 @@ impl InvertedBitIndex {
         threshold: u32,
         top_k: Option<usize>,
     ) -> (u32, Vec<BitOverlap>) {
-        let threshold_u8: u8 = u8::try_from(threshold).unwrap_or(0);
-        let mut max_count: u8 = 0;
-        let mut out: Vec<BitOverlap> = Vec::new();
+        let counts_ptr: *mut u8 = counts.as_mut_ptr();
         for &bit in query_bits {
-            for &id in &postings[usize::from(bit)] {
-                let slot: usize = id as usize;
-                let next: u8 = counts[slot] + 1;
-                counts[slot] = next;
-                max_count = max_count.max(next);
-                if next == threshold_u8 {
-                    out.push(BitOverlap::new(id, threshold));
+            let list: &[u32] = postings[usize::from(bit)].as_slice();
+            let (quads, rem): (&[[u32; 4]], &[u32]) = list.as_chunks::<4>();
+            for quad in quads {
+                // SAFETY: `query_inner` sizes `counts` to `max_id + 1` where `max_id` is the maximum sorted posting id.
+                unsafe {
+                    let p0: *mut u8 = counts_ptr.add(quad[0] as usize);
+                    *p0 = (*p0).wrapping_add(1);
+                    let p1: *mut u8 = counts_ptr.add(quad[1] as usize);
+                    *p1 = (*p1).wrapping_add(1);
+                    let p2: *mut u8 = counts_ptr.add(quad[2] as usize);
+                    *p2 = (*p2).wrapping_add(1);
+                    let p3: *mut u8 = counts_ptr.add(quad[3] as usize);
+                    *p3 = (*p3).wrapping_add(1);
+                }
+            }
+            for &id in rem {
+                // SAFETY: `query_inner` sizes `counts` to `max_id + 1` where `max_id` is the maximum sorted posting id.
+                unsafe {
+                    let p: *mut u8 = counts_ptr.add(id as usize);
+                    *p = (*p).wrapping_add(1);
                 }
             }
         }
+        let (max_count, out): (u8, Vec<BitOverlap>) = Self::scan_dense_u8_counts(counts, threshold);
+        let threshold_u8: u8 = u8::try_from(threshold).unwrap_or(0);
         Self::finalize_dense_u8(counts, out, max_count, threshold, threshold_u8, top_k)
+    }
+
+    /// Scans accumulated `u8` overlap counters to find the global maximum and all ids meeting `threshold`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Accumulated overlap counts indexed by record identifier.
+    /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u8, Vec<BitOverlap>)` - Global maximum count and hits `>= threshold` in ascending id order.
+    fn scan_dense_u8_counts(counts: &[u8], threshold: u32) -> (u8, Vec<BitOverlap>) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: NEON is baseline on little-endian aarch64.
+            unsafe { Self::scan_dense_u8_counts_neon(counts, threshold) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            Self::scan_dense_u8_counts_scalar(counts, threshold)
+        }
+    }
+
+    /// Vectorized NEON scan over `counts` extracting `max_count` and all hits `>= threshold` in 32-byte strides.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Accumulated overlap counts indexed by record identifier.
+    /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u8, Vec<BitOverlap>)` - Global maximum count and hits `>= threshold` in ascending id order.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn scan_dense_u8_counts_neon(counts: &[u8], threshold: u32) -> (u8, Vec<BitOverlap>) {
+        // SAFETY: NEON is baseline on little-endian aarch64; all loads stay within `counts.len()`.
+        unsafe {
+            let ptr: *const u8 = counts.as_ptr();
+            let len: usize = counts.len();
+            let thr_clamped: u8 = threshold.min(u32::from(u8::MAX)) as u8;
+            let vthr: uint8x16_t = vdupq_n_u8(thr_clamped);
+            let mut vmax: uint8x16_t = vdupq_n_u8(0);
+            let mut out: Vec<BitOverlap> = Vec::new();
+            let mut idx: usize = 0;
+            while idx + 32 <= len {
+                let v0: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let v1: uint8x16_t = vld1q_u8(ptr.add(idx + 16));
+                vmax = vmaxq_u8(vmax, vmaxq_u8(v0, v1));
+                let ge_any: uint8x16_t = vorrq_u8(vcgeq_u8(v0, vthr), vcgeq_u8(v1, vthr));
+                if vmaxvq_u32(vreinterpretq_u32_u8(ge_any)) != 0 {
+                    for off in 0..32usize {
+                        let val: u8 = *ptr.add(idx + off);
+                        if u32::from(val) >= threshold {
+                            out.push(BitOverlap::new((idx + off) as u32, u32::from(val)));
+                        }
+                    }
+                }
+                idx += 32;
+            }
+            let mut max_count: u8 = vmaxvq_u8(vmax);
+            while idx < len {
+                let val: u8 = *ptr.add(idx);
+                if val > max_count {
+                    max_count = val;
+                }
+                if u32::from(val) >= threshold {
+                    out.push(BitOverlap::new(idx as u32, u32::from(val)));
+                }
+                idx += 1;
+            }
+            (max_count, out)
+        }
+    }
+
+    /// Portable SWAR 8-byte zero-skipping scan over `counts` extracting `max_count` and hits `>= threshold`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Accumulated overlap counts indexed by record identifier.
+    /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u8, Vec<BitOverlap>)` - Global maximum count and hits `>= threshold` in ascending id order.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    fn scan_dense_u8_counts_scalar(counts: &[u8], threshold: u32) -> (u8, Vec<BitOverlap>) {
+        let mut max_count: u8 = 0;
+        let mut out: Vec<BitOverlap> = Vec::new();
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = counts.as_chunks::<8>();
+        let mut base: usize = 0;
+        for chunk in chunks {
+            if u64::from_ne_bytes(*chunk) != 0 {
+                for (off, &val) in chunk.iter().enumerate() {
+                    if val > max_count {
+                        max_count = val;
+                    }
+                    if u32::from(val) >= threshold {
+                        out.push(BitOverlap::new((base + off) as u32, u32::from(val)));
+                    }
+                }
+            }
+            base += 8;
+        }
+        for (off, &val) in rem.iter().enumerate() {
+            if val > max_count {
+                max_count = val;
+            }
+            if u32::from(val) >= threshold {
+                out.push(BitOverlap::new((base + off) as u32, u32::from(val)));
+            }
+        }
+        (max_count, out)
     }
 
     /// Accumulates overlaps into a reusable [`DenseScratch`] and restores touched slots to zero in `O(touched)`.

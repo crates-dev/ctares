@@ -211,14 +211,20 @@ pub(crate) const TBM_L32_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
 /// Sentinel 32-bit entry referenced by non-flat IPv6 batch slots to eliminate per-lane null pointer checks.
 pub(crate) const TBM_L32_FALLBACK_SENTINEL: u32 = u32::MAX;
 
-/// Right shift extracting the 18-bit IPv4 expanded directory index (`dir_v4_18`) from a host-order `u32`.
-pub(crate) const TBM_V4_DIR18_SHIFT: u32 = 14;
+/// Right shift extracting the 19-bit IPv4 expanded directory index (`dir_v4_19`) from a host-order `u32`.
+pub(crate) const TBM_V4_DIR19_SHIFT: u32 = 13;
 
-/// Number of entries in the expanded 18-bit IPv4 batch directory (`2^18 = 262144` entries = 2 MiB).
-pub(crate) const TBM_V4_DIR18_ENTRIES: usize = 1usize << 18;
+/// Number of entries in the expanded 19-bit 32-bit IPv4 batch directory (`2^19 = 524288` entries = 2 MiB).
+pub(crate) const TBM_V4_DIR19_ENTRIES: usize = 1usize << 19;
 
-/// Minimum `leaves_v4` side-leaf count required to lazily materialize the expanded `dir_v4_18` table.
-pub(crate) const TBM_V4_DIR18_MIN_LEAVES: usize = 512;
+/// Sign-bit tag on a 32-bit `dir_v4_19` entry indicating an overflow `dir_v4_19_ext` index (`bit 31 == 1`).
+pub(crate) const TBM_DIR19_EXT_FLAG: u32 = 1u32 << 31;
+
+/// 31-bit payload mask extracting a `dir_v4_19_ext` index from a tagged 32-bit `dir_v4_19` entry.
+pub(crate) const TBM_DIR19_PAYLOAD_MASK: u32 = 0x7FFF_FFFF;
+
+/// Minimum `leaves_v4` side-leaf count required to lazily materialize the expanded `dir_v4_19` table.
+pub(crate) const TBM_V4_DIR19_MIN_LEAVES: usize = 512;
 
 /// Minimum L3 child tables under an IPv6 `/16` L2 table required to promote directly to a flat `/32` table.
 pub(crate) const TBM_V6_L32_PROMOTE_L3_COUNT: usize = 16;
