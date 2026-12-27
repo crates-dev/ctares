@@ -1053,19 +1053,17 @@ impl JwtTlsScratch {
         self.encode_standard_hs256_slow(sub, iss, exp, now, key)
     }
 
-    /// Prepares the pre-encoded constant `header.payload_prefix` template and pre-hashed HMAC inner state for a standard batch.
+    /// Prepares or reuses the Base64URL header+payload prefix and pre-absorbed inner SHA-256 midstate in `batch_b64_prefix`.
     ///
     /// Places constant claims (`iss`, `exp`, `iat`, `nbf`) ahead of `sub` (`{"iss":"...","exp":...,"iat":...,"nbf":...,"sub":"`)
     /// so the leading 64/128-byte SHA-256 blocks are identical across all subjects and compressed once per batch.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Unescaped issuer UTF-8 bytes.
-    /// - `usize` - Shared expiration Unix timestamp.
-    /// - `usize` - Shared issued-at and not-before Unix timestamp.
-    /// - `&EncodingKey` - HMAC signing key.
-    /// - `&mut [u8; BATCH_B64_PREFIX_BUF_LEN]` - Output buffer receiving `header.b64(aligned_prefix)`.
-    /// - `&mut [u8; 2]` - Output buffer receiving `0..=2` trailing unaligned prefix bytes.
+    /// - `&[u8]` - Unescaped issuer byte slice.
+    /// - `usize` - Expiration Unix timestamp.
+    /// - `usize` - Shared issued-at and not-before timestamp.
+    /// - `&EncodingKey` - HMAC encoding key.
     ///
     /// # Returns
     ///
@@ -1077,8 +1075,6 @@ impl JwtTlsScratch {
         exp: usize,
         now: usize,
         key: &EncodingKey,
-        b64_prefix: &mut [u8; BATCH_B64_PREFIX_BUF_LEN],
-        rem_raw_out: &mut [u8; 2],
     ) -> ([u32; 8], [u32; 8], usize, usize, usize, usize) {
         let (inner_state, outer_state): ([u32; 8], [u32; 8]) = {
             let (inner, outer): (&[u32; 8], &[u32; 8]) =
@@ -1093,9 +1089,7 @@ impl JwtTlsScratch {
                 batch_iss_len,
                 batch_exp,
                 batch_now,
-                batch_b64_prefix,
                 batch_b64_prefix_len,
-                batch_rem_raw,
                 batch_rem_raw_len,
                 batch_prefix_byte_off,
                 batch_prefix_inner_state,
@@ -1107,21 +1101,11 @@ impl JwtTlsScratch {
                 && ((*batch_exp ^ exp) | (*batch_now ^ now)) == 0
                 && bytes_eq_inline(&batch_iss_buf[..iss_len], iss_bytes)
             {
-                let pref_len: usize = *batch_b64_prefix_len;
-                // SAFETY: `pref_len >= 37 >= 32` and `pref_len <= BATCH_B64_PREFIX_BUF_LEN`.
-                unsafe {
-                    copy_prefix_bytes_inline(
-                        batch_b64_prefix.as_ptr(),
-                        b64_prefix.as_mut_ptr(),
-                        pref_len,
-                    );
-                }
-                *rem_raw_out = *batch_rem_raw;
                 return (
                     *batch_prefix_inner_state,
                     outer_state,
                     *batch_prefix_byte_off,
-                    pref_len,
+                    *batch_b64_prefix_len,
                     *batch_rem_raw_len,
                     *batch_max_sub_len,
                 );
@@ -1172,56 +1156,58 @@ impl JwtTlsScratch {
         };
         let aligned_raw_len: usize = (raw_prefix_len / 3) * 3;
         let rem_raw_len: usize = raw_prefix_len - aligned_raw_len;
+        let mut rem_raw_local: [u8; 2] = [0u8; 2];
         let mut r: usize = 0;
         while r < rem_raw_len {
-            rem_raw_out[r] = raw_prefix[aligned_raw_len + r];
+            rem_raw_local[r] = raw_prefix[aligned_raw_len + r];
             r += 1;
         }
         let aligned_b64_len: usize = (aligned_raw_len / 3) * 4;
         let b64_prefix_len: usize = HS256_HEADER_PREFIX.len() + aligned_b64_len;
+        let Self {
+            batch_prefix_ready,
+            batch_iss_buf,
+            batch_iss_len,
+            batch_exp,
+            batch_now,
+            batch_b64_prefix,
+            batch_b64_prefix_len,
+            batch_rem_raw,
+            batch_rem_raw_len,
+            batch_prefix_byte_off,
+            batch_prefix_inner_state,
+            batch_max_sub_len,
+            ..
+        } = self;
         // SAFETY: `b64_prefix_len <= BATCH_B64_PREFIX_BUF_LEN` and `aligned_raw_len` is a multiple of 3.
         unsafe {
             copy_nonoverlapping(
                 HS256_HEADER_PREFIX.as_ptr(),
-                b64_prefix.as_mut_ptr(),
+                batch_b64_prefix.as_mut_ptr(),
                 HS256_HEADER_PREFIX.len(),
             );
             b64url_encode_raw(
                 &raw_prefix[..aligned_raw_len],
-                b64_prefix.as_mut_ptr().add(HS256_HEADER_PREFIX.len()),
+                batch_b64_prefix.as_mut_ptr().add(HS256_HEADER_PREFIX.len()),
             );
         }
         let (prefix_inner_state, prefix_byte_off): ([u32; 8], usize) =
-            sha256_absorb_prefix_blocks(&inner_state, &b64_prefix[..b64_prefix_len]);
+            sha256_absorb_prefix_blocks(&inner_state, &batch_b64_prefix[..b64_prefix_len]);
         let max_sub_len: usize = STACK_JSON_BUF_LEN - raw_prefix_len - JSON_SUB_LAST_SUFFIX.len();
+        *batch_b64_prefix_len = b64_prefix_len;
+        *batch_rem_raw = rem_raw_local;
+        *batch_rem_raw_len = rem_raw_len;
+        *batch_prefix_byte_off = prefix_byte_off;
+        *batch_prefix_inner_state = prefix_inner_state;
+        *batch_max_sub_len = max_sub_len;
         if iss_len <= INLINE_HMAC_KEY_CAP {
-            let Self {
-                batch_prefix_ready,
-                batch_iss_buf,
-                batch_iss_len,
-                batch_exp,
-                batch_now,
-                batch_b64_prefix,
-                batch_b64_prefix_len,
-                batch_rem_raw,
-                batch_rem_raw_len,
-                batch_prefix_byte_off,
-                batch_prefix_inner_state,
-                batch_max_sub_len,
-                ..
-            } = self;
             batch_iss_buf[..iss_len].copy_from_slice(iss_bytes);
             *batch_iss_len = iss_len;
             *batch_exp = exp;
             *batch_now = now;
-            batch_b64_prefix[..b64_prefix_len].copy_from_slice(&b64_prefix[..b64_prefix_len]);
-            *batch_b64_prefix_len = b64_prefix_len;
-            *batch_rem_raw = *rem_raw_out;
-            *batch_rem_raw_len = rem_raw_len;
-            *batch_prefix_byte_off = prefix_byte_off;
-            *batch_prefix_inner_state = prefix_inner_state;
-            *batch_max_sub_len = max_sub_len;
             *batch_prefix_ready = true;
+        } else {
+            *batch_prefix_ready = false;
         }
         (
             prefix_inner_state,
@@ -1278,8 +1264,6 @@ impl JwtTlsScratch {
             }
             return;
         }
-        let mut b64_prefix: [u8; BATCH_B64_PREFIX_BUF_LEN] = [0u8; BATCH_B64_PREFIX_BUF_LEN];
-        let mut rem_raw: [u8; 2] = [0u8; 2];
         let (
             prefix_inner_state,
             outer_state,
@@ -1287,30 +1271,18 @@ impl JwtTlsScratch {
             b64_prefix_len,
             rem_raw_len,
             max_sub_len,
-        ): ([u32; 8], [u32; 8], usize, usize, usize, usize) = self.prepare_batch_prefix_template(
-            iss_bytes,
-            exp,
-            now,
-            key,
-            &mut b64_prefix,
-            &mut rem_raw,
-        );
-        let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
-            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-        let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
-        // SAFETY: `rem_raw_len <= 2 <= STACK_JSON_BUF_LEN`.
-        unsafe {
-            let mut r: usize = 0;
-            while r < rem_raw_len {
-                *tail_ptr.add(r) = rem_raw[r];
-                r += 1;
-            }
-        }
+        ): ([u32; 8], [u32; 8], usize, usize, usize, usize) =
+            self.prepare_batch_prefix_template(iss_bytes, exp, now, key);
         let mut i: usize = 0;
         #[cfg(target_arch = "aarch64")]
         #[cfg(target_endian = "little")]
         #[cfg(any(target_feature = "sha2", target_os = "macos"))]
         {
+            let Self {
+                batch_b64_prefix,
+                batch_rem_raw,
+                ..
+            } = self;
             let prefix_rem: usize = b64_prefix_len - prefix_byte_off;
             if (16..32).contains(&prefix_rem) {
                 let first_sub_len: usize = subjects[0].as_ref().len();
@@ -1323,8 +1295,8 @@ impl JwtTlsScratch {
                             subjects,
                             (&prefix_inner_state, &outer_state),
                             (
-                                &b64_prefix,
-                                &rem_raw,
+                                batch_b64_prefix,
+                                batch_rem_raw,
                                 prefix_byte_off,
                                 b64_prefix_len,
                                 rem_raw_len,
@@ -1333,12 +1305,21 @@ impl JwtTlsScratch {
                             out,
                         )
                     };
+                    if i == len {
+                        out.truncate(i);
+                        return;
+                    }
                 }
             }
         }
         #[cfg(target_arch = "x86_64")]
         #[cfg(any(target_feature = "sha", not(debug_assertions)))]
         {
+            let Self {
+                batch_b64_prefix,
+                batch_rem_raw,
+                ..
+            } = self;
             let prefix_rem: usize = b64_prefix_len - prefix_byte_off;
             if (16..32).contains(&prefix_rem) && x86_sha_available() {
                 let first_sub_len: usize = subjects[0].as_ref().len();
@@ -1351,8 +1332,8 @@ impl JwtTlsScratch {
                             subjects,
                             (&prefix_inner_state, &outer_state),
                             (
-                                &b64_prefix,
-                                &rem_raw,
+                                batch_b64_prefix,
+                                batch_rem_raw,
                                 prefix_byte_off,
                                 b64_prefix_len,
                                 rem_raw_len,
@@ -1361,7 +1342,39 @@ impl JwtTlsScratch {
                             out,
                         )
                     };
+                    if i == len {
+                        out.truncate(i);
+                        return;
+                    }
                 }
+            }
+        }
+        let mut b64_prefix: [u8; BATCH_B64_PREFIX_BUF_LEN] = [0u8; BATCH_B64_PREFIX_BUF_LEN];
+        let rem_raw: [u8; 2] = {
+            let Self {
+                batch_b64_prefix,
+                batch_rem_raw,
+                ..
+            } = self;
+            // SAFETY: `b64_prefix_len >= 37 >= 32` and `<= BATCH_B64_PREFIX_BUF_LEN`.
+            unsafe {
+                copy_prefix_bytes_inline(
+                    batch_b64_prefix.as_ptr(),
+                    b64_prefix.as_mut_ptr(),
+                    b64_prefix_len,
+                );
+            }
+            *batch_rem_raw
+        };
+        let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+            [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+        let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `rem_raw_len <= 2 <= STACK_JSON_BUF_LEN`.
+        unsafe {
+            let mut r: usize = 0;
+            while r < rem_raw_len {
+                *tail_ptr.add(r) = rem_raw[r];
+                r += 1;
             }
         }
         out.truncate(i);
@@ -1626,54 +1639,6 @@ impl JwtTlsScratch {
         // SAFETY: ARMv8 `sha2` is guaranteed on this target, `rem_raw_len <= 2 <= 40 <= STACK_JSON_BUF_LEN`.
         unsafe {
             let mut i: usize = 0;
-            let prefix_rem: usize = b64_prefix_len - prefix_byte_off;
-            if (16..32).contains(&prefix_rem) {
-                let first_sub_len: usize = subjects[0].as_ref().len();
-                let first_raw_l: usize = rem_raw_len + first_sub_len + JSON_SUB_LAST_SUFFIX.len();
-                let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
-                if first_sub_len >= 16 && first_raw_l <= 24 && prefix_rem + first_enc_len < 56 {
-                    i = encode_sign_flat_uniform_w0_short56_aarch64(
-                        subjects,
-                        (prefix_inner_state, outer_state),
-                        (
-                            b64_prefix,
-                            rem_raw,
-                            prefix_byte_off,
-                            b64_prefix_len,
-                            rem_raw_len,
-                        ),
-                        first_sub_len,
-                        out_buf,
-                        out_ranges,
-                    );
-                    if i + 4 > len {
-                        return i;
-                    }
-                }
-            } else if (32..48).contains(&prefix_rem) {
-                let first_sub_len: usize = subjects[0].as_ref().len();
-                let first_raw_l: usize = rem_raw_len + first_sub_len + JSON_SUB_LAST_SUFFIX.len();
-                let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
-                if first_sub_len > 0 && prefix_rem + first_enc_len < 56 {
-                    i = encode_sign_flat_uniform_w01_short56_aarch64(
-                        subjects,
-                        (prefix_inner_state, outer_state),
-                        (
-                            b64_prefix,
-                            rem_raw,
-                            prefix_byte_off,
-                            b64_prefix_len,
-                            rem_raw_len,
-                        ),
-                        first_sub_len,
-                        out_buf,
-                        out_ranges,
-                    );
-                    if i + 4 > len {
-                        return i;
-                    }
-                }
-            }
             let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
             let in_abcd: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr());
             let in_efgh: uint32x4_t = vld1q_u32(prefix_inner_state.as_ptr().add(4));
@@ -2135,8 +2100,6 @@ impl JwtTlsScratch {
             }
             return;
         }
-        let mut b64_prefix: [u8; BATCH_B64_PREFIX_BUF_LEN] = [0u8; BATCH_B64_PREFIX_BUF_LEN];
-        let mut rem_raw: [u8; 2] = [0u8; 2];
         let (
             prefix_inner_state,
             outer_state,
@@ -2144,14 +2107,8 @@ impl JwtTlsScratch {
             b64_prefix_len,
             rem_raw_len,
             max_sub_len,
-        ): ([u32; 8], [u32; 8], usize, usize, usize, usize) = self.prepare_batch_prefix_template(
-            iss_bytes,
-            exp,
-            now,
-            key,
-            &mut b64_prefix,
-            &mut rem_raw,
-        );
+        ): ([u32; 8], [u32; 8], usize, usize, usize, usize) =
+            self.prepare_batch_prefix_template(iss_bytes, exp, now, key);
         let est_tok_len: usize = b64_prefix_len
             + Self::b64url_encoded_len(rem_raw_len + 32 + JSON_SUB_LAST_SUFFIX.len())
             + 1
@@ -2160,41 +2117,125 @@ impl JwtTlsScratch {
         #[cfg(target_arch = "aarch64")]
         #[cfg(target_endian = "little")]
         #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-        let mut i: usize = unsafe {
-            self.encode_standard_hs256_flat_batch_4_aarch64(
-                subjects,
-                (iss, exp, now, key),
-                (
-                    &prefix_inner_state,
-                    &outer_state,
-                    prefix_byte_off,
-                    b64_prefix_len,
-                    rem_raw_len,
-                    max_sub_len,
-                ),
-                (&b64_prefix, &rem_raw),
-                out_buf,
-                out_ranges,
-            )
+        let mut i: usize = {
+            let prefix_rem: usize = b64_prefix_len - prefix_byte_off;
+            let mut fast_done: usize = 0;
+            {
+                let Self {
+                    batch_b64_prefix,
+                    batch_rem_raw,
+                    ..
+                } = self;
+                if (16..32).contains(&prefix_rem) {
+                    let first_sub_len: usize = subjects[0].as_ref().len();
+                    let first_raw_l: usize =
+                        rem_raw_len + first_sub_len + JSON_SUB_LAST_SUFFIX.len();
+                    let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
+                    if first_sub_len >= 16 && first_raw_l <= 24 && prefix_rem + first_enc_len < 56 {
+                        // SAFETY: ARMv8 `sha2` is guaranteed on this target and all preconditions are verified above.
+                        fast_done = unsafe {
+                            encode_sign_flat_uniform_w0_short56_aarch64(
+                                subjects,
+                                (&prefix_inner_state, &outer_state),
+                                (
+                                    batch_b64_prefix,
+                                    batch_rem_raw,
+                                    prefix_byte_off,
+                                    b64_prefix_len,
+                                    rem_raw_len,
+                                ),
+                                first_sub_len,
+                                out_buf,
+                                out_ranges,
+                            )
+                        };
+                        if fast_done == len {
+                            return;
+                        }
+                    }
+                } else if (32..48).contains(&prefix_rem) {
+                    let first_sub_len: usize = subjects[0].as_ref().len();
+                    let first_raw_l: usize =
+                        rem_raw_len + first_sub_len + JSON_SUB_LAST_SUFFIX.len();
+                    let first_enc_len: usize = Self::b64url_encoded_len(first_raw_l);
+                    if first_sub_len > 0 && prefix_rem + first_enc_len < 56 {
+                        // SAFETY: ARMv8 `sha2` is guaranteed on this target and all preconditions are verified above.
+                        fast_done = unsafe {
+                            encode_sign_flat_uniform_w01_short56_aarch64(
+                                subjects,
+                                (&prefix_inner_state, &outer_state),
+                                (
+                                    batch_b64_prefix,
+                                    batch_rem_raw,
+                                    prefix_byte_off,
+                                    b64_prefix_len,
+                                    rem_raw_len,
+                                ),
+                                first_sub_len,
+                                out_buf,
+                                out_ranges,
+                            )
+                        };
+                        if fast_done == len {
+                            return;
+                        }
+                    }
+                }
+            }
+            if fast_done + 4 > len {
+                fast_done
+            } else {
+                let mut b64_prefix: [u8; BATCH_B64_PREFIX_BUF_LEN] =
+                    [0u8; BATCH_B64_PREFIX_BUF_LEN];
+                let rem_raw: [u8; 2] = {
+                    let Self {
+                        batch_b64_prefix,
+                        batch_rem_raw,
+                        ..
+                    } = self;
+                    // SAFETY: `b64_prefix_len >= 37 >= 32` and `<= BATCH_B64_PREFIX_BUF_LEN`.
+                    unsafe {
+                        copy_prefix_bytes_inline(
+                            batch_b64_prefix.as_ptr(),
+                            b64_prefix.as_mut_ptr(),
+                            b64_prefix_len,
+                        );
+                    }
+                    *batch_rem_raw
+                };
+                // SAFETY: ARMv8 `sha2` is guaranteed on this target and prefix buffers are initialized.
+                fast_done
+                    + unsafe {
+                        self.encode_standard_hs256_flat_batch_4_aarch64(
+                            &subjects[fast_done..],
+                            (iss, exp, now, key),
+                            (
+                                &prefix_inner_state,
+                                &outer_state,
+                                prefix_byte_off,
+                                b64_prefix_len,
+                                rem_raw_len,
+                                max_sub_len,
+                            ),
+                            (&b64_prefix, &rem_raw),
+                            out_buf,
+                            out_ranges,
+                        )
+                    }
+            }
         };
         #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
         #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
         let mut i: usize = {
-            let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
-                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
-            let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
-            // SAFETY: `rem_raw_len <= 2 <= STACK_JSON_BUF_LEN`.
-            unsafe {
-                let mut r: usize = 0;
-                while r < rem_raw_len {
-                    *tail_ptr.add(r) = rem_raw[r];
-                    r += 1;
-                }
-            }
             let mut idx: usize = 0;
             #[cfg(target_arch = "x86_64")]
             #[cfg(any(target_feature = "sha", not(debug_assertions)))]
             {
+                let Self {
+                    batch_b64_prefix,
+                    batch_rem_raw,
+                    ..
+                } = self;
                 let prefix_rem: usize = b64_prefix_len - prefix_byte_off;
                 if (16..32).contains(&prefix_rem) && x86_sha_available() {
                     let first_sub_len: usize = subjects[0].as_ref().len();
@@ -2208,8 +2249,8 @@ impl JwtTlsScratch {
                                 subjects,
                                 (&prefix_inner_state, &outer_state),
                                 (
-                                    &b64_prefix,
-                                    &rem_raw,
+                                    batch_b64_prefix,
+                                    batch_rem_raw,
                                     prefix_byte_off,
                                     b64_prefix_len,
                                     rem_raw_len,
@@ -2219,7 +2260,38 @@ impl JwtTlsScratch {
                                 out_ranges,
                             )
                         };
+                        if idx == len {
+                            return;
+                        }
                     }
+                }
+            }
+            let mut b64_prefix: [u8; BATCH_B64_PREFIX_BUF_LEN] = [0u8; BATCH_B64_PREFIX_BUF_LEN];
+            let rem_raw: [u8; 2] = {
+                let Self {
+                    batch_b64_prefix,
+                    batch_rem_raw,
+                    ..
+                } = self;
+                // SAFETY: `b64_prefix_len >= 37 >= 32` and `<= BATCH_B64_PREFIX_BUF_LEN`.
+                unsafe {
+                    copy_prefix_bytes_inline(
+                        batch_b64_prefix.as_ptr(),
+                        b64_prefix.as_mut_ptr(),
+                        b64_prefix_len,
+                    );
+                }
+                *batch_rem_raw
+            };
+            let mut tail_chunk_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            let tail_ptr: *mut u8 = tail_chunk_buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `rem_raw_len <= 2 <= STACK_JSON_BUF_LEN`.
+            unsafe {
+                let mut r: usize = 0;
+                while r < rem_raw_len {
+                    *tail_ptr.add(r) = rem_raw[r];
+                    r += 1;
                 }
             }
             while idx + 4 <= len {
@@ -3563,12 +3635,16 @@ impl JwtService {
                     let min_d2: usize = d2_0.min(d2_1).min(d2_2).min(d2_3);
                     let shared_64: bool = min_d2 >= SHA256_BLOCK_LEN
                         && unsafe {
-                            eq_64_bytes(b0.as_ptr(), b1.as_ptr())
-                                && eq_64_bytes(b0.as_ptr(), b2.as_ptr())
-                                && eq_64_bytes(b0.as_ptr(), b3.as_ptr())
+                            eq_32_bytes(b0.as_ptr().add(32), b1.as_ptr().add(32))
+                                && eq_32_bytes(b0.as_ptr().add(32), b2.as_ptr().add(32))
+                                && eq_32_bytes(b0.as_ptr().add(32), b3.as_ptr().add(32))
                         };
                     let ok_quad: [bool; 4] = if shared_64 {
-                        if !(has_p64 && unsafe { eq_64_bytes(b0.as_ptr(), cached_p64.as_ptr()) }) {
+                        if !(has_p64
+                            && unsafe {
+                                eq_32_bytes(b0.as_ptr().add(32), cached_p64.as_ptr().add(32))
+                            })
+                        {
                             cached_p64.copy_from_slice(&b0[..SHA256_BLOCK_LEN]);
                             let (st, _): ([u32; 8], usize) =
                                 sha256_absorb_prefix_blocks(&inner_copy, &cached_p64);
@@ -4524,7 +4600,7 @@ impl JwtService {
     ///
     /// # Arguments
     ///
-    /// - `(&str, &[u8], bool)` - `(raw_token, payload_b64, sig_ok)` tuple.
+    /// - `(&str, &[u8], bool, bool)` - `(raw_token, payload_b64, sig_ok, known_prefix_hit)` tuple.
     /// - `&mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN]` - Reusable stack decode scratch buffer.
     /// - `(&Validation, u64, Option<Option<&[u8]>>)` - `(validation, now, hoisted_iss)` validation context.
     /// - `ExtraBatchB64Ctx<'_>` - Preloaded Base64URL decode tables, 64-byte prefix decode cache, and learned batch schema cache.
@@ -4533,7 +4609,7 @@ impl JwtService {
     #[inline(always)]
     fn push_verified_extra_borrowed<R, F>(
         &self,
-        item: (&str, &[u8], bool),
+        item: (&str, &[u8], bool, bool),
         stack_buf: &mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN],
         ctx: (&Validation, u64, Option<Option<&[u8]>>),
         b64_ctx: ExtraBatchB64Ctx<'_>,
@@ -4542,24 +4618,22 @@ impl JwtService {
     ) where
         F: FnMut(&ExtraClaimsRef<'_>) -> R,
     {
-        let (tok_s, payload_b64, sig_ok): (&str, &[u8], bool) = item;
+        let (tok_s, payload_b64, sig_ok, known_prefix_hit): (&str, &[u8], bool, bool) = item;
         let (validation, now, hoisted_iss): (&Validation, u64, Option<Option<&[u8]>>) = ctx;
-        let (b64_luts, b64_prefix_cache, schema_cache): (
-            NeonB64DecodeLuts,
-            &mut ([u8; 64], [u8; 48], bool),
-            &mut ExtraBatchSchemaCache,
-        ) = b64_ctx;
+        let (b64_luts, b64_prefix_cache, schema_cache): ExtraBatchB64Ctx<'_> = b64_ctx;
         let mut handled: Option<Result<R, JwtValidationError>> = None;
         if sig_ok && payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
-            let cached_dec48: Option<&[u8; 48]> = if b64_prefix_cache.2
-                && payload_b64.len() >= 64
-                && unsafe { eq_64_bytes(payload_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) }
+            let cached_dec48: Option<&[u8; 48]> = if known_prefix_hit
+                || (b64_prefix_cache.2
+                    && payload_b64.len() >= 64
+                    && unsafe { eq_64_bytes(payload_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) })
             {
                 Some(&b64_prefix_cache.1)
             } else {
                 None
             };
             let prefix_hit: bool = cached_dec48.is_some();
+            let skip_copy: bool = prefix_hit && b64_prefix_cache.3;
             // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
             if let Some((decoded_len, plain_ascii)) = unsafe {
                 b64url_decode_raw_plain_prefix_with_luts(
@@ -4567,15 +4641,21 @@ impl JwtService {
                     stack_buf.as_mut_ptr().cast::<u8>(),
                     b64_luts,
                     cached_dec48,
+                    skip_copy,
                 )
             } {
                 // SAFETY: `b64url_decode_raw_plain_prefix_with_luts` initialized `decoded_len` bytes at `stack_buf`.
                 let payload_slice: &[u8] =
                     unsafe { slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len) };
-                if !b64_prefix_cache.2 && plain_ascii && payload_b64.len() >= 64 {
+                if prefix_hit {
+                    b64_prefix_cache.3 = true;
+                } else if !b64_prefix_cache.2 && plain_ascii && payload_b64.len() >= 64 {
                     b64_prefix_cache.0.copy_from_slice(&payload_b64[..64]);
                     b64_prefix_cache.1.copy_from_slice(&payload_slice[..48]);
                     b64_prefix_cache.2 = true;
+                    b64_prefix_cache.3 = true;
+                } else {
+                    b64_prefix_cache.3 = false;
                 }
                 let mut staged: [MaybeUninit<(&str, ExtraClaimValueRef<'_>)>; EXTRA_STACK_SLOTS] =
                     [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
@@ -4711,13 +4791,22 @@ impl JwtService {
             #[cfg(target_endian = "little")]
             #[cfg(any(target_feature = "sha2", target_os = "macos"))]
             let mut cached_pre64: Option<Sha256W01Pre> = None;
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_w012: [u8; 48] = [0u8; 48];
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_pre64_w012: Option<Sha256W012Pre> = None;
             #[cfg(target_arch = "x86_64")]
             #[cfg(any(target_feature = "sha", not(debug_assertions)))]
             let mut cached_w01_x86: [u8; 32] = [0u8; 32];
             #[cfg(target_arch = "x86_64")]
             #[cfg(any(target_feature = "sha", not(debug_assertions)))]
             let mut cached_pre64_x86: Option<Sha256W01PreX86> = None;
-            let mut b64_prefix_cache: ([u8; 64], [u8; 48], bool) = ([0u8; 64], [0u8; 48], false);
+            let mut b64_prefix_cache: ([u8; 64], [u8; 48], bool, bool) =
+                ([0u8; 64], [0u8; 48], false, false);
             let mut schema_cache: ExtraBatchSchemaCache = ExtraBatchSchemaCache {
                 valid: false,
                 sub_ge_48: false,
@@ -4751,10 +4840,11 @@ impl JwtService {
                     let min_d2: usize = d2_0.min(d2_1).min(d2_2).min(d2_3);
                     let shared_64: bool = min_d2 >= SHA256_BLOCK_LEN
                         && unsafe {
-                            eq_64_bytes(b0.as_ptr(), b1.as_ptr())
-                                & eq_64_bytes(b0.as_ptr(), b2.as_ptr())
-                                & eq_64_bytes(b0.as_ptr(), b3.as_ptr())
+                            eq_32_bytes(b0.as_ptr().add(32), b1.as_ptr().add(32))
+                                & eq_32_bytes(b0.as_ptr().add(32), b2.as_ptr().add(32))
+                                & eq_32_bytes(b0.as_ptr().add(32), b3.as_ptr().add(32))
                         };
+                    let mut quad_b64_prefix_shared: bool = false;
                     let ok_quad: [bool; 4] = if shared_64 {
                         let shared_96: bool = min_d2 >= SHA256_BLOCK_LEN * 2
                             && unsafe {
@@ -4783,6 +4873,7 @@ impl JwtService {
                                 )
                             };
                         if shared_128 {
+                            quad_b64_prefix_shared = true;
                             if !(has_p128
                                 && unsafe { eq_128_bytes(b0.as_ptr(), cached_p128.as_ptr()) })
                             {
@@ -4806,7 +4897,9 @@ impl JwtService {
                             )
                         } else {
                             if !(has_p64
-                                && unsafe { eq_64_bytes(b0.as_ptr(), cached_p64.as_ptr()) })
+                                && unsafe {
+                                    eq_32_bytes(b0.as_ptr().add(32), cached_p64.as_ptr().add(32))
+                                })
                             {
                                 cached_p64.copy_from_slice(&b0[..SHA256_BLOCK_LEN]);
                                 let (st, _): ([u32; 8], usize) =
@@ -4818,6 +4911,7 @@ impl JwtService {
                                 #[cfg(any(target_feature = "sha2", target_os = "macos"))]
                                 {
                                     cached_pre64 = None;
+                                    cached_pre64_w012 = None;
                                 }
                                 #[cfg(target_arch = "x86_64")]
                                 #[cfg(any(target_feature = "sha", not(debug_assertions)))]
@@ -4830,50 +4924,114 @@ impl JwtService {
                             #[cfg(any(target_feature = "sha2", target_os = "macos"))]
                             {
                                 if shared_96 {
-                                    let pre: Sha256W01Pre = match cached_pre64 {
-                                        Some(p)
-                                            if unsafe {
-                                                eq_32_bytes(
-                                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
-                                                    cached_w01.as_ptr(),
-                                                )
-                                            } =>
-                                        {
-                                            p
-                                        }
-                                        _ => {
-                                            cached_w01.copy_from_slice(
-                                                &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 32],
-                                            );
-                                            let p: Sha256W01Pre = unsafe {
-                                                let in_abcd: uint32x4_t =
-                                                    vld1q_u32(cached_st64.as_ptr());
-                                                let in_efgh: uint32x4_t =
-                                                    vld1q_u32(cached_st64.as_ptr().add(4));
-                                                sha256_precompute_w01_aarch64(
-                                                    (in_abcd, in_efgh),
-                                                    cached_w01.as_ptr(),
-                                                    black_box(SHA256_K.as_ptr()),
-                                                )
-                                            };
-                                            cached_pre64 = Some(p);
-                                            p
-                                        }
-                                    };
-                                    unsafe {
-                                        hmac_sha256_verify_b64_batch_4_prefixed_w01_aarch64(
-                                            &cached_st64,
-                                            pre,
-                                            &outer_copy,
-                                            SHA256_BLOCK_LEN,
-                                            [
-                                                &b0[SHA256_BLOCK_LEN..d2_0],
-                                                &b1[SHA256_BLOCK_LEN..d2_1],
-                                                &b2[SHA256_BLOCK_LEN..d2_2],
-                                                &b3[SHA256_BLOCK_LEN..d2_3],
-                                            ],
-                                            [sig0, sig1, sig2, sig3],
+                                    let shared_112: bool = unsafe {
+                                        eq_16_bytes(
+                                            b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                            b1.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                        ) & eq_16_bytes(
+                                            b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                            b2.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                        ) & eq_16_bytes(
+                                            b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                            b3.as_ptr().add(SHA256_BLOCK_LEN + 32),
                                         )
+                                    };
+                                    if shared_112 {
+                                        quad_b64_prefix_shared = true;
+                                        let pre12: Sha256W012Pre = match cached_pre64_w012 {
+                                            Some(p)
+                                                if unsafe {
+                                                    eq_32_bytes(
+                                                        b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                                        cached_w012.as_ptr(),
+                                                    ) && eq_16_bytes(
+                                                        b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                                        cached_w012.as_ptr().add(32),
+                                                    )
+                                                } =>
+                                            {
+                                                p
+                                            }
+                                            _ => {
+                                                cached_w012.copy_from_slice(
+                                                    &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 48],
+                                                );
+                                                let p: Sha256W012Pre = unsafe {
+                                                    let in_abcd: uint32x4_t =
+                                                        vld1q_u32(cached_st64.as_ptr());
+                                                    let in_efgh: uint32x4_t =
+                                                        vld1q_u32(cached_st64.as_ptr().add(4));
+                                                    sha256_precompute_w012_aarch64(
+                                                        (in_abcd, in_efgh),
+                                                        cached_w012.as_ptr(),
+                                                        black_box(SHA256_K.as_ptr()),
+                                                    )
+                                                };
+                                                cached_pre64_w012 = Some(p);
+                                                p
+                                            }
+                                        };
+                                        unsafe {
+                                            hmac_sha256_verify_b64_batch_4_prefixed_w012_aarch64(
+                                                &cached_st64,
+                                                pre12,
+                                                &outer_copy,
+                                                SHA256_BLOCK_LEN,
+                                                [
+                                                    &b0[SHA256_BLOCK_LEN..d2_0],
+                                                    &b1[SHA256_BLOCK_LEN..d2_1],
+                                                    &b2[SHA256_BLOCK_LEN..d2_2],
+                                                    &b3[SHA256_BLOCK_LEN..d2_3],
+                                                ],
+                                                [sig0, sig1, sig2, sig3],
+                                            )
+                                        }
+                                    } else {
+                                        let pre: Sha256W01Pre = match cached_pre64 {
+                                            Some(p)
+                                                if unsafe {
+                                                    eq_32_bytes(
+                                                        b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                                        cached_w01.as_ptr(),
+                                                    )
+                                                } =>
+                                            {
+                                                p
+                                            }
+                                            _ => {
+                                                cached_w01.copy_from_slice(
+                                                    &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 32],
+                                                );
+                                                let p: Sha256W01Pre = unsafe {
+                                                    let in_abcd: uint32x4_t =
+                                                        vld1q_u32(cached_st64.as_ptr());
+                                                    let in_efgh: uint32x4_t =
+                                                        vld1q_u32(cached_st64.as_ptr().add(4));
+                                                    sha256_precompute_w01_aarch64(
+                                                        (in_abcd, in_efgh),
+                                                        cached_w01.as_ptr(),
+                                                        black_box(SHA256_K.as_ptr()),
+                                                    )
+                                                };
+                                                cached_pre64 = Some(p);
+                                                p
+                                            }
+                                        };
+                                        unsafe {
+                                            hmac_sha256_verify_b64_batch_4_prefixed_w01_aarch64(
+                                                &cached_st64,
+                                                pre,
+                                                &outer_copy,
+                                                SHA256_BLOCK_LEN,
+                                                [
+                                                    &b0[SHA256_BLOCK_LEN..d2_0],
+                                                    &b1[SHA256_BLOCK_LEN..d2_1],
+                                                    &b2[SHA256_BLOCK_LEN..d2_2],
+                                                    &b3[SHA256_BLOCK_LEN..d2_3],
+                                                ],
+                                                [sig0, sig1, sig2, sig3],
+                                            )
+                                        }
                                     }
                                 } else {
                                     hmac_sha256_verify_b64_batch_4_prefixed(
@@ -4978,11 +5136,15 @@ impl JwtService {
                             [sig0, sig1, sig2, sig3],
                         )
                     };
-                    let payloads: [(&str, &[u8], bool); 4] = [
-                        (s0, &b0[d1_0 + 1..d2_0], ok_quad[0]),
-                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1]),
-                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2]),
-                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3]),
+                    let p0_b64: &[u8] = &b0[d1_0 + 1..d2_0];
+                    let quad_known_hit: bool = quad_b64_prefix_shared
+                        && b64_prefix_cache.2
+                        && unsafe { eq_64_bytes(p0_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) };
+                    let payloads: [(&str, &[u8], bool, bool); 4] = [
+                        (s0, p0_b64, ok_quad[0], quad_known_hit),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1], quad_known_hit),
+                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2], quad_known_hit),
+                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3], quad_known_hit),
                     ];
                     for item in payloads {
                         self.push_verified_extra_borrowed(
@@ -5017,9 +5179,9 @@ impl JwtService {
                         [&b0[..d2_0], &b1[..d2_1]],
                         [sig0, sig1],
                     );
-                    let payloads: [(&str, &[u8], bool); 2] = [
-                        (s0, &b0[d1_0 + 1..d2_0], ok_pair[0]),
-                        (s1, &b1[d1_1 + 1..d2_1], ok_pair[1]),
+                    let payloads: [(&str, &[u8], bool, bool); 2] = [
+                        (s0, &b0[d1_0 + 1..d2_0], ok_pair[0], false),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_pair[1], false),
                     ];
                     for item in payloads {
                         self.push_verified_extra_borrowed(

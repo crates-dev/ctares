@@ -9,10 +9,7 @@ pub(crate) type BorrowedExtraScan<'a> = (&'a str, &'a str, usize, usize, bool, u
 
 /// Preloaded AArch64 NEON Base64URL decode and plain-ASCII validation register tables.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) type NeonB64DecodeLuts = (
-    (uint8x16_t, uint8x16_t, uint8x16_t),
-    (uint8x16_t, int8x16_t),
-);
+pub(crate) type NeonB64DecodeLuts = ((uint8x16x4_t, uint8x16_t), (uint8x16_t, int8x16_t));
 
 /// Preloaded AArch64 NEON Base64URL short-tail encode register tables.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -67,9 +64,9 @@ pub(crate) type Sha256W01PreX86 = (__m128i, __m128i, __m128i, __m128i);
 #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 pub(crate) type NeonB64DecodeLuts = u8;
 
-/// Borrowed Base64URL decode tables, 64-byte prefix cache, and schema cache for extra-claims batch validation.
+/// Borrowed Base64URL decode tables, 64-byte prefix cache (`(b64, dec48, valid, stack_has_prefix)`), and schema cache for extra-claims batch validation.
 pub(crate) type ExtraBatchB64Ctx<'a> = (
     NeonB64DecodeLuts,
-    &'a mut ([u8; 64], [u8; 48], bool),
+    &'a mut ([u8; 64], [u8; 48], bool, bool),
     &'a mut ExtraBatchSchemaCache,
 );

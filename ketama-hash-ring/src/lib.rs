@@ -12,10 +12,12 @@ pub use {hash::*, maglev::*, ring::*};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
     uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u32, vaddq_u64, vaddvq_u8, vaddvq_u16,
-    vandq_u8, vandq_u16, vcltq_u64, vdupq_n_u32, vdupq_n_u64, veorq_u32, veorq_u64, vgetq_lane_u64,
-    vld1q_u8, vld1q_u16, vld1q_u32, vld1q_u64, vmaxvq_u32, vorrq_u32, vreinterpretq_u8_u16,
+    vandq_u8, vandq_u16, vandq_u32, vcltq_u32, vcltq_u64, vdupq_n_u32, vdupq_n_u64, veorq_u32,
+    veorq_u64, vget_low_u32, vgetq_lane_u32, vgetq_lane_u64, vld1q_u8, vld1q_u16, vld1q_u32,
+    vld1q_u64, vmaxvq_u32, vmull_high_u32, vmull_u32, vorrq_u32, vpaddq_u32, vreinterpretq_u8_u16,
     vreinterpretq_u8_u64, vreinterpretq_u16_u32, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
-    vsetq_lane_u64, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32,
+    vreinterpretq_u64_u32, vsetq_lane_u64, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32, vuzp1q_u64,
+    vuzp2q_u32,
 };
 #[cfg(target_arch = "aarch64")]
 #[cfg(any(target_feature = "aes", target_os = "macos"))]

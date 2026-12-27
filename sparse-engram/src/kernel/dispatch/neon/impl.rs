@@ -627,6 +627,81 @@ impl BitPlaneMatrix {
         }
     }
 
+    /// Reduces eight pre-scaled `16B` byte offsets for two independent queries into `(a0, a1)` and `(b0, b1)` and returns both bit-2 carry pairs.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Half-block base pointer inside a `16B`-striped L1D half-tile.
+    /// - `&[u16; 8]` - Eight pre-scaled `u16` byte offsets for query A.
+    /// - `&[u16; 8]` - Eight pre-scaled `u16` byte offsets for query B.
+    /// - `&mut (uint64x2_t, uint64x2_t)` - Bit-0 and bit-1 accumulators `(a0, a1)` for query A.
+    /// - `&mut (uint64x2_t, uint64x2_t)` - Bit-0 and bit-1 accumulators `(b0, b1)` for query B.
+    ///
+    /// # Returns
+    ///
+    /// - `((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t))` - Bit-2 carry pairs `((d0a, d1a), (d0b, d1b))`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
+    #[inline]
+    unsafe fn neon_sat4_2q_stage8_128(
+        base: *const u8,
+        oct_a: &[u16; 8],
+        oct_b: &[u16; 8],
+        acc_a: &mut (uint64x2_t, uint64x2_t),
+        acc_b: &mut (uint64x2_t, uint64x2_t),
+    ) -> ((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t)) {
+        // SAFETY: Caller guarantees every pre-scaled byte offset stays in bounds of `base`.
+        unsafe {
+            let pa: *const u64 = oct_a.as_ptr().cast::<u64>();
+            let pb: *const u64 = oct_b.as_ptr().cast::<u64>();
+            let loa: u64 = pa.read_unaligned();
+            let hia: u64 = pa.add(1).read_unaligned();
+            let lob: u64 = pb.read_unaligned();
+            let hib: u64 = pb.add(1).read_unaligned();
+            let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                acc_a.0,
+                Self::neon_load_packed32_half(base, (loa & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((loa >> 16) & 0xFFFF) as usize),
+            );
+            let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                acc_b.0,
+                Self::neon_load_packed32_half(base, (lob & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((lob >> 16) & 0xFFFF) as usize),
+            );
+            let (s1a, c1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((loa >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (loa >> 48) as usize),
+                Self::neon_load_packed32_half(base, (hia & 0xFFFF) as usize),
+            );
+            let (s1b, c1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((lob >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (lob >> 48) as usize),
+                Self::neon_load_packed32_half(base, (hib & 0xFFFF) as usize),
+            );
+            let (t0a, d0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(acc_a.1, c0a, c1a);
+            let (t0b, d0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(acc_b.1, c0b, c1b);
+            let (s2a, c2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((hia >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((hia >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (hia >> 48) as usize),
+            );
+            let (s2b, c2b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((hib >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((hib >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (hib >> 48) as usize),
+            );
+            let (a0, c3a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0a, s1a, s2a);
+            let (b0, c3b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0b, s1b, s2b);
+            acc_a.0 = a0;
+            acc_b.0 = b0;
+            let (a1, d1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(t0a, c2a, c3a);
+            let (b1, d1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(t0b, c2b, c3b);
+            acc_a.1 = a1;
+            acc_b.1 = b1;
+            ((d0a, d1a), (d0b, d1b))
+        }
+    }
+
     /// Accumulates eight pre-scaled `32B` byte offsets for two independent queries `(acc_a, acc_b)` simultaneously in lockstep over one 128-doc half-block with zero NEON spills.
     ///
     /// # Arguments
@@ -648,52 +723,14 @@ impl BitPlaneMatrix {
     ) {
         // SAFETY: Caller guarantees every pre-scaled byte offset stays in bounds of `base`.
         unsafe {
-            let pa: *const u64 = oct_a.as_ptr().cast::<u64>();
-            let pb: *const u64 = oct_b.as_ptr().cast::<u64>();
-            let loa: u64 = pa.read_unaligned();
-            let hia: u64 = pa.add(1).read_unaligned();
-            let lob: u64 = pb.read_unaligned();
-            let hib: u64 = pb.add(1).read_unaligned();
-            let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                acc_a[0],
-                Self::neon_load_packed32_half(base, (loa & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((loa >> 16) & 0xFFFF) as usize),
-            );
-            let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                acc_b[0],
-                Self::neon_load_packed32_half(base, (lob & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((lob >> 16) & 0xFFFF) as usize),
-            );
-            let (s1a, c1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, ((loa >> 32) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, (loa >> 48) as usize),
-                Self::neon_load_packed32_half(base, (hia & 0xFFFF) as usize),
-            );
-            let (s1b, c1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, ((lob >> 32) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, (lob >> 48) as usize),
-                Self::neon_load_packed32_half(base, (hib & 0xFFFF) as usize),
-            );
-            let (t0a, d0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(acc_a[1], c0a, c1a);
-            let (t0b, d0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(acc_b[1], c0b, c1b);
-            let (s2a, c2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, ((hia >> 16) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((hia >> 32) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, (hia >> 48) as usize),
-            );
-            let (s2b, c2b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, ((hib >> 16) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((hib >> 32) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, (hib >> 48) as usize),
-            );
-            let (a0, c3a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0a, s1a, s2a);
-            let (b0, c3b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0b, s1b, s2b);
-            acc_a[0] = a0;
-            acc_b[0] = b0;
-            let (a1, d1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(t0a, c2a, c3a);
-            let (b1, d1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(t0b, c2b, c3b);
-            acc_a[1] = a1;
-            acc_b[1] = b1;
+            let mut ab01_a: (uint64x2_t, uint64x2_t) = (acc_a[0], acc_a[1]);
+            let mut ab01_b: (uint64x2_t, uint64x2_t) = (acc_b[0], acc_b[1]);
+            let ((d0a, d1a), (d0b, d1b)): ((uint64x2_t, uint64x2_t), (uint64x2_t, uint64x2_t)) =
+                Self::neon_sat4_2q_stage8_128(base, oct_a, oct_b, &mut ab01_a, &mut ab01_b);
+            acc_a[0] = ab01_a.0;
+            acc_a[1] = ab01_a.1;
+            acc_b[0] = ab01_b.0;
+            acc_b[1] = ab01_b.1;
             let (a2, e0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(acc_a[2], d0a, d1a);
             let (b2, e0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(acc_b[2], d0b, d1b);
             acc_a[2] = a2;
@@ -946,12 +983,109 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Initializes and accumulates two 32-bit queries interleaved into one contiguous 128-byte cache line `[qa0..8, qb0..8, qa8..16, qb8..16, qa16..24, qb16..24, qa24..32, qb24..32]` with zero slice indirection or length branches.
+    /// Initializes two saturating 4-plane NEON accumulators (`[a0, a1, a2, ge8]`) from 15 pre-scaled byte offsets per query using an exact 11-CSA (`33`-op) Harley-Seal 15:4 compressor with zero spills.
     ///
     /// # Arguments
     ///
     /// - `*const u8` - Half-block base pointer inside a `16B`-striped L1D half-tile.
-    /// - `&[u16; 64]` - Contiguous interleaved pre-scaled `u16` byte offsets for `(qa, qb)`.
+    /// - `*const u16` - Pointer to at least 16 contiguous pre-scaled `u16` byte offsets for query A (first 15 consumed).
+    /// - `*const u16` - Pointer to at least 16 contiguous pre-scaled `u16` byte offsets for query B (first 15 consumed).
+    ///
+    /// # Returns
+    ///
+    /// - `([uint64x2_t; 4], [uint64x2_t; 4])` - Exact 4-plane accumulators `(acc_a, acc_b)` holding counts in `0..=15`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
+    #[inline]
+    unsafe fn neon_init15_sat4_2q_128(
+        base: *const u8,
+        pa16: *const u16,
+        pb16: *const u16,
+    ) -> ([uint64x2_t; 4], [uint64x2_t; 4]) {
+        // SAFETY: Caller guarantees 16 readable `u16` entries at `pa16`/`pb16` and all first 15 offsets stay in bounds of `base`.
+        unsafe {
+            let pa: *const u64 = pa16.cast::<u64>();
+            let pb: *const u64 = pb16.cast::<u64>();
+            let la0: u64 = pa.read_unaligned();
+            let la1: u64 = pa.add(1).read_unaligned();
+            let lb0: u64 = pb.read_unaligned();
+            let lb1: u64 = pb.add(1).read_unaligned();
+            let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, (la0 & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((la0 >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((la0 >> 32) & 0xFFFF) as usize),
+            );
+            let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, (lb0 & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((lb0 >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((lb0 >> 32) & 0xFFFF) as usize),
+            );
+            let (s1a, c1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, (la0 >> 48) as usize),
+                Self::neon_load_packed32_half(base, (la1 & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((la1 >> 16) & 0xFFFF) as usize),
+            );
+            let (s1b, c1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, (lb0 >> 48) as usize),
+                Self::neon_load_packed32_half(base, (lb1 & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((lb1 >> 16) & 0xFFFF) as usize),
+            );
+            let la2: u64 = pa.add(2).read_unaligned();
+            let lb2: u64 = pb.add(2).read_unaligned();
+            let (s2a, c2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((la1 >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (la1 >> 48) as usize),
+                Self::neon_load_packed32_half(base, (la2 & 0xFFFF) as usize),
+            );
+            let (s2b, c2b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((lb1 >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (lb1 >> 48) as usize),
+                Self::neon_load_packed32_half(base, (lb2 & 0xFFFF) as usize),
+            );
+            let (u0a, c5a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0a, s1a, s2a);
+            let (u0b, c5b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0b, s1b, s2b);
+            let (t0a, d0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(c0a, c1a, c2a);
+            let (t0b, d0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(c0b, c1b, c2b);
+            let (s3a, c3a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((la2 >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((la2 >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (la2 >> 48) as usize),
+            );
+            let (s3b, c3b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, ((lb2 >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((lb2 >> 32) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, (lb2 >> 48) as usize),
+            );
+            let la3: u64 = pa.add(3).read_unaligned();
+            let lb3: u64 = pb.add(3).read_unaligned();
+            let (s4a, c4a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, (la3 & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((la3 >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((la3 >> 32) & 0xFFFF) as usize),
+            );
+            let (s4b, c4b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
+                Self::neon_load_packed32_half(base, (lb3 & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((lb3 >> 16) & 0xFFFF) as usize),
+                Self::neon_load_packed32_half(base, ((lb3 >> 32) & 0xFFFF) as usize),
+            );
+            let (a0, c6a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(u0a, s3a, s4a);
+            let (b0, c6b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(u0b, s3b, s4b);
+            let (t1a, d1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(c3a, c4a, c5a);
+            let (t1b, d1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(c3b, c4b, c5b);
+            let (a1, d2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(t0a, t1a, c6a);
+            let (b1, d2b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(t0b, t1b, c6b);
+            let (a2, a3): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(d0a, d1a, d2a);
+            let (b2, b3): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(d0b, d1b, d2b);
+            ([a0, a1, a2, a3], [b0, b1, b2, b3])
+        }
+    }
+
+    /// Initializes and accumulates two 32-bit queries packed contiguously `[qa0..32, qb0..32]` in one 128-byte cache line using a 15:4 + 8 + 8 + 1 Harley-Seal tree (`82` NEON ops/query).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Half-block base pointer inside a `16B`-striped L1D half-tile.
+    /// - `&[u16; 64]` - Contiguous pre-scaled `u16` byte offsets `[qa0..32, qb0..32]`.
     ///
     /// # Returns
     ///
@@ -965,63 +1099,37 @@ impl BitPlaneMatrix {
     ) -> ([uint64x2_t; 4], [uint64x2_t; 4]) {
         // SAFETY: Caller guarantees every pre-scaled byte offset in `p64` stays in bounds of `base`.
         unsafe {
-            let p: *const u64 = p64.as_ptr().cast::<u64>();
-            let loa: u64 = p.read_unaligned();
-            let hia: u64 = p.add(1).read_unaligned();
-            let lob: u64 = p.add(2).read_unaligned();
-            let hib: u64 = p.add(3).read_unaligned();
-            let (s0a, c0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, (loa & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((loa >> 16) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((loa >> 32) & 0xFFFF) as usize),
-            );
-            let (s0b, c0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, (lob & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((lob >> 16) & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((lob >> 32) & 0xFFFF) as usize),
-            );
-            let (s1a, c1a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, (loa >> 48) as usize),
-                Self::neon_load_packed32_half(base, (hia & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((hia >> 16) & 0xFFFF) as usize),
-            );
-            let (s1b, c1b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(
-                Self::neon_load_packed32_half(base, (lob >> 48) as usize),
-                Self::neon_load_packed32_half(base, (hib & 0xFFFF) as usize),
-                Self::neon_load_packed32_half(base, ((hib >> 16) & 0xFFFF) as usize),
-            );
-            let w6a: uint64x2_t =
-                Self::neon_load_packed32_half(base, ((hia >> 32) & 0xFFFF) as usize);
-            let w7a: uint64x2_t = Self::neon_load_packed32_half(base, (hia >> 48) as usize);
-            let w6b: uint64x2_t =
-                Self::neon_load_packed32_half(base, ((hib >> 32) & 0xFFFF) as usize);
-            let w7b: uint64x2_t = Self::neon_load_packed32_half(base, (hib >> 48) as usize);
-            let (s2a, c2a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0a, s1a, w6a);
-            let (s2b, c2b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(s0b, s1b, w6b);
-            let a0: uint64x2_t = veorq_u64(s2a, w7a);
-            let c3a: uint64x2_t = vandq_u64(s2a, w7a);
-            let b0: uint64x2_t = veorq_u64(s2b, w7b);
-            let c3b: uint64x2_t = vandq_u64(s2b, w7b);
-            let (t0a, d0a): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(c0a, c1a, c2a);
-            let (t0b, d0b): (uint64x2_t, uint64x2_t) = Self::neon_csa3_sat4(c0b, c1b, c2b);
-            let a1: uint64x2_t = veorq_u64(t0a, c3a);
-            let d1a: uint64x2_t = vandq_u64(t0a, c3a);
-            let b1: uint64x2_t = veorq_u64(t0b, c3b);
-            let d1b: uint64x2_t = vandq_u64(t0b, c3b);
-            let mut acc_a: [uint64x2_t; 4] = [a0, a1, veorq_u64(d0a, d1a), vandq_u64(d0a, d1a)];
-            let mut acc_b: [uint64x2_t; 4] = [b0, b1, veorq_u64(d0b, d1b), vandq_u64(d0b, d1b)];
             let p16: *const u16 = p64.as_ptr();
-            let mut off: usize = 16;
-            while off < 64 {
-                Self::neon_sat4_2q_add8_128(
-                    base,
-                    &*(p16.add(off).cast::<[u16; 8]>()),
-                    &*(p16.add(off + 8).cast::<[u16; 8]>()),
-                    &mut acc_a,
-                    &mut acc_b,
-                );
-                off += 16;
-            }
+            let (mut acc_a, mut acc_b): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                Self::neon_init15_sat4_2q_128(base, p16, p16.add(32));
+            Self::neon_sat4_2q_add8_128(
+                base,
+                &*(p16.add(15).cast::<[u16; 8]>()),
+                &*(p16.add(47).cast::<[u16; 8]>()),
+                &mut acc_a,
+                &mut acc_b,
+            );
+            Self::neon_sat4_2q_add8_128(
+                base,
+                &*(p16.add(23).cast::<[u16; 8]>()),
+                &*(p16.add(55).cast::<[u16; 8]>()),
+                &mut acc_a,
+                &mut acc_b,
+            );
+            let wa: uint64x2_t = Self::neon_load_packed32_half(base, usize::from(*p16.add(31)));
+            let wb: uint64x2_t = Self::neon_load_packed32_half(base, usize::from(*p16.add(63)));
+            let k1a: uint64x2_t = vandq_u64(acc_a[0], wa);
+            acc_a[0] = veorq_u64(acc_a[0], wa);
+            let k1b: uint64x2_t = vandq_u64(acc_b[0], wb);
+            acc_b[0] = veorq_u64(acc_b[0], wb);
+            let k2a: uint64x2_t = vandq_u64(acc_a[1], k1a);
+            acc_a[1] = veorq_u64(acc_a[1], k1a);
+            let k2b: uint64x2_t = vandq_u64(acc_b[1], k1b);
+            acc_b[1] = veorq_u64(acc_b[1], k1b);
+            acc_a[3] = vorrq_u64(acc_a[3], vandq_u64(acc_a[2], k2a));
+            acc_a[2] = veorq_u64(acc_a[2], k2a);
+            acc_b[3] = vorrq_u64(acc_b[3], vandq_u64(acc_b[2], k2b));
+            acc_b[2] = veorq_u64(acc_b[2], k2b);
             (acc_a, acc_b)
         }
     }
@@ -1049,6 +1157,33 @@ impl BitPlaneMatrix {
     ) -> ([uint64x2_t; 4], [uint64x2_t; 4]) {
         // SAFETY: Caller guarantees `1 <= len <= 63` and every pre-scaled byte offset stays in bounds.
         unsafe {
+            if qa.len() >= 16 && qb.len() >= 16 {
+                let (mut acc_a, mut acc_b): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                    Self::neon_init15_sat4_2q_128(base, qa.as_ptr(), qb.as_ptr());
+                let mut ra: &[u16] = qa.get_unchecked(15..);
+                let mut rb: &[u16] = qb.get_unchecked(15..);
+                while ra.len() >= 8 && rb.len() >= 8 {
+                    let oa: &[u16; 8] = &*(ra.as_ptr().cast::<[u16; 8]>());
+                    let ob: &[u16; 8] = &*(rb.as_ptr().cast::<[u16; 8]>());
+                    Self::neon_sat4_2q_add8_128(base, oa, ob, &mut acc_a, &mut acc_b);
+                    ra = ra.get_unchecked(8..);
+                    rb = rb.get_unchecked(8..);
+                }
+                if ra.len() >= 4 && rb.len() >= 4 {
+                    let qa4: &[u16; 4] = &*(ra.as_ptr().cast::<[u16; 4]>());
+                    let qb4: &[u16; 4] = &*(rb.as_ptr().cast::<[u16; 4]>());
+                    Self::neon_sat4_2q_add4_128(base, qa4, qb4, &mut acc_a, &mut acc_b);
+                    ra = ra.get_unchecked(4..);
+                    rb = rb.get_unchecked(4..);
+                }
+                if !ra.is_empty() {
+                    Self::neon_accum_sat4_128(base, ra, &mut acc_a);
+                }
+                if !rb.is_empty() {
+                    Self::neon_accum_sat4_128(base, rb, &mut acc_b);
+                }
+                return (acc_a, acc_b);
+            }
             if qa.len() >= 8 && qb.len() >= 8 {
                 let pa: *const u64 = qa.as_ptr().cast::<u64>();
                 let pb: *const u64 = qb.as_ptr().cast::<u64>();
@@ -3159,14 +3294,8 @@ impl BitPlaneMatrix {
                     let (sa, ra_s): (usize, usize) = singles32_tmp[s32_i];
                     let (sb, rb_s): (usize, usize) = singles32_tmp[s32_i + 1];
                     let mut p64: [u16; 64] = [0u16; 64];
-                    p64[0..8].copy_from_slice(&q_flat[ra_s..ra_s + 8]);
-                    p64[8..16].copy_from_slice(&q_flat[rb_s..rb_s + 8]);
-                    p64[16..24].copy_from_slice(&q_flat[ra_s + 8..ra_s + 16]);
-                    p64[24..32].copy_from_slice(&q_flat[rb_s + 8..rb_s + 16]);
-                    p64[32..40].copy_from_slice(&q_flat[ra_s + 16..ra_s + 24]);
-                    p64[40..48].copy_from_slice(&q_flat[rb_s + 16..rb_s + 24]);
-                    p64[48..56].copy_from_slice(&q_flat[ra_s + 24..ra_s + 32]);
-                    p64[56..64].copy_from_slice(&q_flat[rb_s + 24..rb_s + 32]);
+                    p64[0..32].copy_from_slice(&q_flat[ra_s..ra_s + 32]);
+                    p64[32..64].copy_from_slice(&q_flat[rb_s..rb_s + 32]);
                     singles32_pairs.push(p64);
                     singles32_slots.push((sa, sb));
                     s32_i += 2;

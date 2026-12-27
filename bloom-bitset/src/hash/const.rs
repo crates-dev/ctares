@@ -50,19 +50,31 @@ pub(crate) const BLOOM_SALT: [u32; 16] = [
 ];
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const LANE_INDICES: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const HALF_BYTE_BASE_16: [u8; 16] =
-    [0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28];
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const HALF_BIT_TABLE_16: [u8; 16] =
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "x86_64", not(debug_assertions))
+))]
+pub(crate) const SUB128_BIT_TABLE_16: [u8; 16] =
     [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const HALF_DUP_0_8_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8];
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const HALF_LANE_0_7_16: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7];
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const HALF_LANE_P1_SH3_16: [u8; 16] =
-    [8, 16, 24, 32, 40, 48, 56, 0, 8, 16, 24, 32, 40, 48, 56, 0];
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "x86_64", not(debug_assertions))
+))]
+pub(crate) const SUB128_ACTIVE_MASK_16: [[u8; 16]; 8] = {
+    let mut table: [[u8; 16]; 8] = [[0u8; 16]; 8];
+    let mut k_idx: usize = 0;
+    while k_idx < 8 {
+        let k: usize = k_idx + 1;
+        let mut lane: usize = 0;
+        while lane < k {
+            table[k_idx][lane] = 0xff;
+            table[k_idx][lane + 8] = 0xff;
+            lane += 1;
+        }
+        k_idx += 1;
+    }
+    table
+};
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     all(

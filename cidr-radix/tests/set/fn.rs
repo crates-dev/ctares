@@ -2820,3 +2820,80 @@ fn test_round45_v4_hot_oct_and_v6_hot_l32_tail_coverage() {
         assert_eq!(got_v6[idx], v6_flat.get_v6(Ipv6Addr::from(raw)));
     }
 }
+
+#[test]
+fn test_round53_v4_dir18_materialization_sync_and_batch_coverage() {
+    let mut map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = map.insert(IpCidr::parse("0.0.0.0/0").unwrap(), 1);
+    for hi in 0..16_400u32 {
+        let a: u8 = ((hi >> 8) & 0xFF) as u8;
+        let b: u8 = (hi & 0xFF) as u8;
+        let _: Option<u32> = map.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(a, b, 0, 0), 17).unwrap()),
+            hi + 2,
+        );
+    }
+    for idx in 0..520u32 {
+        let a: u8 = 100 + ((idx >> 8) as u8);
+        let b: u8 = (idx & 0xFF) as u8;
+        let _: Option<u32> = map.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(a, b, 1, 0), 24).unwrap()),
+            30_000 + idx * 2,
+        );
+        let _: Option<u32> = map.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(a, b, 2, 0), 24).unwrap()),
+            30_001 + idx * 2,
+        );
+    }
+    let _: Option<u32> = map.insert(IpCidr::parse("120.1.0.0/17").unwrap(), 20_001);
+    let _: Option<u32> = map.insert(IpCidr::parse("120.1.128.0/18").unwrap(), 20_002);
+    let _: Option<u32> = map.insert(IpCidr::parse("120.1.1.0/24").unwrap(), 20_003);
+    let _: Option<u32> = map.insert(IpCidr::parse("120.1.2.0/24").unwrap(), 20_004);
+    let _: Option<u32> = map.insert(IpCidr::parse("120.2.0.0/18").unwrap(), 20_010);
+    let _: Option<u32> = map.insert(IpCidr::parse("120.2.64.0/24").unwrap(), 20_011);
+    let _: Option<u32> = map.insert(IpCidr::parse("120.2.128.0/24").unwrap(), 20_012);
+    let _: Option<u32> = map.insert(IpCidr::parse("120.2.129.0/24").unwrap(), 20_013);
+    for nibble in 0..16u8 {
+        let _: Option<u32> = map.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(120, 3, nibble * 16, 1), 32).unwrap()),
+            20_100 + u32::from(nibble),
+        );
+    }
+    let _: Option<u32> = map.insert(IpCidr::parse("124.0.0.0/12").unwrap(), 24_000);
+    let _: Option<u32> = map.insert(IpCidr::parse("128.0.0.0/8").unwrap(), 28_000);
+    let q_direct: u32 = u32::from(Ipv4Addr::new(124, 2, 5, 1));
+    let q_inline1: u32 = u32::from(Ipv4Addr::new(120, 2, 64, 9));
+    let q_cover: u32 = u32::from(Ipv4Addr::new(120, 1, 130, 5));
+    let q_leaf: u32 = u32::from(Ipv4Addr::new(120, 2, 129, 7));
+    let q_l2: u32 = u32::from(Ipv4Addr::new(120, 3, 64, 1));
+    let short_qs: [u32; 10] = [
+        q_direct, q_inline1, q_cover, q_leaf, q_l2, q_direct, q_inline1, q_cover, q_leaf, q_l2,
+    ];
+    let short_res: Vec<Option<&u32>> = map.lookup_v4_u32_batch(&short_qs);
+    for (idx, &raw) in short_qs.iter().enumerate() {
+        assert_eq!(short_res[idx], map.get_v4(Ipv4Addr::from(raw)));
+    }
+    let mut batch_qs: Vec<u32> = Vec::with_capacity(80);
+    for k in 0..10usize {
+        match k % 3 {
+            0 => batch_qs.extend_from_slice(&[
+                q_direct, q_inline1, q_cover, q_direct, q_direct, q_inline1, q_cover, q_direct,
+            ]),
+            1 => batch_qs.extend_from_slice(&[
+                q_direct, q_leaf, q_l2, q_inline1, q_direct, q_leaf, q_l2, q_inline1,
+            ]),
+            _ => batch_qs.extend_from_slice(&[
+                q_leaf, q_direct, q_l2, q_cover, q_inline1, q_leaf, q_direct, q_l2,
+            ]),
+        }
+    }
+    let batch_res: Vec<Option<&u32>> = map.lookup_v4_u32_batch(&batch_qs);
+    for (idx, &raw) in batch_qs.iter().enumerate() {
+        assert_eq!(batch_res[idx], map.get_v4(Ipv4Addr::from(raw)));
+    }
+    assert_eq!(
+        map.remove(IpCidr::parse("120.1.2.0/24").unwrap()),
+        Some(20_004)
+    );
+    assert_eq!(map.get_v4(Ipv4Addr::new(120, 1, 2, 9)), Some(&20_001));
+}

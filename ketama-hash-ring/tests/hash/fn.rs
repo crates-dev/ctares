@@ -1122,3 +1122,42 @@ fn test_round48_maglev_u8_256_and_uniform_aes_mismatch_coverage() {
         assert_eq!(loop_res[idx], mag16.get(k));
     }
 }
+
+#[test]
+fn test_round53_radix_inline_packed32_collisions_and_maglev_stride36() {
+    let nodes: Vec<(String, usize)> = (0..16usize)
+        .map(|i: usize| (format!("m36-{i:02}"), i))
+        .collect();
+    let mag: MaglevHash<usize> = MaglevHash::with_table_size(nodes, 4_099);
+    let mut flat36: Vec<u8> = Vec::with_capacity(20 * 36);
+    let mut offs36: Vec<u32> = vec![0];
+    for i in 0..20usize {
+        let s: String = format!("maglev-uniform-stride36-key-idx-{i:04}");
+        assert_eq!(s.len(), 36);
+        flat36.extend_from_slice(s.as_bytes());
+        offs36.push(flat36.len() as u32);
+    }
+    let mag_res: Vec<Option<&usize>> = mag.get_nodes_flat_batch(&flat36, &offs36);
+    for i in 0..20usize {
+        let s: usize = offs36[i] as usize;
+        let e: usize = offs36[i + 1] as usize;
+        assert_eq!(mag_res[i], mag.get(&flat36[s..e]));
+    }
+    let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::new(100);
+    for i in 0..40usize {
+        ring.add_node(format!("r53-node-{i:02}"), i);
+    }
+    let mut exact_hashes: Vec<u64> = Vec::with_capacity(400);
+    for i in 0..40usize {
+        let name: String = format!("r53-node-{i:02}");
+        for v in 1..=5u64 {
+            let h: u64 = KetamaHasher::hash_bytes_seeded(name.as_bytes(), v);
+            exact_hashes.push(h);
+            exact_hashes.push(h.wrapping_add(1));
+        }
+    }
+    let batch_res: Vec<Option<&usize>> = ring.get_by_hash_batch(&exact_hashes);
+    for (idx, &h) in exact_hashes.iter().enumerate() {
+        assert_eq!(batch_res[idx], ring.get_by_hash(h));
+    }
+}

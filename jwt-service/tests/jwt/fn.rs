@@ -3835,3 +3835,161 @@ fn test_round48_w01_escape_reuse_and_scan_u64_coverage() {
     assert!(res[2].is_err());
     assert_eq!(res[3].as_ref().unwrap(), &1);
 }
+
+#[test]
+fn test_round53_schema_literals_w012_cache_and_flat_tail_coverage() {
+    let mut cfg: JwtConfig = JwtConfig::default();
+    let _: &mut JwtConfig = cfg.set_secret("round53_secret_key_0123456789abc".to_string());
+    let _: &mut JwtConfig = cfg.set_issuer("issuer_w0_l13".to_string());
+    let _: &mut JwtConfig = cfg.set_expiration_seconds(3600);
+    let svc: JwtService = JwtService::from(cfg);
+    let subs5: [&str; 5] = [
+        "shared_prefix_16_1",
+        "shared_prefix_16_2",
+        "shared_prefix_16_3",
+        "shared_prefix_16_4",
+        "shared_prefix_16_5",
+    ];
+    let mut flat_buf: Vec<u8> = Vec::new();
+    let mut flat_ranges: Vec<Range<usize>> = Vec::new();
+    svc.generate_token_strings_batch_into(&subs5, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 5);
+    let long_subs4: [String; 4] = [
+        format!("{}_0", "a".repeat(90)),
+        format!("{}_1", "b".repeat(90)),
+        format!("{}_2", "c".repeat(90)),
+        format!("{}_3", "d".repeat(90)),
+    ];
+    svc.generate_token_strings_batch_into(&long_subs4, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 4);
+    for (idx, r) in flat_ranges.iter().enumerate() {
+        let tok_s: &str = from_utf8(&flat_buf[r.clone()]).unwrap();
+        assert_eq!(
+            svc.validate_token(tok_s).unwrap().get_sub(),
+            &long_subs4[idx]
+        );
+    }
+    let secret: &[u8] = svc.get_config().get_secret().as_bytes();
+    let iss: &str = svc.get_config().get_issuer().as_str();
+    let now: usize = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as usize;
+    let exp: usize = now + 3600;
+    let p24: &str = "shared_24_byte_prefix_01";
+    let mut w012_batch: Vec<String> = Vec::new();
+    for i in 0..8usize {
+        w012_batch.push(sign_raw_hs256_payload(
+            &format!(
+                "{{\"sub\":\"{p24}_AAAAAAAAAAAAAAAAAAAAAAAAAAAA_{i}\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"ok\":true}}"
+            ),
+            secret,
+        ));
+    }
+    for i in 0..4usize {
+        w012_batch.push(sign_raw_hs256_payload(
+            &format!(
+                "{{\"sub\":\"{p24}_AAAAAAAAAAAAAAAAAAAAAAAA_ZZZZ_{i}\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"ok\":true}}"
+            ),
+            secret,
+        ));
+    }
+    for i in 0..4usize {
+        w012_batch.push(sign_raw_hs256_payload(
+            &format!(
+                "{{\"sub\":\"{p24}_BBBBBBBBBBBBBBBBBBBBBBBBBBBB_{i}\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"ok\":true}}"
+            ),
+            secret,
+        ));
+    }
+    for i in 0..4usize {
+        w012_batch.push(sign_raw_hs256_payload(
+            &format!(
+                "{{\"sub\":\"{p24}_CCCCCCCCCCCCCCCCCCCC_{i}_tail_extra_0123456789\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"ok\":false}}"
+            ),
+            secret,
+        ));
+    }
+    for i in 0..4usize {
+        w012_batch.push(sign_raw_hs256_payload(
+            &format!(
+                "{{\"sub\":\"{p24}_DDDDDDDDDDDDDDDDDDDD_{i}_tail_extra_0123456789\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"ok\":null}}"
+            ),
+            secret,
+        ));
+    }
+    let mut w_res: Vec<Result<usize, JwtValidationError>> = Vec::new();
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &w012_batch,
+        &mut w_res,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert!(
+        w_res
+            .iter()
+            .all(|r: &Result<usize, JwtValidationError>| r.as_ref().ok() == Some(&1))
+    );
+    let bad_vals: [&str; 11] = [
+        "t",
+        "trux",
+        "f",
+        "falx",
+        "falx,\"b\":1",
+        "falsx",
+        "n",
+        "nulx",
+        "nulx,\"b\":1",
+        "null",
+        "true",
+    ];
+    let mut bad_batch: Vec<String> = Vec::with_capacity(12);
+    bad_batch.push(sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"u_r53_seed\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"a\":true}}"
+        ),
+        secret,
+    ));
+    for (idx, bv) in bad_vals.iter().enumerate() {
+        bad_batch.push(sign_raw_hs256_payload(
+            &format!(
+                "{{\"sub\":\"u_r53_{idx}\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"a\":{bv}}}"
+            ),
+            secret,
+        ));
+    }
+    let mut bad_res: Vec<Result<usize, JwtValidationError>> = Vec::new();
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &bad_batch,
+        &mut bad_res,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(bad_res[0].as_ref().unwrap(), &1);
+    for r in &bad_res[1..10] {
+        assert!(r.is_err());
+    }
+    assert_eq!(bad_res[10].as_ref().unwrap(), &1);
+    assert_eq!(bad_res[11].as_ref().unwrap(), &1);
+    let valid_long: String = w012_batch[0].clone();
+    let dot1: usize = valid_long.find('.').unwrap();
+    let mut corrupt_b64: Vec<u8> = valid_long.as_bytes().to_vec();
+    corrupt_b64[dot1 + 10] = b'!';
+    let corrupt_tok: String = String::from_utf8(corrupt_b64).unwrap();
+    let dot2: usize = corrupt_tok.rfind('.').unwrap();
+    let header_payload: &str = &corrupt_tok[..dot2];
+    let re_signed: String = {
+        let sig_b64: String = sign(
+            header_payload.as_bytes(),
+            svc.get_encoding_key(),
+            Algorithm::HS256,
+        )
+        .unwrap();
+        format!("{header_payload}.{sig_b64}")
+    };
+    assert!(svc.validate_token(&re_signed).is_err());
+    assert!(
+        svc.validate_token_extra_borrowed(&re_signed, |c: &ExtraClaimsRef<'_>| c.len())
+            .is_err()
+    );
+}

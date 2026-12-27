@@ -17,18 +17,13 @@ use std::arch::x86_64::{
     _mm_loadu_si128, _mm_movemask_epi8, _mm_movemask_ps, _mm_prefetch, _mm_set1_epi16,
     _mm_set1_epi32, _mm_srli_si128,
 };
-#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
-use std::arch::x86_64::{
-    _mm_blendv_epi8, _mm_castps_si128, _mm_or_si128, _mm_setzero_si128, _mm_shuffle_ps,
-    _mm_slli_epi32, _mm_srli_epi32, _mm_srlv_epi32, _mm_storeu_si128, _mm_xor_si128,
-};
 #[cfg(target_arch = "aarch64")]
 use std::arch::{
     aarch64::{
         uint16x4_t, uint16x8_t, uint32x4_t, vand_u16, vandq_u32, vbslq_u32, vceq_u16, vceqq_u32,
         vceqzq_u32, vdup_n_u16, vdupq_n_u32, vget_high_u16, vget_low_u16, vgetq_lane_u32,
-        vld1q_u16, vld1q_u32, vmaxvq_u16, vmaxvq_u32, vmovl_s16, vpmaxq_u32, vreinterpret_s16_u16,
-        vreinterpretq_u32_s32, vsetq_lane_u32,
+        vld1q_u16, vld1q_u32, vmaxvq_u16, vmaxvq_u32, vmovl_s16, vorrq_u16, vpmaxq_u32,
+        vreinterpret_s16_u16, vreinterpretq_u32_s32, vsetq_lane_u32,
     },
     asm,
 };

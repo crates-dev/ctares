@@ -41,6 +41,9 @@ pub(crate) const JSON_SUB_AFTER_STR_PREFIX: &[u8] = b"\",\"sub\":\"";
 pub(crate) const JSON_SUB_LAST_PREFIX: &[u8] = b",\"sub\":\"";
 pub(crate) const JSON_SUB_LAST_SUFFIX: &[u8] = b"\"}";
 pub(crate) const EXTRA_SCHEMA_MID_CAP: usize = 96;
+pub(crate) const JSON_TRUE_U32: u32 = u32::from_le_bytes(*b"true");
+pub(crate) const JSON_FALS_U32: u32 = u32::from_le_bytes(*b"fals");
+pub(crate) const JSON_NULL_U32: u32 = u32::from_le_bytes(*b"null");
 pub(crate) const BATCH_B64_PREFIX_BUF_LEN: usize =
     HS256_HEADER_PREFIX.len() + STACK_JSON_BUF_LEN * 2;
 pub(crate) const JSON_EXP_PREFIX: &[u8] = b"\",\"exp\":";
@@ -86,15 +89,12 @@ pub(crate) const B64URL_DECODE_TABLE: [u8; 256] = {
 };
 
 /// Single-register SIMD Base64URL high-nibble validity class bitmask (`0..=15`).
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(
-        target_arch = "x86_64",
-        any(
-            target_feature = "ssse3",
-            target_feature = "avx2",
-            not(debug_assertions)
-        )
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        target_feature = "ssse3",
+        target_feature = "avx2",
+        not(debug_assertions)
     )
 ))]
 pub(crate) const B64URL_SIMD_HI_VALID: [u8; 16] = [
@@ -102,15 +102,12 @@ pub(crate) const B64URL_SIMD_HI_VALID: [u8; 16] = [
 ];
 
 /// Single-register SIMD Base64URL low-nibble validity class bitmask (`0..=15`).
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(
-        target_arch = "x86_64",
-        any(
-            target_feature = "ssse3",
-            target_feature = "avx2",
-            not(debug_assertions)
-        )
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        target_feature = "ssse3",
+        target_feature = "avx2",
+        not(debug_assertions)
     )
 ))]
 pub(crate) const B64URL_SIMD_LO_VALID: [u8; 16] = [
@@ -118,19 +115,46 @@ pub(crate) const B64URL_SIMD_LO_VALID: [u8; 16] = [
 ];
 
 /// Single-register SIMD Base64URL ASCII-to-6bit additive offset indexed by high nibble (`_` adjusted by `+33`).
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(
-        target_arch = "x86_64",
-        any(
-            target_feature = "ssse3",
-            target_feature = "avx2",
-            not(debug_assertions)
-        )
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        target_feature = "ssse3",
+        target_feature = "avx2",
+        not(debug_assertions)
     )
 ))]
 pub(crate) const B64URL_SIMD_SHIFT: [u8; 16] =
     [0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// AArch64 NEON 64-byte Base64URL decode table for ASCII `0x2D..=0x6C`, storing `0x80 | val6` on valid characters and `0x00` otherwise.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_NEON_DEC_LO64: [u8; 64] = {
+    let mut tbl: [u8; 64] = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 64 {
+        let dec: u8 = B64URL_DECODE_TABLE[0x2D + i];
+        if dec != B64URL_INVALID {
+            tbl[i] = 0x80u8 | dec;
+        }
+        i += 1;
+    }
+    tbl
+};
+
+/// AArch64 NEON 16-byte Base64URL decode table for ASCII `0x6D..=0x7C`, storing `0x80 | val6` on valid characters and `0x00` otherwise.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_NEON_DEC_HI16: [u8; 16] = {
+    let mut tbl: [u8; 16] = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        let dec: u8 = B64URL_DECODE_TABLE[0x6D + i];
+        if dec != B64URL_INVALID {
+            tbl[i] = 0x80u8 | dec;
+        }
+        i += 1;
+    }
+    tbl
+};
 
 /// SSSE3/AVX2 byte-pack shuffle condensing four 24-bit Base64URL groups per 128-bit lane into 12 contiguous bytes.
 #[cfg(all(
@@ -143,6 +167,15 @@ pub(crate) const B64URL_SIMD_SHIFT: [u8; 16] =
 ))]
 pub(crate) const B64URL_SSSE3_PACK_SHUF: [u8; 16] = [
     2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80,
+];
+
+/// Mask selecting only the 12 active decoded byte lanes (`0..12`) per 128-bit lane in AVX2 fused plain-ASCII Base64URL decode.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "avx2", not(debug_assertions))
+))]
+pub(crate) const B64URL_AVX2_PLAIN_LANE_MASK: [u8; 16] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0,
 ];
 
 /// SHA-256 block length in bytes (`64`).
