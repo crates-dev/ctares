@@ -71,10 +71,13 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let mut alt_start: usize = start + 1;
     let mut nested_depth: usize = 0;
     let mut inner_class: bool = false;
+    let mut has_nested_brace: bool = false;
+    let mut alt_has_class_or_esc: bool = false;
     let mut pos: usize = start + 1;
     while pos < end {
         let b: u8 = bytes[pos];
         if b == BYTE_BACKSLASH {
+            alt_has_class_or_esc = true;
             let next_len: usize = pattern[pos + 1..end]
                 .chars()
                 .next()
@@ -91,8 +94,10 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
         }
         if b == BYTE_OPEN_BRACKET {
             inner_class = true;
+            alt_has_class_or_esc = true;
         } else if b == BYTE_OPEN_BRACE {
             nested_depth += 1;
+            has_nested_brace = true;
         } else if b == BYTE_CLOSE_BRACE {
             nested_depth = nested_depth.saturating_sub(1);
         } else if b == BYTE_COMMA && nested_depth == 0 {
@@ -102,6 +107,34 @@ pub(crate) fn expand_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
         pos += 1;
     }
     alternatives.push(&pattern[alt_start..end]);
+    let suffix_bytes: &[u8] = suffix.as_bytes();
+    let mut suffix_has_meta: bool = false;
+    let mut si: usize = 0;
+    while si < suffix_bytes.len() {
+        let sb: u8 = unsafe { *suffix_bytes.get_unchecked(si) };
+        if (sb == BYTE_OPEN_BRACE || sb == BYTE_CLOSE_BRACE)
+            || (sb == BYTE_OPEN_BRACKET || sb == BYTE_BACKSLASH)
+        {
+            suffix_has_meta = true;
+            break;
+        }
+        si += 1;
+    }
+    if (!has_nested_brace && !alt_has_class_or_esc) && !suffix_has_meta {
+        if alternatives.len() > MAX_BRACE_BRANCHES {
+            return Err(GlobError::ExpansionLimitExceeded);
+        }
+        let mut expanded: Vec<String> = Vec::with_capacity(alternatives.len());
+        let fixed_len: usize = prefix.len() + suffix.len();
+        for alt in alternatives {
+            let mut item: String = String::with_capacity(fixed_len + alt.len());
+            item.push_str(prefix);
+            item.push_str(alt);
+            item.push_str(suffix);
+            expanded.push(item);
+        }
+        return Ok(expanded);
+    }
     let mut expanded: Vec<String> = Vec::with_capacity(alternatives.len());
     let mut combined: String = String::new();
     for alt in alternatives {
@@ -1799,7 +1832,7 @@ fn swar_eq_ci_lower_u16(raw: u16, lower: u16) -> bool {
 /// - `bool` - `true` iff `raw` equals `lower_lit` ignoring ASCII letter case.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-fn bytes_eq_ci_lower(raw: &[u8], lower_lit: &[u8]) -> bool {
+pub(crate) fn bytes_eq_ci_lower(raw: &[u8], lower_lit: &[u8]) -> bool {
     let len: usize = raw.len();
     let rp: *const u8 = raw.as_ptr();
     let lp: *const u8 = lower_lit.as_ptr();

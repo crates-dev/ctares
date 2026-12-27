@@ -235,6 +235,35 @@ impl<'a> Charset<'a> {
         Some(lut)
     }
 
+    /// Validates an ASCII charset of length `<= 255` and builds a compact `u8` decode LUT.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate ASCII character set bytes (`len <= 255`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<[u8; DECODE_LUT_LEN]>` - Byte-to-first-index table if exactly 64 unique bytes exist.
+    pub(crate) fn build_ascii_decode_lut_u8_general(bytes: &[u8]) -> Option<[u8; DECODE_LUT_LEN]> {
+        if bytes.len() < CHARSET_LEN {
+            return None;
+        }
+        let mut lut: [u8; DECODE_LUT_LEN] = [INVALID_DECODE_VAL; DECODE_LUT_LEN];
+        let mut unique_count: usize = 0;
+        for (idx, &byte) in bytes.iter().enumerate() {
+            let slot: &mut u8 = unsafe { lut.get_unchecked_mut(byte as usize) };
+            if *slot == INVALID_DECODE_VAL {
+                *slot = idx as u8;
+                unique_count += 1;
+            }
+        }
+        if unique_count == CHARSET_LEN {
+            Some(lut)
+        } else {
+            None
+        }
+    }
+
     /// Validates an arbitrary-length ASCII charset and builds a collision-free `usize` decode LUT.
     ///
     /// # Arguments

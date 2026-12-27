@@ -613,6 +613,312 @@ impl GlobPattern {
         }
     }
 
+    /// Lowercases 8 ASCII bytes packed in a little-endian `u64` without carries across byte lanes.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Little-endian 8-byte word.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Word with ASCII uppercase letters (`A..=Z`) folded to lowercase (`a..=z`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn swar_lower_u64(word: u64) -> u64 {
+        let ascii: u64 = word & 0x7F7F_7F7F_7F7F_7F7F;
+        let ge_a: u64 = ascii.wrapping_add(0x3F3F_3F3F_3F3F_3F3F);
+        let gt_z: u64 = ascii.wrapping_add(0x2525_2525_2525_2525);
+        let is_upper: u64 = ((!word) & (ge_a & (!gt_z))) & SWAR_HI;
+        word | (is_upper >> 2)
+    }
+
+    /// Executes a hoisted batch matcher for homogeneous multi-branch suffix patterns (2..=16 branches).
+    ///
+    /// Evaluates shared prefix once per candidate and filters trailing extensions via a 256-bit
+    /// last-byte or last-2-byte hash mask plus packed `u64` tail comparisons without full-string lowercasing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Candidate strings to evaluate.
+    /// - `*mut bool` - Destination buffer with capacity `>= candidates.len()`.
+    /// - `&[u8]` - Shared literal prefix bytes (may be empty).
+    /// - `u8` - Slash constraint mode (`0` = forbid `/`, `1` = require `/`, `2` = unrestricted).
+    /// - `(&[u64; 16], &[u64; 16])` - Packed suffix words and masks.
+    /// - `(&[u8; 16], &[&[u8]; 16], usize)` - Suffix lengths, byte slices, and count.
+    /// - `(&[u64; 4], bool, usize)` - `(filter_bits, use_last2, min_candidate_len)`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn match_batch_multi_suffix_core<S, const CI: bool>(
+        candidates: &[S],
+        dst: *mut bool,
+        prefix: &[u8],
+        mode: u8,
+        suf_packed: (&[u64; 16], &[u64; 16]),
+        suf_meta: (&[u8; 16], &[&[u8]; 16], usize),
+        filter: (&[u64; 4], bool, usize),
+    ) where
+        S: AsRef<str>,
+    {
+        let (suf_words, suf_masks): (&[u64; 16], &[u64; 16]) = suf_packed;
+        let (suf_lens, suf_slices, n_sufs): (&[u8; 16], &[&[u8]; 16], usize) = suf_meta;
+        let (filter_bits, use_last2, min_l): (&[u64; 4], bool, usize) = filter;
+        let p_len: usize = prefix.len();
+        let p0: u8 = if p_len > 0 {
+            unsafe { *prefix.get_unchecked(0) }
+        } else {
+            0
+        };
+        let extra_slash: usize = usize::from(mode == 1);
+        let len: usize = candidates.len();
+        let mut i: usize = 0;
+        while i < len {
+            let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+            let blen: usize = b.len();
+            let mut hit: bool = false;
+            if blen >= min_l {
+                if p_len > 0 {
+                    let b0: u8 = unsafe { *b.get_unchecked(0) };
+                    let first_match: bool = if CI {
+                        let f: u8 = if b0.wrapping_sub(b'A') <= 25 {
+                            b0 | 0x20
+                        } else {
+                            b0
+                        };
+                        f == p0
+                    } else {
+                        b0 == p0
+                    };
+                    if !first_match {
+                        unsafe {
+                            *dst.add(i) = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+                if blen >= 8 {
+                    let raw_tail: u64 = u64::from_le(unsafe {
+                        read_unaligned(b.as_ptr().add(blen - 8).cast::<u64>())
+                    });
+                    let tail: u64 = if CI {
+                        Self::swar_lower_u64(raw_tail)
+                    } else {
+                        raw_tail
+                    };
+                    let filter_idx: usize = if use_last2 {
+                        let pair: u32 = ((tail >> 48) as u16) as u32;
+                        (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize
+                    } else {
+                        (tail >> 56) as usize
+                    };
+                    if ((unsafe { *filter_bits.get_unchecked(filter_idx >> 6) }
+                        >> (filter_idx & 63))
+                        & 1)
+                        != 0
+                    {
+                        let prefix_ok: bool = if p_len == 0 {
+                            true
+                        } else if CI {
+                            bytes_eq_ci_lower(unsafe { b.get_unchecked(..p_len) }, prefix)
+                        } else {
+                            bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, prefix)
+                        };
+                        if prefix_ok {
+                            let mut j: usize = 0;
+                            while j < n_sufs {
+                                let sw: u64 = unsafe { *suf_words.get_unchecked(j) };
+                                let sm: u64 = unsafe { *suf_masks.get_unchecked(j) };
+                                if (tail & sm) == sw {
+                                    let s_len: usize =
+                                        usize::from(unsafe { *suf_lens.get_unchecked(j) });
+                                    if blen >= p_len + s_len + extra_slash {
+                                        let mid: &[u8] =
+                                            unsafe { b.get_unchecked(p_len..blen - s_len) };
+                                        let slash_ok: bool = if mode == 0 {
+                                            !contains_slash(mid)
+                                        } else if mode == 1 {
+                                            contains_slash(mid)
+                                        } else {
+                                            true
+                                        };
+                                        if slash_ok {
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                j += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let prefix_ok: bool = if p_len == 0 {
+                        true
+                    } else if CI {
+                        bytes_eq_ci_lower(unsafe { b.get_unchecked(..p_len) }, prefix)
+                    } else {
+                        bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, prefix)
+                    };
+                    if prefix_ok {
+                        let mut j: usize = 0;
+                        while j < n_sufs {
+                            let sb: &[u8] = unsafe { suf_slices.get_unchecked(j) };
+                            let s_len: usize = sb.len();
+                            if blen >= p_len + s_len + extra_slash {
+                                let tail_slice: &[u8] = unsafe { b.get_unchecked(blen - s_len..) };
+                                let suf_ok: bool = if CI {
+                                    bytes_eq_ci_lower(tail_slice, sb)
+                                } else {
+                                    bytes_eq_fast(tail_slice, sb)
+                                };
+                                if suf_ok {
+                                    let mid: &[u8] =
+                                        unsafe { b.get_unchecked(p_len..blen - s_len) };
+                                    let slash_ok: bool = if mode == 0 {
+                                        !contains_slash(mid)
+                                    } else if mode == 1 {
+                                        contains_slash(mid)
+                                    } else {
+                                        true
+                                    };
+                                    if slash_ok {
+                                        hit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                *dst.add(i) = hit;
+            }
+            i += 1;
+        }
+    }
+
+    /// Attempts to evaluate a multi-branch suffix brace pattern via a hoisted prefix + packed-suffix batch loop.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Candidate strings to evaluate.
+    /// - `*mut bool` - Destination buffer with capacity `>= candidates.len()`.
+    /// - `bool` - Whether ASCII case-insensitive matching is active.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if handled by the multi-branch suffix fast path, `false` to fall back.
+    #[inline]
+    fn try_match_batch_multi_suffix<S>(
+        &self,
+        candidates: &[S],
+        dst: *mut bool,
+        case_insensitive: bool,
+    ) -> bool
+    where
+        S: AsRef<str>,
+    {
+        let Self { branches, .. } = self;
+        let n_sufs: usize = branches.len();
+        if !(2..=16).contains(&n_sufs) {
+            return false;
+        }
+        let (mode, prefix): (u8, &[u8]) = match unsafe { branches.get_unchecked(0) } {
+            CompiledBranch::StarSuffix(_) => (0, b""),
+            CompiledBranch::PrefixStarSuffix { prefix, .. } => (0, prefix.as_bytes()),
+            CompiledBranch::DoubleStarSlashStarSuffix(_) => (1, b""),
+            CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, .. } => {
+                (1, prefix.as_bytes())
+            }
+            CompiledBranch::Suffix(_) => (2, b""),
+            CompiledBranch::PrefixDoubleStarSuffix { prefix, .. } => (2, prefix.as_bytes()),
+            _ => return false,
+        };
+        let mut suf_words: [u64; 16] = [0u64; 16];
+        let mut suf_masks: [u64; 16] = [0u64; 16];
+        let mut suf_lens: [u8; 16] = [0u8; 16];
+        let mut suf_slices: [&[u8]; 16] = [b""; 16];
+        let mut min_suf_len: usize = usize::MAX;
+        let mut idx: usize = 0;
+        while idx < n_sufs {
+            let (b_mode, b_pre, b_suf): (u8, &[u8], &[u8]) =
+                match unsafe { branches.get_unchecked(idx) } {
+                    CompiledBranch::StarSuffix(s) => (0, b"", s.as_bytes()),
+                    CompiledBranch::PrefixStarSuffix {
+                        prefix: p,
+                        suffix: s,
+                    } => (0, p.as_bytes(), s.as_bytes()),
+                    CompiledBranch::DoubleStarSlashStarSuffix(s) => (1, b"", s.as_bytes()),
+                    CompiledBranch::PrefixDoubleStarSlashStarSuffix {
+                        prefix: p,
+                        suffix: s,
+                    } => (1, p.as_bytes(), s.as_bytes()),
+                    CompiledBranch::Suffix(s) => (2, b"", s.as_bytes()),
+                    CompiledBranch::PrefixDoubleStarSuffix {
+                        prefix: p,
+                        suffix: s,
+                    } => (2, p.as_bytes(), s.as_bytes()),
+                    _ => return false,
+                };
+            let slen: usize = b_suf.len();
+            if (b_mode != mode || b_pre != prefix) || (slen == 0 || slen > 8) {
+                return false;
+            }
+            let mut buf: [u8; 8] = [0u8; 8];
+            buf[8 - slen..].copy_from_slice(b_suf);
+            suf_words[idx] = u64::from_le_bytes(buf);
+            suf_masks[idx] = !0u64 << ((8 - slen) * 8);
+            suf_lens[idx] = slen as u8;
+            suf_slices[idx] = b_suf;
+            if slen < min_suf_len {
+                min_suf_len = slen;
+            }
+            idx += 1;
+        }
+        let use_last2: bool = min_suf_len >= 2;
+        let mut filter_bits: [u64; 4] = [0u64; 4];
+        let mut fi: usize = 0;
+        while fi < n_sufs {
+            let sb: &[u8] = suf_slices[fi];
+            let slen: usize = sb.len();
+            let bit: usize = if use_last2 {
+                let p: u8 = sb[slen - 2];
+                let l: u8 = sb[slen - 1];
+                let pair: u32 = u32::from(p) | (u32::from(l) << 8);
+                (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize
+            } else {
+                sb[slen - 1] as usize
+            };
+            filter_bits[bit >> 6] |= 1u64 << (bit & 63);
+            fi += 1;
+        }
+        let min_l: usize = prefix.len() + min_suf_len + usize::from(mode == 1);
+        if case_insensitive {
+            Self::match_batch_multi_suffix_core::<S, true>(
+                candidates,
+                dst,
+                prefix,
+                mode,
+                (&suf_words, &suf_masks),
+                (&suf_lens, &suf_slices, n_sufs),
+                (&filter_bits, use_last2, min_l),
+            );
+        } else {
+            Self::match_batch_multi_suffix_core::<S, false>(
+                candidates,
+                dst,
+                prefix,
+                mode,
+                (&suf_words, &suf_masks),
+                (&suf_lens, &suf_slices, n_sufs),
+                (&filter_bits, use_last2, min_l),
+            );
+        }
+        true
+    }
+
     /// Evaluates a slice of candidate strings against this compiled pattern into reusable `out`.
     ///
     /// Hoists pattern metadata, anchor bitmasks, and single-branch dispatch outside the loop
@@ -656,6 +962,12 @@ impl GlobPattern {
                 && let Some(spec) = extract_ci_fast_spec(unsafe { branches.get_unchecked(0) })
             {
                 Self::match_batch_ci_masked(candidates, spec, min_l, dst);
+                unsafe {
+                    out.set_len(len);
+                }
+                return;
+            }
+            if branches.len() > 1 && self.try_match_batch_multi_suffix(candidates, dst, true) {
                 unsafe {
                     out.set_len(len);
                 }
@@ -781,6 +1093,12 @@ impl GlobPattern {
                 }
                 i += 1;
             }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        if self.try_match_batch_multi_suffix(candidates, dst, false) {
             unsafe {
                 out.set_len(len);
             }

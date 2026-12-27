@@ -806,3 +806,54 @@ fn test_compact80_32_63_and_unicode_mixed_c0_4b_r75() {
     Decode::execute_into(&cs_mixed_4b, &format!("{m0}{m0}{m0}{m0}{enc}"), &mut dec).unwrap();
     assert_eq!(dec, rich_utf8_pay);
 }
+
+#[test]
+fn test_non64_ascii_fast_encode_decode_and_u8_lut_edges_r80() {
+    let cs80: &str =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOP";
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    for pay in [
+        "",
+        "a",
+        "ab",
+        "abcd",
+        "0123456789ABCDEF",
+        "0123456789ABCDEFghijk",
+        "Hello_UTF8_é中🚀_0123456789!",
+    ] {
+        Encode::execute_into(cs80, pay, &mut enc).unwrap();
+        Decode::execute_into(cs80, &enc, &mut dec).unwrap();
+        assert_eq!(dec, pay);
+    }
+    Encode::execute_into(cs80, "0123456789ABCDEF", &mut enc).unwrap();
+    let mut pre_dec: String = String::with_capacity(64);
+    Decode::execute_into(cs80, &enc, &mut pre_dec).unwrap();
+    assert_eq!(pre_dec, "0123456789ABCDEF");
+    let mut with_nul_16: String = enc.clone();
+    with_nul_16.replace_range(0..4, "AAAA");
+    Decode::execute_into(cs80, &with_nul_16, &mut dec).unwrap();
+    assert_eq!(dec, "123456789ABCDEF");
+    let mut with_bad_16: String = enc.clone();
+    with_bad_16.replace_range(0..4, "ZZAA");
+    Decode::execute_into(cs80, &with_bad_16, &mut dec).unwrap();
+    assert_eq!(dec, "");
+    Decode::execute_into(cs80, "AAAA", &mut dec).unwrap();
+    assert_eq!(dec, "");
+    let _: Result<(), DecodeError> = Decode::execute_into(cs80, "ZZAA", &mut dec);
+    let _: Result<(), DecodeError> = Decode::execute_into(cs80, "AA~A", &mut dec);
+    let bad_short_ascii: &str = "ABCDEFGHIJ";
+    assert!(Encode::execute_into(bad_short_ascii, "hi", &mut enc).is_err());
+    assert!(Decode::execute_into(bad_short_ascii, "AAAA", &mut dec).is_err());
+    let bad_dup_ascii: String = "A".repeat(70);
+    assert!(Decode::execute_into(&bad_dup_ascii, "AAAA", &mut dec).is_err());
+    let bad_long_ascii: String = "A".repeat(260);
+    assert!(Decode::execute_into(&bad_long_ascii, "AAAA", &mut dec).is_err());
+    let mut cs_300: String =
+        String::from("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    cs_300.push_str(&"A".repeat(236));
+    Encode::execute_into(&cs_300, "hello_long_cs", &mut enc).unwrap();
+    Decode::execute_into(&cs_300, &enc, &mut dec).unwrap();
+    assert_eq!(dec, "hello_long_cs");
+    let _: Result<(), DecodeError> = Decode::execute_into(&cs_300, "A~AAZZAA", &mut dec);
+}

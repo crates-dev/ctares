@@ -55,6 +55,24 @@ pub(crate) const B64URL_NEON_HI: [u8; 16] = {
     table
 };
 
+/// NEON `vqtbl2q_u8` byte indices selecting byte 0 of each 3-byte group from a 32-byte digest.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_32_IDX_C0: [u8; 16] = [
+    0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// NEON `vqtbl2q_u8` byte indices selecting byte 1 of each 3-byte group from a 32-byte digest.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_32_IDX_C1: [u8; 16] = [
+    1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// NEON `vqtbl2q_u8` byte indices selecting byte 2 of each 3-byte group from a 32-byte digest.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const B64URL_32_IDX_C2: [u8; 16] = [
+    2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
 /// CPUID feature information leaf used for runtime x86_64 SSSE3 detection.
 #[cfg(target_arch = "x86_64")]
 #[cfg(not(target_feature = "ssse3"))]

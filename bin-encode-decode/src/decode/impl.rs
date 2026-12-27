@@ -3007,14 +3007,129 @@ impl Decode {
                 return res;
             }
         } else if charset.is_ascii() {
-            let lut: [usize; DECODE_LUT_LEN] =
-                Charset::build_ascii_decode_lut_general(charset_bytes)
-                    .ok_or(DecodeError::CharsetError)?;
             let max_out: usize = bytes.len() >> 2;
             let decoded: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
             if decoded.capacity() < max_out {
                 decoded.reserve_exact(max_out);
             }
+            if charset_bytes.len() <= 255 {
+                let lut: [u8; DECODE_LUT_LEN] =
+                    Charset::build_ascii_decode_lut_u8_general(charset_bytes)
+                        .ok_or(DecodeError::CharsetError)?;
+                let in_len: usize = bytes.len();
+                let in_ptr: *const u8 = bytes.as_ptr();
+                let out_ptr: *mut u8 = decoded.as_mut_ptr();
+                let mut pos: usize = 0;
+                let mut out_len: usize = 0;
+                let mut ascii_or: u8 = 0;
+                while pos + 16 <= in_len {
+                    let (v00, v01, v02, v03): (u8, u8, u8, u8) = unsafe {
+                        (
+                            *lut.get_unchecked(*in_ptr.add(pos) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 1) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 2) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 3) as usize),
+                        )
+                    };
+                    let (v10, v11, v12, v13): (u8, u8, u8, u8) = unsafe {
+                        (
+                            *lut.get_unchecked(*in_ptr.add(pos + 4) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 5) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 6) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 7) as usize),
+                        )
+                    };
+                    let (v20, v21, v22, v23): (u8, u8, u8, u8) = unsafe {
+                        (
+                            *lut.get_unchecked(*in_ptr.add(pos + 8) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 9) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 10) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 11) as usize),
+                        )
+                    };
+                    let (v30, v31, v32, v33): (u8, u8, u8, u8) = unsafe {
+                        (
+                            *lut.get_unchecked(*in_ptr.add(pos + 12) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 13) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 14) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 15) as usize),
+                        )
+                    };
+                    let hi0: u8 = (v00 | v01) | ((v02 >> 2) | (v03 >> 6));
+                    let hi1: u8 = (v10 | v11) | ((v12 >> 2) | (v13 >> 6));
+                    let hi2: u8 = (v20 | v21) | ((v22 >> 2) | (v23 >> 6));
+                    let hi3: u8 = (v30 | v31) | ((v32 >> 2) | (v33 >> 6));
+                    if ((hi0 | hi1) | (hi2 | hi3)) != 0 {
+                        break;
+                    }
+                    let b0: u8 = (v02 << 6) | v03;
+                    let b1: u8 = (v12 << 6) | v13;
+                    let b2: u8 = (v22 << 6) | v23;
+                    let b3: u8 = (v32 << 6) | v33;
+                    if ((b0 == 0) | (b1 == 0)) | ((b2 == 0) | (b3 == 0)) {
+                        break;
+                    }
+                    ascii_or |= (b0 | b1) | (b2 | b3);
+                    let w: u32 = u32::from_ne_bytes([b0, b1, b2, b3]);
+                    unsafe {
+                        out_ptr.add(out_len).cast::<u32>().write_unaligned(w);
+                    }
+                    out_len += 4;
+                    pos += 16;
+                }
+                while pos + 4 <= in_len {
+                    let (v0, v1, v2, v3): (u8, u8, u8, u8) = unsafe {
+                        (
+                            *lut.get_unchecked(*in_ptr.add(pos) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 1) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 2) as usize),
+                            *lut.get_unchecked(*in_ptr.add(pos + 3) as usize),
+                        )
+                    };
+                    let hi: u8 = (v0 | v1) | ((v2 >> 2) | (v3 >> 6));
+                    if hi != 0 {
+                        break;
+                    }
+                    let b: u8 = (v2 << 6) | v3;
+                    if b == 0 {
+                        break;
+                    }
+                    ascii_or |= b;
+                    unsafe {
+                        *out_ptr.add(out_len) = b;
+                    }
+                    out_len += 1;
+                    pos += 4;
+                }
+                unsafe {
+                    decoded.set_len(out_len);
+                }
+                if pos < in_len {
+                    let mut group: [usize; 4] = [0usize; 4];
+                    let mut group_len: usize = 0;
+                    for &byte in &bytes[pos..] {
+                        let val: u8 = lut[byte as usize];
+                        if val != INVALID_DECODE_VAL {
+                            group[group_len] = usize::from(val);
+                            group_len += 1;
+                            if group_len == 4 {
+                                ascii_or = 0x80;
+                                Self::push_decoded_group(
+                                    decoded, group[0], group[1], group[2], group[3],
+                                );
+                                group_len = 0;
+                            }
+                        }
+                    }
+                }
+                if (ascii_or & 0x80) != 0 && from_utf8(decoded).is_err() {
+                    decoded.clear();
+                }
+                return Ok(());
+            }
+            let lut: [usize; DECODE_LUT_LEN] =
+                Charset::build_ascii_decode_lut_general(charset_bytes)
+                    .ok_or(DecodeError::CharsetError)?;
             let mut group: [usize; 4] = [0usize; 4];
             let mut group_len: usize = 0;
             for &byte in bytes {

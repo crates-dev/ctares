@@ -151,6 +151,36 @@ fn parse_endpoint_cursor(
     Ok(val)
 }
 
+/// Parses a pure comma-separated list of 3-letter month or weekday names (`MON,WED,FRI`) into a bitmask.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Field byte slice of length `4 * k - 1` (`>= 7`).
+/// - `u8` - Field parsing mode (`CRON_MODE_MONTHS` or `CRON_MODE_WEEKDAYS`).
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed bitmask on fast-path hit, or `None` to fall back.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn parse_name_list_fast(bytes: &[u8], mode: u8) -> Option<u64> {
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    let mut mask: u64 = 0;
+    loop {
+        let mut cursor: usize = pos;
+        let val: u8 = parse_name_cursor(bytes, &mut cursor, mode)?;
+        mask |= 1u64 << val;
+        if cursor == len {
+            return Some(mask);
+        }
+        if unsafe { *bytes.get_unchecked(cursor) } != CRON_COMMA_BYTE {
+            return None;
+        }
+        pos = cursor + 1;
+    }
+}
+
 /// Parses a pure comma-separated list of 1-to-2-digit ASCII numbers (`0,15,30,45`) into a bitmask.
 ///
 /// Returns `None` if any item uses ranges, steps, 3-digit numbers, names, or invalid syntax,
@@ -340,6 +370,14 @@ pub(crate) fn parse_cron_field_bytes(
             return Ok((((1u64 << span) - 1) << lo, false));
         }
     }
+    if len >= 7
+        && mode != CRON_MODE_NUMERIC
+        && ((len + 1) & 3) == 0
+        && unsafe { *bytes.get_unchecked(3) } == CRON_COMMA_BYTE
+        && let Some(name_mask) = parse_name_list_fast(bytes, mode)
+    {
+        return Ok((name_mask, false));
+    }
     if len >= 3
         && b0.wrapping_sub(CRON_ZERO_BYTE) <= 9
         && (unsafe { *bytes.get_unchecked(1) } == CRON_COMMA_BYTE
@@ -391,28 +429,21 @@ pub(crate) fn parse_cron_field_bytes(
         if step == 1 && (mode != CRON_MODE_WEEKDAYS || end < 7) {
             let span: u32 = u32::from(end - start) + 1;
             mask |= ((1u64 << span) - 1) << start;
-        } else if min == 0 && max == 59 && start == 0 && end == 59 {
-            mask |= if (step as usize) < 60 {
+        } else if mode != CRON_MODE_WEEKDAYS || end < 7 {
+            let span: u32 = u32::from(end - start) + 1;
+            let range_mask: u64 = ((1u64 << span) - 1) << start;
+            let step_mask: u64 = if (step as usize) < 60 {
                 unsafe { *STEP_MASKS_60.get_unchecked(step as usize) }
             } else {
                 1u64
             };
-        } else if min == 0 && max == 23 && start == 0 && end == 23 {
-            mask |= if (step as usize) < 24 {
-                unsafe { *STEP_MASKS_24.get_unchecked(step as usize) }
-            } else {
-                1u64
-            };
+            mask |= (step_mask << start) & range_mask;
         } else {
             let mut cur: u16 = u16::from(start);
             let limit: u16 = u16::from(end);
             let step_u16: u16 = u16::from(step);
             while cur <= limit {
-                let bit: u8 = if mode == CRON_MODE_WEEKDAYS && cur == 7 {
-                    0
-                } else {
-                    cur as u8
-                };
+                let bit: u8 = if cur == 7 { 0 } else { cur as u8 };
                 mask |= 1u64 << bit;
                 cur += step_u16;
             }
