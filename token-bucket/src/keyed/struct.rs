@@ -87,16 +87,9 @@ pub(crate) struct ShardMap<K> {
     pub(crate) ctrl: Box<[u8]>,
 }
 
-/// Thread-private hot-key token lease state stored inline in its owning `ReaderSlot`.
+/// Compact single-cache-line (64B for `String`/`InlineKey`) thread-private hot-key permit lease.
+#[repr(C)]
 pub(crate) struct LeaseState<K> {
-    /// Raw address of the leased `KeyEntry` (`0` = inactive, `!= 0` => `key` is initialized).
-    pub(crate) entry_addr: usize,
-    /// Shard structural epoch captured when the lease was acquired.
-    pub(crate) shard_epoch: u64,
-    /// Precomputed 64-bit hash of the leased key for O(1) pre-lock validation and extended table placement.
-    pub(crate) key_hash: u64,
-    /// Owned copy of the leased key initialized iff `entry_addr != 0`.
-    pub(crate) key: MaybeUninit<K>,
     /// Earliest valid monotonic timestamp in nanoseconds for this lease.
     pub(crate) anchor_ns: u64,
     /// Exclusive upper monotonic timestamp bound in nanoseconds for this lease.
@@ -105,20 +98,26 @@ pub(crate) struct LeaseState<K> {
     pub(crate) base_remaining: u64,
     /// Cached reset timing in nanoseconds captured at lease acquisition.
     pub(crate) reset_after_ns: u64,
-    /// Remaining pre-debited unit-cost permits owned exclusively by this thread.
-    pub(crate) remaining_lease: u32,
-    /// Whether `reset_after_ns` is computed dynamically as `valid_until_ns - now_ns`.
-    pub(crate) exact_window_reset: bool,
+    /// Packed `(exact_reset << 31) | (bound << 30) | remaining_lease` control word.
+    pub(crate) lease_word: u32,
+    /// Low 32 bits of limiter `global_epoch` captured at lease acquisition (`0` = invalid).
+    pub(crate) global_epoch: u32,
+    /// Owned copy of the leased key initialized iff `(lease_word & LEASE_WORD_BOUND) != 0`.
+    pub(crate) key: MaybeUninit<K>,
 }
 
 /// 4-way inline + lazily allocated 2048-slot 4-way set-associative thread-private lease cache.
 pub(crate) struct LeaseCache<K> {
     /// Bitmask of inline ways with active bindings (`bit i` set iff `slots[i].entry_addr != 0`).
     pub(crate) active_mask: u8,
+    /// Compact 32-byte inline key-hash tag array eliminating cold cache-line touches across ways.
+    pub(crate) hashes: [u64; LEASE_CACHE_WAYS],
     /// Four inline fully-associative hot-key lease slots for small hot sets.
     pub(crate) slots: [LeaseState<K>; LEASE_CACHE_WAYS],
     /// Lazily allocated 512-set x 4-way extended lease table activated when >4 keys contend.
     pub(crate) ext: Option<Box<[LeaseState<K>]>>,
+    /// Compact 16 KiB per-set hash tag matrix mirroring `ext` for single-line 4-way lookup.
+    pub(crate) ext_hashes: Option<Box<[[u64; LEASE_CACHE_WAYS]]>>,
 }
 
 /// Cache-line-isolated per-thread reader slot eliminating cross-core RWLock bouncing and RMW ops.
@@ -212,6 +211,10 @@ pub(crate) struct KeyedLimiterInner<K> {
     pub(crate) per_shard_capacity: usize,
     /// Atomic total live entry counter across all shards for O(1) `len` / `is_empty`.
     pub(crate) total_len: AtomicUsize,
+    /// Monotonic limiter-wide structural epoch bumped alongside any shard mutation for O(1) lease checks.
+    pub(crate) global_epoch: AtomicU64,
+    /// Number of distinct threads that have claimed an isolated `ReaderSlot` on this limiter.
+    pub(crate) claimed_readers: AtomicU32,
     /// Fixed array of 64 cache-line-isolated per-thread reader slots.
     pub(crate) reader_slots: Box<[ReaderSlot<K>]>,
     /// Shared fallback reader counter for threads colliding past 32 active slots.
@@ -233,19 +236,12 @@ pub struct KeyedRateLimiter<K> {
 /// Direct owned shard-pinned handle to a hot key inside [`KeyedRateLimiter`].
 ///
 /// Bypasses key hashing, open-addressing probes, reader-slot fencing, and key-equality checks on
-/// hot checks via an inline epoch-validated permit lease while falling back safely across eviction,
-/// removal, or shard rehashing.
+/// hot checks via an inline epoch-validated permit lease packed in the first 64-byte cache line
+/// while falling back safely across eviction, removal, or shard rehashing.
+#[repr(C)]
 pub struct KeyHandle<K> {
-    /// Shared owning handle keeping the originating limiter and shard storage alive.
-    pub(crate) limiter: KeyedRateLimiter<K>,
-    /// Direct pointer to the owning shard eliminating `Arc` and `Box` dereferences on hot checks.
-    pub(crate) shard_ptr: *const KeyedShard<K>,
-    /// Direct pointer to the pinned `KeyEntry` valid while `shard.epoch == shard_epoch` under a read guard.
-    pub(crate) entry_ptr: *const KeyEntry,
-    /// Shard structural epoch captured when `entry_ptr` was pinned (`0` when unpinned).
-    pub(crate) shard_epoch: u64,
-    /// Precomputed policy burst or window limit copied inline for zero-indirection fast decisions.
-    pub(crate) policy_limit: u64,
+    /// Limiter-wide structural epoch cached for zero-indirection batch validation (`0` when unpinned).
+    pub(crate) global_epoch: Cell<u64>,
     /// Earliest valid monotonic timestamp in nanoseconds for the inline permit lease.
     pub(crate) anchor_ns: Cell<u64>,
     /// Exclusive upper monotonic timestamp bound in nanoseconds for the inline permit lease.
@@ -254,12 +250,22 @@ pub struct KeyHandle<K> {
     pub(crate) base_remaining: Cell<u64>,
     /// Cached reset timing in nanoseconds captured at lease acquisition.
     pub(crate) reset_after_ns: Cell<u64>,
+    /// Precomputed policy burst or window limit copied inline for zero-indirection fast decisions.
+    pub(crate) policy_limit: u64,
     /// Remaining pre-debited unit-cost permits owned exclusively by this handle.
     pub(crate) remaining_lease: Cell<u32>,
     /// Whether `reset_after_ns` is computed dynamically as `valid_until_ns - now_ns`.
     pub(crate) exact_window_reset: Cell<bool>,
+    /// Direct pointer to the owning shard eliminating `Arc` and `Box` dereferences on hot checks.
+    pub(crate) shard_ptr: *const KeyedShard<K>,
+    /// Shard structural epoch captured when `entry_ptr` was pinned (`0` when unpinned).
+    pub(crate) shard_epoch: u64,
+    /// Direct pointer to the pinned `KeyEntry` valid while `shard.epoch == shard_epoch` under a read guard.
+    pub(crate) entry_ptr: *const KeyEntry,
     /// Precomputed 64-bit hash matching the originating limiter's seeded hasher.
     pub(crate) hash: u64,
+    /// Shared owning handle keeping the originating limiter and shard storage alive.
+    pub(crate) limiter: KeyedRateLimiter<K>,
     /// Owned key value retained for exact fallback after eviction or shard rehash.
     pub(crate) key: K,
 }

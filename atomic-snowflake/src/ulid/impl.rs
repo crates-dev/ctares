@@ -127,7 +127,8 @@ impl Ulid {
     /// - `&[Ulid]` - Non-empty slice of ULIDs to format.
     /// - `*mut u8` - Destination pointer with at least `ids.len() * ULID_STR_LEN` writable bytes.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn encode_batch_neon(ids: &[Ulid], mut dst: *mut u8) {
         unsafe {
             let mask_lo: uint16x8_t = vdupq_n_u16(0x001f);
@@ -142,15 +143,11 @@ impl Ulid {
             let src_ptr: *const u8 = ids.as_ptr().cast::<u8>();
             let len: usize = ids.len();
             let mut idx: usize = 0;
-            while idx + 3 < len {
+            while idx + 1 < len {
                 let va: uint8x16_t = vld1q_u8(src_ptr.add(idx * 16));
                 let vb: uint8x16_t = vld1q_u8(src_ptr.add((idx + 1) * 16));
-                let vc: uint8x16_t = vld1q_u8(src_ptr.add((idx + 2) * 16));
-                let vd: uint8x16_t = vld1q_u8(src_ptr.add((idx + 3) * 16));
                 let pa0: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(va, shuf0));
                 let pb0: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vb, shuf0));
-                let pc0: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vc, shuf0));
-                let pd0: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vd, shuf0));
                 let idx_a0: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
                     vandq_u16(vshlq_u16(pa0, s0_e), mask_lo),
                     vandq_u16(vshlq_u16(pa0, s0_o), mask_hi),
@@ -159,18 +156,8 @@ impl Ulid {
                     vandq_u16(vshlq_u16(pb0, s0_e), mask_lo),
                     vandq_u16(vshlq_u16(pb0, s0_o), mask_hi),
                 ));
-                let idx_c0: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
-                    vandq_u16(vshlq_u16(pc0, s0_e), mask_lo),
-                    vandq_u16(vshlq_u16(pc0, s0_o), mask_hi),
-                ));
-                let idx_d0: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
-                    vandq_u16(vshlq_u16(pd0, s0_e), mask_lo),
-                    vandq_u16(vshlq_u16(pd0, s0_o), mask_hi),
-                ));
                 let pa1: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(va, shuf1));
                 let pb1: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vb, shuf1));
-                let pc1: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vc, shuf1));
-                let pd1: uint16x8_t = vreinterpretq_u16_u8(vqtbl1q_u8(vd, shuf1));
                 let idx_a1: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
                     vandq_u16(vshlq_u16(pa1, s1_e), mask_lo),
                     vandq_u16(vshlq_u16(pa1, s1_o), mask_hi),
@@ -179,32 +166,12 @@ impl Ulid {
                     vandq_u16(vshlq_u16(pb1, s1_e), mask_lo),
                     vandq_u16(vshlq_u16(pb1, s1_o), mask_hi),
                 ));
-                let idx_c1: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
-                    vandq_u16(vshlq_u16(pc1, s1_e), mask_lo),
-                    vandq_u16(vshlq_u16(pc1, s1_o), mask_hi),
-                ));
-                let idx_d1: uint8x16_t = vreinterpretq_u8_u16(vorrq_u16(
-                    vandq_u16(vshlq_u16(pd1, s1_e), mask_lo),
-                    vandq_u16(vshlq_u16(pd1, s1_o), mask_hi),
-                ));
-                let oa0: uint8x16_t = vqtbl2q_u8(lut, idx_a0);
-                let oa1: uint8x16_t = vqtbl2q_u8(lut, idx_a1);
-                let ob0: uint8x16_t = vqtbl2q_u8(lut, idx_b0);
-                let ob1: uint8x16_t = vqtbl2q_u8(lut, idx_b1);
-                let oc0: uint8x16_t = vqtbl2q_u8(lut, idx_c0);
-                let oc1: uint8x16_t = vqtbl2q_u8(lut, idx_c1);
-                let od0: uint8x16_t = vqtbl2q_u8(lut, idx_d0);
-                let od1: uint8x16_t = vqtbl2q_u8(lut, idx_d1);
-                vst1q_u8(dst, oa0);
-                vst1q_u8(dst.add(10), oa1);
-                vst1q_u8(dst.add(ULID_STR_LEN), ob0);
-                vst1q_u8(dst.add(ULID_STR_LEN + 10), ob1);
-                vst1q_u8(dst.add(ULID_STR_LEN * 2), oc0);
-                vst1q_u8(dst.add(ULID_STR_LEN * 2 + 10), oc1);
-                vst1q_u8(dst.add(ULID_STR_LEN * 3), od0);
-                vst1q_u8(dst.add(ULID_STR_LEN * 3 + 10), od1);
-                dst = dst.add(ULID_STR_LEN * 4);
-                idx += 4;
+                vst1q_u8(dst, vqtbl2q_u8(lut, idx_a0));
+                vst1q_u8(dst.add(10), vqtbl2q_u8(lut, idx_a1));
+                vst1q_u8(dst.add(ULID_STR_LEN), vqtbl2q_u8(lut, idx_b0));
+                vst1q_u8(dst.add(ULID_STR_LEN + 10), vqtbl2q_u8(lut, idx_b1));
+                dst = dst.add(ULID_STR_LEN * 2);
+                idx += 2;
             }
             while idx < len {
                 let v: uint8x16_t = vld1q_u8(src_ptr.add(idx * 16));
@@ -655,14 +622,15 @@ impl Ulid {
     ///
     /// - `u64` - 40-bit big-endian concatenated symbol bits.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn pack_8_symbols_swar(x: u64) -> u64 {
         let p: u64 = ((x & 0x001f_001f_001f_001f) << 5) | ((x >> 8) & 0x001f_001f_001f_001f);
         let q: u64 = ((p & 0x0000_03ff_0000_03ff) << 10) | ((p >> 16) & 0x0000_03ff_0000_03ff);
         ((q & 0x000f_ffff) << 20) | (q >> 32)
     }
 
-    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) purely in NEON registers using mask-free `vuzp`/`vmovl`/`vsli`.
+    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) purely in NEON registers using `vuzp`/`vshll`/`vaddw`.
     ///
     /// # Arguments
     ///
@@ -675,7 +643,8 @@ impl Ulid {
     ///
     /// - `uint8x16_t` - Little-endian 128-bit ULID byte vector ready for direct `vst1q_u8`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn pack_ulid_neon_vec(
         d0: uint8x16_t,
         d1: uint8x16_t,
@@ -721,7 +690,8 @@ impl Ulid {
     ///
     /// - `(u64, u64)` - Packed `(hi, lo)` 64-bit halves of the 128-bit ULID.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn pack_ulid_neon_swar(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
         unsafe {
             let x0: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(d0));
@@ -1046,14 +1016,14 @@ impl Ulid {
                         break;
                     }
                     let out_a: uint8x16_t = Self::pack_ulid_neon_vec(d0a, d1a, v80, mask_mid10);
-                    let out_b: uint8x16_t = Self::pack_ulid_neon_vec(d0b, d1b, v80, mask_mid10);
-                    let (hi_c, lo_c): (u64, u64) = Self::pack_ulid_neon_swar(d0c, d1c);
+                    let (hi_b, lo_b): (u64, u64) = Self::pack_ulid_neon_swar(d0b, d1b);
+                    let out_c: uint8x16_t = Self::pack_ulid_neon_vec(d0c, d1c, v80, mask_mid10);
                     let (hi_d, lo_d): (u64, u64) = Self::pack_ulid_neon_swar(d0d, d1d);
                     vst1q_u8(dst.add(idx).cast::<u8>(), out_a);
-                    vst1q_u8(dst.add(idx + 1).cast::<u8>(), out_b);
-                    dst.add(idx + 2).write(Self {
-                        raw: (u128::from(hi_c) << 64) | u128::from(lo_c),
+                    dst.add(idx + 1).write(Self {
+                        raw: (u128::from(hi_b) << 64) | u128::from(lo_b),
                     });
+                    vst1q_u8(dst.add(idx + 2).cast::<u8>(), out_c);
                     dst.add(idx + 3).write(Self {
                         raw: (u128::from(hi_d) << 64) | u128::from(lo_d),
                     });

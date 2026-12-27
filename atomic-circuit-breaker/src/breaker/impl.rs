@@ -287,6 +287,101 @@ impl CircuitBreaker {
         self.allow_batch_slow_at_ns(count, now_ns)
     }
 
+    /// Fuses batch admission and success recording into one `state_word` load on the closed fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `usize` - Number of calls to admit and record as succeeded.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of calls admitted and recorded (`0..=count`).
+    #[inline(always)]
+    pub fn allow_and_record_success_batch(&self, count: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        let tag: u64 = current >> STATE_SHIFT;
+        let now_ns: u64 = self.get_clock().now_ns();
+        if tag == STATE_CLOSED {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            self.get_window().record_success_batch_and_clear_consec(
+                generation,
+                now_ns,
+                count as u64,
+            );
+            return count;
+        }
+        self.allow_and_record_success_batch_slow_at_ns(count, current, tag, now_ns)
+    }
+
+    /// Fuses batch admission and success recording at `now_ns` into one `state_word` load on the closed fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `usize` - Number of calls to admit and record as succeeded.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of calls admitted and recorded (`0..=count`).
+    #[inline(always)]
+    pub fn allow_and_record_success_batch_at_ns(&self, count: usize, now_ns: u64) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        let tag: u64 = current >> STATE_SHIFT;
+        if tag == STATE_CLOSED {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            self.get_window().record_success_batch_and_clear_consec(
+                generation,
+                now_ns,
+                count as u64,
+            );
+            return count;
+        }
+        self.allow_and_record_success_batch_slow_at_ns(count, current, tag, now_ns)
+    }
+
+    /// Cold non-closed handler for fused batch admission and success recording.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `usize` - Positive batch size requested.
+    /// - `u64` - Snapshot of `state_word`.
+    /// - `u64` - Decoded state tag (`STATE_OPEN` or `STATE_HALF_OPEN`).
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of calls admitted and recorded (`0..=count`).
+    #[cold]
+    #[inline(never)]
+    fn allow_and_record_success_batch_slow_at_ns(
+        &self,
+        count: usize,
+        current: u64,
+        tag: u64,
+        now_ns: u64,
+    ) -> usize {
+        if tag == STATE_OPEN {
+            let coarse_deadline_ns: u64 = (current & COARSE_DEADLINE_MASK) << COARSE_DEADLINE_SHIFT;
+            if now_ns < coarse_deadline_ns {
+                return 0;
+            }
+        }
+        let admitted: usize = self.allow_batch_slow_at_ns(count, now_ns);
+        if admitted > 0 {
+            self.record_success_batch_at_ns(admitted as u64, now_ns);
+        }
+        admitted
+    }
+
     /// Cold batch admission path handling `Open` cooldown expiry and `HalfOpen` probe batching.
     ///
     /// # Arguments

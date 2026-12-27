@@ -3341,6 +3341,90 @@ where
         sent
     }
 
+    /// Broadcasts a slice of `(&TopicHandle<T>, T)` pairs with zero map lookups, zero shard fencing,
+    /// 4-way software-pipelined biased-owner commits, L1 channel prefetching, and burst run coalescing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&TopicHandle<T>, T)]` - Slice of `(topic_handle, payload)` pairs to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to channels with at least one active receiver.
+    #[inline]
+    pub fn try_send_handles(&self, items: &[(&TopicHandle<T>, T)]) -> usize {
+        let len: usize = items.len();
+        if len == 0 {
+            return 0;
+        }
+        let tid: u64 = current_thread_token();
+        let mut sent: usize = 0;
+        let mut i: usize = 0;
+        while i + 3 < len {
+            let (h0, d0): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
+            let (h1, d1): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 1) };
+            let (h2, d2): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 2) };
+            let (h3, d3): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 3) };
+            if ptr::eq(*h0, *h1) {
+                let mut run_end: usize = i + 2;
+                while run_end < len && ptr::eq(*h0, unsafe { items.get_unchecked(run_end) }.0) {
+                    run_end += 1;
+                }
+                let sender: &Broadcast<T> = h0.channel();
+                if sender.has_receivers() {
+                    let mut chunk: StackChunk<T> = StackChunk::new();
+                    let mut j: usize = i;
+                    while j < run_end {
+                        unsafe {
+                            chunk.push_unchecked(items.get_unchecked(j).1.clone());
+                        }
+                        sent += 1;
+                        if chunk.len == SEND_BATCH_CHUNK {
+                            sender.commit_staged_chunk(&mut chunk);
+                        }
+                        j += 1;
+                    }
+                    if chunk.len > 0 {
+                        sender.commit_staged_chunk(&mut chunk);
+                    }
+                }
+                i = run_end;
+                continue;
+            }
+            if i + 7 < len {
+                unsafe {
+                    prefetch_l1(items.get_unchecked(i + 4).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 5).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 6).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 7).0.channel().inner_ptr());
+                }
+            }
+            sent += Broadcast::send_quad_with_tid(
+                (h0.channel(), h1.channel(), h2.channel(), h3.channel()),
+                (d0.clone(), d1.clone(), d2.clone(), d3.clone()),
+                tid,
+            );
+            i += 4;
+        }
+        while i + 1 < len {
+            let (h0, d0): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
+            let (h1, d1): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 1) };
+            sent += Broadcast::send_pair_with_tid(
+                h0.channel(),
+                h1.channel(),
+                d0.clone(),
+                d1.clone(),
+                tid,
+            );
+            i += 2;
+        }
+        if i < len {
+            let (h, d): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
+            sent += usize::from(h.channel().send_with_tid(d.clone(), tid).is_ok());
+        }
+        sent
+    }
+
     /// Evaluates one batched send inside an active reader epoch using a Stage-2 speculative slot hint.
     ///
     /// # Arguments

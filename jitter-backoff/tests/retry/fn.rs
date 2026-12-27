@@ -429,3 +429,74 @@ fn test_retry_schedule_remaining_reset_and_iterator() {
     sched_u.reset();
     assert_eq!(sched_u.remaining_attempts(), 1);
 }
+
+#[test]
+fn test_delay_batch_into_all_modes_and_benchmark() {
+    let mut out: Vec<u64> = Vec::new();
+    let none_p: RetryPolicy = RetryPolicy::new(5, 100, 1_000).with_jitter(JitterMode::None);
+    none_p.delay_batch_into(2, 7, 0, &mut out);
+    assert!(out.is_empty());
+    none_p.delay_batch_into(2, 7, 5, &mut out);
+    assert_eq!(out, vec![400, 400, 400, 400, 400]);
+    let full_p: RetryPolicy = RetryPolicy::new(5, 100, 1_000).with_jitter(JitterMode::Full);
+    for n in [1usize, 3, 4, 7, 64] {
+        full_p.delay_batch_into(2, 42, n, &mut out);
+        assert_eq!(out.len(), n);
+        for &ms in &out {
+            assert!(ms <= 400);
+        }
+    }
+    let full_max: RetryPolicy =
+        RetryPolicy::new(2, u64::MAX, u64::MAX).with_jitter(JitterMode::Full);
+    full_max.delay_batch_into(0, 99, 5, &mut out);
+    assert_eq!(out.len(), 5);
+    let eq_p: RetryPolicy = RetryPolicy::new(5, 100, 1_000).with_jitter(JitterMode::Equal);
+    for n in [1usize, 5, 16] {
+        eq_p.delay_batch_into(2, 13, n, &mut out);
+        assert_eq!(out.len(), n);
+        for &ms in &out {
+            assert!((200..=400).contains(&ms));
+        }
+    }
+    let dec_p: RetryPolicy = RetryPolicy::new(5, 100, 800).with_jitter(JitterMode::Decorrelated);
+    dec_p.delay_batch_into(0, 17, 6, &mut out);
+    assert_eq!(out.len(), 6);
+    for &ms in &out {
+        assert!((100..=800).contains(&ms));
+    }
+    let mut sched_a: RetrySchedule = full_p.start_with_seed(55);
+    let sched_b: RetrySchedule = full_p.start_with_seed(55);
+    let mut dur_out: Vec<Duration> = Vec::new();
+    sched_a.delay_batch_into(0, &mut dur_out);
+    assert!(dur_out.is_empty());
+    sched_a.delay_batch_into(10, &mut dur_out);
+    let expected: Vec<Duration> = sched_b.collect();
+    assert_eq!(dur_out, expected);
+    sched_a.delay_batch_into(4, &mut dur_out);
+    assert!(dur_out.is_empty());
+    let timeout_p: RetryPolicy = RetryPolicy::new(4, 500, 1_000)
+        .with_jitter(JitterMode::None)
+        .with_total_timeout_ms(100);
+    let mut timeout_s: RetrySchedule = timeout_p.start_with_seed(1);
+    timeout_s.delay_batch_into(4, &mut dur_out);
+    assert!(dur_out.is_empty());
+    let rounds: usize = 50_000;
+    let batch_len: usize = 64;
+    let mut acc: u64 = 0;
+    let start_full: Instant = Instant::now();
+    for r in 0..rounds {
+        full_p.delay_batch_into(2, black_box(r as u64), batch_len, &mut out);
+        acc = acc.wrapping_add(out[batch_len - 1]);
+    }
+    let full_ns: f64 = start_full.elapsed().as_nanos() as f64 / (rounds * batch_len) as f64;
+    let start_eq: Instant = Instant::now();
+    for r in 0..rounds {
+        eq_p.delay_batch_into(2, black_box(r as u64), batch_len, &mut out);
+        acc = acc.wrapping_add(out[batch_len - 1]);
+    }
+    let eq_ns: f64 = start_eq.elapsed().as_nanos() as f64 / (rounds * batch_len) as f64;
+    black_box(acc);
+    println!(
+        "[bench jitter-backoff] delay_batch_full={full_ns:.3}ns/op delay_batch_equal={eq_ns:.3}ns/op"
+    );
+}
