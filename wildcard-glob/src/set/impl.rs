@@ -234,13 +234,29 @@ impl DirPrefixIndex {
         *table = next;
     }
 
-    /// Inserts a case-sensitive branch under `key_slice` in O(1) amortized time.
+    /// Attempts to insert a case-sensitive branch into `dir1` or `dir2` without cloning its prefix key.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Static directory-prefix key ending in `'/'`.
+    /// - `&mut Self` - 1-segment directory prefix index (`dir1`).
+    /// - `&mut Self` - 2-segment directory prefix index (`dir2`).
+    /// - `&mut [u64; 4]` - Union 2-byte trailing suffix-pair hash filter to update on insertion.
     /// - `(CompiledBranch, bool, usize)` - `(branch, path_aware, pat_idx)` entry.
-    pub(crate) fn insert(&mut self, key_slice: &[u8], item: (CompiledBranch, bool, usize)) {
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(CompiledBranch, bool, usize)>` - `None` when indexed in a directory table, or `Some(item)` when no directory prefix applies.
+    pub(crate) fn try_insert_dir_branch(
+        dir1: &mut Self,
+        dir2: &mut Self,
+        dir_exact_last2: &mut [u64; 4],
+        item: (CompiledBranch, bool, usize),
+    ) -> Option<(CompiledBranch, bool, usize)> {
+        let (branch, path_aware, pat_idx): (CompiledBranch, bool, usize) = item;
+        let Some((key_slice, is_two_seg)) = branch_dir_prefix_depth(&branch) else {
+            return Some((branch, path_aware, pat_idx));
+        };
+        let target: &mut Self = if is_two_seg { dir2 } else { dir1 };
         let Self {
             keys,
             table,
@@ -253,8 +269,7 @@ impl DirPrefixIndex {
             min_key_len,
             max_key_len,
             branches,
-        } = self;
-        let (branch, path_aware, pat_idx): (CompiledBranch, bool, usize) = item;
+        } = target;
         let (_, _, req_penult, req_last, _, _): (
             Option<u8>,
             Option<u8>,
@@ -279,6 +294,10 @@ impl DirPrefixIndex {
         } else {
             *all_last2_bits = [u64::MAX; 4];
         }
+        dir_exact_last2[0] |= all_last2_bits[0];
+        dir_exact_last2[1] |= all_last2_bits[1];
+        dir_exact_last2[2] |= all_last2_bits[2];
+        dir_exact_last2[3] |= all_last2_bits[3];
         let key_len: usize = key_slice.len();
         let (fast_kind, inline_suf, suf_len): (u8, [u8; 8], u8) =
             Self::extract_inline_fast(&branch, key_len);
@@ -324,7 +343,7 @@ impl DirPrefixIndex {
                     *max_key_len = key_len;
                 }
                 branches.push((branch, path_aware, pat_idx, u32::MAX));
-                return;
+                return None;
             }
             if (slot.key_len as usize) == key_len {
                 let ks: usize = slot.key_start as usize;
@@ -335,7 +354,7 @@ impl DirPrefixIndex {
                     table[slot_idx].penult_mask |= b_penult;
                     table[slot_idx].fast_kind = 0;
                     branches.push((branch, path_aware, pat_idx, u32::MAX));
-                    return;
+                    return None;
                 }
             }
             slot_idx = (slot_idx + 1) & mask;
@@ -1580,6 +1599,25 @@ impl GlobSet {
     ///
     /// - `Result<(), GlobError>` - `Ok(())` on success or syntax error.
     pub fn add_str(&mut self, pattern: &str) -> Result<(), GlobError> {
+        if let Some(branch) = try_compile_simple_branch(pattern, true) {
+            let pat_idx: usize = {
+                let Self { pattern_count, .. } = self;
+                let idx: usize = *pattern_count;
+                *pattern_count += 1;
+                idx
+            };
+            match branch {
+                CompiledBranch::Exact(lit) => {
+                    self.add_exact_owned(lit, pat_idx);
+                }
+                other => {
+                    let Self { wildcard_count, .. } = self;
+                    *wildcard_count += 1;
+                    self.add_wildcard_branch(other, true, false, pat_idx);
+                }
+            }
+            return Ok(());
+        }
         self.add_pattern(GlobPattern::compile(pattern)?);
         Ok(())
     }
@@ -1600,7 +1638,7 @@ impl GlobSet {
     {
         let mut set: Self = Self::new();
         for pat in patterns {
-            set.add_pattern(GlobPattern::compile(pat.as_ref())?);
+            set.add_str(pat.as_ref())?;
         }
         Ok(set)
     }
@@ -1800,21 +1838,58 @@ impl GlobSet {
         match_branch(branch, candidate, path_aware)
     }
 
-    /// Adds a compiled [`GlobPattern`] into the set.
+    /// Inserts an owned exact literal pattern into the exact-match table and updates length/last2 bounds.
     ///
     /// # Arguments
     ///
-    /// - `GlobPattern` - Compiled pattern to insert.
-    pub fn add_pattern(&mut self, pattern: GlobPattern) {
+    /// - `String` - Exact literal string to insert.
+    /// - `usize` - Stable pattern index assigned by `GlobSet`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn add_exact_owned(&mut self, lit: String, pat_idx: usize) {
         let Self {
             exact,
             min_exact_len,
             max_exact_len,
+            dir_exact_last2,
+            ..
+        } = self;
+        let len: usize = lit.len();
+        if len < *min_exact_len {
+            *min_exact_len = len;
+        }
+        if len > *max_exact_len {
+            *max_exact_len = len;
+        }
+        let lb: &[u8] = lit.as_bytes();
+        if len >= 2 {
+            let h: usize = DirPrefixIndex::last2_bit_index(lb[len - 2], lb[len - 1]);
+            dir_exact_last2[h >> 6] |= 1u64 << (h & 63);
+        } else {
+            *dir_exact_last2 = [u64::MAX; 4];
+        }
+        let _: &mut usize = exact.entry(lit).or_insert(pat_idx);
+    }
+
+    /// Inserts one compiled wildcard branch into directory-prefix tables or anchor/Teddy mask blocks.
+    ///
+    /// # Arguments
+    ///
+    /// - `CompiledBranch` - Compiled wildcard branch to insert.
+    /// - `bool` - Whether `*` and `?` stop at `/`.
+    /// - `bool` - Whether matching is ASCII case-insensitive.
+    /// - `usize` - Stable pattern index assigned by `GlobSet`.
+    fn add_wildcard_branch(
+        &mut self,
+        branch: CompiledBranch,
+        path_aware: bool,
+        case_insensitive: bool,
+        pat_idx: usize,
+    ) {
+        let Self {
             dir1,
             dir2,
             dir_exact_last2,
-            wildcard_count,
-            pattern_count,
             branches,
             first_masks,
             second_masks,
@@ -1840,145 +1915,141 @@ impl GlobSet {
             teddy_fold_hi2,
             extra_masks,
             extra_summaries,
+            ..
         } = self;
-        let pat_idx: usize = *pattern_count;
-        *pattern_count += 1;
+        let branch: CompiledBranch = if !case_insensitive {
+            let Some((rem_branch, _, _)) = DirPrefixIndex::try_insert_dir_branch(
+                dir1,
+                dir2,
+                dir_exact_last2,
+                (branch, path_aware, pat_idx),
+            ) else {
+                return;
+            };
+            rem_branch
+        } else {
+            branch
+        };
+        let idx: usize = branches.len();
+        let bit: u64 = 1u64 << (idx & 63);
+        let teddy_bucket: Option<usize> =
+            if !case_insensitive && let Some(lit_bytes) = Self::extract_teddy_literal(&branch) {
+                let bucket: usize = *teddy_count & 15;
+                *teddy_count += 1;
+                let grp: usize = bucket >> 3;
+                let bbit: u8 = 1u8 << (bucket & 7);
+                let (b0, b1, b2): (u8, u8, u8) = Self::pick_teddy_triple(lit_bytes);
+                teddy_lo0[grp][(b0 & 0x0F) as usize] |= bbit;
+                teddy_hi0[grp][(b0 >> 4) as usize] |= bbit;
+                teddy_lo1[grp][(b1 & 0x0F) as usize] |= bbit;
+                teddy_hi1[grp][(b1 >> 4) as usize] |= bbit;
+                teddy_lo2[grp][(b2 & 0x0F) as usize] |= bbit;
+                teddy_hi2[grp][(b2 >> 4) as usize] |= bbit;
+                teddy_fold_lo0[(b0 & 0x0F) as usize] |= bbit;
+                teddy_fold_hi0[(b0 >> 4) as usize] |= bbit;
+                teddy_fold_lo1[(b1 & 0x0F) as usize] |= bbit;
+                teddy_fold_hi1[(b1 >> 4) as usize] |= bbit;
+                teddy_fold_lo2[(b2 & 0x0F) as usize] |= bbit;
+                teddy_fold_hi2[(b2 >> 4) as usize] |= bbit;
+                Some(bucket)
+            } else {
+                None
+            };
+        if idx < 64 {
+            Self::record_anchor_bit(
+                (first_masks, second_masks),
+                (penult_masks, last_masks),
+                (len1_mask, empty_mask, req_slash_mask),
+                bit,
+                &branch,
+                case_insensitive,
+            );
+            if let Some(bucket) = teddy_bucket {
+                teddy_slots[bucket] |= bit;
+                *teddy_mask |= bit;
+            }
+        } else {
+            let block_idx: usize = (idx >> 6) - 1;
+            if block_idx >= extra_masks.len() {
+                extra_masks.push(AnchorBlock {
+                    first: [0u64; 256],
+                    second: [0u64; 256],
+                    penult: [0u64; 256],
+                    last: [0u64; 256],
+                    len1: 0,
+                    empty: 0,
+                    req_slash: 0,
+                    teddy_mask: 0,
+                    teddy_slots: [0u64; 16],
+                });
+            }
+            let summary_idx: usize = block_idx >> 6;
+            if summary_idx >= extra_summaries.len() {
+                extra_summaries.push(ExtraBlockSummary {
+                    first: [0u64; 256],
+                    last: [0u64; 256],
+                    len1: 0,
+                    empty: 0,
+                });
+            }
+            let block: &mut AnchorBlock = &mut extra_masks[block_idx];
+            Self::record_anchor_bit(
+                (&mut block.first, &mut block.second),
+                (&mut block.penult, &mut block.last),
+                (&mut block.len1, &mut block.empty, &mut block.req_slash),
+                bit,
+                &branch,
+                case_insensitive,
+            );
+            if let Some(bucket) = teddy_bucket {
+                block.teddy_slots[bucket] |= bit;
+                block.teddy_mask |= bit;
+            }
+            let summary_bit: u64 = 1u64 << (block_idx & 63);
+            let summary: &mut ExtraBlockSummary = &mut extra_summaries[summary_idx];
+            let (req_first, _, _, req_last, allows_len1, _): (
+                Option<u8>,
+                Option<u8>,
+                Option<u8>,
+                Option<u8>,
+                bool,
+                bool,
+            ) = branch_anchor_profile(&branch);
+            Self::set_byte_mask(&mut summary.first, req_first, summary_bit, case_insensitive);
+            Self::set_byte_mask(&mut summary.last, req_last, summary_bit, case_insensitive);
+            if allows_len1 {
+                summary.len1 |= summary_bit;
+            }
+            if req_first.is_none() && req_last.is_none() {
+                summary.empty |= summary_bit;
+            }
+        }
+        branches.push((branch, path_aware, case_insensitive, pat_idx));
+    }
+
+    /// Adds a compiled [`GlobPattern`] into the set.
+    ///
+    /// # Arguments
+    ///
+    /// - `GlobPattern` - Compiled pattern to insert.
+    pub fn add_pattern(&mut self, pattern: GlobPattern) {
+        let pat_idx: usize = {
+            let Self { pattern_count, .. } = self;
+            let idx: usize = *pattern_count;
+            *pattern_count += 1;
+            idx
+        };
         if !pattern.is_case_insensitive()
             && let Some(lit) = pattern.exact_literal()
         {
-            let len: usize = lit.len();
-            if len < *min_exact_len {
-                *min_exact_len = len;
-            }
-            if len > *max_exact_len {
-                *max_exact_len = len;
-            }
-            let lb: &[u8] = lit.as_bytes();
-            if len >= 2 {
-                let h: usize = DirPrefixIndex::last2_bit_index(lb[len - 2], lb[len - 1]);
-                dir_exact_last2[h >> 6] |= 1u64 << (h & 63);
-            } else {
-                *dir_exact_last2 = [u64::MAX; 4];
-            }
-            let _: &mut usize = exact.entry(lit.to_owned()).or_insert(pat_idx);
+            self.add_exact_owned(lit.to_owned(), pat_idx);
         } else {
+            let Self { wildcard_count, .. } = self;
             *wildcard_count += 1;
             let (pat_branches, path_aware, case_insensitive): (Vec<CompiledBranch>, bool, bool) =
                 pattern.into_compiled_parts();
             for branch in pat_branches {
-                if !case_insensitive
-                    && let Some((key_slice, is_two_seg)) = branch_dir_prefix_depth(&branch)
-                {
-                    let key_owned: Vec<u8> = key_slice.to_vec();
-                    let target_dir: &mut DirPrefixIndex = if is_two_seg { dir2 } else { dir1 };
-                    target_dir.insert(&key_owned, (branch, path_aware, pat_idx));
-                    dir_exact_last2[0] |= target_dir.all_last2_bits[0];
-                    dir_exact_last2[1] |= target_dir.all_last2_bits[1];
-                    dir_exact_last2[2] |= target_dir.all_last2_bits[2];
-                    dir_exact_last2[3] |= target_dir.all_last2_bits[3];
-                    continue;
-                }
-                let idx: usize = branches.len();
-                let bit: u64 = 1u64 << (idx & 63);
-                let teddy_bucket: Option<usize> = if !case_insensitive
-                    && let Some(lit_bytes) = Self::extract_teddy_literal(&branch)
-                {
-                    let bucket: usize = *teddy_count & 15;
-                    *teddy_count += 1;
-                    let grp: usize = bucket >> 3;
-                    let bbit: u8 = 1u8 << (bucket & 7);
-                    let (b0, b1, b2): (u8, u8, u8) = Self::pick_teddy_triple(lit_bytes);
-                    teddy_lo0[grp][(b0 & 0x0F) as usize] |= bbit;
-                    teddy_hi0[grp][(b0 >> 4) as usize] |= bbit;
-                    teddy_lo1[grp][(b1 & 0x0F) as usize] |= bbit;
-                    teddy_hi1[grp][(b1 >> 4) as usize] |= bbit;
-                    teddy_lo2[grp][(b2 & 0x0F) as usize] |= bbit;
-                    teddy_hi2[grp][(b2 >> 4) as usize] |= bbit;
-                    teddy_fold_lo0[(b0 & 0x0F) as usize] |= bbit;
-                    teddy_fold_hi0[(b0 >> 4) as usize] |= bbit;
-                    teddy_fold_lo1[(b1 & 0x0F) as usize] |= bbit;
-                    teddy_fold_hi1[(b1 >> 4) as usize] |= bbit;
-                    teddy_fold_lo2[(b2 & 0x0F) as usize] |= bbit;
-                    teddy_fold_hi2[(b2 >> 4) as usize] |= bbit;
-                    Some(bucket)
-                } else {
-                    None
-                };
-                if idx < 64 {
-                    Self::record_anchor_bit(
-                        (first_masks, second_masks),
-                        (penult_masks, last_masks),
-                        (len1_mask, empty_mask, req_slash_mask),
-                        bit,
-                        &branch,
-                        case_insensitive,
-                    );
-                    if let Some(bucket) = teddy_bucket {
-                        teddy_slots[bucket] |= bit;
-                        *teddy_mask |= bit;
-                    }
-                } else {
-                    let block_idx: usize = (idx >> 6) - 1;
-                    if block_idx >= extra_masks.len() {
-                        extra_masks.push(AnchorBlock {
-                            first: [0u64; 256],
-                            second: [0u64; 256],
-                            penult: [0u64; 256],
-                            last: [0u64; 256],
-                            len1: 0,
-                            empty: 0,
-                            req_slash: 0,
-                            teddy_mask: 0,
-                            teddy_slots: [0u64; 16],
-                        });
-                    }
-                    let summary_idx: usize = block_idx >> 6;
-                    if summary_idx >= extra_summaries.len() {
-                        extra_summaries.push(ExtraBlockSummary {
-                            first: [0u64; 256],
-                            last: [0u64; 256],
-                            len1: 0,
-                            empty: 0,
-                        });
-                    }
-                    let block: &mut AnchorBlock = &mut extra_masks[block_idx];
-                    Self::record_anchor_bit(
-                        (&mut block.first, &mut block.second),
-                        (&mut block.penult, &mut block.last),
-                        (&mut block.len1, &mut block.empty, &mut block.req_slash),
-                        bit,
-                        &branch,
-                        case_insensitive,
-                    );
-                    if let Some(bucket) = teddy_bucket {
-                        block.teddy_slots[bucket] |= bit;
-                        block.teddy_mask |= bit;
-                    }
-                    let summary_bit: u64 = 1u64 << (block_idx & 63);
-                    let summary: &mut ExtraBlockSummary = &mut extra_summaries[summary_idx];
-                    let (req_first, _, _, req_last, allows_len1, _): (
-                        Option<u8>,
-                        Option<u8>,
-                        Option<u8>,
-                        Option<u8>,
-                        bool,
-                        bool,
-                    ) = branch_anchor_profile(&branch);
-                    Self::set_byte_mask(
-                        &mut summary.first,
-                        req_first,
-                        summary_bit,
-                        case_insensitive,
-                    );
-                    Self::set_byte_mask(&mut summary.last, req_last, summary_bit, case_insensitive);
-                    if allows_len1 {
-                        summary.len1 |= summary_bit;
-                    }
-                    if req_first.is_none() && req_last.is_none() {
-                        summary.empty |= summary_bit;
-                    }
-                }
-                branches.push((branch, path_aware, case_insensitive, pat_idx));
+                self.add_wildcard_branch(branch, path_aware, case_insensitive, pat_idx);
             }
         }
     }

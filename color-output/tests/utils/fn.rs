@@ -229,3 +229,44 @@ fn test_strip_ansi_simd_and_into() {
         format!("{}\x1bZ{}", "d".repeat(59), "e".repeat(10))
     );
 }
+
+#[test]
+fn test_strip_ansi_16byte_simd_block_edges_r63() {
+    let nested_esc_16: String = format!("\x1b[1;\x1b[32mgreen\x1b[0m{}", "a".repeat(8));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&nested_esc_16),
+        format!("32mgreen{}", "a".repeat(8))
+    );
+    let esc_at_14_csi: String = format!("\x1b[1m{}\x1b[32mok\x1b[0m", "b".repeat(10));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_at_14_csi),
+        format!("{}ok", "b".repeat(10))
+    );
+    let esc_at_15_csi: String = format!("\x1b[1m{}\x1b[32mok\x1b[0m", "c".repeat(11));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_at_15_csi),
+        format!("{}ok", "c".repeat(11))
+    );
+    let csi_crosses_16: String = format!("\x1b[1m{}\x1b[38;5;208morange", "d".repeat(6));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&csi_crosses_16),
+        format!("{}orange", "d".repeat(6))
+    );
+    let csi_ends_at_15: String = format!("\x1b[1m{}\x1b[0m{}", "e".repeat(8), "z".repeat(4));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&csi_ends_at_15),
+        format!("{}{}", "e".repeat(8), "z".repeat(4))
+    );
+    let csi_unterm_16: String = format!("\x1b[1m{}\x1b[31;1;42", "f".repeat(8));
+    assert_eq!(ColorPrinter::strip_ansi(&csi_unterm_16), "f".repeat(8));
+    let lone_esc_16: String = format!("\x1b[1ma\x1bX{}", "g".repeat(14));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&lone_esc_16),
+        format!("a\x1bX{}", "g".repeat(14))
+    );
+    let eof_esc_16: String = format!("\x1b[1m{}\x1b", "h".repeat(11));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&eof_esc_16),
+        format!("{}\x1b", "h".repeat(11))
+    );
+}

@@ -50,6 +50,39 @@ impl GlobPattern {
         Ok(compiled)
     }
 
+    /// Updates the 128-bit ASCII first/last byte anchor masks from one compiled branch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledBranch` - Compiled branch whose anchor bytes are inspected.
+    /// - `&mut (u64, u64)` - `(first_ascii_lo, first_ascii_hi)` accumulator.
+    /// - `&mut (u64, u64)` - `(last_ascii_lo, last_ascii_hi)` accumulator.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn accumulate_anchor_masks(
+        branch: &CompiledBranch,
+        first_ascii: &mut (u64, u64),
+        last_ascii: &mut (u64, u64),
+    ) {
+        let (req_first, req_last): (Option<u8>, Option<u8>) = branch_anchor_bytes(branch);
+        match req_first {
+            Some(b) if b < 64 => first_ascii.0 |= 1u64 << b,
+            Some(b) if b < 128 => first_ascii.1 |= 1u64 << (b - 64),
+            _ => {
+                first_ascii.0 = u64::MAX;
+                first_ascii.1 = u64::MAX;
+            }
+        }
+        match req_last {
+            Some(b) if b < 64 => last_ascii.0 |= 1u64 << b,
+            Some(b) if b < 128 => last_ascii.1 |= 1u64 << (b - 64),
+            _ => {
+                last_ascii.0 = u64::MAX;
+                last_ascii.1 = u64::MAX;
+            }
+        }
+    }
+
     /// Compiles a glob pattern with explicit path-separator awareness.
     ///
     /// # Arguments
@@ -61,33 +94,30 @@ impl GlobPattern {
     ///
     /// - `Result<Self, GlobError>` - Compiled matcher or syntax error.
     pub fn compile_with_mode(pattern: &str, path_aware: bool) -> Result<Self, GlobError> {
+        let mut first_ascii: (u64, u64) = (0, 0);
+        let mut last_ascii: (u64, u64) = (0, 0);
+        if let Some(branch) = try_compile_simple_branch(pattern, path_aware) {
+            let min_len: usize = branch_min_len(&branch);
+            Self::accumulate_anchor_masks(&branch, &mut first_ascii, &mut last_ascii);
+            return Ok(Self {
+                source: pattern.to_owned(),
+                path_aware,
+                case_insensitive: false,
+                min_len,
+                first_ascii_lo: first_ascii.0,
+                first_ascii_hi: first_ascii.1,
+                last_ascii_lo: last_ascii.0,
+                last_ascii_hi: last_ascii.1,
+                branches: vec![branch],
+            });
+        }
         let expanded: Vec<String> = expand_braces(pattern)?;
         let mut branches: Vec<CompiledBranch> = Vec::with_capacity(expanded.len());
         let mut min_len: usize = usize::MAX;
-        let mut first_ascii_lo: u64 = 0;
-        let mut first_ascii_hi: u64 = 0;
-        let mut last_ascii_lo: u64 = 0;
-        let mut last_ascii_hi: u64 = 0;
         for raw in expanded {
             let branch: CompiledBranch = compile_branch(&raw, path_aware)?;
             min_len = min_len.min(branch_min_len(&branch));
-            let (req_first, req_last): (Option<u8>, Option<u8>) = branch_anchor_bytes(&branch);
-            match req_first {
-                Some(b) if b < 64 => first_ascii_lo |= 1u64 << b,
-                Some(b) if b < 128 => first_ascii_hi |= 1u64 << (b - 64),
-                _ => {
-                    first_ascii_lo = u64::MAX;
-                    first_ascii_hi = u64::MAX;
-                }
-            }
-            match req_last {
-                Some(b) if b < 64 => last_ascii_lo |= 1u64 << b,
-                Some(b) if b < 128 => last_ascii_hi |= 1u64 << (b - 64),
-                _ => {
-                    last_ascii_lo = u64::MAX;
-                    last_ascii_hi = u64::MAX;
-                }
-            }
+            Self::accumulate_anchor_masks(&branch, &mut first_ascii, &mut last_ascii);
             branches.push(branch);
         }
         Ok(Self {
@@ -95,10 +125,10 @@ impl GlobPattern {
             path_aware,
             case_insensitive: false,
             min_len,
-            first_ascii_lo,
-            first_ascii_hi,
-            last_ascii_lo,
-            last_ascii_hi,
+            first_ascii_lo: first_ascii.0,
+            first_ascii_hi: first_ascii.1,
+            last_ascii_lo: last_ascii.0,
+            last_ascii_hi: last_ascii.1,
             branches,
         })
     }

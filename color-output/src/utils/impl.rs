@@ -213,6 +213,85 @@ impl ColorPrinter {
                     i = block_end;
                 }
             }
+            while i + 16 <= len {
+                let block_base: usize = i;
+                let block_end: usize = i + 16;
+                let (v0, e0): (uint8x16_t, uint8x16_t) = unsafe {
+                    let v0: uint8x16_t = vld1q_u8(src.add(block_base));
+                    (v0, vceqq_u8(v0, v_esc))
+                };
+                if unsafe { vmaxvq_u8(e0) } == 0 {
+                    unsafe {
+                        vst1q_u8(dst.add(written), v0);
+                    }
+                    written += 16;
+                    i = block_end;
+                    continue;
+                }
+                let (mut rem_esc, final_mask): (u32, u32) = unsafe {
+                    let em: uint8x16_t = vandq_u8(e0, weights);
+                    let fm: uint8x16_t = vandq_u8(vcleq_u8(vsubq_u8(v0, v_40), v_3e), weights);
+                    let p0: uint8x16_t = vpaddq_u8(em, fm);
+                    let p1: uint8x16_t = vpaddq_u8(p0, p0);
+                    let p2: uint8x16_t = vpaddq_u8(p1, p1);
+                    let packed: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(p2));
+                    ((packed & 0xFFFF) as u32, ((packed >> 16) & 0xFFFF) as u32)
+                };
+                while rem_esc != 0 {
+                    let esc_pos: usize = block_base + (rem_esc.trailing_zeros() as usize);
+                    rem_esc &= rem_esc - 1;
+                    if esc_pos < i {
+                        continue;
+                    }
+                    let run_len: usize = esc_pos - i;
+                    if run_len > 0 {
+                        unsafe {
+                            copy_short_le64(src.add(i), dst.add(written), run_len);
+                        }
+                        written += run_len;
+                    }
+                    if esc_pos + 1 < len && unsafe { *src.add(esc_pos + 1) } == CSI_LBRACKET_BYTE {
+                        let param_rel: usize = esc_pos + 2 - block_base;
+                        if param_rel < 16 {
+                            let fin_rem: u32 = final_mask & (0xFFFFu32 << param_rel);
+                            if fin_rem != 0 {
+                                i = block_base + (fin_rem.trailing_zeros() as usize) + 1;
+                                if i >= block_end {
+                                    break;
+                                }
+                                continue;
+                            }
+                            i = block_end;
+                        } else {
+                            i = esc_pos + 2;
+                        }
+                        while i < len {
+                            let c: u8 = unsafe { *src.add(i) };
+                            i += 1;
+                            if c.wrapping_sub(0x40) <= 0x3E {
+                                break;
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            *dst.add(written) = ESC_BYTE;
+                        }
+                        written += 1;
+                        i = esc_pos + 1;
+                    }
+                    if i >= block_end {
+                        break;
+                    }
+                }
+                if i < block_end {
+                    let tail_len: usize = block_end - i;
+                    unsafe {
+                        copy_short_le64(src.add(i), dst.add(written), tail_len);
+                    }
+                    written += tail_len;
+                    i = block_end;
+                }
+            }
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -286,6 +365,83 @@ impl ColorPrinter {
                         let param_rel: usize = esc_pos + 2 - block_base;
                         if param_rel < 64 {
                             let fin_rem: u64 = final_mask & (u64::MAX << param_rel);
+                            if fin_rem != 0 {
+                                i = block_base + (fin_rem.trailing_zeros() as usize) + 1;
+                                if i >= block_end {
+                                    break;
+                                }
+                                continue;
+                            }
+                            i = block_end;
+                        } else {
+                            i = esc_pos + 2;
+                        }
+                        while i < len {
+                            let c: u8 = unsafe { *src.add(i) };
+                            i += 1;
+                            if c.wrapping_sub(0x40) <= 0x3E {
+                                break;
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            *dst.add(written) = ESC_BYTE;
+                        }
+                        written += 1;
+                        i = esc_pos + 1;
+                    }
+                    if i >= block_end {
+                        break;
+                    }
+                }
+                if i < block_end {
+                    let tail_len: usize = block_end - i;
+                    unsafe {
+                        copy_short_le64(src.add(i), dst.add(written), tail_len);
+                    }
+                    written += tail_len;
+                    i = block_end;
+                }
+            }
+            while i + 16 <= len {
+                let block_base: usize = i;
+                let block_end: usize = i + 16;
+                let (v0, mut rem_esc): (__m128i, u32) = unsafe {
+                    let v0: __m128i = _mm_loadu_si128(src.add(block_base).cast::<__m128i>());
+                    let m0: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(v0, v_esc)) as u32;
+                    (v0, m0)
+                };
+                if rem_esc == 0 {
+                    unsafe {
+                        _mm_storeu_si128(dst.add(written).cast::<__m128i>(), v0);
+                    }
+                    written += 16;
+                    i = block_end;
+                    continue;
+                }
+                let final_mask: u32 = unsafe {
+                    _mm_movemask_epi8(_mm_and_si128(
+                        _mm_cmpgt_epi8(v0, v_3f),
+                        _mm_cmpgt_epi8(v_7f, v0),
+                    )) as u32
+                };
+                while rem_esc != 0 {
+                    let esc_pos: usize = block_base + (rem_esc.trailing_zeros() as usize);
+                    rem_esc &= rem_esc - 1;
+                    if esc_pos < i {
+                        continue;
+                    }
+                    let run_len: usize = esc_pos - i;
+                    if run_len > 0 {
+                        unsafe {
+                            copy_short_le64(src.add(i), dst.add(written), run_len);
+                        }
+                        written += run_len;
+                    }
+                    if esc_pos + 1 < len && unsafe { *src.add(esc_pos + 1) } == CSI_LBRACKET_BYTE {
+                        let param_rel: usize = esc_pos + 2 - block_base;
+                        if param_rel < 16 {
+                            let fin_rem: u32 = final_mask & (0xFFFFu32 << param_rel);
                             if fin_rem != 0 {
                                 i = block_base + (fin_rem.trailing_zeros() as usize) + 1;
                                 if i >= block_end {

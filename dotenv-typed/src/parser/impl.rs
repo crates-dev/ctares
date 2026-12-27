@@ -90,8 +90,33 @@ impl DotenvSink for EnvConfig {
     /// - `bool` - `true` if a matching value was appended.
     #[inline(always)]
     fn append_var(&mut self, var_name: &str, non_empty_only: bool) -> bool {
-        self.ensure_indexed_mut();
-        if let Some((vs, ve)) = self.lookup_value_range(var_name)
+        let range: Option<(usize, usize)> = {
+            let Self {
+                index,
+                entries,
+                arena,
+                ..
+            } = &*self;
+            if index.get().is_none() && entries.len() <= 64 {
+                let target: &[u8] = var_name.as_bytes();
+                let arena_bytes: &[u8] = arena.as_bytes();
+                let mut found: Option<(usize, usize)> = None;
+                for entry in entries.iter().rev() {
+                    let k: &[u8] = unsafe {
+                        arena_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+                    };
+                    if k == target {
+                        found = Some((entry.val_start as usize, entry.val_end as usize));
+                        break;
+                    }
+                }
+                found
+            } else {
+                self.ensure_indexed_mut();
+                self.lookup_value_range(var_name)
+            }
+        };
+        if let Some((vs, ve)) = range
             && (!non_empty_only || vs < ve)
         {
             let Self { arena, .. } = self;
@@ -209,8 +234,33 @@ impl<'a> DotenvSink for EnvView<'a> {
     /// - `bool` - `true` if a matching value was appended.
     #[inline(always)]
     fn append_var(&mut self, var_name: &str, non_empty_only: bool) -> bool {
-        self.ensure_indexed_mut();
-        if let Some((vs, ve)) = self.lookup_value_range(var_name)
+        let range: Option<(usize, usize)> = {
+            let Self {
+                index,
+                entries,
+                source,
+                ..
+            } = &*self;
+            if index.get().is_none() && entries.len() <= 64 {
+                let target: &[u8] = var_name.as_bytes();
+                let src_bytes: &[u8] = source.as_bytes();
+                let mut found: Option<(usize, usize)> = None;
+                for entry in entries.iter().rev() {
+                    let k: &[u8] = unsafe {
+                        src_bytes.get_unchecked(entry.key_start as usize..entry.key_end as usize)
+                    };
+                    if k == target {
+                        found = Some((entry.val_start as usize, entry.val_end as usize));
+                        break;
+                    }
+                }
+                found
+            } else {
+                self.ensure_indexed_mut();
+                self.lookup_value_range(var_name)
+            }
+        };
+        if let Some((vs, ve)) = range
             && (!non_empty_only || vs < ve)
         {
             let Self {

@@ -208,10 +208,12 @@ impl CronSchedule {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let (fields, is_six): ([&[u8]; 6], bool) = {
             let len: usize = bytes.len();
-            let space_mask: Option<u32> = if (8..=15).contains(&len) {
-                space_mask_swar_8_15(bytes)
+            let space_mask: Option<u64> = if (8..=15).contains(&len) {
+                space_mask_swar_8_15(bytes).map(u64::from)
             } else if (16..=32).contains(&len) {
-                space_mask_simd_16_32(bytes)
+                space_mask_simd_16_32(bytes).map(u64::from)
+            } else if (33..=64).contains(&len) {
+                space_mask_simd_33_64(bytes)
             } else {
                 None
             };
@@ -221,11 +223,11 @@ impl CronSchedule {
                 let spaces: u32 = ws.count_ones();
                 if spaces == 4 {
                     let s0: usize = ws.trailing_zeros() as usize;
-                    let m1: u32 = ws & (ws - 1);
+                    let m1: u64 = ws & (ws - 1);
                     let s1: usize = m1.trailing_zeros() as usize;
-                    let m2: u32 = m1 & (m1 - 1);
+                    let m2: u64 = m1 & (m1 - 1);
                     let s2: usize = m2.trailing_zeros() as usize;
-                    let m3: u32 = m2 & (m2 - 1);
+                    let m3: u64 = m2 & (m2 - 1);
                     let s3: usize = m3.trailing_zeros() as usize;
                     (
                         [
@@ -240,13 +242,13 @@ impl CronSchedule {
                     )
                 } else if spaces == 5 {
                     let s0: usize = ws.trailing_zeros() as usize;
-                    let m1: u32 = ws & (ws - 1);
+                    let m1: u64 = ws & (ws - 1);
                     let s1: usize = m1.trailing_zeros() as usize;
-                    let m2: u32 = m1 & (m1 - 1);
+                    let m2: u64 = m1 & (m1 - 1);
                     let s2: usize = m2.trailing_zeros() as usize;
-                    let m3: u32 = m2 & (m2 - 1);
+                    let m3: u64 = m2 & (m2 - 1);
                     let s3: usize = m3.trailing_zeros() as usize;
-                    let m4: u32 = m3 & (m3 - 1);
+                    let m4: u64 = m3 & (m3 - 1);
                     let s4: usize = m4.trailing_zeros() as usize;
                     (
                         [

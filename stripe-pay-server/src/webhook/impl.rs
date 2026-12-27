@@ -411,7 +411,7 @@ impl WebhookEvent {
     fn parse_signature_header_ref<'a>(header: &'a str) -> Result<(i64, &'a str), WebhookError> {
         let bytes: &[u8] = header.as_bytes();
         let len: usize = bytes.len();
-        if len == 80
+        if (len == 80 || (len > 80 && suffix_has_no_t_or_v1(bytes)))
             && ((bytes[0] == TIMESTAMP_KEY_BYTE)
                 & (bytes[1] == KEY_VALUE_SEPARATOR_BYTE)
                 & (bytes[12] == TIMESTAMP_SEPARATOR_BYTE)
@@ -420,7 +420,7 @@ impl WebhookEvent {
                 & (bytes[15] == KEY_VALUE_SEPARATOR_BYTE))
             && unsafe { has_no_comma_64(bytes.as_ptr().add(16)) }
         {
-            // SAFETY: `len == 80` guarantees 8 readable bytes at `bytes.as_ptr().add(2)`.
+            // SAFETY: `len >= 80` guarantees 8 readable bytes at `bytes.as_ptr().add(2)`.
             if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(2)) } {
                 let d8: u8 = bytes[10].wrapping_sub(ASCII_ZERO);
                 let d9: u8 = bytes[11].wrapping_sub(ASCII_ZERO);
@@ -558,7 +558,8 @@ impl WebhookEvent {
     #[cfg_attr(debug_assertions, inline)]
     fn parse_canonical_80_fast(header: &str) -> Option<(i64, *const u8, &[u8; DIGEST_HEX_CHARS])> {
         let bytes: &[u8] = header.as_bytes();
-        if bytes.len() == 80 {
+        let len: usize = bytes.len();
+        if len == 80 || (len > 80 && suffix_has_no_t_or_v1(bytes)) {
             let ptr: *const u8 = bytes.as_ptr();
             let head2: u16 = unsafe { read_unaligned(ptr.cast::<u16>()) };
             let sep4: u32 = unsafe { read_unaligned(ptr.add(12).cast::<u32>()) };
@@ -592,7 +593,7 @@ impl WebhookEvent {
         target_feature = "avx2",
         not(debug_assertions)
     ))]
-    /// Parses a canonical 80-byte `t=XXXXXXXXXX,v1=<64hex>` header without heap allocations.
+    /// Parses a canonical 80-byte or dual-scheme `t=XXXXXXXXXX,v1=<64hex>[,v0=...]` header without heap allocations.
     ///
     /// # Arguments
     ///
@@ -605,7 +606,8 @@ impl WebhookEvent {
     #[cfg_attr(debug_assertions, inline)]
     fn parse_canonical_80(header: &str) -> Option<(i64, [u8; 11], &[u8; DIGEST_HEX_CHARS])> {
         let bytes: &[u8] = header.as_bytes();
-        if bytes.len() == 80
+        let len: usize = bytes.len();
+        if (len == 80 || (len > 80 && suffix_has_no_t_or_v1(bytes)))
             && ((bytes[0] == TIMESTAMP_KEY_BYTE)
                 & (bytes[1] == KEY_VALUE_SEPARATOR_BYTE)
                 & (bytes[2] != ASCII_ZERO)
@@ -688,7 +690,7 @@ impl WebhookEvent {
                     )
                 };
                 if matched {
-                    return Ok((timestamp, &header[16..]));
+                    return Ok((timestamp, &header[16..80]));
                 }
                 if unsafe { has_no_comma_64(sig_bytes.as_ptr()) } {
                     return Err(WebhookError::SignatureMismatch);

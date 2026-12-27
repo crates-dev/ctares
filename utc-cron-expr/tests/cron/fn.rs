@@ -1105,3 +1105,42 @@ fn test_cron_short_step_range_and_general_step_paths_r61() {
         assert!(CronSchedule::parse(bad_expr).is_err());
     }
 }
+
+#[test]
+fn test_cron_simd33_64_named_ranges_dd_dd_and_numeric_lists_r63() {
+    for ok_expr in [
+        "0 0,15,30,45 9-17 * JAN-DEC MON-FRI",
+        "0 0,5,10,15,20,25,30,35,40,45,50,55 10-20 10-25 10-12 1-5",
+        "0\t0,15,30,45 9-17 * JAN-DEC MON-FRI",
+        "0 10-20 10-25 10-12 MON",
+        "0 0 * JAN MON-FRI",
+        "0 0 * JAN,MAR MON,WED",
+        "0 0 * * 1,7",
+        "0 0 * * 7-7",
+        "0,15,30,45 09-17 * JAN-DEC MON-FRI",
+        "1-2/3 0 * * *",
+        "1,2-5 0 * * *",
+    ] {
+        assert!(CronSchedule::parse(ok_expr).is_ok());
+    }
+    for bad_expr in [
+        "1,2, 0 * * *",
+        "1,a 0 * * *",
+        "1,99 0 * * *",
+        "1,100 0 * * *",
+        "1a-20 0 * * *",
+        "10-2a 0 * * *",
+        "00-99 0 * * *",
+        "20-10 0 * * *",
+        "0 0 * JAN-FOO *",
+        "0 0 * DEC-JAN *",
+        "0 0 * * FRI-MON",
+        "0 0 * * FOO-BAR",
+        "0 0 * FOO *",
+        "0 0 * * FOO",
+        "0 0 00-10 * *",
+        "foo-bar * * * *",
+    ] {
+        assert!(CronSchedule::parse(bad_expr).is_err());
+    }
+}
