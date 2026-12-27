@@ -27,7 +27,8 @@ use std::arch::asm;
 use std::{
     arch::x86_64::{
         __m128i, _mm_add_epi64, _mm_and_si128, _mm_cmpeq_epi32, _mm_cvtsi128_si64, _mm_loadu_si128,
-        _mm_set_epi64x, _mm_set1_epi64x, _mm_shuffle_epi32, _mm_srli_epi64, _mm_srli_si128, _rdtsc,
+        _mm_set_epi64x, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi32, _mm_srli_epi64,
+        _mm_srli_si128, _rdtsc,
     },
     cell::UnsafeCell,
     sync::OnceLock,

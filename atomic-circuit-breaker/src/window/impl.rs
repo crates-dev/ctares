@@ -1868,46 +1868,204 @@ impl SlidingWindow {
         let (cur_slot, limit): (usize, usize) = bounds;
         let (tag_cur, tag_prev): (u64, u64) = tags;
         let cur_end: usize = cur_slot + 1;
-        let mut total: u64 = 0;
         let mut idx: usize = 0;
         if !multi_lane {
             let shifted_cur: u64 = tag_cur << BUCKET_COUNT_BITS;
-            while idx < cur_end {
+            let mut total0: u64 = 0;
+            let mut total1: u64 = 0;
+            while idx + 1 < cur_end {
+                let d0: u64 = unsafe {
+                    owner_buckets
+                        .get_unchecked(idx)
+                        .get_unchecked(0)
+                        .load(Ordering::Relaxed)
+                } ^ shifted_cur;
+                let d1: u64 = unsafe {
+                    owner_buckets
+                        .get_unchecked(idx + 1)
+                        .get_unchecked(0)
+                        .load(Ordering::Relaxed)
+                } ^ shifted_cur;
+                total0 += d0 & u64::from(d0 <= BUCKET_COUNT_MASK).wrapping_neg();
+                total1 += d1 & u64::from(d1 <= BUCKET_COUNT_MASK).wrapping_neg();
+                idx += 2;
+            }
+            if idx < cur_end {
                 let d: u64 = unsafe {
                     owner_buckets
                         .get_unchecked(idx)
                         .get_unchecked(0)
                         .load(Ordering::Relaxed)
                 } ^ shifted_cur;
-                total += d & u64::from(d <= BUCKET_COUNT_MASK).wrapping_neg();
+                total0 += d & u64::from(d <= BUCKET_COUNT_MASK).wrapping_neg();
                 idx += 1;
             }
             if idx < limit {
                 let shifted_prev: u64 = tag_prev << BUCKET_COUNT_BITS;
-                while idx < limit {
+                while idx + 1 < limit {
+                    let d0: u64 = unsafe {
+                        owner_buckets
+                            .get_unchecked(idx)
+                            .get_unchecked(0)
+                            .load(Ordering::Relaxed)
+                    } ^ shifted_prev;
+                    let d1: u64 = unsafe {
+                        owner_buckets
+                            .get_unchecked(idx + 1)
+                            .get_unchecked(0)
+                            .load(Ordering::Relaxed)
+                    } ^ shifted_prev;
+                    total0 += d0 & u64::from(d0 <= BUCKET_COUNT_MASK).wrapping_neg();
+                    total1 += d1 & u64::from(d1 <= BUCKET_COUNT_MASK).wrapping_neg();
+                    idx += 2;
+                }
+                if idx < limit {
                     let d: u64 = unsafe {
                         owner_buckets
                             .get_unchecked(idx)
                             .get_unchecked(0)
                             .load(Ordering::Relaxed)
                     } ^ shifted_prev;
-                    total += d & u64::from(d <= BUCKET_COUNT_MASK).wrapping_neg();
-                    idx += 1;
+                    total0 += d & u64::from(d <= BUCKET_COUNT_MASK).wrapping_neg();
                 }
             }
-            return total;
+            return total0 + total1;
         }
-        while idx < cur_end {
-            let lanes: &[AtomicU64; OWNER_ILP_LANES] = unsafe { owner_buckets.get_unchecked(idx) };
-            total += Self::sum_owner_lanes(lanes, tag_cur);
-            idx += 1;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unsafe {
+                let vtag_cur: uint64x2_t = vdupq_n_u64(tag_cur << BUCKET_COUNT_BITS);
+                let vlim: uint64x2_t = vdupq_n_u64(BUCKET_COUNT_MASK + 1);
+                let mut acc0: uint64x2_t = vdupq_n_u64(0);
+                let mut acc1: uint64x2_t = vdupq_n_u64(0);
+                let mut acc2: uint64x2_t = vdupq_n_u64(0);
+                let mut acc3: uint64x2_t = vdupq_n_u64(0);
+                while idx < cur_end {
+                    let ptr: *const u64 = owner_buckets.get_unchecked(idx).as_ptr().cast::<u64>();
+                    let d0: uint64x2_t = veorq_u64(vld1q_u64(ptr), vtag_cur);
+                    let d1: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(2)), vtag_cur);
+                    let d2: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(4)), vtag_cur);
+                    let d3: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(6)), vtag_cur);
+                    acc0 = vaddq_u64(acc0, vandq_u64(d0, vcgtq_u64(vlim, d0)));
+                    acc1 = vaddq_u64(acc1, vandq_u64(d1, vcgtq_u64(vlim, d1)));
+                    acc2 = vaddq_u64(acc2, vandq_u64(d2, vcgtq_u64(vlim, d2)));
+                    acc3 = vaddq_u64(acc3, vandq_u64(d3, vcgtq_u64(vlim, d3)));
+                    idx += 1;
+                }
+                if idx < limit {
+                    let vtag_prev: uint64x2_t = vdupq_n_u64(tag_prev << BUCKET_COUNT_BITS);
+                    while idx < limit {
+                        let ptr: *const u64 =
+                            owner_buckets.get_unchecked(idx).as_ptr().cast::<u64>();
+                        let d0: uint64x2_t = veorq_u64(vld1q_u64(ptr), vtag_prev);
+                        let d1: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(2)), vtag_prev);
+                        let d2: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(4)), vtag_prev);
+                        let d3: uint64x2_t = veorq_u64(vld1q_u64(ptr.add(6)), vtag_prev);
+                        acc0 = vaddq_u64(acc0, vandq_u64(d0, vcgtq_u64(vlim, d0)));
+                        acc1 = vaddq_u64(acc1, vandq_u64(d1, vcgtq_u64(vlim, d1)));
+                        acc2 = vaddq_u64(acc2, vandq_u64(d2, vcgtq_u64(vlim, d2)));
+                        acc3 = vaddq_u64(acc3, vandq_u64(d3, vcgtq_u64(vlim, d3)));
+                        idx += 1;
+                    }
+                }
+                vaddvq_u64(vaddq_u64(vaddq_u64(acc0, acc1), vaddq_u64(acc2, acc3)))
+            }
         }
-        while idx < limit {
-            let lanes: &[AtomicU64; OWNER_ILP_LANES] = unsafe { owner_buckets.get_unchecked(idx) };
-            total += Self::sum_owner_lanes(lanes, tag_prev);
-            idx += 1;
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        {
+            unsafe {
+                let vtag_cur: __m128i = _mm_set1_epi64x(tag_cur as i64);
+                let vmask: __m128i = _mm_set1_epi64x(BUCKET_COUNT_MASK as i64);
+                let mut acc0: __m128i = _mm_setzero_si128();
+                let mut acc1: __m128i = _mm_setzero_si128();
+                let mut acc2: __m128i = _mm_setzero_si128();
+                let mut acc3: __m128i = _mm_setzero_si128();
+                while idx < cur_end {
+                    let ptr: *const __m128i =
+                        owner_buckets.get_unchecked(idx).as_ptr().cast::<__m128i>();
+                    let w0: __m128i = _mm_loadu_si128(ptr);
+                    let w1: __m128i = _mm_loadu_si128(ptr.add(1));
+                    let w2: __m128i = _mm_loadu_si128(ptr.add(2));
+                    let w3: __m128i = _mm_loadu_si128(ptr.add(3));
+                    let m0: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w0),
+                        vtag_cur,
+                    );
+                    let m1: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w1),
+                        vtag_cur,
+                    );
+                    let m2: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w2),
+                        vtag_cur,
+                    );
+                    let m3: __m128i = Self::eq_u64x2_sse2(
+                        _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w3),
+                        vtag_cur,
+                    );
+                    acc0 = _mm_add_epi64(acc0, _mm_and_si128(_mm_and_si128(w0, vmask), m0));
+                    acc1 = _mm_add_epi64(acc1, _mm_and_si128(_mm_and_si128(w1, vmask), m1));
+                    acc2 = _mm_add_epi64(acc2, _mm_and_si128(_mm_and_si128(w2, vmask), m2));
+                    acc3 = _mm_add_epi64(acc3, _mm_and_si128(_mm_and_si128(w3, vmask), m3));
+                    idx += 1;
+                }
+                if idx < limit {
+                    let vtag_prev: __m128i = _mm_set1_epi64x(tag_prev as i64);
+                    while idx < limit {
+                        let ptr: *const __m128i =
+                            owner_buckets.get_unchecked(idx).as_ptr().cast::<__m128i>();
+                        let w0: __m128i = _mm_loadu_si128(ptr);
+                        let w1: __m128i = _mm_loadu_si128(ptr.add(1));
+                        let w2: __m128i = _mm_loadu_si128(ptr.add(2));
+                        let w3: __m128i = _mm_loadu_si128(ptr.add(3));
+                        let m0: __m128i = Self::eq_u64x2_sse2(
+                            _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w0),
+                            vtag_prev,
+                        );
+                        let m1: __m128i = Self::eq_u64x2_sse2(
+                            _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w1),
+                            vtag_prev,
+                        );
+                        let m2: __m128i = Self::eq_u64x2_sse2(
+                            _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w2),
+                            vtag_prev,
+                        );
+                        let m3: __m128i = Self::eq_u64x2_sse2(
+                            _mm_srli_epi64::<{ BUCKET_COUNT_BITS as i32 }>(w3),
+                            vtag_prev,
+                        );
+                        acc0 = _mm_add_epi64(acc0, _mm_and_si128(_mm_and_si128(w0, vmask), m0));
+                        acc1 = _mm_add_epi64(acc1, _mm_and_si128(_mm_and_si128(w1, vmask), m1));
+                        acc2 = _mm_add_epi64(acc2, _mm_and_si128(_mm_and_si128(w2, vmask), m2));
+                        acc3 = _mm_add_epi64(acc3, _mm_and_si128(_mm_and_si128(w3, vmask), m3));
+                        idx += 1;
+                    }
+                }
+                let sum: __m128i =
+                    _mm_add_epi64(_mm_add_epi64(acc0, acc1), _mm_add_epi64(acc2, acc3));
+                let lo: u64 = _mm_cvtsi128_si64(sum) as u64;
+                let hi: u64 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(sum)) as u64;
+                lo + hi
+            }
         }
-        total
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+        {
+            let mut total: u64 = 0;
+            while idx < cur_end {
+                let lanes: &[AtomicU64; OWNER_ILP_LANES] =
+                    unsafe { owner_buckets.get_unchecked(idx) };
+                total += Self::sum_owner_lanes(lanes, tag_cur);
+                idx += 1;
+            }
+            while idx < limit {
+                let lanes: &[AtomicU64; OWNER_ILP_LANES] =
+                    unsafe { owner_buckets.get_unchecked(idx) };
+                total += Self::sum_owner_lanes(lanes, tag_prev);
+                idx += 1;
+            }
+            total
+        }
     }
 
     /// Sums active successes across all owner and shared stripes at `(generation, cur_epoch)`.
@@ -2048,34 +2206,41 @@ impl SlidingWindow {
                     & u64::from((w >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
             }
         }
-        let mut owner_failures: u64 = 0;
-        if (flags & FLAG_OWNER_FAILURES) != 0 {
-            let lanes: &[AtomicU64; OWNER_ILP_LANES] =
-                unsafe { self.get_owner_failures().get_unchecked(0) };
-            if (flags & FLAG_OWNER_FAILURES_MULTI_LANE) == 0 {
-                let w0: u64 = lanes[0].load(Ordering::Relaxed);
-                owner_failures = (w0 & BUCKET_COUNT_MASK)
-                    & u64::from((w0 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
+        let (failures, consec): (u64, u16) =
+            if (flags & (FLAG_OWNER_FAILURES | FLAG_SHARED_FAILURES)) == 0 {
+                (0, 0)
             } else {
-                owner_failures = Self::sum_owner_lanes(lanes, tag_cur);
-            }
-        }
-        let shared_failures: u64 = if (flags & FLAG_SHARED_FAILURES) != 0 {
-            fence(Ordering::Acquire);
-            let w: u64 = unsafe { self.get_failures().get_unchecked(0).load(Ordering::Relaxed) };
-            (w & BUCKET_COUNT_MASK) & u64::from((w >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg()
-        } else {
-            0
-        };
-        let failures: u64 = owner_failures + shared_failures;
-        let consec_mask: u32 = FLAG_ANY_SUCCESS + FLAG_OWNER_CONSEC_ACTIVE + FLAG_SHARED_FAILURES;
-        let consec: u16 = if (flags & (FLAG_OWNER_FAILURES | FLAG_SHARED_FAILURES)) == 0 {
-            0
-        } else if (flags & consec_mask) == 0 {
-            owner_failures.min(u64::from(u16::MAX)) as u16
-        } else {
-            self.load_closed_consecutive(generation)
-        };
+                let owner_failures: u64 = if (flags & FLAG_OWNER_FAILURES) != 0 {
+                    let lanes: &[AtomicU64; OWNER_ILP_LANES] =
+                        unsafe { self.get_owner_failures().get_unchecked(0) };
+                    if (flags & FLAG_OWNER_FAILURES_MULTI_LANE) == 0 {
+                        let w0: u64 = lanes[0].load(Ordering::Relaxed);
+                        (w0 & BUCKET_COUNT_MASK)
+                            & u64::from((w0 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg()
+                    } else {
+                        Self::sum_owner_lanes(lanes, tag_cur)
+                    }
+                } else {
+                    0
+                };
+                let shared_failures: u64 = if (flags & FLAG_SHARED_FAILURES) != 0 {
+                    fence(Ordering::Acquire);
+                    let w: u64 =
+                        unsafe { self.get_failures().get_unchecked(0).load(Ordering::Relaxed) };
+                    (w & BUCKET_COUNT_MASK)
+                        & u64::from((w >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg()
+                } else {
+                    0
+                };
+                let consec_mask: u32 =
+                    FLAG_ANY_SUCCESS + FLAG_OWNER_CONSEC_ACTIVE + FLAG_SHARED_FAILURES;
+                let c: u16 = if (flags & consec_mask) == 0 {
+                    owner_failures.min(u64::from(u16::MAX)) as u16
+                } else {
+                    self.load_closed_consecutive(generation)
+                };
+                (owner_failures + shared_failures, c)
+            };
         (successes, failures, consec)
     }
 
@@ -2136,31 +2301,36 @@ impl SlidingWindow {
                 );
             }
         }
-        let owner_failures: u64 = if (flags & FLAG_OWNER_FAILURES) != 0 {
-            Self::sum_owner_buckets(
-                self.get_owner_failures(),
-                (flags & FLAG_OWNER_FAILURES_MULTI_LANE) != 0,
-                (cur_slot, limit),
-                (tag_cur, tag_prev),
-            )
-        } else {
-            0
-        };
-        let shared_failures: u64 = if (flags & FLAG_SHARED_FAILURES) != 0 {
-            fence(Ordering::Acquire);
-            Self::sum_array_at_epoch(self.get_failures(), generation, cur_epoch)
-        } else {
-            0
-        };
-        let failures: u64 = owner_failures + shared_failures;
-        let consec_mask: u32 = FLAG_ANY_SUCCESS + FLAG_OWNER_CONSEC_ACTIVE + FLAG_SHARED_FAILURES;
-        let consec: u16 = if (flags & (FLAG_OWNER_FAILURES | FLAG_SHARED_FAILURES)) == 0 {
-            0
-        } else if (flags & consec_mask) == 0 && cur_epoch < (SLIDING_WINDOW_BUCKETS as u64) {
-            owner_failures.min(u64::from(u16::MAX)) as u16
-        } else {
-            self.load_closed_consecutive(generation)
-        };
+        let (failures, consec): (u64, u16) =
+            if (flags & (FLAG_OWNER_FAILURES | FLAG_SHARED_FAILURES)) == 0 {
+                (0, 0)
+            } else {
+                let owner_failures: u64 = if (flags & FLAG_OWNER_FAILURES) != 0 {
+                    Self::sum_owner_buckets(
+                        self.get_owner_failures(),
+                        (flags & FLAG_OWNER_FAILURES_MULTI_LANE) != 0,
+                        (cur_slot, limit),
+                        (tag_cur, tag_prev),
+                    )
+                } else {
+                    0
+                };
+                let shared_failures: u64 = if (flags & FLAG_SHARED_FAILURES) != 0 {
+                    fence(Ordering::Acquire);
+                    Self::sum_array_at_epoch(self.get_failures(), generation, cur_epoch)
+                } else {
+                    0
+                };
+                let consec_mask: u32 =
+                    FLAG_ANY_SUCCESS + FLAG_OWNER_CONSEC_ACTIVE + FLAG_SHARED_FAILURES;
+                let c: u16 =
+                    if (flags & consec_mask) == 0 && cur_epoch < (SLIDING_WINDOW_BUCKETS as u64) {
+                        owner_failures.min(u64::from(u16::MAX)) as u16
+                    } else {
+                        self.load_closed_consecutive(generation)
+                    };
+                (owner_failures + shared_failures, c)
+            };
         (successes, failures, consec)
     }
 

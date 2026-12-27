@@ -76,15 +76,16 @@ pub(crate) const HEX_NEON_LUT64: [u8; 64] = {
     table
 };
 
-/// Zero-bswap LE NEON `vqtbl1q_u8` mask emitting bytes `0..16` directly from `zipped.1`.
+/// Zero-zip LE NEON `vqtbl2q_u8` mask emitting bytes `0..16` directly from `(hi_ch, lo_ch)`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const UUID_ENC_SHUF0_LE: [u8; 16] =
-    [14, 15, 12, 13, 10, 11, 8, 9, 0xff, 6, 7, 4, 5, 0xff, 2, 3];
+pub(crate) const UUID_ENC_SHUF0_LE: [u8; 16] = [
+    15, 31, 14, 30, 13, 29, 12, 28, 0xff, 11, 27, 10, 26, 0xff, 9, 25,
+];
 
-/// Zero-bswap LE NEON `vqtbl2q_u8` mask emitting bytes `16..32` directly from `(zipped.0, zipped.1)`.
+/// Zero-zip LE NEON `vqtbl2q_u8` mask emitting bytes `16..32` directly from `(hi_ch, lo_ch)`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const UUID_ENC_SHUF1_LE: [u8; 16] =
-    [16, 17, 0xff, 14, 15, 12, 13, 0xff, 10, 11, 8, 9, 6, 7, 4, 5];
+    [8, 24, 0xff, 7, 23, 6, 22, 0xff, 5, 21, 4, 20, 3, 19, 2, 18];
 
 /// Hyphen OR mask setting bytes 18 and 23 (lanes 2 and 7 of the second 16-byte vector) to `b'-'`.
 #[cfg(any(

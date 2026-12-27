@@ -1316,7 +1316,9 @@ impl RetrySchedule {
                     let mut s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
                     let c_bias: u64 = lo.wrapping_mul(2).wrapping_add(1);
                     let max_d: u64 = cap - lo;
-                    let mut d: u64 = base_ms - lo;
+                    let max_span: u64 = max_d * 3 + c_bias;
+                    let mut span: u64 = (base_ms - lo) * 3 + c_bias;
+                    let mut last_d: u64 = base_ms - lo;
                     #[cfg(target_arch = "aarch64")]
                     while idx + 7 < limit {
                         let e0: u128 = u128::from(splitmix_rand(s0));
@@ -1327,18 +1329,18 @@ impl RetrySchedule {
                         s1 = s1.wrapping_add(inc4);
                         s2 = s2.wrapping_add(inc4);
                         s3 = s3.wrapping_add(inc4);
-                        let d0: u64 = (((e0.wrapping_mul(u128::from(d * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d1: u64 = (((e1.wrapping_mul(u128::from(d0 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d2: u64 = (((e2.wrapping_mul(u128::from(d1 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d3: u64 = (((e3.wrapping_mul(u128::from(d2 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
+                        let r0: u64 = (e0.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d0: u64 = r0.min(max_d);
+                        span = r0.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r1: u64 = (e1.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d1: u64 = r1.min(max_d);
+                        span = r1.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r2: u64 = (e2.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d2: u64 = r2.min(max_d);
+                        span = r2.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r3: u64 = (e3.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d3: u64 = r3.min(max_d);
+                        span = r3.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
                         let (sa, na): (uint32x4_t, uint32x4_t) = unsafe {
                             compute_durations_ms_quad_neon(
                                 (lo + d0, lo + d1, lo + d2, lo + d3),
@@ -1353,19 +1355,19 @@ impl RetrySchedule {
                         s1 = s1.wrapping_add(inc4);
                         s2 = s2.wrapping_add(inc4);
                         s3 = s3.wrapping_add(inc4);
-                        let d4: u64 = (((e4.wrapping_mul(u128::from(d3 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d5: u64 = (((e5.wrapping_mul(u128::from(d4 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d6: u64 = (((e6.wrapping_mul(u128::from(d5 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d7: u64 = (((e7.wrapping_mul(u128::from(d6 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        d = d7;
+                        let r4: u64 = (e4.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d4: u64 = r4.min(max_d);
+                        span = r4.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r5: u64 = (e5.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d5: u64 = r5.min(max_d);
+                        span = r5.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r6: u64 = (e6.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d6: u64 = r6.min(max_d);
+                        span = r6.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r7: u64 = (e7.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d7: u64 = r7.min(max_d);
+                        span = r7.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        last_d = d7;
                         unsafe {
                             write_durations_quad_neon(dst.add(idx), sa, na);
                             write_durations_ms_quad_scalar(
@@ -1384,19 +1386,19 @@ impl RetrySchedule {
                         s1 = s1.wrapping_add(inc4);
                         s2 = s2.wrapping_add(inc4);
                         s3 = s3.wrapping_add(inc4);
-                        let d0: u64 = (((e0.wrapping_mul(u128::from(d * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d1: u64 = (((e1.wrapping_mul(u128::from(d0 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d2: u64 = (((e2.wrapping_mul(u128::from(d1 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        let d3: u64 = (((e3.wrapping_mul(u128::from(d2 * 3 + c_bias))) >> 64)
-                            as u64)
-                            .min(max_d);
-                        d = d3;
+                        let r0: u64 = (e0.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d0: u64 = r0.min(max_d);
+                        span = r0.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r1: u64 = (e1.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d1: u64 = r1.min(max_d);
+                        span = r1.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r2: u64 = (e2.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d2: u64 = r2.min(max_d);
+                        span = r2.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let r3: u64 = (e3.wrapping_mul(u128::from(span)) >> 64) as u64;
+                        let d3: u64 = r3.min(max_d);
+                        span = r3.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        last_d = d3;
                         #[cfg(target_arch = "aarch64")]
                         unsafe {
                             let (sa, na): (uint32x4_t, uint32x4_t) = compute_durations_ms_quad_neon(
@@ -1415,7 +1417,7 @@ impl RetrySchedule {
                         }
                         idx += 4;
                     }
-                    base_ms = lo + d;
+                    base_ms = lo + last_d;
                     st = s0.wrapping_sub(JITTER_MIX_INC);
                     attempt += idx as u32;
                 }

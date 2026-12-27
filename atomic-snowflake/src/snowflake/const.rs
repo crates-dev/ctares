@@ -155,6 +155,12 @@ pub(crate) const TOP_DEC_LUT: [u64; 1845] = {
     table
 };
 
+/// Maximum 10-digit Base62 prefix (`u64::MAX / 62`) before appending the 11th Base62 digit.
+pub(crate) const BASE62_MAX_PREFIX10: u64 = u64::MAX / 62;
+
+/// Maximum 11th Base62 digit (`u64::MAX % 62`) allowed when the 10-digit prefix equals `BASE62_MAX_PREFIX10`.
+pub(crate) const BASE62_MAX_LAST10: u8 = (u64::MAX % 62) as u8;
+
 /// Base62 ASCII decoding table (`0xff` marks invalid bytes).
 pub(crate) const BASE62_DECODE: [u8; 256] = {
     let mut table: [u8; 256] = [0xff; 256];

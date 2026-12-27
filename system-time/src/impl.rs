@@ -202,7 +202,7 @@ impl SystemClock {
                 ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
             let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
             let year: u64 = (prod >> 32) + u64::from(doy >= EAF_JAN_FEB_DOY_THRESHOLD);
-            let month: u64 = u64::from((md >> 8) & 0x0F);
+            let month: u64 = u64::from(md >> 8);
             let day: u64 = u64::from(md & 0xFF);
             return (year, month, day);
         }
@@ -232,10 +232,11 @@ impl SystemClock {
             let doy: u32 =
                 ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
             let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
-            let month: u64 = u64::from((md >> 8) & 0x0F);
+            let month: u64 = u64::from(md >> 8);
             let day: u64 = u64::from(md & 0xFF);
-            let year: u64 =
-                century * YEARS_PER_CENTURY + u64::from(year_of_century) + u64::from(md >> 12);
+            let year: u64 = century * YEARS_PER_CENTURY
+                + u64::from(year_of_century)
+                + u64::from(doy >= EAF_JAN_FEB_DOY_THRESHOLD);
             return (year, month, day);
         }
         Self::compute_date_large(days_since_epoch)
@@ -264,12 +265,12 @@ impl SystemClock {
         let year_of_century: u32 = (prod >> 32) as u32;
         let doy: u32 = ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
         let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
-        let month: u64 = u64::from((md >> 8) & 0x0F);
+        let month: u64 = u64::from(md >> 8);
         let day: u64 = u64::from(md & 0xFF);
         let year: u64 = era * YEARS_PER_ERA
             + u64::from(century) * YEARS_PER_CENTURY
             + u64::from(year_of_century)
-            + u64::from(md >> 12);
+            + u64::from(doy >= EAF_JAN_FEB_DOY_THRESHOLD);
         (year, month, day)
     }
 

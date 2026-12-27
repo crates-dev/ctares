@@ -1199,22 +1199,26 @@ impl<K> ShardMap<K> {
             self.rehash(SHARD_MAP_MIN_CAP);
             cap = SHARD_MAP_MIN_CAP;
         }
-        let mut padded: Vec<PaddedKeyEntry> = Vec::with_capacity(cap);
-        let mut idx: usize = 0;
-        while idx < cap {
-            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
+        let mut padded: Box<[PaddedKeyEntry]> =
+            unsafe { Box::<[PaddedKeyEntry]>::new_zeroed_slice(cap).assume_init() };
+        let ctrl_ptr: *const u8 = self.get_ctrl().as_ptr();
+        let mut group: usize = 0;
+        while group < cap {
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+            while occ != 0 {
+                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 let entry: &KeyEntry =
                     unsafe { &self.get_slots().get_unchecked(idx).assume_init_ref().entry };
-                padded.push(PaddedKeyEntry::new(KeyEntry::new(
+                padded[idx] = PaddedKeyEntry::new(KeyEntry::new(
                     entry.get_state().load(Ordering::Relaxed),
                     entry.load_last_seen_ns(),
-                )));
-            } else {
-                padded.push(PaddedKeyEntry::new(KeyEntry::new(0, 0)));
+                ));
+                occ &= occ - 1;
             }
-            idx += 1;
+            group += CTRL_GROUP_WIDTH;
         }
-        *self.get_mut_padded() = padded.into_boxed_slice();
+        *self.get_mut_padded() = padded;
         for slot in spilled {
             let ShardSlot { key, entry } = slot;
             let ShardKey { hash, key: owned } = key;
@@ -1677,21 +1681,16 @@ impl<K> ShardMap<K> {
         unsafe {
             new_slots.set_len(new_cap);
         }
-        let mut new_padded_vec: Vec<PaddedKeyEntry> = Vec::new();
-        if padded {
-            new_padded_vec.reserve_exact(new_cap);
-            let mut init_idx: usize = 0;
-            while init_idx < new_cap {
-                new_padded_vec.push(PaddedKeyEntry::new(KeyEntry::new(0, 0)));
-                init_idx += 1;
-            }
-        }
+        let new_padded_box: Box<[PaddedKeyEntry]> = if padded {
+            unsafe { Box::<[PaddedKeyEntry]>::new_zeroed_slice(new_cap).assume_init() }
+        } else {
+            Box::new([])
+        };
         let mask: usize = new_cap - 1;
         let group_mask: usize = mask & !CTRL_GROUP_MASK;
         let old_slots: Box<[MaybeUninit<ShardSlot<K>>]> =
             mem::replace(self.get_mut_slots(), new_slots.into_boxed_slice());
-        let old_padded: Box<[PaddedKeyEntry]> =
-            mem::replace(self.get_mut_padded(), new_padded_vec.into_boxed_slice());
+        let old_padded: Box<[PaddedKeyEntry]> = mem::replace(self.get_mut_padded(), new_padded_box);
         let new_ctrl_slice: &mut [u8] = if new_cap <= SHARD_INLINE_CTRL_CAP {
             &mut new_inline[..new_cap]
         } else {
@@ -2382,7 +2381,7 @@ impl<K> LeaseState<K> {
             (rem > 0) & (*global_epoch == target_epoch) & (elapsed < *valid_span_ns);
         if meta_hit && eq_key(unsafe { key.assume_init_ref() }, lookup_key) {
             let next_rem: u32 = rem - 1;
-            *lease_word = (word & !LEASE_WORD_REM_MASK) | next_rem;
+            *lease_word = word - 1;
             let rem_units: u64 = *base_remaining + u64::from(next_rem);
             let reset_ns: u64 = if (word & LEASE_WORD_EXACT_RESET) != 0 {
                 *valid_span_ns - elapsed
@@ -2959,9 +2958,8 @@ impl<K> LeaseCache<K> {
             ext,
             ext_hashes,
         } = self;
-        let mut table_vec: Vec<LeaseState<K>> = Vec::with_capacity(EXT_LEASE_SLOTS);
-        table_vec.resize_with(EXT_LEASE_SLOTS, LeaseState::empty);
-        let mut table: Box<[LeaseState<K>]> = table_vec.into_boxed_slice();
+        let mut table: Box<[LeaseState<K>]> =
+            unsafe { Box::<[LeaseState<K>]>::new_zeroed_slice(EXT_LEASE_SLOTS).assume_init() };
         let mut tags: Box<[[u32; LEASE_CACHE_WAYS]]> =
             vec![[0u32; LEASE_CACHE_WAYS]; EXT_LEASE_SETS].into_boxed_slice();
         let mut i: usize = 0;

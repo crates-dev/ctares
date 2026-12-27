@@ -1562,3 +1562,24 @@ fn test_wave28_ulid_batch_full_lease_and_format_mid_coverage() {
         assert_eq!(from_utf8(&dec_buf[..len]).unwrap(), val.to_string());
     }
 }
+
+#[test]
+fn test_wave29_base62_overflow_boundary_coverage() {
+    assert_eq!(
+        SnowflakeId::from_base62("LygHa16AHYF").unwrap().as_u64(),
+        u64::MAX
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("LygHa16AHYG").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(
+        SnowflakeId::from_base62("LygHa16AHZ0").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+    assert_eq!(SnowflakeId::from_base62("0000000000").unwrap().as_u64(), 0);
+    assert_eq!(
+        SnowflakeId::from_base62("zzzzzzzzz!").unwrap_err(),
+        IdError::InvalidSnowflakeString
+    );
+}

@@ -192,7 +192,7 @@ pub(crate) const FAST_1968_BIAS_Q32: u64 =
 /// Inclusive upper bound (`2100-02-28`) where every 4-year cycle from `1968-03-01` has exactly 1,461 days.
 pub(crate) const FAST_2100_MAX_DAYS: u64 = 47_540;
 
-/// Precomputed `(is_jan_feb << 12) | (month << 8) | day` lookup table indexed by shifted March-based day-of-year (`0..=365`).
+/// Precomputed `(month << 8) | day` lookup table indexed by shifted March-based day-of-year (`0..=365`).
 pub(crate) const DOY_MONTH_DAY_LUT: [u16; 366] = {
     let mut table: [u16; 366] = [0u16; 366];
     let mut doy: u32 = 0;
@@ -206,7 +206,7 @@ pub(crate) const DOY_MONTH_DAY_LUT: [u16; 366] = {
             0
         };
         let month: u32 = raw_month - 12 * is_jan_feb;
-        table[doy as usize] = ((is_jan_feb as u16) << 12) | ((month as u16) << 8) | (day as u16);
+        table[doy as usize] = ((month as u16) << 8) | (day as u16);
         doy += 1;
     }
     table

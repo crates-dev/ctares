@@ -996,3 +996,46 @@ fn test_wave27_multi_epoch_snapshot_consec_and_shared_only_coverage() {
     });
     assert_eq!(writer_handle.join().unwrap(), CircuitState::Open);
 }
+
+#[test]
+fn test_wave29_owner_buckets_and_epoch0_shared_failure_coverage() {
+    let cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(Some(10_000))
+        .with_minimum_calls(100_000)
+        .with_window_ns(16_000_000)
+        .with_cooldown_ns(1_000_000);
+    let single_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    single_cb.record_failure_batch_at_ns(1, 0);
+    let snap_ep2: CircuitSnapshot = single_cb.snapshot_at_ns(2_000_000);
+    assert_eq!(snap_ep2.get_window_failures(), 1);
+    let snap_ep3: CircuitSnapshot = single_cb.snapshot_at_ns(3_000_000);
+    assert_eq!(snap_ep3.get_window_failures(), 1);
+    let snap_even_prev: CircuitSnapshot = single_cb.snapshot_at_ns(16_000_000);
+    assert_eq!(snap_even_prev.get_window_failures(), 0);
+    let snap_odd_prev: CircuitSnapshot = single_cb.snapshot_at_ns(17_000_000);
+    assert_eq!(snap_odd_prev.get_window_failures(), 0);
+    let multi_cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
+    multi_cb.record_failure_at_ns(0);
+    multi_cb.record_failure_at_ns(4);
+    multi_cb.record_failure_at_ns(8);
+    let snap_ep0_ml: CircuitSnapshot = multi_cb.snapshot_at_ns(12);
+    assert_eq!(snap_ep0_ml.get_window_failures(), 3);
+    multi_cb.record_failure_at_ns(1_000_004);
+    multi_cb.record_failure_at_ns(16_000_004);
+    let snap_ml_wrap: CircuitSnapshot = multi_cb.snapshot_at_ns(16_000_008);
+    assert_eq!(snap_ml_wrap.get_window_failures(), 2);
+    let shared_only_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    shared_only_cb.record_success_at_ns(0);
+    shared_only_cb.reset();
+    let worker_ref: Arc<CircuitBreaker> = Arc::clone(&shared_only_cb);
+    let worker: JoinHandle<()> = thread::spawn(move || {
+        worker_ref.record_failure_at_ns(0);
+        worker_ref.record_failure_at_ns(2_000_000);
+    });
+    worker.join().unwrap();
+    let snap_ep0_sh: CircuitSnapshot = shared_only_cb.snapshot_at_ns(0);
+    assert_eq!(snap_ep0_sh.get_window_failures(), 1);
+    let snap_ep2_sh: CircuitSnapshot = shared_only_cb.snapshot_at_ns(2_000_000);
+    assert_eq!(snap_ep2_sh.get_window_failures(), 2);
+}

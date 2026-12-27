@@ -126,10 +126,8 @@ impl DequeBuffer {
     /// - `Self` - Allocated circular buffer.
     pub(crate) fn new(cap: usize) -> Self {
         let mut slots: Vec<UnsafeCell<MaybeUninit<InlineTask>>> = Vec::with_capacity(cap);
-        let mut idx: usize = 0;
-        while idx < cap {
-            slots.push(UnsafeCell::new(MaybeUninit::uninit()));
-            idx += 1;
+        unsafe {
+            slots.set_len(cap);
         }
         Self {
             cap,
@@ -503,10 +501,8 @@ impl FastRing {
     /// - `Self` - Initialized fast ring.
     pub(crate) fn new() -> Self {
         let mut slots: Vec<UnsafeCell<MaybeUninit<InlineTask>>> = Vec::with_capacity(FAST_RING_CAP);
-        let mut idx: usize = 0;
-        while idx < FAST_RING_CAP {
-            slots.push(UnsafeCell::new(MaybeUninit::uninit()));
-            idx += 1;
+        unsafe {
+            slots.set_len(FAST_RING_CAP);
         }
         Self {
             owner_tid: AtomicUsize::new(0),
@@ -2182,56 +2178,37 @@ impl SharedQueue {
                 break;
             }
             let wave: usize = rem.min(PRODUCER_BATCH_DEFAULT_CHUNK * 4);
-            let quads: usize = wave >> 2;
-            let tail: usize = wave & 3;
-            let cap0: usize = quads + usize::from(tail >= 1);
-            let cap1: usize = quads + usize::from(tail >= 2);
-            let cap2: usize = quads + usize::from(tail >= 3);
-            let mut b0: Vec<F> = Vec::with_capacity(cap0);
-            let mut b1: Vec<F> = Vec::with_capacity(cap1);
-            let mut b2: Vec<F> = Vec::with_capacity(cap2);
-            let mut b3: Vec<F> = Vec::with_capacity(quads);
-            let p0: *mut F = b0.as_mut_ptr();
-            let p1: *mut F = b1.as_mut_ptr();
-            let p2: *mut F = b2.as_mut_ptr();
-            let p3: *mut F = b3.as_mut_ptr();
-            let mut q: usize = 0;
-            while q < quads {
-                let base: usize = cursor + (q << 2);
-                unsafe {
-                    p0.add(q).write(make_job(base));
-                    p1.add(q).write(make_job(base + 1));
-                    p2.add(q).write(make_job(base + 2));
-                    p3.add(q).write(make_job(base + 3));
+            let base_chunk: usize = wave >> 2;
+            let extra: usize = wave & 3;
+            let mut worker: usize = 0;
+            let mut off: usize = cursor;
+            while worker < 4 {
+                let cap: usize = base_chunk + usize::from(worker < extra);
+                let mut buf: Vec<F> = Vec::with_capacity(cap);
+                let ptr: *mut F = buf.as_mut_ptr();
+                let mut idx: usize = 0;
+                while idx + 3 < cap {
+                    unsafe {
+                        ptr.add(idx).write(make_job(off + idx));
+                        ptr.add(idx + 1).write(make_job(off + idx + 1));
+                        ptr.add(idx + 2).write(make_job(off + idx + 2));
+                        ptr.add(idx + 3).write(make_job(off + idx + 3));
+                    }
+                    idx += 4;
                 }
-                q += 1;
-            }
-            let tail_base: usize = cursor + (quads << 2);
-            if tail >= 1 {
-                unsafe {
-                    p0.add(quads).write(make_job(tail_base));
+                while idx < cap {
+                    unsafe {
+                        ptr.add(idx).write(make_job(off + idx));
+                    }
+                    idx += 1;
                 }
-            }
-            if tail >= 2 {
                 unsafe {
-                    p1.add(quads).write(make_job(tail_base + 1));
+                    buf.set_len(cap);
                 }
+                self.push_batch_task(tid, worker, InlineTask::new_chunk(buf));
+                off += cap;
+                worker += 1;
             }
-            if tail == 3 {
-                unsafe {
-                    p2.add(quads).write(make_job(tail_base + 2));
-                }
-            }
-            unsafe {
-                b0.set_len(cap0);
-                b1.set_len(cap1);
-                b2.set_len(cap2);
-                b3.set_len(quads);
-            }
-            self.push_batch_task(tid, 0, InlineTask::new_chunk(b0));
-            self.push_batch_task(tid, 1, InlineTask::new_chunk(b1));
-            self.push_batch_task(tid, 2, InlineTask::new_chunk(b2));
-            self.push_batch_task(tid, 3, InlineTask::new_chunk(b3));
             cursor += wave;
         }
         count
@@ -2445,55 +2422,38 @@ impl SharedQueue {
             let wave: usize = (count - cursor).min(wave_cap);
             let base_rows: usize = wave / len;
             let rem_lanes: usize = wave - base_rows * len;
-            let mut buckets: Vec<Vec<F>> = Vec::with_capacity(len);
-            let mut ptrs: Vec<*mut F> = Vec::with_capacity(len);
-            let mut b: usize = 0;
-            while b < len {
-                let cap_b: usize = base_rows + usize::from(b < rem_lanes);
-                let mut vec_b: Vec<F> = Vec::with_capacity(cap_b);
-                ptrs.push(vec_b.as_mut_ptr());
-                buckets.push(vec_b);
-                b += 1;
-            }
-            let ptrs_base: *const *mut F = ptrs.as_ptr();
-            let mut row: usize = 0;
-            let mut i: usize = 0;
-            while row < base_rows {
-                let mut lane: usize = 0;
-                while lane < len {
-                    unsafe {
-                        (*ptrs_base.add(lane)).add(row).write(make_job(cursor + i));
+            let mut lane: usize = 0;
+            let mut off: usize = cursor;
+            while lane < len {
+                let cap_b: usize = base_rows + usize::from(lane < rem_lanes);
+                if cap_b == 1 {
+                    self.push_batch_task(tid, lane, InlineTask::new_raw(make_job(off)));
+                } else if cap_b > 1 {
+                    let mut buf: Vec<F> = Vec::with_capacity(cap_b);
+                    let ptr: *mut F = buf.as_mut_ptr();
+                    let mut idx: usize = 0;
+                    while idx + 3 < cap_b {
+                        unsafe {
+                            ptr.add(idx).write(make_job(off + idx));
+                            ptr.add(idx + 1).write(make_job(off + idx + 1));
+                            ptr.add(idx + 2).write(make_job(off + idx + 2));
+                            ptr.add(idx + 3).write(make_job(off + idx + 3));
+                        }
+                        idx += 4;
                     }
-                    i += 1;
-                    lane += 1;
+                    while idx < cap_b {
+                        unsafe {
+                            ptr.add(idx).write(make_job(off + idx));
+                        }
+                        idx += 1;
+                    }
+                    unsafe {
+                        buf.set_len(cap_b);
+                    }
+                    self.push_batch_task(tid, lane, InlineTask::new_chunk(buf));
                 }
-                row += 1;
-            }
-            let mut tail_lane: usize = 0;
-            while tail_lane < rem_lanes {
-                unsafe {
-                    (*ptrs_base.add(tail_lane))
-                        .add(base_rows)
-                        .write(make_job(cursor + i));
-                }
-                i += 1;
-                tail_lane += 1;
-            }
-            for (idx, mut bucket) in buckets.into_iter().enumerate() {
-                let b_len: usize = base_rows + usize::from(idx < rem_lanes);
-                unsafe {
-                    bucket.set_len(b_len);
-                }
-                if b_len == 1 {
-                    let single: F = unsafe {
-                        let item: F = ptr::read(bucket.as_ptr());
-                        bucket.set_len(0);
-                        item
-                    };
-                    self.push_batch_task(tid, idx, InlineTask::new_raw(single));
-                } else if b_len > 1 {
-                    self.push_batch_task(tid, idx, InlineTask::new_chunk(bucket));
-                }
+                off += cap_b;
+                lane += 1;
             }
             cursor += wave;
         }
