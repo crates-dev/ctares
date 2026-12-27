@@ -17,7 +17,7 @@ pub(crate) const BASE62_STACK_CAP: usize = 11;
 pub(crate) const BASE62_RADIX_SQ: u64 = 3844;
 pub(crate) const BASE62_RADIX_QUAD: u64 = 14_776_336;
 pub(crate) const BASE62_RADIX_SIX: u64 = 56_800_235_584;
-pub(crate) const SNOWFLAKE_OWNER_BATCH: u64 = 256;
+pub(crate) const SNOWFLAKE_OWNER_BATCH: u64 = 512;
 pub(crate) const ZERO_STR: &str = "0";
 pub(crate) const ASCII_ZERO_BYTE: u8 = b'0';
 
@@ -110,6 +110,43 @@ pub(crate) const NEON_DIV_100_MAGIC: i16 = 5_243;
 /// Exact NEON `vqdmulhq_s16` magic multiplier for `p / 10` (`>> 0`, valid for `0..100`).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const NEON_DIV_10_MAGIC: i16 = 3_277;
+
+/// Precomputed packed `(len_u8 << 32) | ascii_digits_u32` table for leading `1..=4` digits (`0..=1844`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const TOP_DEC_LUT: [u64; 1845] = {
+    let mut table: [u64; 1845] = [0u64; 1845];
+    let mut i: usize = 0;
+    while i < 1845 {
+        let (bytes, len): ([u8; 4], u64) = if i >= 1_000 {
+            (
+                [
+                    b'0' + (i / 1_000) as u8,
+                    b'0' + ((i / 100) % 10) as u8,
+                    b'0' + ((i / 10) % 10) as u8,
+                    b'0' + (i % 10) as u8,
+                ],
+                4,
+            )
+        } else if i >= 100 {
+            (
+                [
+                    b'0' + (i / 100) as u8,
+                    b'0' + ((i / 10) % 10) as u8,
+                    b'0' + (i % 10) as u8,
+                    0,
+                ],
+                3,
+            )
+        } else if i >= 10 {
+            ([b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, 0, 0], 2)
+        } else {
+            ([b'0' + i as u8, 0, 0, 0], 1)
+        };
+        table[i] = (len << 32) | (u32::from_le_bytes(bytes) as u64);
+        i += 1;
+    }
+    table
+};
 
 /// Base62 ASCII decoding table (`0xff` marks invalid bytes).
 pub(crate) const BASE62_DECODE: [u8; 256] = {

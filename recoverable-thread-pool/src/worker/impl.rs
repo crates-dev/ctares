@@ -59,9 +59,30 @@ impl Worker {
             let worker_count: usize = queue.worker_count();
             let own: &WorkerSlot = unsafe { queue.slots.get_unchecked(id) };
             while queue.drain_next_for_worker(id, &mut local_batch, &mut rng, &me) {
-                for task in local_batch.drain(..) {
-                    task.run();
-                    SharedQueue::run_local_deque_slot(own, worker_count, &mut child_batch);
+                let batch_len: usize = local_batch.len();
+                let batch_ptr: *mut InlineTask = local_batch.as_mut_ptr();
+                unsafe {
+                    local_batch.set_len(0);
+                }
+                let mut idx: usize = 0;
+                loop {
+                    let res: Result<(), Box<dyn Any + Send>> =
+                        catch_unwind(AssertUnwindSafe(|| {
+                            while idx < batch_len {
+                                let cur: usize = idx;
+                                idx = cur + 1;
+                                let task: InlineTask = unsafe { ptr::read(batch_ptr.add(cur)) };
+                                task.run();
+                                SharedQueue::run_local_deque_slot(
+                                    own,
+                                    worker_count,
+                                    &mut child_batch,
+                                );
+                            }
+                        }));
+                    if res.is_ok() {
+                        break;
+                    }
                 }
             }
         });

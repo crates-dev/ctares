@@ -146,8 +146,20 @@ pub(crate) const SHARD_PAD_MAX_ENTRIES: usize = 64;
 /// Minimum configured policy limit required before contention-triggered per-thread leasing activates.
 pub(crate) const LEASE_MIN_CAPACITY: u64 = 1_024;
 
-/// Number of unit-cost tokens debited per atomic batch into a thread-private lease under hot-key contention.
-pub(crate) const LEASE_BATCH_SIZE: u64 = 64;
+/// Minimum unit-cost tokens debited per atomic batch into a thread-private lease under hot-key contention.
+pub(crate) const LEASE_BATCH_SIZE: u64 = 32;
+
+/// Maximum adaptive unit-cost tokens debited per lease batch on high-capacity limiters.
+pub(crate) const LEASE_MAX_BATCH_SIZE: u64 = 512;
+
+/// Bit 31 of `LeaseState::lease_word` indicating dynamic FixedWindow reset calculation.
+pub(crate) const LEASE_WORD_EXACT_RESET: u32 = 1u32 << 31;
+
+/// Bit 30 of `LeaseState::lease_word` indicating `LeaseState::key` is initialized.
+pub(crate) const LEASE_WORD_BOUND: u32 = 1u32 << 30;
+
+/// Bitmask extracting remaining unit-cost permits (`0..2^30`) from `LeaseState::lease_word`.
+pub(crate) const LEASE_WORD_REM_MASK: u32 = (1u32 << 30) - 1;
 
 /// Maximum forward timestamp drift (`1ms`) permitted while serving a cached TokenBucket or GCRA lease.
 pub(crate) const LEASE_MAX_DRIFT_NS: u64 = 1_000_000;

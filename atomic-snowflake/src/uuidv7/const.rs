@@ -61,10 +61,10 @@ pub(crate) const UUID_ENC_HYPHEN0: [u8; 16] = [
     0,
 ];
 
-/// Two-register NEON `vqtbl2q_u8` lookup table mapping normalized ASCII hex (`0..=22`) to `0x80 | nibble` (`0` invalid).
+/// Four-register NEON `vqtbl4q_u8` lookup table mapping `ascii - b'0'` (`0..=63`) directly to `0x80 | nibble` (`0` invalid) for case-insensitive hex.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const HEX_NEON_LUT: [u8; 32] = {
-    let mut table: [u8; 32] = [0u8; 32];
+pub(crate) const HEX_NEON_LUT64: [u8; 64] = {
+    let mut table: [u8; 64] = [0u8; 64];
     let mut i: usize = 0;
     while i < 10 {
         table[i] = (i as u8) | 0x80;
@@ -73,6 +73,7 @@ pub(crate) const HEX_NEON_LUT: [u8; 32] = {
     let mut j: usize = 0;
     while j < 6 {
         table[(b'A' - b'0') as usize + j] = (10 + j as u8) | 0x80;
+        table[(b'a' - b'0') as usize + j] = (10 + j as u8) | 0x80;
         j += 1;
     }
     table
@@ -83,6 +84,16 @@ pub(crate) const HEX_NEON_LUT: [u8; 32] = {
 pub(crate) const UUID_ENC_SHUF1: [u8; 16] = [
     14, 15, 0xff, 16, 17, 18, 19, 0xff, 20, 21, 22, 23, 24, 25, 26, 27,
 ];
+
+/// Zero-bswap LE NEON `vqtbl1q_u8` mask emitting bytes `0..16` directly from `zipped.1`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const UUID_ENC_SHUF0_LE: [u8; 16] =
+    [14, 15, 12, 13, 10, 11, 8, 9, 0xff, 6, 7, 4, 5, 0xff, 2, 3];
+
+/// Zero-bswap LE NEON `vqtbl2q_u8` mask emitting bytes `16..32` directly from `(zipped.0, zipped.1)`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const UUID_ENC_SHUF1_LE: [u8; 16] =
+    [16, 17, 0xff, 14, 15, 12, 13, 0xff, 10, 11, 8, 9, 6, 7, 4, 5];
 
 /// Hyphen OR mask setting bytes 18 and 23 (lanes 2 and 7 of the second 16-byte vector) to `b'-'`.
 #[cfg(any(
@@ -230,7 +241,7 @@ pub(crate) const UUID_VARIANT_RFC4122_HI: u64 = 0x8000_0000_0000_0000;
 pub(crate) const UUID_HYPHEN_BYTE: u8 = b'-';
 
 /// Number of consecutive `(timestamp, sequence)` UUIDv7 slots leased per CAS into each thread's local cache.
-pub(crate) const UUID_V7_LEASE_BATCH: u64 = 64;
+pub(crate) const UUID_V7_LEASE_BATCH: u64 = 512;
 
 /// ASCII `'0'` byte as `i8` for SSSE3/AVX2 hex decoding.
 #[cfg(all(

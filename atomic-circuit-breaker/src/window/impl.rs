@@ -469,6 +469,9 @@ impl SlidingWindow {
         let tid: u64 = Self::current_thread_token();
         if owner_active && !shared_active && self.get_owner_tid().load(Ordering::Relaxed) == tid {
             self.get_owner_consec().store(0, Ordering::Relaxed);
+            let _: u32 = self
+                .get_window_flags()
+                .fetch_and(!FLAG_CONSEC_DIRTY, Ordering::Release);
             return;
         }
         let _: u32 = self.get_consec_reset_seq().fetch_add(1, Ordering::AcqRel);
@@ -664,11 +667,11 @@ impl SlidingWindow {
         let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
         let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
         if (owner == tid)
-            & ((flags & FLAG_OWNER_SUCCESSES) != 0)
+            & ((flags & FLAG_OWNER_SUCCESSES_MULTI_LANE) != 0)
             & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
         {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
-            if (flags & FLAG_ANY_FAILURE) != 0 {
+            if (flags & FLAG_NEEDS_CONSEC_CLEAR) != 0 {
                 self.clear_closed_consecutive(generation);
             }
             return;
@@ -717,7 +720,7 @@ impl SlidingWindow {
                 generation,
                 cycle,
             );
-            self.set_window_flags(FLAG_OWNER_SUCCESSES);
+            self.set_window_flags(FLAG_OWNER_SUCCESSES_ALL_LANES);
             return;
         }
         let group: usize = Self::current_thread_group();
@@ -790,6 +793,9 @@ impl SlidingWindow {
                 owner_consec.store(tag_prefix | 1, Ordering::Relaxed);
                 1
             };
+            if (flags & FLAG_CONSEC_DIRTY) == 0 {
+                self.set_window_flags(FLAG_CONSEC_DIRTY);
+            }
             let has_successes: bool = (flags & FLAG_ANY_SUCCESS) != 0;
             if (flags & FLAG_SHARED_FAILURES) == 0 {
                 let fast_total: Option<u64> = (epoch == 0).then_some(delta + 1);
@@ -877,7 +883,7 @@ impl SlidingWindow {
             );
             self.get_owner_consec()
                 .store((tag << 32) | u64::from(next_owner), Ordering::Relaxed);
-            self.set_window_flags(FLAG_EXPLICIT_OWNER_CONSEC);
+            self.set_window_flags(FLAG_EXPLICIT_OWNER_CONSEC | FLAG_CONSEC_DIRTY);
             let shared_cnt: u32 = if (flags & FLAG_SHARED_FAILURES) != 0 {
                 Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag)
             } else {
@@ -956,7 +962,7 @@ impl SlidingWindow {
         {
             let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
             atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
-            if (flags & FLAG_ANY_FAILURE) != 0 {
+            if (flags & FLAG_NEEDS_CONSEC_CLEAR) != 0 {
                 self.clear_closed_consecutive(generation);
             }
             return;
@@ -1077,6 +1083,9 @@ impl SlidingWindow {
                 .saturating_add(add_consec)
                 .min(u32::from(u16::MAX));
             owner_consec.store(tag_prefix | u64::from(next_owner), Ordering::Relaxed);
+            if (flags & FLAG_CONSEC_DIRTY) == 0 {
+                self.set_window_flags(FLAG_CONSEC_DIRTY);
+            }
             let has_successes: bool = (flags & FLAG_ANY_SUCCESS) != 0;
             if (flags & FLAG_SHARED_FAILURES) == 0 {
                 let fast_total: Option<u64> = (epoch == 0).then_some(next_count);
@@ -1175,7 +1184,7 @@ impl SlidingWindow {
             );
             self.get_owner_consec()
                 .store((tag << 32) | u64::from(next_owner), Ordering::Relaxed);
-            self.set_window_flags(FLAG_EXPLICIT_OWNER_CONSEC);
+            self.set_window_flags(FLAG_EXPLICIT_OWNER_CONSEC | FLAG_CONSEC_DIRTY);
             let shared_cnt: u32 = if (flags & FLAG_SHARED_FAILURES) != 0 {
                 Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag)
             } else {
@@ -1286,7 +1295,9 @@ impl SlidingWindow {
         let mut total: u64 = 0;
         let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
         if (flags & FLAG_OWNER_SUCCESSES) != 0 {
-            fence(Ordering::Acquire);
+            if self.get_owner_tid().load(Ordering::Relaxed) != Self::current_thread_token() {
+                fence(Ordering::Acquire);
+            }
             let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
             let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
             let gen_shifted: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
@@ -1300,16 +1311,53 @@ impl SlidingWindow {
             } else {
                 SLIDING_WINDOW_BUCKETS
             };
-            let mut idx: usize = 0;
-            while idx < limit {
-                let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
-                for counter in &owner_buckets[idx] {
-                    let word: u64 = counter.load(Ordering::Relaxed);
-                    let mask: u64 =
-                        u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
-                    total += (word & BUCKET_COUNT_MASK) & mask;
+            if (flags & FLAG_OWNER_SUCCESSES_MULTI_LANE) == 0 {
+                let mut idx: usize = 0;
+                while idx < limit {
+                    let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
+                    let w0: u64 = unsafe {
+                        owner_buckets
+                            .get_unchecked(idx)
+                            .get_unchecked(0)
+                            .load(Ordering::Relaxed)
+                    };
+                    total += (w0 & BUCKET_COUNT_MASK)
+                        & u64::from((w0 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
+                    idx += 1;
                 }
-                idx += 1;
+            } else {
+                let mut idx: usize = 0;
+                while idx < limit {
+                    let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
+                    let lanes: &[AtomicU64; OWNER_ILP_LANES] =
+                        unsafe { owner_buckets.get_unchecked(idx) };
+                    let w0: u64 = lanes[0].load(Ordering::Relaxed);
+                    let w1: u64 = lanes[1].load(Ordering::Relaxed);
+                    let w2: u64 = lanes[2].load(Ordering::Relaxed);
+                    let w3: u64 = lanes[3].load(Ordering::Relaxed);
+                    let w4: u64 = lanes[4].load(Ordering::Relaxed);
+                    let w5: u64 = lanes[5].load(Ordering::Relaxed);
+                    let w6: u64 = lanes[6].load(Ordering::Relaxed);
+                    let w7: u64 = lanes[7].load(Ordering::Relaxed);
+                    let s0: u64 = ((w0 & BUCKET_COUNT_MASK)
+                        & u64::from((w0 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w1 & BUCKET_COUNT_MASK)
+                            & u64::from((w1 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    let s1: u64 = ((w2 & BUCKET_COUNT_MASK)
+                        & u64::from((w2 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w3 & BUCKET_COUNT_MASK)
+                            & u64::from((w3 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    let s2: u64 = ((w4 & BUCKET_COUNT_MASK)
+                        & u64::from((w4 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w5 & BUCKET_COUNT_MASK)
+                            & u64::from((w5 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    let s3: u64 = ((w6 & BUCKET_COUNT_MASK)
+                        & u64::from((w6 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w7 & BUCKET_COUNT_MASK)
+                            & u64::from((w7 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    total += (s0 + s1) + (s2 + s3);
+                    idx += 1;
+                }
             }
         }
         let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Relaxed);

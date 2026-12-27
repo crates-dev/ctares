@@ -24,8 +24,11 @@ pub(crate) const FAST_RING_MASK: usize = FAST_RING_CAP - 1;
 /// Maximum number of tasks drained from a worker's fast ring per batch.
 pub(crate) const FAST_RING_DRAIN_MAX: usize = 512;
 
-/// Maximum number of tasks packed per worker ring chunk in `execute_batch`.
+/// Maximum number of tasks packed per worker ring chunk in `execute_batch` and `submit_many`.
 pub(crate) const BATCH_STREAM_CHUNK: usize = 512;
+
+/// Default per-worker chunk size for [`ProducerBatch`] amortizing cross-thread allocations and ring publishes.
+pub(crate) const PRODUCER_BATCH_DEFAULT_CHUNK: usize = 2_048;
 
 /// High bit of `FastRingProducer::tail` armed while the owning worker is parked on non-membarrier OSes.
 #[cfg(not(target_os = "windows"))]

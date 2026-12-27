@@ -39,6 +39,12 @@ pub(crate) struct TailLockGuard<'a> {
     pub(crate) unlocked_flags: u32,
 }
 
+/// Panic-safe RAII guard releasing biased single-producer ownership on scope exit or unwind.
+pub(crate) struct BiasedOwnerGuard<'a, T: BroadcastTrait> {
+    /// Target channel inner state whose biased ownership is held.
+    pub(crate) inner: &'a BroadcastInner<T>,
+}
+
 /// Panic-safe fixed-capacity stack buffer staging values outside the ring lock.
 pub(crate) struct StackChunk<T> {
     /// Uninitialized stack storage for up to `SEND_BATCH_CHUNK` values.

@@ -4,12 +4,15 @@ mod broadcast_map;
 use tokio_broadcast::*;
 
 use std::{
+    future::Future,
     hash::BuildHasherDefault,
     hint::black_box,
+    pin::{Pin, pin},
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };

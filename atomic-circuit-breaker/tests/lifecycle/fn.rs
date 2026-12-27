@@ -498,4 +498,30 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     assert_eq!(acq_cb.allow_batch(2), 2);
     assert_eq!(acq_cb.allow_batch(4), 1);
     assert_eq!(acq_cb.allow_batch(4), 0);
+    let fused_cb: CircuitBreaker = CircuitBreaker::new(acq_cfg).unwrap();
+    assert_eq!(fused_cb.allow_and_record_success_batch(0), 0);
+    assert_eq!(fused_cb.allow_and_record_success_batch_at_ns(0, 0), 0);
+    assert_eq!(fused_cb.allow_and_record_success_batch(8), 8);
+    assert_eq!(fused_cb.allow_and_record_success_batch_at_ns(4, 100), 4);
+    assert_eq!(fused_cb.snapshot_at_ns(100).get_window_successes(), 12);
+    fused_cb.force_open_at_ns(1_000);
+    assert_eq!(fused_cb.allow_and_record_success_batch_at_ns(4, 500_000), 0);
+    assert_eq!(
+        fused_cb.allow_and_record_success_batch_at_ns(1, 2_000_000),
+        1
+    );
+    assert_eq!(fused_cb.state(), CircuitState::HalfOpen);
+    assert_eq!(
+        fused_cb.allow_and_record_success_batch_at_ns(2, 2_000_000),
+        2
+    );
+    assert_eq!(fused_cb.state(), CircuitState::Closed);
+    fused_cb.force_open_at_ns(3_000_000);
+    assert_eq!(fused_cb.allow_batch_at_ns(3, 5_000_000), 3);
+    assert_eq!(
+        fused_cb.allow_and_record_success_batch_at_ns(2, 5_000_000),
+        0
+    );
+    fused_cb.force_open();
+    assert_eq!(fused_cb.allow_and_record_success_batch(4), 0);
 }

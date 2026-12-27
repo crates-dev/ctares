@@ -955,6 +955,74 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     let pre_slice_ns: f64 =
         start_pre_slice.elapsed().as_nanos() as f64 / (pre_batch_rounds * 64) as f64;
     assert_eq!(pre_slice_ok, pre_batch_rounds * 64);
+    let topic_handles: Vec<TopicHandle<u64>> = pre_keys
+        .iter()
+        .map(|k: &PrehashedKey| pre_map.topic_handle(k.as_ref()).unwrap())
+        .collect();
+    let handle_items: Vec<(&TopicHandle<u64>, u64)> = topic_handles
+        .iter()
+        .enumerate()
+        .map(|(idx, h): (usize, &TopicHandle<u64>)| (h, idx as u64))
+        .collect();
+    let start_handles: Instant = Instant::now();
+    let mut handles_ok: usize = 0;
+    for _ in 0..pre_batch_rounds {
+        handles_ok += pre_map.try_send_handles(black_box(&handle_items));
+    }
+    let handles_ns: f64 =
+        start_handles.elapsed().as_nanos() as f64 / (pre_batch_rounds * 64) as f64;
+    assert_eq!(handles_ok, pre_batch_rounds * 64);
+    let th_batch_vals: [u64; 64] = [7u64; 64];
+    let start_th_batch: Instant = Instant::now();
+    let mut th_batch_ok: usize = 0;
+    for _ in 0..pre_batch_rounds {
+        th_batch_ok += topic_handles[0].try_send_batch(black_box(0..64u64));
+    }
+    let th_batch_ns: f64 =
+        start_th_batch.elapsed().as_nanos() as f64 / (pre_batch_rounds * 64) as f64;
+    assert_eq!(th_batch_ok, pre_batch_rounds * 64);
+    let start_th_slice: Instant = Instant::now();
+    let mut th_slice_ok: usize = 0;
+    for _ in 0..pre_batch_rounds {
+        th_slice_ok += topic_handles[0].try_send_slice(black_box(&th_batch_vals));
+    }
+    let th_slice_ns: f64 =
+        start_th_slice.elapsed().as_nanos() as f64 / (pre_batch_rounds * 64) as f64;
+    assert_eq!(th_slice_ok, pre_batch_rounds * 64);
+    assert_eq!(pre_map.try_send_handles(&[]), 0);
+    assert_eq!(pre_map.try_send_handles(&[(&topic_handles[0], 1u64)]), 1);
+    assert_eq!(
+        pre_map.try_send_handles(&[(&topic_handles[0], 1u64), (&topic_handles[1], 2u64)]),
+        2
+    );
+    assert_eq!(
+        pre_map.try_send_handles(&[
+            (&topic_handles[0], 1u64),
+            (&topic_handles[1], 2u64),
+            (&topic_handles[2], 3u64),
+        ]),
+        3
+    );
+    let th_burst_70: Vec<(&TopicHandle<u64>, u64)> =
+        (0..70u64).map(|v: u64| (&topic_handles[0], v)).collect();
+    assert_eq!(pre_map.try_send_handles(&th_burst_70), 70);
+    let th_burst_64: Vec<(&TopicHandle<u64>, u64)> =
+        (0..64u64).map(|v: u64| (&topic_handles[0], v)).collect();
+    assert_eq!(pre_map.try_send_handles(&th_burst_64), 64);
+    let empty_handle_rx: BroadcastReceiver<u64> = pre_map.subscribe_or_insert("empty-th", 16);
+    let empty_handle: TopicHandle<u64> = pre_map.topic_handle("empty-th").unwrap();
+    drop(empty_handle_rx);
+    let th_empty_run: Vec<(&TopicHandle<u64>, u64)> =
+        (0..6u64).map(|v: u64| (&empty_handle, v)).collect();
+    assert_eq!(pre_map.try_send_handles(&th_empty_run), 0);
+    assert_eq!(pre_map.try_send_handles(&[(&empty_handle, 1u64)]), 0);
+    let wrap_slice_vals: [u64; 5] = [1, 2, 3, 4, 5];
+    let wrap_rx: BroadcastReceiver<u64> = pre_map.subscribe_or_insert("wrap-th", 8);
+    let wrap_h: TopicHandle<u64> = pre_map.topic_handle("wrap-th").unwrap();
+    for _ in 0..4usize {
+        assert_eq!(wrap_h.try_send_slice(&wrap_slice_vals), 5);
+    }
+    drop(wrap_rx);
     assert_eq!(pre_map.try_send_slice_prehashed(&[]), 0);
     assert_eq!(
         pre_map.try_send_slice_prehashed(&[(&pk_missing, 1u64), (&pre_keys[0], 2u64)]),
@@ -1057,7 +1125,72 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     assert_eq!(pre_ov_map.try_send_slice_prehashed(&pre_ov_slice), 512);
     drop(pre_ov_rxs);
     drop(pre_rxs);
+    let drop_map: BroadcastMap<String> = BroadcastMap::new();
+    let drop_rx: BroadcastReceiver<String> = drop_map.subscribe_or_insert("drop-topic", 128);
+    let drop_handle: TopicHandle<String> = drop_map.topic_handle("drop-topic").unwrap();
+    assert_eq!(
+        drop_handle.try_send_batch((0..64usize).map(|i: usize| format!("m-{i}"))),
+        64
+    );
+    assert_eq!(
+        drop_handle.try_send_batch((0..65usize).map(|i: usize| format!("n-{i}"))),
+        65
+    );
+    assert_eq!(
+        drop_handle.try_send_slice(&[String::from("s0"), String::from("s1")]),
+        2
+    );
+    let mut opt_rx: Option<BroadcastReceiver<String>> = Some(drop_rx);
+    let partial_sent: usize = drop_handle.try_send_batch((0..4usize).map(|i: usize| {
+        if i == 2 {
+            let _: Option<BroadcastReceiver<String>> = opt_rx.take();
+        }
+        format!("p-{i}")
+    }));
+    assert_eq!(partial_sent, 2);
+    let slice_map: BroadcastMap<u64> = BroadcastMap::new();
+    let mut slice_rx: BroadcastReceiver<u64> = slice_map.subscribe_or_insert("slice-edge", 8);
+    let _slice_rx2: BroadcastReceiver<u64> = slice_map.subscribe_or_insert("slice-edge-2", 8);
+    let slice_handle: TopicHandle<u64> = slice_map.topic_handle("slice-edge").unwrap();
+    let slice_handle2: TopicHandle<u64> = slice_map.topic_handle("slice-edge-2").unwrap();
+    let big_slice: [u64; 20] = [1u64; 20];
+    assert_eq!(slice_handle.try_send_slice(&big_slice), 20);
+    assert_eq!(
+        slice_map.try_send_handles(&[
+            (&slice_handle, 1u64),
+            (&slice_handle, 2u64),
+            (&slice_handle, 3u64),
+            (&slice_handle, 4u64),
+        ]),
+        4
+    );
+    assert_eq!(
+        slice_map.try_send_handles(&[
+            (&slice_handle, 10u64),
+            (&slice_handle, 20u64),
+            (&slice_handle2, 30u64),
+            (&slice_handle2, 40u64),
+        ]),
+        4
+    );
+    while !matches!(slice_rx.try_recv(), Err(TryRecvError::Empty)) {}
+    fn poll_pending_then<F, G>(fut: F, after: G)
+    where
+        F: Future,
+        G: FnOnce(),
+    {
+        let mut pinned: Pin<&mut F> = pin!(fut);
+        let waker: &Waker = Waker::noop();
+        let mut cx: Context<'_> = Context::from_waker(waker);
+        assert!(matches!(pinned.as_mut().poll(&mut cx), Poll::Pending));
+        after();
+    }
+    poll_pending_then(slice_rx.recv(), || {
+        assert_eq!(slice_handle.try_send_slice(&[77u64, 88u64]), 2);
+    });
+    assert_eq!(slice_rx.try_recv(), Ok(77u64));
+    assert_eq!(slice_rx.try_recv(), Ok(88u64));
     println!(
-        "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op topic_handle_try_send={handle_ns:.2}ns/op try_send_prehashed={pre_single_ns:.2}ns/op try_send_batch_prehashed={pre_batch_ns:.2}ns/op try_send_slice_prehashed={pre_slice_ns:.2}ns/op"
+        "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op topic_handle_try_send={handle_ns:.2}ns/op topic_handle_try_send_batch={th_batch_ns:.2}ns/op topic_handle_try_send_slice={th_slice_ns:.2}ns/op try_send_handles={handles_ns:.2}ns/op try_send_prehashed={pre_single_ns:.2}ns/op try_send_batch_prehashed={pre_batch_ns:.2}ns/op try_send_slice_prehashed={pre_slice_ns:.2}ns/op"
     );
 }

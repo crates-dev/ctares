@@ -127,7 +127,8 @@ impl Ulid {
     /// - `&[Ulid]` - Non-empty slice of ULIDs to format.
     /// - `*mut u8` - Destination pointer with at least `ids.len() * ULID_STR_LEN` writable bytes.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn encode_batch_neon(ids: &[Ulid], mut dst: *mut u8) {
         unsafe {
             let mask_lo: uint16x8_t = vdupq_n_u16(0x001f);
@@ -187,22 +188,14 @@ impl Ulid {
                     vandq_u16(vshlq_u16(pd1, s1_e), mask_lo),
                     vandq_u16(vshlq_u16(pd1, s1_o), mask_hi),
                 ));
-                let oa0: uint8x16_t = vqtbl2q_u8(lut, idx_a0);
-                let oa1: uint8x16_t = vqtbl2q_u8(lut, idx_a1);
-                let ob0: uint8x16_t = vqtbl2q_u8(lut, idx_b0);
-                let ob1: uint8x16_t = vqtbl2q_u8(lut, idx_b1);
-                let oc0: uint8x16_t = vqtbl2q_u8(lut, idx_c0);
-                let oc1: uint8x16_t = vqtbl2q_u8(lut, idx_c1);
-                let od0: uint8x16_t = vqtbl2q_u8(lut, idx_d0);
-                let od1: uint8x16_t = vqtbl2q_u8(lut, idx_d1);
-                vst1q_u8(dst, oa0);
-                vst1q_u8(dst.add(10), oa1);
-                vst1q_u8(dst.add(ULID_STR_LEN), ob0);
-                vst1q_u8(dst.add(ULID_STR_LEN + 10), ob1);
-                vst1q_u8(dst.add(ULID_STR_LEN * 2), oc0);
-                vst1q_u8(dst.add(ULID_STR_LEN * 2 + 10), oc1);
-                vst1q_u8(dst.add(ULID_STR_LEN * 3), od0);
-                vst1q_u8(dst.add(ULID_STR_LEN * 3 + 10), od1);
+                vst1q_u8(dst, vqtbl2q_u8(lut, idx_a0));
+                vst1q_u8(dst.add(10), vqtbl2q_u8(lut, idx_a1));
+                vst1q_u8(dst.add(ULID_STR_LEN), vqtbl2q_u8(lut, idx_b0));
+                vst1q_u8(dst.add(ULID_STR_LEN + 10), vqtbl2q_u8(lut, idx_b1));
+                vst1q_u8(dst.add(ULID_STR_LEN * 2), vqtbl2q_u8(lut, idx_c0));
+                vst1q_u8(dst.add(ULID_STR_LEN * 2 + 10), vqtbl2q_u8(lut, idx_c1));
+                vst1q_u8(dst.add(ULID_STR_LEN * 3), vqtbl2q_u8(lut, idx_d0));
+                vst1q_u8(dst.add(ULID_STR_LEN * 3 + 10), vqtbl2q_u8(lut, idx_d1));
                 dst = dst.add(ULID_STR_LEN * 4);
                 idx += 4;
             }
@@ -655,59 +648,12 @@ impl Ulid {
     ///
     /// - `u64` - 40-bit big-endian concatenated symbol bits.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn pack_8_symbols_swar(x: u64) -> u64 {
         let p: u64 = ((x & 0x001f_001f_001f_001f) << 5) | ((x >> 8) & 0x001f_001f_001f_001f);
         let q: u64 = ((p & 0x0000_03ff_0000_03ff) << 10) | ((p >> 16) & 0x0000_03ff_0000_03ff);
         ((q & 0x000f_ffff) << 20) | (q >> 32)
-    }
-
-    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) purely in NEON registers using mask-free `vuzp`/`vmovl`/`vsli`.
-    ///
-    /// # Arguments
-    ///
-    /// - `uint8x16_t` - Decoded tagged symbols `0..16` (`0x80 | val`).
-    /// - `uint8x16_t` - Decoded tagged symbols `10..26` (`0x80 | val`).
-    /// - `uint8x16_t` - Constant `0x80` mask clearing the validity tag bit.
-    /// - `uint64x2_t` - Constant `0x03ff_0000_0000_0000` isolating `mid10` in lane 0.
-    ///
-    /// # Returns
-    ///
-    /// - `uint8x16_t` - Little-endian 128-bit ULID byte vector ready for direct `vst1q_u8`.
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
-    unsafe fn pack_ulid_neon_vec(
-        d0: uint8x16_t,
-        d1: uint8x16_t,
-        v80: uint8x16_t,
-        mask_mid10: uint64x2_t,
-    ) -> uint8x16_t {
-        unsafe {
-            let s0: uint8x16_t = vbicq_u8(d0, v80);
-            let s1: uint8x16_t = vbicq_u8(d1, v80);
-            let b_even: uint8x16_t = vuzp1q_u8(s0, s1);
-            let b_odd: uint8x16_t = vuzp2q_u8(s0, s1);
-            let p0: uint16x8_t = vaddw_u8(vshll_n_u8::<5>(vget_low_u8(b_even)), vget_low_u8(b_odd));
-            let p1: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(b_even), b_odd);
-            let p_even: uint16x8_t = vuzp1q_u16(p0, p1);
-            let p_odd: uint16x8_t = vuzp2q_u16(p0, p1);
-            let q0: uint32x4_t =
-                vaddw_u16(vshll_n_u16::<10>(vget_low_u16(p_even)), vget_low_u16(p_odd));
-            let q1: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(p_even), p_odd);
-            let q_even: uint32x4_t = vuzp1q_u32(q0, q1);
-            let q_odd: uint32x4_t = vuzp2q_u32(q0, q1);
-            let w01: uint64x2_t =
-                vaddw_u32(vshll_n_u32::<20>(vget_low_u32(q_even)), vget_low_u32(q_odd));
-            let w_d1: uint64x2_t = vaddw_high_u32(vshll_high_n_u32::<20>(q_even), q_odd);
-            let w10: uint64x2_t = vextq_u64::<1>(w01, w01);
-            let w2_lo: uint64x2_t = vextq_u64::<1>(w_d1, w_d1);
-            let mid10_shifted: uint64x2_t =
-                vshrq_n_u64::<8>(vandq_u64(vreinterpretq_u64_u16(p1), mask_mid10));
-            let lo_vec: uint64x2_t =
-                vorrq_u64(vorrq_u64(vshlq_n_u64::<50>(w10), mid10_shifted), w2_lo);
-            let hi_vec: uint64x2_t = vorrq_u64(vshlq_n_u64::<26>(w10), vshrq_n_u64::<14>(w01));
-            vreinterpretq_u8_u64(vcombine_u64(vget_low_u64(lo_vec), vget_high_u64(hi_vec)))
-        }
     }
 
     /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on Integer ALU pipes without NEON masking.
@@ -721,7 +667,8 @@ impl Ulid {
     ///
     /// - `(u64, u64)` - Packed `(hi, lo)` 64-bit halves of the 128-bit ULID.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn pack_ulid_neon_swar(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
         unsafe {
             let x0: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(d0));
@@ -1004,10 +951,8 @@ impl Ulid {
             let dst: *mut Ulid = out.as_mut_ptr();
             unsafe {
                 let v30: uint8x16_t = vdupq_n_u8(b'0');
-                let v80: uint8x16_t = vdupq_n_u8(0x80);
                 let lane0_bias: uint8x16_t = vld1q_u8(ULID_LANE0_BIAS.as_ptr());
                 let lut3: uint8x16x3_t = vld1q_u8_x3(CROCKFORD_NEON_LUT48.as_ptr());
-                let mask_mid10: uint64x2_t = vdupq_n_u64(0x03ff_0000_0000_0000);
                 let mut idx: usize = 0;
                 while idx + 3 < len {
                     let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
@@ -1045,12 +990,16 @@ impl Ulid {
                     if vminvq_u8(vandq_u8(chk_ab, chk_cd)) < 0x80 {
                         break;
                     }
-                    let out_a: uint8x16_t = Self::pack_ulid_neon_vec(d0a, d1a, v80, mask_mid10);
-                    let out_b: uint8x16_t = Self::pack_ulid_neon_vec(d0b, d1b, v80, mask_mid10);
+                    let (hi_a, lo_a): (u64, u64) = Self::pack_ulid_neon_swar(d0a, d1a);
+                    let (hi_b, lo_b): (u64, u64) = Self::pack_ulid_neon_swar(d0b, d1b);
                     let (hi_c, lo_c): (u64, u64) = Self::pack_ulid_neon_swar(d0c, d1c);
                     let (hi_d, lo_d): (u64, u64) = Self::pack_ulid_neon_swar(d0d, d1d);
-                    vst1q_u8(dst.add(idx).cast::<u8>(), out_a);
-                    vst1q_u8(dst.add(idx + 1).cast::<u8>(), out_b);
+                    dst.add(idx).write(Self {
+                        raw: (u128::from(hi_a) << 64) | u128::from(lo_a),
+                    });
+                    dst.add(idx + 1).write(Self {
+                        raw: (u128::from(hi_b) << 64) | u128::from(lo_b),
+                    });
                     dst.add(idx + 2).write(Self {
                         raw: (u128::from(hi_c) << 64) | u128::from(lo_c),
                     });
@@ -1495,22 +1444,19 @@ impl UlidGenerator {
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
         let tls_hit: Option<(u64, u64)> =
-            THREAD_ULID_LEASE.with(|cell: &Cell<[(u64, u64, u64, u32); 2]>| {
-                let mut slots: [(u64, u64, u64, u32); 2] = cell.get();
+            THREAD_ULID_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64, u32); 2]>| {
+                let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut *cell.get() };
                 if slots[0].0 == gen_id {
                     if count <= (slots[0].3 as usize) && ts_48 <= (slots[0].1 >> 16) {
                         let hi: u64 = slots[0].1;
                         let first_lo: u64 = slots[0].2;
                         slots[0].2 = first_lo + (count as u64);
                         slots[0].3 -= count as u32;
-                        cell.set(slots);
                         return Some((hi, first_lo));
                     }
                     slots[0].3 = 0;
-                    cell.set(slots);
                 } else if slots[1].0 == gen_id {
                     slots[1].3 = 0;
-                    cell.set(slots);
                 }
                 None
             });
@@ -1550,14 +1496,13 @@ impl UlidGenerator {
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
         let hit: Option<(u64, u64)> =
-            THREAD_ULID_LEASE.with(|cell: &Cell<[(u64, u64, u64, u32); 2]>| {
-                let mut slots: [(u64, u64, u64, u32); 2] = cell.get();
+            THREAD_ULID_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64, u32); 2]>| {
+                let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut *cell.get() };
                 if slots[0].0 == gen_id && slots[0].3 > 0 && ts_48 <= (slots[0].1 >> 16) {
                     let hi: u64 = slots[0].1;
                     let lo: u64 = slots[0].2;
                     slots[0].2 = lo + 1;
                     slots[0].3 -= 1;
-                    cell.set(slots);
                     return Some((hi, lo));
                 }
                 if slots[1].0 == gen_id && slots[1].3 > 0 && ts_48 <= (slots[1].1 >> 16) {
@@ -1565,7 +1510,7 @@ impl UlidGenerator {
                     let lo: u64 = slots[1].2;
                     slots[1].2 = lo + 1;
                     slots[1].3 -= 1;
-                    cell.set([slots[1], slots[0]]);
+                    slots.swap(0, 1);
                     return Some((hi, lo));
                 }
                 None
@@ -1591,16 +1536,14 @@ impl UlidGenerator {
     fn next_ulid_at_slow(&self, ts_48: u64, gen_id: u64) -> Ulid {
         let Self { seed, state, .. } = self;
         let (packed_hi, base_lo): (u64, u64) = Self::reserve_hi_atomic(&state.inner, *seed, ts_48);
-        THREAD_ULID_LEASE.with(|cell: &Cell<[(u64, u64, u64, u32); 2]>| {
-            let slots: [(u64, u64, u64, u32); 2] = cell.get();
+        THREAD_ULID_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64, u32); 2]>| {
+            let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut *cell.get() };
             let next_slot: (u64, u64, u64, u32) =
                 (gen_id, packed_hi, base_lo + 1, ULID_LEASE_BATCH - 1);
-            let backup: (u64, u64, u64, u32) = if slots[0].0 == gen_id {
-                slots[1]
-            } else {
-                slots[0]
-            };
-            cell.set([next_slot, backup]);
+            if slots[0].0 != gen_id {
+                slots[1] = slots[0];
+            }
+            slots[0] = next_slot;
         });
         Ulid::from_u128((u128::from(packed_hi) << 64) | u128::from(base_lo))
     }

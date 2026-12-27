@@ -12,6 +12,12 @@ thread_local! {
     pub(crate) static TIME_FORMAT_CACHE: UnsafeCell<TimeFormatCache> = const {
         UnsafeCell::new(TimeFormatCache {
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            resync_deadline_ticks: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            ms_deadline_ticks: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            us_deadline_ticks: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             anchor_ticks: 0,
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             resync_ticks: 0,
@@ -46,7 +52,16 @@ thread_local! {
             datetime_millis_buf: AlignedBuf {
                 bytes: [0u8; DATETIME_MILLIS_BUF_LEN],
             },
+            datetime_micros_buf: AlignedBuf {
+                bytes: [0u8; DATETIME_MICROS_BUF_LEN],
+            },
+            rfc3339_micros_buf: AlignedBuf {
+                bytes: [0u8; RFC3339_MICROS_BUF_LEN],
+            },
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             cached_ms: u64::MAX,
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            cached_us: u64::MAX,
             rfc3339_buf: AlignedBuf {
                 bytes: [0u8; RFC3339_BUF_LEN],
             },
