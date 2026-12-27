@@ -539,13 +539,10 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
     words: [[uint32x4_t; 4]; 4],
     k_ptr: *const u32,
 ) {
-    let init: [(uint32x4_t, uint32x4_t); 4] = *states;
-    let [
-        (mut a0, mut e0),
-        (mut a1, mut e1),
-        (mut a2, mut e2),
-        (mut a3, mut e3),
-    ]: [(uint32x4_t, uint32x4_t); 4] = init;
+    let (mut a0, mut e0): (uint32x4_t, uint32x4_t) = states[0];
+    let (mut a1, mut e1): (uint32x4_t, uint32x4_t) = states[1];
+    let (mut a2, mut e2): (uint32x4_t, uint32x4_t) = states[2];
+    let (mut a3, mut e3): (uint32x4_t, uint32x4_t) = states[3];
     let [mut m00, mut m01, mut m02, mut m03]: [uint32x4_t; 4] = words[0];
     let [mut m10, mut m11, mut m12, mut m13]: [uint32x4_t; 4] = words[1];
     let [mut m20, mut m21, mut m22, mut m23]: [uint32x4_t; 4] = words[2];
@@ -708,12 +705,10 @@ pub(crate) unsafe fn sha256_block_quad_distinct_regs_aarch64(
         let t: uint32x4_t = a3;
         a3 = vsha256hq_u32(a3, e3, w3);
         e3 = vsha256h2q_u32(e3, t, w3);
-        *states = [
-            (vaddq_u32(a0, init[0].0), vaddq_u32(e0, init[0].1)),
-            (vaddq_u32(a1, init[1].0), vaddq_u32(e1, init[1].1)),
-            (vaddq_u32(a2, init[2].0), vaddq_u32(e2, init[2].1)),
-            (vaddq_u32(a3, init[3].0), vaddq_u32(e3, init[3].1)),
-        ];
+        states[0] = (vaddq_u32(a0, states[0].0), vaddq_u32(e0, states[0].1));
+        states[1] = (vaddq_u32(a1, states[1].0), vaddq_u32(e1, states[1].1));
+        states[2] = (vaddq_u32(a2, states[2].0), vaddq_u32(e2, states[2].1));
+        states[3] = (vaddq_u32(a3, states[3].0), vaddq_u32(e3, states[3].1));
     }
 }
 
@@ -1545,6 +1540,105 @@ pub(crate) fn has_aarch64_sha2() -> bool {
 #[inline(always)]
 pub(crate) fn has_x86_sha() -> bool {
     is_x86_feature_detected!("sha")
+}
+
+/// Returns whether runtime CPU detection confirms x86_64 AVX-512F support.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `avx512f` instructions are supported.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(not(target_feature = "avx512f"))]
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn has_x86_avx512f() -> bool {
+    is_x86_feature_detected!("avx512f")
+}
+
+/// Compresses sixteen independent 64-byte SHA-256 blocks simultaneously using 16-lane transposed x86_64 AVX-512F.
+///
+/// Uses native `_mm512_ror_epi32` rotations and `_mm512_ternarylogic_epi32` (`Ch`, `Maj`, triple-XOR)
+/// to minimize round latency across all 16 lanes.
+///
+/// # Arguments
+///
+/// - `&mut [__m512i; 8]` - Eight transposed state vectors `[a, b, c, d, e, f, g, h]` updated in place.
+/// - `&mut [__m512i; 16]` - Sixteen transposed big-endian message schedule vectors `W[0..16]`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx512f", not(debug_assertions)))]
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn sha256_block_16way_avx512(state: &mut [__m512i; 8], w: &mut [__m512i; 16]) {
+    let mut a: __m512i = state[0];
+    let mut b: __m512i = state[1];
+    let mut c: __m512i = state[2];
+    let mut d: __m512i = state[3];
+    let mut e: __m512i = state[4];
+    let mut f: __m512i = state[5];
+    let mut g: __m512i = state[6];
+    let mut h: __m512i = state[7];
+    let mut round: usize = 0;
+    while round < 64 {
+        let w_cur: __m512i = if round < 16 {
+            w[round]
+        } else {
+            let idx: usize = round & 15;
+            let w15: __m512i = w[(round - 15) & 15];
+            let w2: __m512i = w[(round - 2) & 15];
+            let s0: __m512i = _mm512_ternarylogic_epi32::<0x96>(
+                _mm512_ror_epi32::<7>(w15),
+                _mm512_ror_epi32::<18>(w15),
+                _mm512_srli_epi32::<3>(w15),
+            );
+            let s1: __m512i = _mm512_ternarylogic_epi32::<0x96>(
+                _mm512_ror_epi32::<17>(w2),
+                _mm512_ror_epi32::<19>(w2),
+                _mm512_srli_epi32::<10>(w2),
+            );
+            let next_w: __m512i = _mm512_add_epi32(
+                _mm512_add_epi32(w[idx], s0),
+                _mm512_add_epi32(w[(round - 7) & 15], s1),
+            );
+            w[idx] = next_w;
+            next_w
+        };
+        let k_vec: __m512i = _mm512_set1_epi32(SHA256_K[round] as i32);
+        let s1: __m512i = _mm512_ternarylogic_epi32::<0x96>(
+            _mm512_ror_epi32::<6>(e),
+            _mm512_ror_epi32::<11>(e),
+            _mm512_ror_epi32::<25>(e),
+        );
+        let ch: __m512i = _mm512_ternarylogic_epi32::<0xCA>(e, f, g);
+        let t1: __m512i = _mm512_add_epi32(
+            _mm512_add_epi32(h, s1),
+            _mm512_add_epi32(ch, _mm512_add_epi32(k_vec, w_cur)),
+        );
+        let s0: __m512i = _mm512_ternarylogic_epi32::<0x96>(
+            _mm512_ror_epi32::<2>(a),
+            _mm512_ror_epi32::<13>(a),
+            _mm512_ror_epi32::<22>(a),
+        );
+        let maj: __m512i = _mm512_ternarylogic_epi32::<0xE8>(a, b, c);
+        let t2: __m512i = _mm512_add_epi32(s0, maj);
+        h = g;
+        g = f;
+        f = e;
+        e = _mm512_add_epi32(d, t1);
+        d = c;
+        c = b;
+        b = a;
+        a = _mm512_add_epi32(t1, t2);
+        round += 1;
+    }
+    state[0] = _mm512_add_epi32(state[0], a);
+    state[1] = _mm512_add_epi32(state[1], b);
+    state[2] = _mm512_add_epi32(state[2], c);
+    state[3] = _mm512_add_epi32(state[3], d);
+    state[4] = _mm512_add_epi32(state[4], e);
+    state[5] = _mm512_add_epi32(state[5], f);
+    state[6] = _mm512_add_epi32(state[6], g);
+    state[7] = _mm512_add_epi32(state[7], h);
 }
 
 /// Returns whether runtime CPU detection confirms x86_64 AVX2 support.

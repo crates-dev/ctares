@@ -460,3 +460,136 @@ fn test_parse_batch_and_fixed_batch_comprehensive() {
         assert_eq!(out[idx], ChineseIdCard::parse(from_utf8(arr).unwrap()));
     }
 }
+
+#[test]
+fn test_mask_batch_and_fixed_batch_comprehensive() {
+    let mut masked: Vec<[u8; 18]> = Vec::new();
+    let mut valid: Vec<bool> = Vec::new();
+    ChineseIdCard::mask_batch_into(&[], &mut masked, &mut valid);
+    assert!(masked.is_empty());
+    assert!(valid.is_empty());
+    ChineseIdCard::mask_fixed_batch_into(&[], &mut masked, &mut valid);
+    assert!(masked.is_empty());
+    assert!(valid.is_empty());
+    let sample_ids: [&str; 19] = [
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012171",
+        "11010a202311012176",
+        "1101012023110121a6",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "short",
+        "110101202311012176",
+        "11010519491231002X",
+    ];
+    ChineseIdCard::mask_batch_into(&sample_ids, &mut masked, &mut valid);
+    assert_eq!(masked.len(), sample_ids.len());
+    assert_eq!(valid.len(), sample_ids.len());
+    for (idx, &cand) in sample_ids.iter().enumerate() {
+        match ChineseIdCard::mask(cand) {
+            Some(expected) => {
+                assert!(valid[idx]);
+                assert_eq!(&masked[idx][..], expected.as_bytes());
+            }
+            None => {
+                assert!(!valid[idx]);
+            }
+        }
+    }
+    let mut fixed_18: Vec<[u8; 18]> = Vec::new();
+    for &cand in &sample_ids {
+        if cand.len() == 18 {
+            let mut arr: [u8; 18] = [0u8; 18];
+            arr.copy_from_slice(cand.as_bytes());
+            fixed_18.push(arr);
+        }
+    }
+    ChineseIdCard::mask_fixed_batch_into(&fixed_18, &mut masked, &mut valid);
+    assert_eq!(masked.len(), fixed_18.len());
+    assert_eq!(valid.len(), fixed_18.len());
+    for (idx, arr) in fixed_18.iter().enumerate() {
+        let s: &str = from_utf8(arr).unwrap();
+        match ChineseIdCard::mask(s) {
+            Some(expected) => {
+                assert!(valid[idx]);
+                assert_eq!(&masked[idx][..], expected.as_bytes());
+            }
+            None => {
+                assert!(!valid[idx]);
+            }
+        }
+    }
+    let all_valid_17: [[u8; 18]; 17] = [*b"110101202311012176"; 17];
+    ChineseIdCard::mask_fixed_batch_into(&all_valid_17, &mut masked, &mut valid);
+    assert_eq!(valid, vec![true; 17]);
+    assert!(masked.iter().all(|m: &[u8; 18]| m == b"110101********2176"));
+    let mut val_out: Vec<bool> = Vec::new();
+    ChineseIdCard::validate_fixed_batch_into(&all_valid_17, &mut val_out);
+    assert_eq!(val_out, vec![true; 17]);
+    let all_valid_str: [&str; 17] = ["110101202311012176"; 17];
+    ChineseIdCard::validate_batch_into(&all_valid_str, &mut val_out);
+    assert_eq!(val_out, vec![true; 17]);
+    let short_in_8_mask: [&str; 8] = [
+        "110101202311012176",
+        "11010519491231002X",
+        "short",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+    ];
+    ChineseIdCard::mask_batch_into(&short_in_8_mask, &mut masked, &mut valid);
+    assert_eq!(valid, vec![true, true, false, true, true, true, true, true]);
+    assert_eq!(&masked[0][..], b"110101********2176");
+    let bad_in_4_mask: [&str; 4] = [
+        "110101202311012176",
+        "short",
+        "11010a202311012176",
+        "11010519491231002X",
+    ];
+    ChineseIdCard::mask_batch_into(&bad_in_4_mask, &mut masked, &mut valid);
+    assert_eq!(valid, vec![true, false, false, true]);
+    assert_eq!(&masked[3][..], b"110105********002X");
+    let bad_fixed_8: [[u8; 18]; 8] = [
+        *b"110101202311012176",
+        *b"11010a202311012176",
+        *b"11010519491231002X",
+        *b"1101012023110121a6",
+        *b"110101202311012171",
+        *b"110101202311012176",
+        *b"11010519491231002X",
+        *b"110101202311012176",
+    ];
+    ChineseIdCard::validate_fixed_batch_into(&bad_fixed_8, &mut val_out);
+    assert_eq!(
+        val_out,
+        vec![true, false, true, false, false, true, true, true]
+    );
+    ChineseIdCard::mask_fixed_batch_into(&bad_fixed_8, &mut masked, &mut valid);
+    assert_eq!(
+        valid,
+        vec![true, false, true, false, false, true, true, true]
+    );
+    let mut parsed_17: Vec<Option<ChineseIdInfo>> = Vec::new();
+    ChineseIdCard::parse_fixed_batch_into(&all_valid_17, &mut parsed_17);
+    assert_eq!(parsed_17.len(), 17);
+    assert!(
+        parsed_17
+            .iter()
+            .all(|p: &Option<ChineseIdInfo>| p.is_some())
+    );
+    let twelve_str: [&str; 12] = ["110101202311012176"; 12];
+    ChineseIdCard::validate_batch_into(&twelve_str, &mut val_out);
+    assert_eq!(val_out, vec![true; 12]);
+}

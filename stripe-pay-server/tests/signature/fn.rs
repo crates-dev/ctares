@@ -877,3 +877,142 @@ fn test_verify_batch_into_covers_multi_buffer_lengths_and_fallbacks() {
     );
     assert_eq!(out[3], Err(WebhookError::TimestampOutOfTolerance));
 }
+
+#[test]
+fn webhook_verifier_single_and_batch_all_paths() {
+    assert_eq!(WebhookVerifier::new(""), Err(WebhookError::EmptySecret));
+    let verifier: WebhookVerifier = WebhookVerifier::new(SECRET).unwrap();
+    let base_ts: i64 = 1_700_000_000;
+    let sig_ref: String = WebhookEvent::new(String::from(PAYLOAD), base_ts, String::new())
+        .compute_signature(SECRET)
+        .unwrap();
+    assert_eq!(verifier.compute_signature(base_ts, PAYLOAD), sig_ref);
+    let header_ok: String = format!("t={base_ts},v1={sig_ref}");
+    assert_eq!(
+        verifier.verify_webhook_raw(&header_ok, PAYLOAD, base_ts + 5, DEFAULT_TOLERANCE_SECONDS),
+        Ok(base_ts)
+    );
+    let ev: WebhookEvent = verifier
+        .verify_webhook(&header_ok, PAYLOAD, base_ts + 5, DEFAULT_TOLERANCE_SECONDS)
+        .unwrap();
+    assert_eq!(ev.get_timestamp(), base_ts);
+    assert_eq!(ev.get_payload(), PAYLOAD);
+    assert_eq!(ev.get_signature(), &sig_ref);
+    assert_eq!(
+        verifier.verify_webhook(
+            &header_ok,
+            "tampered",
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::SignatureMismatch)
+    );
+    let comma_override: String = format!("t={base_ts},v1=aaa{},t=1000000000", "0".repeat(48));
+    assert_eq!(comma_override.len(), 80);
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &comma_override,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::TimestampOutOfTolerance)
+    );
+    let mut out: Vec<Result<i64, WebhookError>> = Vec::new();
+    verifier.verify_batch_into(&[], base_ts + 5, DEFAULT_TOLERANCE_SECONDS, &mut out);
+    assert!(out.is_empty());
+    let payloads_18: Vec<String> = (0..18)
+        .map(|i: usize| format!("{{\"id\":\"evt_{i:04}\",\"body\":\"{}\"}}", "x".repeat(90)))
+        .collect();
+    let headers_18: Vec<String> = payloads_18
+        .iter()
+        .enumerate()
+        .map(|(i, p): (usize, &String)| {
+            let ts: i64 = base_ts + i as i64;
+            let s: String = verifier.compute_signature(ts, p);
+            format!("t={ts},v1={s}")
+        })
+        .collect();
+    let items_18: Vec<(&str, &str)> = headers_18
+        .iter()
+        .zip(payloads_18.iter())
+        .map(|(h, p): (&String, &String)| (h.as_str(), p.as_str()))
+        .collect();
+    verifier.verify_batch_into(&items_18, base_ts + 20, DEFAULT_TOLERANCE_SECONDS, &mut out);
+    assert_eq!(out.len(), 18);
+    for (idx, res) in out.iter().enumerate() {
+        assert_eq!(*res, Ok(base_ts + idx as i64));
+    }
+    let multi_blk_payloads: Vec<String> = (0..4)
+        .map(|i: usize| format!("b{i}_{}", "z".repeat(180)))
+        .collect();
+    let multi_blk_headers: Vec<String> = multi_blk_payloads
+        .iter()
+        .enumerate()
+        .map(|(i, p): (usize, &String)| {
+            let ts: i64 = base_ts + i as i64;
+            let s: String = verifier.compute_signature(ts, p);
+            format!("t={ts},v1={s}")
+        })
+        .collect();
+    let multi_blk_items: Vec<(&str, &str)> = multi_blk_headers
+        .iter()
+        .zip(multi_blk_payloads.iter())
+        .map(|(h, p): (&String, &String)| (h.as_str(), p.as_str()))
+        .collect();
+    verifier.verify_batch_into(
+        &multi_blk_items,
+        base_ts + 20,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    for (idx, res) in out.iter().enumerate() {
+        assert_eq!(*res, Ok(base_ts + idx as i64));
+    }
+    let mixed_err_quad: [(&str, &str); 4] = [
+        (&header_ok, PAYLOAD),
+        (&comma_override, PAYLOAD),
+        (&header_ok, "forged"),
+        (&header_ok, PAYLOAD),
+    ];
+    verifier.verify_batch_into(
+        &mixed_err_quad,
+        base_ts + 5,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        vec![
+            Ok(base_ts),
+            Err(WebhookError::TimestampOutOfTolerance),
+            Err(WebhookError::SignatureMismatch),
+            Ok(base_ts),
+        ]
+    );
+    let bad_d9_hdr: String = format!("t=170000000x,v1={sig_ref}");
+    assert_eq!(bad_d9_hdr.len(), 80);
+    let short_batch: [(&str, &str); 2] = [(&header_ok, PAYLOAD), (&bad_d9_hdr, PAYLOAD)];
+    verifier.verify_batch_into(
+        &short_batch,
+        base_ts + 5,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out[0], Ok(base_ts));
+    assert!(out[1].is_err());
+    let bad_d9_quad: [(&str, &str); 4] = [
+        (&header_ok, PAYLOAD),
+        (&bad_d9_hdr, PAYLOAD),
+        (&header_ok, PAYLOAD),
+        (&header_ok, PAYLOAD),
+    ];
+    verifier.verify_batch_into(
+        &bad_d9_quad,
+        base_ts + 5,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out[0], Ok(base_ts));
+    assert!(out[1].is_err());
+}

@@ -924,4 +924,99 @@ async fn test_vectored_send_fast_partial_contended_and_errors() {
     let frame_len: usize = ctx2.with_request(|req: &[u8]| req.len());
     assert_eq!(frame_len, 19);
     assert!(ctx2.with_request(|req: &[u8]| req == b"zero_copy_tcp_frame"));
+    let (mut c_sc, s_sc): (TcpStream, TcpStream) = make_tcp_pair().await;
+    let stream_sc: ArcRwLockStream = ArcRwLockStream::from_stream(s_sc);
+    stream_sc.try_send_io_slices(&mut []).await.unwrap();
+    let mut io_s: [IoSlice<'_>; 2] = [IoSlice::new(b"io_"), IoSlice::new(b"vec")];
+    stream_sc.try_send_io_slices(&mut io_s).await.unwrap();
+    let mut recv_io: [u8; 6] = [0u8; 6];
+    c_sc.read_exact(&mut recv_io).await.unwrap();
+    assert_eq!(&recv_io, b"io_vec");
+    let mut empty_dst: [&mut [u8]; 1] = [&mut []];
+    assert_eq!(
+        stream_sc.try_read_vectored(&mut empty_dst).await.unwrap(),
+        0
+    );
+    c_sc.write_all(b"abcdef").await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    let mut p0: [u8; 2] = [0u8; 2];
+    let mut p1: [u8; 4] = [0u8; 4];
+    let mut p2: [u8; 4] = [0u8; 4];
+    let mut sc_bufs: [&mut [u8]; 4] = [&mut [], &mut p0, &mut [], &mut p1];
+    let n_imm: usize = stream_sc.try_read_vectored(&mut sc_bufs).await.unwrap();
+    assert_eq!(n_imm, 6);
+    assert_eq!(&p0, b"ab");
+    assert_eq!(&p1, b"cdef");
+    c_sc.write_all(b"xy").await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    let mut partial_bufs: [&mut [u8]; 2] = [&mut p2, &mut p0];
+    let n_part: usize = stream_sc
+        .try_read_vectored(&mut partial_bufs)
+        .await
+        .unwrap();
+    assert_eq!(n_part, 2);
+    assert_eq!(&p2[..2], b"xy");
+    c_sc.write_all(b"1234").await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    let mut p_a: [u8; 2] = [0u8; 2];
+    let mut p_b: [u8; 4] = [0u8; 4];
+    let mut two_bufs: [&mut [u8]; 2] = [&mut p_a, &mut p_b];
+    let n_two: usize = stream_sc.try_read_vectored(&mut two_bufs).await.unwrap();
+    assert_eq!(n_two, 4);
+    assert_eq!(&p_a, b"12");
+    assert_eq!(&p_b[..2], b"34");
+    c_sc.write_all(b"99").await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    let mut p_full: [u8; 2] = [0u8; 2];
+    let mut p_wait: [u8; 2] = [0u8; 2];
+    let mut wouldblock_bufs: [&mut [u8]; 2] = [&mut p_full, &mut p_wait];
+    let n_wb: usize = stream_sc
+        .try_read_vectored(&mut wouldblock_bufs)
+        .await
+        .unwrap();
+    assert_eq!(n_wb, 2);
+    assert_eq!(&p_full, b"99");
+    let writer_async: JoinHandle<()> = tokio::spawn(async move {
+        sleep(Duration::from_millis(10)).await;
+        c_sc.write_all(b"async!").await.unwrap();
+    });
+    let mut async_buf: [u8; 6] = [0u8; 6];
+    let mut async_dst: [&mut [u8]; 1] = [&mut async_buf];
+    let n_async: usize = stream_sc.try_read_vectored(&mut async_dst).await.unwrap();
+    writer_async.await.unwrap();
+    assert_eq!(n_async, 6);
+    assert_eq!(&async_buf, b"async!");
+    let (mut c_eof, s_eof): (TcpStream, TcpStream) = make_tcp_pair().await;
+    let stream_eof: ArcRwLockStream = ArcRwLockStream::from_stream(s_eof);
+    c_eof.write_all(b"zz").await.unwrap();
+    c_eof.shutdown().await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    let mut e0: [u8; 2] = [0u8; 2];
+    let mut e1: [u8; 2] = [0u8; 2];
+    let n_e1: usize = stream_eof
+        .try_read_vectored(&mut [&mut e0, &mut e1])
+        .await
+        .unwrap();
+    assert_eq!(n_e1, 2);
+    assert_eq!(&e0, b"zz");
+    let n_e0: usize = stream_eof.try_read_vectored(&mut [&mut e0]).await.unwrap();
+    assert_eq!(n_e0, 0);
+    let (mut c_lock, s_lock): (TcpStream, TcpStream) = make_tcp_pair().await;
+    let stream_lock: ArcRwLockStream = ArcRwLockStream::from_stream(s_lock);
+    c_lock.write_all(b"ok").await.unwrap();
+    let stream_lock_2: ArcRwLockStream = stream_lock.clone();
+    let releaser: JoinHandle<()> = tokio::spawn(async move {
+        let held_w: RwLockWriteGuard<'_, TcpStream> = stream_lock_2.write().await;
+        sleep(Duration::from_millis(25)).await;
+        drop(held_w);
+    });
+    sleep(Duration::from_millis(5)).await;
+    let mut l_buf: [u8; 2] = [0u8; 2];
+    let n_lock: usize = stream_lock
+        .try_read_vectored(&mut [&mut l_buf])
+        .await
+        .unwrap();
+    releaser.await.unwrap();
+    assert_eq!(n_lock, 2);
+    assert_eq!(&l_buf, b"ok");
 }

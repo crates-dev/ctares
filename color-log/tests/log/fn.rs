@@ -692,3 +692,79 @@ fn test_common_log_lines_fixed_width_and_buffered_ring() {
     assert!(content.contains("drop_flush_record\n"));
     let _: io::Result<()> = remove_dir_all(&root);
 }
+
+#[test]
+fn test_common_log_lines_fixed_width_44_to_59_bytes() {
+    let mut out_fixed: String = String::new();
+    let mut out_ref: String = String::new();
+    let lines_52: Vec<String> = (0..101)
+        .map(|i: usize| format!("GET /api/v1/orders/detail/{i:04} 200 OK 12ms req=abcde"))
+        .collect();
+    let refs_52: Vec<&str> = lines_52.iter().map(String::as_str).collect();
+    assert_eq!(refs_52[0].len(), 52);
+    FileLogger::common_log_lines_fixed_width_into(&refs_52, &mut out_fixed);
+    FileLogger::common_log_lines_into(&refs_52, &mut out_ref);
+    assert_eq!(out_fixed.len(), out_ref.len());
+    assert_eq!(out_fixed.lines().count(), 101);
+    for (a, b) in out_fixed.lines().zip(out_ref.lines()) {
+        assert_eq!(&a[20..], &b[20..]);
+    }
+    FileLogger::common_log_lines_fixed_width_into(&refs_52, &mut out_fixed);
+    assert_eq!(out_fixed.lines().count(), 101);
+    let edge_44: [&str; 5] =
+        ["a".repeat(44).as_str(); 5].map(|_: &str| "01234567890123456789012345678901234567890123");
+    let edge_59: [&str; 5] = ["01234567890123456789012345678901234567890123456789012345678"; 5];
+    for grp in [&edge_44[..], &edge_59[..]] {
+        FileLogger::common_log_lines_fixed_width_into(grp, &mut out_fixed);
+        FileLogger::common_log_lines_into(grp, &mut out_ref);
+        assert_eq!(out_fixed.len(), out_ref.len());
+        for (a, b) in out_fixed.lines().zip(out_ref.lines()) {
+            assert_eq!(&a[20..], &b[20..]);
+        }
+    }
+    let cr_44_q0: [&str; 4] = [
+        "0123456789012345678901234567890123456789012\r",
+        edge_44[1],
+        edge_44[2],
+        edge_44[3],
+    ];
+    let cr_44_q1: [&str; 4] = [
+        edge_44[0],
+        "0123456789012345678901234567890123456789012\r",
+        edge_44[2],
+        edge_44[3],
+    ];
+    let cr_44_q2: [&str; 4] = [
+        edge_44[0],
+        edge_44[1],
+        "0123456789012345678901234567890123456789012\r",
+        edge_44[3],
+    ];
+    let cr_44_q3: [&str; 4] = [
+        edge_44[0],
+        edge_44[1],
+        edge_44[2],
+        "0123456789012345678901234567890123456789012\r",
+    ];
+    let mix_44_q: [&str; 4] = [edge_44[0], edge_44[1], "short", edge_44[3]];
+    let mix_44_tail: [&str; 5] = [edge_44[0], edge_44[1], edge_44[2], edge_44[3], "short"];
+    let cr_44_tail: [&str; 5] = [
+        edge_44[0],
+        edge_44[1],
+        edge_44[2],
+        edge_44[3],
+        "0123456789012345678901234567890123456789012\r",
+    ];
+    for grp in [
+        &cr_44_q0[..],
+        &cr_44_q1[..],
+        &cr_44_q2[..],
+        &cr_44_q3[..],
+        &mix_44_q[..],
+        &mix_44_tail[..],
+        &cr_44_tail[..],
+    ] {
+        FileLogger::common_log_lines_fixed_width_into(grp, &mut out_fixed);
+        assert_eq!(out_fixed.lines().count(), grp.len());
+    }
+}

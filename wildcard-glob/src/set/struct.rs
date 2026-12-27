@@ -69,6 +69,8 @@ pub(crate) struct DirPrefixIndex {
     pub(crate) table: Vec<DirPrefixSlot>,
     /// 256-bit prefilter of leading bytes present among keys in `table`.
     pub(crate) first_bits: [u64; 4],
+    /// 256-bit prefilter of second bytes present among keys in `table`.
+    pub(crate) second_bits: [u64; 4],
     /// Number of distinct directory-prefix keys stored in `table`.
     pub(crate) key_count: usize,
     /// Minimum byte length among keys in `table` (`usize::MAX` when empty).

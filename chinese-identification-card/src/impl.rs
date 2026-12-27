@@ -278,6 +278,220 @@ impl ChineseIdCard {
         }
     }
 
+    /// Validates eight 18-byte Chinese ID candidates simultaneously using fused 8-way NEON.
+    ///
+    /// Processes all 8 candidates' 16-byte bodies, 17th digits, weighted sums, Barrett mod-11, and
+    /// check-code lookups in one SIMD wave, emitting all 8 `bool` results via a single 64-bit store.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut bool` - Destination pointer with room for 8 `bool` values.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl)` vectors.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn validate_8_neon_hoisted(
+        ptrs: [*const u8; 8],
+        dst: *mut bool,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t),
+    ) {
+        let (v_zero, weights, check_tbl): (uint8x16_t, uint8x16_t, uint8x16_t) = consts;
+        unsafe {
+            let d0: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[0]), v_zero);
+            let d1: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[1]), v_zero);
+            let m01: uint8x16_t = vmaxq_u8(d0, d1);
+            let p01: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d0, weights)),
+                vpaddlq_u8(vmulq_u8(d1, weights)),
+            );
+            let d2: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[2]), v_zero);
+            let d3: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[3]), v_zero);
+            let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
+            let p23: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d2, weights)),
+                vpaddlq_u8(vmulq_u8(d3, weights)),
+            );
+            let q03: uint16x8_t = vpaddq_u16(p01, p23);
+            let d4: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[4]), v_zero);
+            let d5: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[5]), v_zero);
+            let m45: uint8x16_t = vmaxq_u8(d4, d5);
+            let p45: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d4, weights)),
+                vpaddlq_u8(vmulq_u8(d5, weights)),
+            );
+            let d6: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[6]), v_zero);
+            let d7: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[7]), v_zero);
+            let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
+            let p67: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d6, weights)),
+                vpaddlq_u8(vmulq_u8(d7, weights)),
+            );
+            let t0123: u64 = u64::from(read_unaligned(ptrs[0].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[1].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[2].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[3].add(16).cast::<u16>())) << 48);
+            let t4567: u64 = u64::from(read_unaligned(ptrs[4].add(16).cast::<u16>()))
+                | (u64::from(read_unaligned(ptrs[5].add(16).cast::<u16>())) << 16)
+                | (u64::from(read_unaligned(ptrs[6].add(16).cast::<u16>())) << 32)
+                | (u64::from(read_unaligned(ptrs[7].add(16).cast::<u16>())) << 48);
+            let tl_lo: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t0123));
+            let tl_hi: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t4567));
+            let d16_u8: uint8x8_t = vsub_u8(vuzp1_u8(tl_lo, tl_hi), vget_low_u8(v_zero));
+            let actual: uint8x8_t = vuzp2_u8(tl_lo, tl_hi);
+            if vmaxvq_u8(vmaxq_u8(m_body, vcombine_u8(d16_u8, d16_u8))) > 9 {
+                let mut k: usize = 0;
+                while k < 8 {
+                    *dst.add(k) = Self::validate_18_neon_hoisted(ptrs[k], v_zero, weights);
+                    k += 1;
+                }
+                return;
+            }
+            let sums16: uint16x8_t = vpaddq_u16(q03, vpaddq_u16(p45, p67));
+            let sums: uint16x8_t = vaddq_u16(sums16, vshlq_n_u16::<1>(vmovl_u8(d16_u8)));
+            let q: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(sums), 2979));
+            let rem: uint16x8_t = vmlsq_n_u16(sums, q, 11);
+            let expected: uint8x8_t = vqtbl1_u8(check_tbl, vmovn_u16(rem));
+            let ok: uint8x8_t = vand_u8(vceq_u8(expected, actual), vdup_n_u8(1));
+            write_unaligned(
+                dst.cast::<u64>(),
+                vget_lane_u64::<0>(vreinterpret_u64_u8(ok)),
+            );
+        }
+    }
+
+    /// Fuses 8-way NEON validation and birth-date redaction (`6..14` -> `'*'`) in a single pass.
+    ///
+    /// Reuses the already-loaded 16-byte body vectors and 2-byte tails to emit masked 18-byte outputs
+    /// via single-instruction `vbslq_u8` selection with zero redundant loads.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut [u8; 18]` - Destination pointer with room for 8 masked 18-byte arrays.
+    /// - `*mut bool` - Destination pointer with room for 8 validity booleans.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, mask_sel, v_star)`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn mask_8_neon_hoisted(
+        ptrs: [*const u8; 8],
+        masked_dst: *mut [u8; 18],
+        valid_dst: *mut bool,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) {
+        let (v_zero, weights, check_tbl, mask_sel, v_star): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = consts;
+        unsafe {
+            let r0: uint8x16_t = vld1q_u8(ptrs[0]);
+            let r1: uint8x16_t = vld1q_u8(ptrs[1]);
+            let d0: uint8x16_t = vsubq_u8(r0, v_zero);
+            let d1: uint8x16_t = vsubq_u8(r1, v_zero);
+            let m01: uint8x16_t = vmaxq_u8(d0, d1);
+            let p01: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d0, weights)),
+                vpaddlq_u8(vmulq_u8(d1, weights)),
+            );
+            let w0: u16 = read_unaligned(ptrs[0].add(16).cast::<u16>());
+            let w1: u16 = read_unaligned(ptrs[1].add(16).cast::<u16>());
+            let out0: *mut u8 = masked_dst.cast::<u8>();
+            let out1: *mut u8 = masked_dst.add(1).cast::<u8>();
+            vst1q_u8(out0, vbslq_u8(mask_sel, v_star, r0));
+            write_unaligned(out0.add(16).cast::<u16>(), w0);
+            vst1q_u8(out1, vbslq_u8(mask_sel, v_star, r1));
+            write_unaligned(out1.add(16).cast::<u16>(), w1);
+            let r2: uint8x16_t = vld1q_u8(ptrs[2]);
+            let r3: uint8x16_t = vld1q_u8(ptrs[3]);
+            let d2: uint8x16_t = vsubq_u8(r2, v_zero);
+            let d3: uint8x16_t = vsubq_u8(r3, v_zero);
+            let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
+            let p23: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d2, weights)),
+                vpaddlq_u8(vmulq_u8(d3, weights)),
+            );
+            let q03: uint16x8_t = vpaddq_u16(p01, p23);
+            let w2: u16 = read_unaligned(ptrs[2].add(16).cast::<u16>());
+            let w3: u16 = read_unaligned(ptrs[3].add(16).cast::<u16>());
+            let out2: *mut u8 = masked_dst.add(2).cast::<u8>();
+            let out3: *mut u8 = masked_dst.add(3).cast::<u8>();
+            vst1q_u8(out2, vbslq_u8(mask_sel, v_star, r2));
+            write_unaligned(out2.add(16).cast::<u16>(), w2);
+            vst1q_u8(out3, vbslq_u8(mask_sel, v_star, r3));
+            write_unaligned(out3.add(16).cast::<u16>(), w3);
+            let r4: uint8x16_t = vld1q_u8(ptrs[4]);
+            let r5: uint8x16_t = vld1q_u8(ptrs[5]);
+            let d4: uint8x16_t = vsubq_u8(r4, v_zero);
+            let d5: uint8x16_t = vsubq_u8(r5, v_zero);
+            let m45: uint8x16_t = vmaxq_u8(d4, d5);
+            let p45: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d4, weights)),
+                vpaddlq_u8(vmulq_u8(d5, weights)),
+            );
+            let w4: u16 = read_unaligned(ptrs[4].add(16).cast::<u16>());
+            let w5: u16 = read_unaligned(ptrs[5].add(16).cast::<u16>());
+            let out4: *mut u8 = masked_dst.add(4).cast::<u8>();
+            let out5: *mut u8 = masked_dst.add(5).cast::<u8>();
+            vst1q_u8(out4, vbslq_u8(mask_sel, v_star, r4));
+            write_unaligned(out4.add(16).cast::<u16>(), w4);
+            vst1q_u8(out5, vbslq_u8(mask_sel, v_star, r5));
+            write_unaligned(out5.add(16).cast::<u16>(), w5);
+            let r6: uint8x16_t = vld1q_u8(ptrs[6]);
+            let r7: uint8x16_t = vld1q_u8(ptrs[7]);
+            let d6: uint8x16_t = vsubq_u8(r6, v_zero);
+            let d7: uint8x16_t = vsubq_u8(r7, v_zero);
+            let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
+            let p67: uint16x8_t = vpaddq_u16(
+                vpaddlq_u8(vmulq_u8(d6, weights)),
+                vpaddlq_u8(vmulq_u8(d7, weights)),
+            );
+            let w6: u16 = read_unaligned(ptrs[6].add(16).cast::<u16>());
+            let w7: u16 = read_unaligned(ptrs[7].add(16).cast::<u16>());
+            let out6: *mut u8 = masked_dst.add(6).cast::<u8>();
+            let out7: *mut u8 = masked_dst.add(7).cast::<u8>();
+            vst1q_u8(out6, vbslq_u8(mask_sel, v_star, r6));
+            write_unaligned(out6.add(16).cast::<u16>(), w6);
+            vst1q_u8(out7, vbslq_u8(mask_sel, v_star, r7));
+            write_unaligned(out7.add(16).cast::<u16>(), w7);
+            let t0123: u64 = u64::from(w0)
+                | (u64::from(w1) << 16)
+                | (u64::from(w2) << 32)
+                | (u64::from(w3) << 48);
+            let t4567: u64 = u64::from(w4)
+                | (u64::from(w5) << 16)
+                | (u64::from(w6) << 32)
+                | (u64::from(w7) << 48);
+            let tl_lo: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t0123));
+            let tl_hi: uint8x8_t = vreinterpret_u8_u64(vdup_n_u64(t4567));
+            let d16_u8: uint8x8_t = vsub_u8(vuzp1_u8(tl_lo, tl_hi), vget_low_u8(v_zero));
+            let actual: uint8x8_t = vuzp2_u8(tl_lo, tl_hi);
+            if vmaxvq_u8(vmaxq_u8(m_body, vcombine_u8(d16_u8, d16_u8))) > 9 {
+                let mut k: usize = 0;
+                while k < 8 {
+                    *valid_dst.add(k) = Self::validate_18_neon_hoisted(ptrs[k], v_zero, weights);
+                    k += 1;
+                }
+                return;
+            }
+            let sums16: uint16x8_t = vpaddq_u16(q03, vpaddq_u16(p45, p67));
+            let sums: uint16x8_t = vaddq_u16(sums16, vshlq_n_u16::<1>(vmovl_u8(d16_u8)));
+            let q: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_n_s16(vreinterpretq_s16_u16(sums), 2979));
+            let rem: uint16x8_t = vmlsq_n_u16(sums, q, 11);
+            let expected: uint8x8_t = vqtbl1_u8(check_tbl, vmovn_u16(rem));
+            let ok: uint8x8_t = vand_u8(vceq_u8(expected, actual), vdup_n_u8(1));
+            write_unaligned(
+                valid_dst.cast::<u64>(),
+                vget_lane_u64::<0>(vreinterpret_u64_u8(ok)),
+            );
+        }
+    }
+
     /// Validates four 18-byte Chinese ID candidates simultaneously in NEON using pairwise `vpaddlq_u8`
     /// reduction, `vqdmulhq_n_s16` magic mod-11, and `vqtbl1_u8` check-code lookup, emitting 4 packed
     /// `bool` bytes in a single unaligned `u32` store.
@@ -792,6 +1006,449 @@ impl ChineseIdCard {
         is_x86_feature_detected!("avx2")
     }
 
+    /// Returns whether runtime CPU detection confirms x86_64 AVX-512F and AVX-512BW support.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both AVX-512F and AVX-512BW are available.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "avx512bw"))]
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn has_x86_avx512bw() -> bool {
+        is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
+    }
+
+    /// Packs four 16-byte ID prefixes into one 512-bit AVX-512 register.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to ID 0 (at least 16 readable bytes).
+    /// - `*const u8` - Pointer to ID 1 (at least 16 readable bytes).
+    /// - `*const u8` - Pointer to ID 2 (at least 16 readable bytes).
+    /// - `*const u8` - Pointer to ID 3 (at least 16 readable bytes).
+    ///
+    /// # Returns
+    ///
+    /// - `__m512i` - 512-bit register holding `[id0, id1, id2, id3]` in 128-bit lanes `0..4`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    unsafe fn load_4_ids_512(
+        p0: *const u8,
+        p1: *const u8,
+        p2: *const u8,
+        p3: *const u8,
+    ) -> __m512i {
+        unsafe {
+            let v: __m512i = _mm512_setzero_si512();
+            let v: __m512i = _mm512_inserti32x4::<0>(v, _mm_loadu_si128(p0.cast::<__m128i>()));
+            let v: __m512i = _mm512_inserti32x4::<1>(v, _mm_loadu_si128(p1.cast::<__m128i>()));
+            let v: __m512i = _mm512_inserti32x4::<2>(v, _mm_loadu_si128(p2.cast::<__m128i>()));
+            _mm512_inserti32x4::<3>(v, _mm_loadu_si128(p3.cast::<__m128i>()))
+        }
+    }
+
+    /// Reduces four weighted 16-byte IDs in `d` into four `i32` lane sums packed in `__m128i`.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m512i` - Four 16-byte digit vectors (`0..=9`).
+    /// - `__m512i` - Four repeated copies of `WEIGHTS[0..16]`.
+    /// - `__m512i` - All-ones `i16` broadcast vector.
+    /// - `__m512i` - Permutation indices `[0, 4, 8, 12, ...]`.
+    ///
+    /// # Returns
+    ///
+    /// - `__m128i` - `[sum0, sum1, sum2, sum3]` as four `i32` lanes.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    unsafe fn weighted_sums_4_avx512(
+        d: __m512i,
+        w512: __m512i,
+        ones16: __m512i,
+        idx4: __m512i,
+    ) -> __m128i {
+        let m: __m512i = _mm512_madd_epi16(_mm512_maddubs_epi16(d, w512), ones16);
+        let s1: __m512i = _mm512_add_epi32(m, _mm512_shuffle_epi32::<0b01_00_11_10>(m));
+        let s2: __m512i = _mm512_add_epi32(s1, _mm512_shuffle_epi32::<0b10_11_00_01>(s1));
+        _mm512_castsi512_si128(_mm512_permutexvar_epi32(idx4, s2))
+    }
+
+    /// Validates sixteen 18-byte Chinese ID candidates simultaneously using x86_64 AVX-512 BW.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 16]` - Sixteen pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut bool` - Destination pointer with room for 16 `bool` values.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn validate_16_avx512(ptrs: [*const u8; 16], dst: *mut bool) {
+        unsafe {
+            let v_zero: __m512i = _mm512_set1_epi8(ASCII_ZERO as i8);
+            let v_nine: __m512i = _mm512_set1_epi8(9);
+            let w128: __m128i = _mm_loadu_si128(WEIGHTS.as_ptr().cast::<__m128i>());
+            let w512: __m512i = Self::load_4_ids_512(
+                WEIGHTS.as_ptr(),
+                WEIGHTS.as_ptr(),
+                WEIGHTS.as_ptr(),
+                WEIGHTS.as_ptr(),
+            );
+            let d03: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[0], ptrs[1], ptrs[2], ptrs[3]),
+                v_zero,
+            );
+            let d47: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[4], ptrs[5], ptrs[6], ptrs[7]),
+                v_zero,
+            );
+            let d8b: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[8], ptrs[9], ptrs[10], ptrs[11]),
+                v_zero,
+            );
+            let dcf: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[12], ptrs[13], ptrs[14], ptrs[15]),
+                v_zero,
+            );
+            let bad03: u64 = _mm512_cmpgt_epu8_mask(d03, v_nine);
+            let bad47: u64 = _mm512_cmpgt_epu8_mask(d47, v_nine);
+            let bad8b: u64 = _mm512_cmpgt_epu8_mask(d8b, v_nine);
+            let badcf: u64 = _mm512_cmpgt_epu8_mask(dcf, v_nine);
+            let bad_mask: u64 = (bad03 | bad47) | (bad8b | badcf);
+            let mut t16: [i16; 16] = [0i16; 16];
+            let mut max_t: u8 = 0;
+            let mut k: usize = 0;
+            while k < 16 {
+                let d: u8 = (*ptrs[k].add(16)).wrapping_sub(ASCII_ZERO);
+                t16[k] = i16::from(d);
+                if d > max_t {
+                    max_t = d;
+                }
+                k += 1;
+            }
+            if bad_mask != 0 || max_t > 9 {
+                let consts: (__m128i, __m128i, __m128i, __m128i) = (
+                    _mm_setzero_si128(),
+                    _mm_set1_epi8(ASCII_ZERO as i8),
+                    _mm_set1_epi8(9),
+                    w128,
+                );
+                let mut j: usize = 0;
+                while j < 16 {
+                    *dst.add(j) = Self::validate_18_x86_hoisted(ptrs[j], consts);
+                    j += 1;
+                }
+                return;
+            }
+            let ones16: __m512i = _mm512_set1_epi16(1);
+            let idx4: __m512i = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let s03: __m128i = Self::weighted_sums_4_avx512(d03, w512, ones16, idx4);
+            let s47: __m128i = Self::weighted_sums_4_avx512(d47, w512, ones16, idx4);
+            let s8b: __m128i = Self::weighted_sums_4_avx512(d8b, w512, ones16, idx4);
+            let scf: __m128i = Self::weighted_sums_4_avx512(dcf, w512, ones16, idx4);
+            let all_s32: __m512i = _mm512_inserti32x4::<3>(
+                _mm512_inserti32x4::<2>(
+                    _mm512_inserti32x4::<1>(
+                        _mm512_inserti32x4::<0>(_mm512_setzero_si512(), s03),
+                        s47,
+                    ),
+                    s8b,
+                ),
+                scf,
+            );
+            let s16: __m256i = _mm512_cvtepi32_epi16(all_s32);
+            let d16_v: __m256i = _mm256_setr_epi16(
+                t16[0], t16[1], t16[2], t16[3], t16[4], t16[5], t16[6], t16[7], t16[8], t16[9],
+                t16[10], t16[11], t16[12], t16[13], t16[14], t16[15],
+            );
+            let sums: __m256i = _mm256_add_epi16(s16, _mm256_slli_epi16::<1>(d16_v));
+            let q: __m256i = _mm256_mulhi_epi16(sums, _mm256_set1_epi16(5958));
+            let rem: __m256i = _mm256_sub_epi16(sums, _mm256_mullo_epi16(q, _mm256_set1_epi16(11)));
+            let rem_u8: __m128i = _mm_packus_epi16(
+                _mm256_castsi256_si128(rem),
+                _mm256_extracti128_si256::<1>(rem),
+            );
+            let chk_tbl: __m128i = _mm_loadu_si128(CHECK_CODES_16.as_ptr().cast::<__m128i>());
+            let expected: __m128i = _mm_shuffle_epi8(chk_tbl, rem_u8);
+            let actual_arr: [u8; 16] = [
+                *ptrs[0].add(ID_BODY_LEN),
+                *ptrs[1].add(ID_BODY_LEN),
+                *ptrs[2].add(ID_BODY_LEN),
+                *ptrs[3].add(ID_BODY_LEN),
+                *ptrs[4].add(ID_BODY_LEN),
+                *ptrs[5].add(ID_BODY_LEN),
+                *ptrs[6].add(ID_BODY_LEN),
+                *ptrs[7].add(ID_BODY_LEN),
+                *ptrs[8].add(ID_BODY_LEN),
+                *ptrs[9].add(ID_BODY_LEN),
+                *ptrs[10].add(ID_BODY_LEN),
+                *ptrs[11].add(ID_BODY_LEN),
+                *ptrs[12].add(ID_BODY_LEN),
+                *ptrs[13].add(ID_BODY_LEN),
+                *ptrs[14].add(ID_BODY_LEN),
+                *ptrs[15].add(ID_BODY_LEN),
+            ];
+            let actual: __m128i = _mm_loadu_si128(actual_arr.as_ptr().cast::<__m128i>());
+            let eq: __m128i = _mm_and_si128(_mm_cmpeq_epi8(expected, actual), _mm_set1_epi8(1));
+            _mm_storeu_si128(dst.cast::<__m128i>(), eq);
+        }
+    }
+
+    /// Parses sixteen 18-byte Chinese ID candidates simultaneously using x86_64 AVX-512 BW,
+    /// writing packed `Option<ChineseIdInfo>` (`NonZeroU64`) slots directly to `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[*const u8; 16]` - Sixteen pointers each referencing 18 candidate ASCII bytes.
+    /// - `*mut Option<ChineseIdInfo>` - Destination pointer with room for 16 `Option<ChineseIdInfo>` values.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn parse_16_avx512(ptrs: [*const u8; 16], dst: *mut Option<ChineseIdInfo>) {
+        const _: () = assert!(
+            size_of::<Option<ChineseIdInfo>>() == size_of::<u64>()
+                && align_of::<Option<ChineseIdInfo>>() == align_of::<u64>()
+        );
+        unsafe {
+            let v_zero: __m512i = _mm512_set1_epi8(ASCII_ZERO as i8);
+            let v_nine: __m512i = _mm512_set1_epi8(9);
+            let w128: __m128i = _mm_loadu_si128(WEIGHTS.as_ptr().cast::<__m128i>());
+            let w512: __m512i = Self::load_4_ids_512(
+                WEIGHTS.as_ptr(),
+                WEIGHTS.as_ptr(),
+                WEIGHTS.as_ptr(),
+                WEIGHTS.as_ptr(),
+            );
+            let d03: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[0], ptrs[1], ptrs[2], ptrs[3]),
+                v_zero,
+            );
+            let d47: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[4], ptrs[5], ptrs[6], ptrs[7]),
+                v_zero,
+            );
+            let d8b: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[8], ptrs[9], ptrs[10], ptrs[11]),
+                v_zero,
+            );
+            let dcf: __m512i = _mm512_sub_epi8(
+                Self::load_4_ids_512(ptrs[12], ptrs[13], ptrs[14], ptrs[15]),
+                v_zero,
+            );
+            let bad03: u64 = _mm512_cmpgt_epu8_mask(d03, v_nine);
+            let bad47: u64 = _mm512_cmpgt_epu8_mask(d47, v_nine);
+            let bad8b: u64 = _mm512_cmpgt_epu8_mask(d8b, v_nine);
+            let badcf: u64 = _mm512_cmpgt_epu8_mask(dcf, v_nine);
+            let bad_mask: u64 = (bad03 | bad47) | (bad8b | badcf);
+            let mut t16: [i16; 16] = [0i16; 16];
+            let mut max_t: u8 = 0;
+            let mut k: usize = 0;
+            while k < 16 {
+                let d: u8 = (*ptrs[k].add(16)).wrapping_sub(ASCII_ZERO);
+                t16[k] = i16::from(d);
+                if d > max_t {
+                    max_t = d;
+                }
+                k += 1;
+            }
+            if bad_mask != 0 || max_t > 9 {
+                let consts: (__m128i, __m128i, __m128i, __m128i) = (
+                    _mm_setzero_si128(),
+                    _mm_set1_epi8(ASCII_ZERO as i8),
+                    _mm_set1_epi8(9),
+                    w128,
+                );
+                let mut j: usize = 0;
+                while j < 16 {
+                    let p: *const u8 = ptrs[j];
+                    dst.add(j)
+                        .write(if Self::validate_18_x86_hoisted(p, consts) {
+                            let d16: u8 = (*p.add(16)).wrapping_sub(ASCII_ZERO);
+                            Self::parse_validated_18_swar(p, d16)
+                        } else {
+                            None
+                        });
+                    j += 1;
+                }
+                return;
+            }
+            let ones16: __m512i = _mm512_set1_epi16(1);
+            let idx4: __m512i = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let s03: __m128i = Self::weighted_sums_4_avx512(d03, w512, ones16, idx4);
+            let s47: __m128i = Self::weighted_sums_4_avx512(d47, w512, ones16, idx4);
+            let s8b: __m128i = Self::weighted_sums_4_avx512(d8b, w512, ones16, idx4);
+            let scf: __m128i = Self::weighted_sums_4_avx512(dcf, w512, ones16, idx4);
+            let all_s32: __m512i = _mm512_inserti32x4::<3>(
+                _mm512_inserti32x4::<2>(
+                    _mm512_inserti32x4::<1>(
+                        _mm512_inserti32x4::<0>(_mm512_setzero_si512(), s03),
+                        s47,
+                    ),
+                    s8b,
+                ),
+                scf,
+            );
+            let s16: __m256i = _mm512_cvtepi32_epi16(all_s32);
+            let d16_v: __m256i = _mm256_setr_epi16(
+                t16[0], t16[1], t16[2], t16[3], t16[4], t16[5], t16[6], t16[7], t16[8], t16[9],
+                t16[10], t16[11], t16[12], t16[13], t16[14], t16[15],
+            );
+            let sums: __m256i = _mm256_add_epi16(s16, _mm256_slli_epi16::<1>(d16_v));
+            let q: __m256i = _mm256_mulhi_epi16(sums, _mm256_set1_epi16(5958));
+            let rem: __m256i = _mm256_sub_epi16(sums, _mm256_mullo_epi16(q, _mm256_set1_epi16(11)));
+            let rem_u8: __m128i = _mm_packus_epi16(
+                _mm256_castsi256_si128(rem),
+                _mm256_extracti128_si256::<1>(rem),
+            );
+            let chk_tbl: __m128i = _mm_loadu_si128(CHECK_CODES_16.as_ptr().cast::<__m128i>());
+            let expected: __m128i = _mm_shuffle_epi8(chk_tbl, rem_u8);
+            let actual_arr: [u8; 16] = [
+                *ptrs[0].add(ID_BODY_LEN),
+                *ptrs[1].add(ID_BODY_LEN),
+                *ptrs[2].add(ID_BODY_LEN),
+                *ptrs[3].add(ID_BODY_LEN),
+                *ptrs[4].add(ID_BODY_LEN),
+                *ptrs[5].add(ID_BODY_LEN),
+                *ptrs[6].add(ID_BODY_LEN),
+                *ptrs[7].add(ID_BODY_LEN),
+                *ptrs[8].add(ID_BODY_LEN),
+                *ptrs[9].add(ID_BODY_LEN),
+                *ptrs[10].add(ID_BODY_LEN),
+                *ptrs[11].add(ID_BODY_LEN),
+                *ptrs[12].add(ID_BODY_LEN),
+                *ptrs[13].add(ID_BODY_LEN),
+                *ptrs[14].add(ID_BODY_LEN),
+                *ptrs[15].add(ID_BODY_LEN),
+            ];
+            let actual: __m128i = _mm_loadu_si128(actual_arr.as_ptr().cast::<__m128i>());
+            let chk_eq: __m128i = _mm_cmpeq_epi8(expected, actual);
+            let pw512: __m512i = Self::load_4_ids_512(
+                PAIR_WEIGHTS_16.as_ptr(),
+                PAIR_WEIGHTS_16.as_ptr(),
+                PAIR_WEIGHTS_16.as_ptr(),
+                PAIR_WEIGHTS_16.as_ptr(),
+            );
+            let mut pairs: [[u8; 8]; 16] = [[0u8; 8]; 16];
+            let p_ptr: *mut __m256i = pairs.as_mut_ptr().cast::<__m256i>();
+            _mm256_storeu_si256(
+                p_ptr,
+                _mm512_cvtepi16_epi8(_mm512_maddubs_epi16(d03, pw512)),
+            );
+            _mm256_storeu_si256(
+                p_ptr.add(1),
+                _mm512_cvtepi16_epi8(_mm512_maddubs_epi16(d47, pw512)),
+            );
+            _mm256_storeu_si256(
+                p_ptr.add(2),
+                _mm512_cvtepi16_epi8(_mm512_maddubs_epi16(d8b, pw512)),
+            );
+            _mm256_storeu_si256(
+                p_ptr.add(3),
+                _mm512_cvtepi16_epi8(_mm512_maddubs_epi16(dcf, pw512)),
+            );
+            let mut y01_arr: [u8; 16] = [0u8; 16];
+            let mut y23_arr: [u8; 16] = [0u8; 16];
+            let mut mon_arr: [u8; 16] = [0u8; 16];
+            let mut day_arr: [u8; 16] = [0u8; 16];
+            let mut m: usize = 0;
+            while m < 16 {
+                y01_arr[m] = pairs[m][3];
+                y23_arr[m] = pairs[m][4];
+                mon_arr[m] = pairs[m][5];
+                day_arr[m] = pairs[m][6];
+                m += 1;
+            }
+            let y01_v: __m256i = _mm256_setr_epi16(
+                i16::from(y01_arr[0]),
+                i16::from(y01_arr[1]),
+                i16::from(y01_arr[2]),
+                i16::from(y01_arr[3]),
+                i16::from(y01_arr[4]),
+                i16::from(y01_arr[5]),
+                i16::from(y01_arr[6]),
+                i16::from(y01_arr[7]),
+                i16::from(y01_arr[8]),
+                i16::from(y01_arr[9]),
+                i16::from(y01_arr[10]),
+                i16::from(y01_arr[11]),
+                i16::from(y01_arr[12]),
+                i16::from(y01_arr[13]),
+                i16::from(y01_arr[14]),
+                i16::from(y01_arr[15]),
+            );
+            let y23_v: __m256i = _mm256_setr_epi16(
+                i16::from(y23_arr[0]),
+                i16::from(y23_arr[1]),
+                i16::from(y23_arr[2]),
+                i16::from(y23_arr[3]),
+                i16::from(y23_arr[4]),
+                i16::from(y23_arr[5]),
+                i16::from(y23_arr[6]),
+                i16::from(y23_arr[7]),
+                i16::from(y23_arr[8]),
+                i16::from(y23_arr[9]),
+                i16::from(y23_arr[10]),
+                i16::from(y23_arr[11]),
+                i16::from(y23_arr[12]),
+                i16::from(y23_arr[13]),
+                i16::from(y23_arr[14]),
+                i16::from(y23_arr[15]),
+            );
+            let years: __m256i =
+                _mm256_add_epi16(_mm256_mullo_epi16(y01_v, _mm256_set1_epi16(100)), y23_v);
+            let yr_ok: __m256i = _mm256_and_si256(
+                _mm256_cmpgt_epi16(years, _mm256_set1_epi16((MIN_BIRTH_YEAR - 1) as i16)),
+                _mm256_cmpgt_epi16(_mm256_set1_epi16((MAX_BIRTH_YEAR + 1) as i16), years),
+            );
+            let yr_ok_b: __m128i = _mm_packs_epi16(
+                _mm256_castsi256_si128(yr_ok),
+                _mm256_extracti128_si256::<1>(yr_ok),
+            );
+            let zero128: __m128i = _mm_setzero_si128();
+            let months: __m128i = _mm_loadu_si128(mon_arr.as_ptr().cast::<__m128i>());
+            let days: __m128i = _mm_loadu_si128(day_arr.as_ptr().cast::<__m128i>());
+            let y23_b: __m128i = _mm_loadu_si128(y23_arr.as_ptr().cast::<__m128i>());
+            let y01_b: __m128i = _mm_loadu_si128(y01_arr.as_ptr().cast::<__m128i>());
+            let mon_m1: __m128i = _mm_sub_epi8(months, _mm_set1_epi8(1));
+            let mon_valid_idx: __m128i =
+                _mm_or_si128(mon_m1, _mm_cmpgt_epi8(mon_m1, _mm_set1_epi8(11)));
+            let dim_tbl: __m128i = _mm_loadu_si128(DAYS_IN_MONTH_16.as_ptr().cast::<__m128i>());
+            let base_max: __m128i = _mm_shuffle_epi8(dim_tbl, mon_valid_idx);
+            let is_div4: __m128i = _mm_cmpeq_epi8(_mm_and_si128(y23_b, _mm_set1_epi8(3)), zero128);
+            let is_feb: __m128i = _mm_cmpeq_epi8(months, _mm_set1_epi8(2));
+            let is_nonleap_century: __m128i = _mm_and_si128(
+                _mm_cmpeq_epi8(y23_b, zero128),
+                _mm_cmpeq_epi8(_mm_and_si128(y01_b, _mm_set1_epi8(1)), _mm_set1_epi8(1)),
+            );
+            let leap_u8: __m128i =
+                _mm_andnot_si128(is_nonleap_century, _mm_and_si128(is_div4, is_feb));
+            let max_days: __m128i = _mm_sub_epi8(base_max, leap_u8);
+            let day_ok: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(days, zero128),
+                _mm_cmpgt_epi8(max_days, _mm_sub_epi8(days, _mm_set1_epi8(1))),
+            );
+            let all_ok: __m128i = _mm_and_si128(_mm_and_si128(chk_eq, day_ok), yr_ok_b);
+            let ok_mask: u32 = _mm_movemask_epi8(all_ok) as u32;
+            let dst_u64: *mut u64 = dst.cast::<u64>();
+            let mut lane: usize = 0;
+            while lane < 16 {
+                let reg: u64 = (u64::from(pairs[lane][0]) * 100 + u64::from(pairs[lane][1])) * 100
+                    + u64::from(pairs[lane][2]);
+                let yr: u64 = u64::from(y01_arr[lane]) * 100 + u64::from(y23_arr[lane]);
+                let day_g: u64 = u64::from(day_arr[lane]) | (u64::from((t16[lane] as u8) & 1) << 7);
+                let packed: u64 =
+                    reg | (yr << 32) | (u64::from(mon_arr[lane]) << 48) | (day_g << 56);
+                let keep: u64 = 0u64.wrapping_sub(u64::from((ok_mask >> lane) & 1));
+                dst_u64.add(lane).write(packed & keep);
+                lane += 1;
+            }
+        }
+    }
+
     /// Validates eight 18-byte Chinese ID candidates simultaneously using x86_64 AVX2 `_mm256_maddubs_epi16`.
     ///
     /// # Arguments
@@ -1174,7 +1831,7 @@ impl ChineseIdCard {
                 _mm_cmpgt_epi8(days, zero128),
                 _mm_cmpgt_epi8(max_days, _mm_sub_epi8(days, _mm_set1_epi8(1))),
             );
-            let yr_ok_b: __m128i = _mm_packus_epi16(yr_ok, zero128);
+            let yr_ok_b: __m128i = _mm_packs_epi16(yr_ok, zero128);
             let all_ok: __m128i = _mm_and_si128(_mm_and_si128(chk_eq, day_ok), yr_ok_b);
             let ok_bits: u64 = (_mm_cvtsi128_si64(all_ok) as u64) & chk_bits;
             let d16_u8: __m128i = _mm_packus_epi16(d16_v, zero128);
@@ -1515,7 +2172,51 @@ impl ChineseIdCard {
             let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
             let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
             let consts: (uint8x16_t, uint8x16_t, uint8x16_t) = (v_zero, weights, check_tbl);
-            while i + 4 <= len {
+            while i + 8 <= len {
+                let b0: &[u8] = ids.get_unchecked(i).as_bytes();
+                let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
+                let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();
+                let b3: &[u8] = ids.get_unchecked(i + 3).as_bytes();
+                let b4: &[u8] = ids.get_unchecked(i + 4).as_bytes();
+                let b5: &[u8] = ids.get_unchecked(i + 5).as_bytes();
+                let b6: &[u8] = ids.get_unchecked(i + 6).as_bytes();
+                let b7: &[u8] = ids.get_unchecked(i + 7).as_bytes();
+                if (b0.len() == ID_CARD_LEN)
+                    & (b1.len() == ID_CARD_LEN)
+                    & (b2.len() == ID_CARD_LEN)
+                    & (b3.len() == ID_CARD_LEN)
+                    & (b4.len() == ID_CARD_LEN)
+                    & (b5.len() == ID_CARD_LEN)
+                    & (b6.len() == ID_CARD_LEN)
+                    & (b7.len() == ID_CARD_LEN)
+                {
+                    Self::validate_8_neon_hoisted(
+                        [
+                            b0.as_ptr(),
+                            b1.as_ptr(),
+                            b2.as_ptr(),
+                            b3.as_ptr(),
+                            b4.as_ptr(),
+                            b5.as_ptr(),
+                            b6.as_ptr(),
+                            b7.as_ptr(),
+                        ],
+                        dst.add(i),
+                        consts,
+                    );
+                } else {
+                    *dst.add(i) = Self::is_valid_id_bytes(b0);
+                    *dst.add(i + 1) = Self::is_valid_id_bytes(b1);
+                    *dst.add(i + 2) = Self::is_valid_id_bytes(b2);
+                    *dst.add(i + 3) = Self::is_valid_id_bytes(b3);
+                    *dst.add(i + 4) = Self::is_valid_id_bytes(b4);
+                    *dst.add(i + 5) = Self::is_valid_id_bytes(b5);
+                    *dst.add(i + 6) = Self::is_valid_id_bytes(b6);
+                    *dst.add(i + 7) = Self::is_valid_id_bytes(b7);
+                }
+                i += 8;
+            }
+            if i + 4 <= len {
                 let b0: &[u8] = ids.get_unchecked(i).as_bytes();
                 let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
                 let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();
@@ -1548,8 +2249,45 @@ impl ChineseIdCard {
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
+            #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+            if len >= 16 {
+                let use_avx512: bool = {
+                    #[cfg(target_feature = "avx512bw")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx512bw"))]
+                    {
+                        Self::has_x86_avx512bw()
+                    }
+                };
+                if use_avx512 {
+                    while i + 16 <= len {
+                        let mut all_18: bool = true;
+                        let mut ptrs: [*const u8; 16] = [ids.get_unchecked(i).as_ptr(); 16];
+                        let mut k: usize = 0;
+                        while k < 16 {
+                            let bk: &[u8] = ids.get_unchecked(i + k).as_bytes();
+                            ptrs[k] = bk.as_ptr();
+                            all_18 &= bk.len() == ID_CARD_LEN;
+                            k += 1;
+                        }
+                        if all_18 {
+                            Self::validate_16_avx512(ptrs, dst.add(i));
+                        } else {
+                            let mut j: usize = 0;
+                            while j < 16 {
+                                *dst.add(i + j) =
+                                    Self::is_valid_id_bytes(ids.get_unchecked(i + j).as_bytes());
+                                j += 1;
+                            }
+                        }
+                        i += 16;
+                    }
+                }
+            }
             #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-            if len >= 8 {
+            if len - i >= 8 {
                 let use_avx2: bool = {
                     #[cfg(target_feature = "avx2")]
                     {
@@ -1677,7 +2415,24 @@ impl ChineseIdCard {
             let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
             let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
             let consts: (uint8x16_t, uint8x16_t, uint8x16_t) = (v_zero, weights, check_tbl);
-            while i + 4 <= len {
+            while i + 8 <= len {
+                Self::validate_8_neon_hoisted(
+                    [
+                        ids.get_unchecked(i).as_ptr(),
+                        ids.get_unchecked(i + 1).as_ptr(),
+                        ids.get_unchecked(i + 2).as_ptr(),
+                        ids.get_unchecked(i + 3).as_ptr(),
+                        ids.get_unchecked(i + 4).as_ptr(),
+                        ids.get_unchecked(i + 5).as_ptr(),
+                        ids.get_unchecked(i + 6).as_ptr(),
+                        ids.get_unchecked(i + 7).as_ptr(),
+                    ],
+                    dst.add(i),
+                    consts,
+                );
+                i += 8;
+            }
+            if i + 4 <= len {
                 Self::validate_4_neon_hoisted(
                     [
                         ids.get_unchecked(i).as_ptr(),
@@ -1699,8 +2454,47 @@ impl ChineseIdCard {
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
+            #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+            if len >= 16 {
+                let use_avx512: bool = {
+                    #[cfg(target_feature = "avx512bw")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx512bw"))]
+                    {
+                        Self::has_x86_avx512bw()
+                    }
+                };
+                if use_avx512 {
+                    while i + 16 <= len {
+                        Self::validate_16_avx512(
+                            [
+                                ids.get_unchecked(i).as_ptr(),
+                                ids.get_unchecked(i + 1).as_ptr(),
+                                ids.get_unchecked(i + 2).as_ptr(),
+                                ids.get_unchecked(i + 3).as_ptr(),
+                                ids.get_unchecked(i + 4).as_ptr(),
+                                ids.get_unchecked(i + 5).as_ptr(),
+                                ids.get_unchecked(i + 6).as_ptr(),
+                                ids.get_unchecked(i + 7).as_ptr(),
+                                ids.get_unchecked(i + 8).as_ptr(),
+                                ids.get_unchecked(i + 9).as_ptr(),
+                                ids.get_unchecked(i + 10).as_ptr(),
+                                ids.get_unchecked(i + 11).as_ptr(),
+                                ids.get_unchecked(i + 12).as_ptr(),
+                                ids.get_unchecked(i + 13).as_ptr(),
+                                ids.get_unchecked(i + 14).as_ptr(),
+                                ids.get_unchecked(i + 15).as_ptr(),
+                            ],
+                            dst.add(i),
+                        );
+                        i += 16;
+                    }
+                }
+            }
             #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-            if len >= 8 {
+            if len - i >= 8 {
                 let use_avx2: bool = {
                     #[cfg(target_feature = "avx2")]
                     {
@@ -1925,8 +2719,61 @@ impl ChineseIdCard {
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
+            #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+            if len >= 16 {
+                let use_avx512: bool = {
+                    #[cfg(target_feature = "avx512bw")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx512bw"))]
+                    {
+                        Self::has_x86_avx512bw()
+                    }
+                };
+                if use_avx512 {
+                    while i + 16 <= len {
+                        let mut all_18: bool = true;
+                        let mut ptrs: [*const u8; 16] = [ids.get_unchecked(i).as_ptr(); 16];
+                        let mut k: usize = 0;
+                        while k < 16 {
+                            let bk: &[u8] = ids.get_unchecked(i + k).as_bytes();
+                            ptrs[k] = bk.as_ptr();
+                            all_18 &= bk.len() == ID_CARD_LEN;
+                            k += 1;
+                        }
+                        if all_18 {
+                            Self::parse_16_avx512(ptrs, dst.add(i));
+                        } else {
+                            let consts_fb: (__m128i, __m128i, __m128i, __m128i) = (
+                                _mm_setzero_si128(),
+                                _mm_set1_epi8(ASCII_ZERO as i8),
+                                _mm_set1_epi8(9),
+                                _mm_loadu_si128(WEIGHTS.as_ptr().cast::<__m128i>()),
+                            );
+                            let mut j: usize = 0;
+                            while j < 16 {
+                                let bj: &[u8] = ids.get_unchecked(i + j).as_bytes();
+                                dst.add(i + j).write(
+                                    if bj.len() == ID_CARD_LEN
+                                        && Self::validate_18_x86_hoisted(bj.as_ptr(), consts_fb)
+                                    {
+                                        let d16: u8 =
+                                            (*bj.as_ptr().add(16)).wrapping_sub(ASCII_ZERO);
+                                        Self::parse_validated_18_swar(bj.as_ptr(), d16)
+                                    } else {
+                                        None
+                                    },
+                                );
+                                j += 1;
+                            }
+                        }
+                        i += 16;
+                    }
+                }
+            }
             #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-            if len >= 8 {
+            if len - i >= 8 {
                 let use_avx2: bool = {
                     #[cfg(target_feature = "avx2")]
                     {
@@ -2109,8 +2956,47 @@ impl ChineseIdCard {
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
+            #[cfg(any(target_feature = "avx512bw", not(debug_assertions)))]
+            if len >= 16 {
+                let use_avx512: bool = {
+                    #[cfg(target_feature = "avx512bw")]
+                    {
+                        true
+                    }
+                    #[cfg(not(target_feature = "avx512bw"))]
+                    {
+                        Self::has_x86_avx512bw()
+                    }
+                };
+                if use_avx512 {
+                    while i + 16 <= len {
+                        Self::parse_16_avx512(
+                            [
+                                ids.get_unchecked(i).as_ptr(),
+                                ids.get_unchecked(i + 1).as_ptr(),
+                                ids.get_unchecked(i + 2).as_ptr(),
+                                ids.get_unchecked(i + 3).as_ptr(),
+                                ids.get_unchecked(i + 4).as_ptr(),
+                                ids.get_unchecked(i + 5).as_ptr(),
+                                ids.get_unchecked(i + 6).as_ptr(),
+                                ids.get_unchecked(i + 7).as_ptr(),
+                                ids.get_unchecked(i + 8).as_ptr(),
+                                ids.get_unchecked(i + 9).as_ptr(),
+                                ids.get_unchecked(i + 10).as_ptr(),
+                                ids.get_unchecked(i + 11).as_ptr(),
+                                ids.get_unchecked(i + 12).as_ptr(),
+                                ids.get_unchecked(i + 13).as_ptr(),
+                                ids.get_unchecked(i + 14).as_ptr(),
+                                ids.get_unchecked(i + 15).as_ptr(),
+                            ],
+                            dst.add(i),
+                        );
+                        i += 16;
+                    }
+                }
+            }
             #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
-            if len >= 8 {
+            if len - i >= 8 {
                 let use_avx2: bool = {
                     #[cfg(target_feature = "avx2")]
                     {
@@ -2243,6 +3129,221 @@ impl ChineseIdCard {
             );
             out.set_len(ID_CARD_LEN);
             Some(String::from_utf8_unchecked(out))
+        }
+    }
+
+    /// Writes a birth-date-redacted copy of `src` (`6..14` replaced with `'*'`) into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to 18 readable source ASCII bytes.
+    /// - `*mut [u8; 18]` - Pointer to writable 18-byte destination array.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn mask_18_write_bytes(src: *const u8, dst: *mut [u8; 18]) {
+        let out: *mut u8 = dst.cast::<u8>();
+        let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
+        unsafe {
+            copy_nonoverlapping(src, out, MASK_START);
+            write_unaligned(out.add(MASK_START).cast::<u64>(), stars);
+            write_unaligned(
+                out.add(MASK_END).cast::<u32>(),
+                read_unaligned(src.add(MASK_END).cast::<u32>()),
+            );
+        }
+    }
+
+    /// Validates and redacts birth dates (`6..14` -> `'*'`) for a batch of candidate ID strings into reusable buffers.
+    ///
+    /// Fuses 8-way NEON validation with single-instruction `vbslq_u8` masking on `aarch64` (and
+    /// 16-way AVX-512 / 8-way AVX2 validation on `x86_64`) with zero per-ID heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&str]` - Slice of candidate Chinese ID card strings.
+    /// - `&mut Vec<[u8; 18]>` - Reusable destination vector receiving masked 18-byte arrays (meaningful where `valid[i]` is `true`).
+    /// - `&mut Vec<bool>` - Reusable destination vector populated with per-ID validation booleans.
+    #[inline]
+    pub fn mask_batch_into(ids: &[&str], masked: &mut Vec<[u8; 18]>, valid: &mut Vec<bool>) {
+        masked.clear();
+        valid.clear();
+        let len: usize = ids.len();
+        if len == 0 {
+            return;
+        }
+        masked.reserve(len);
+        valid.reserve(len);
+        let m_dst: *mut [u8; 18] = masked.as_mut_ptr();
+        let v_dst: *mut bool = valid.as_mut_ptr();
+        let mut i: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let v_zero: uint8x16_t = vdupq_n_u8(ASCII_ZERO);
+            let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
+            let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
+            let mask_sel: uint8x16_t = vld1q_u8(MASK_SELECT_6_14.as_ptr());
+            let v_star: uint8x16_t = vdupq_n_u8(MASK_BYTE);
+            let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+                (v_zero, weights, check_tbl, mask_sel, v_star);
+            while i + 8 <= len {
+                let b0: &[u8] = ids.get_unchecked(i).as_bytes();
+                let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
+                let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();
+                let b3: &[u8] = ids.get_unchecked(i + 3).as_bytes();
+                let b4: &[u8] = ids.get_unchecked(i + 4).as_bytes();
+                let b5: &[u8] = ids.get_unchecked(i + 5).as_bytes();
+                let b6: &[u8] = ids.get_unchecked(i + 6).as_bytes();
+                let b7: &[u8] = ids.get_unchecked(i + 7).as_bytes();
+                if (b0.len() == ID_CARD_LEN)
+                    & (b1.len() == ID_CARD_LEN)
+                    & (b2.len() == ID_CARD_LEN)
+                    & (b3.len() == ID_CARD_LEN)
+                    & (b4.len() == ID_CARD_LEN)
+                    & (b5.len() == ID_CARD_LEN)
+                    & (b6.len() == ID_CARD_LEN)
+                    & (b7.len() == ID_CARD_LEN)
+                {
+                    Self::mask_8_neon_hoisted(
+                        [
+                            b0.as_ptr(),
+                            b1.as_ptr(),
+                            b2.as_ptr(),
+                            b3.as_ptr(),
+                            b4.as_ptr(),
+                            b5.as_ptr(),
+                            b6.as_ptr(),
+                            b7.as_ptr(),
+                        ],
+                        m_dst.add(i),
+                        v_dst.add(i),
+                        consts8,
+                    );
+                } else {
+                    let grp: [&[u8]; 8] = [b0, b1, b2, b3, b4, b5, b6, b7];
+                    let mut k: usize = 0;
+                    while k < 8 {
+                        let bk: &[u8] = grp[k];
+                        let ok: bool = Self::is_valid_id_bytes(bk);
+                        *v_dst.add(i + k) = ok;
+                        if ok {
+                            Self::mask_18_write_bytes(bk.as_ptr(), m_dst.add(i + k));
+                        } else {
+                            m_dst.add(i + k).write([0u8; 18]);
+                        }
+                        k += 1;
+                    }
+                }
+                i += 8;
+            }
+            while i < len {
+                let b: &[u8] = ids.get_unchecked(i).as_bytes();
+                let ok: bool = b.len() == ID_CARD_LEN
+                    && Self::validate_18_neon_hoisted(b.as_ptr(), v_zero, weights);
+                *v_dst.add(i) = ok;
+                if ok {
+                    Self::mask_18_write_bytes(b.as_ptr(), m_dst.add(i));
+                } else {
+                    m_dst.add(i).write([0u8; 18]);
+                }
+                i += 1;
+            }
+            masked.set_len(len);
+            valid.set_len(len);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::validate_batch_into(ids, valid);
+            unsafe {
+                while i < len {
+                    let b: &[u8] = ids.get_unchecked(i).as_bytes();
+                    if *valid.get_unchecked(i) {
+                        Self::mask_18_write_bytes(b.as_ptr(), m_dst.add(i));
+                    } else {
+                        m_dst.add(i).write([0u8; 18]);
+                    }
+                    i += 1;
+                }
+                masked.set_len(len);
+            }
+            let _: *mut bool = v_dst;
+        }
+    }
+
+    /// Validates and redacts birth dates (`6..14` -> `'*'`) for a contiguous slice of fixed 18-byte IDs into reusable buffers.
+    ///
+    /// Eliminates per-element length checks and pointer indirection by streaming fused 8-way NEON
+    /// validation + `vbslq_u8` masking directly over the contiguous `[u8; 18]` array.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[u8; 18]]` - Contiguous slice of fixed 18-byte candidate ID card numbers.
+    /// - `&mut Vec<[u8; 18]>` - Reusable destination vector receiving masked 18-byte arrays.
+    /// - `&mut Vec<bool>` - Reusable destination vector populated with per-ID validation booleans.
+    #[inline]
+    pub fn mask_fixed_batch_into(
+        ids: &[[u8; 18]],
+        masked: &mut Vec<[u8; 18]>,
+        valid: &mut Vec<bool>,
+    ) {
+        masked.clear();
+        valid.clear();
+        let len: usize = ids.len();
+        if len == 0 {
+            return;
+        }
+        masked.reserve(len);
+        valid.reserve(len);
+        let m_dst: *mut [u8; 18] = masked.as_mut_ptr();
+        let v_dst: *mut bool = valid.as_mut_ptr();
+        let mut i: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let v_zero: uint8x16_t = vdupq_n_u8(ASCII_ZERO);
+            let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
+            let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
+            let mask_sel: uint8x16_t = vld1q_u8(MASK_SELECT_6_14.as_ptr());
+            let v_star: uint8x16_t = vdupq_n_u8(MASK_BYTE);
+            let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+                (v_zero, weights, check_tbl, mask_sel, v_star);
+            while i + 8 <= len {
+                Self::mask_8_neon_hoisted(
+                    [
+                        ids.get_unchecked(i).as_ptr(),
+                        ids.get_unchecked(i + 1).as_ptr(),
+                        ids.get_unchecked(i + 2).as_ptr(),
+                        ids.get_unchecked(i + 3).as_ptr(),
+                        ids.get_unchecked(i + 4).as_ptr(),
+                        ids.get_unchecked(i + 5).as_ptr(),
+                        ids.get_unchecked(i + 6).as_ptr(),
+                        ids.get_unchecked(i + 7).as_ptr(),
+                    ],
+                    m_dst.add(i),
+                    v_dst.add(i),
+                    consts8,
+                );
+                i += 8;
+            }
+            while i < len {
+                let p: *const u8 = ids.get_unchecked(i).as_ptr();
+                let ok: bool = Self::validate_18_neon_hoisted(p, v_zero, weights);
+                *v_dst.add(i) = ok;
+                Self::mask_18_write_bytes(p, m_dst.add(i));
+                i += 1;
+            }
+            masked.set_len(len);
+            valid.set_len(len);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::validate_fixed_batch_into(ids, valid);
+            unsafe {
+                while i < len {
+                    Self::mask_18_write_bytes(ids.get_unchecked(i).as_ptr(), m_dst.add(i));
+                    i += 1;
+                }
+                masked.set_len(len);
+            }
+            let _: *mut bool = v_dst;
         }
     }
 }

@@ -32,6 +32,12 @@ pub(crate) const MAX_BIRTH_YEAR: u16 = 2100;
 /// Masking byte used to redact birth-date digits (`6..14`).
 pub(crate) const MASK_BYTE: u8 = b'*';
 
+/// 16-byte SIMD selection mask with `0xFF` on birth-date bytes `6..14` and `0x00` elsewhere.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const MASK_SELECT_6_14: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00,
+];
+
 /// Inclusive start byte offset of redacted birth-date digits.
 pub(crate) const MASK_START: usize = 6;
 

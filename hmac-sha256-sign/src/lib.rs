@@ -35,6 +35,13 @@ use std::arch::x86_64::{
     _mm256_set1_epi32, _mm256_setr_epi32, _mm256_slli_epi32, _mm256_srli_epi32,
     _mm256_storeu_si256, _mm256_xor_si256,
 };
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "sha"))]
+#[cfg(any(target_feature = "avx512f", not(debug_assertions)))]
+use std::arch::x86_64::{
+    __m512i, _mm512_add_epi32, _mm512_ror_epi32, _mm512_set1_epi32, _mm512_setr_epi32,
+    _mm512_srli_epi32, _mm512_storeu_si512, _mm512_ternarylogic_epi32,
+};
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 use std::arch::x86_64::{
     _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_madd_epi16, _mm_maddubs_epi16,

@@ -905,15 +905,80 @@ impl CompareVersion {
         Some((maj << 48) | (min << 32) | (pat << 16) | (idx as u64))
     }
 
-    /// Sorts single-word `(key48 << 16) | idx` entries and applies the resulting permutation to `versions` in place.
+    /// Performs adaptive 8-bit LSD radix sort over packed `(key48 << 16) | idx` entries, skipping unchanged byte lanes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u64]` - Source packed keys buffer of length `>= 1`.
+    /// - `&mut [u64]` - Equal-length ping-pong scratch buffer.
+    /// - `u64` - Bitwise XOR of OR-mask and AND-mask over all packed keys (`or_keys ^ and_keys`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the final sorted keys reside in `scratch`, `false` when they reside in `packed`.
+    #[inline]
+    fn radix_sort_u64_keys(packed: &mut [u64], scratch: &mut [u64], diff_keys: u64) -> bool {
+        let len: usize = packed.len();
+        let mut in_scratch: bool = false;
+        let shifts: [u32; 6] = [16, 24, 32, 40, 48, 56];
+        let mut s_idx: usize = 0;
+        while s_idx < 6 {
+            let shift: u32 = shifts[s_idx];
+            if ((diff_keys >> shift) & 0xFF) != 0 {
+                let (src, dst): (&[u64], &mut [u64]) = if in_scratch {
+                    (&*scratch, &mut *packed)
+                } else {
+                    (&*packed, &mut *scratch)
+                };
+                let mut counts: [u32; 256] = [0u32; 256];
+                let mut i: usize = 0;
+                while i < len {
+                    let b: usize = ((unsafe { *src.get_unchecked(i) } >> shift) & 0xFF) as usize;
+                    unsafe {
+                        *counts.get_unchecked_mut(b) += 1;
+                    }
+                    i += 1;
+                }
+                let mut sum: u32 = 0;
+                let mut c_idx: usize = 0;
+                while c_idx < 256 {
+                    let c: u32 = unsafe { *counts.get_unchecked(c_idx) };
+                    unsafe {
+                        *counts.get_unchecked_mut(c_idx) = sum;
+                    }
+                    sum += c;
+                    c_idx += 1;
+                }
+                let mut j: usize = 0;
+                while j < len {
+                    let v: u64 = unsafe { *src.get_unchecked(j) };
+                    let b: usize = ((v >> shift) & 0xFF) as usize;
+                    let pos: usize = unsafe {
+                        let slot: &mut u32 = counts.get_unchecked_mut(b);
+                        let p: usize = *slot as usize;
+                        *slot = (p + 1) as u32;
+                        p
+                    };
+                    unsafe {
+                        *dst.get_unchecked_mut(pos) = v;
+                    }
+                    j += 1;
+                }
+                in_scratch = !in_scratch;
+            }
+            s_idx += 1;
+        }
+        in_scratch
+    }
+
+    /// Applies the permutation stored in the low 16 bits of sorted `packed` keys to `versions` in place.
     ///
     /// # Arguments
     ///
     /// - `&mut [T]` - Target slice reordered in place.
-    /// - `&mut [u64]` - Packed `(key48 << 16) | original_index` scratch slice of length `versions.len()`.
+    /// - `&mut [u64]` - Sorted packed `(key48 << 16) | original_index` slice of length `versions.len()`.
     #[inline]
-    fn sort_and_permute_u64<T>(versions: &mut [T], packed: &mut [u64]) {
-        packed.sort_unstable();
+    fn permute_from_packed_u64<T>(versions: &mut [T], packed: &mut [u64]) {
         let len: usize = versions.len();
         let mut i: usize = 0;
         while i < len {
@@ -931,11 +996,23 @@ impl CompareVersion {
         }
     }
 
+    /// Sorts single-word `(key48 << 16) | idx` entries and applies the resulting permutation to `versions` in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [T]` - Target slice reordered in place.
+    /// - `&mut [u64]` - Packed `(key48 << 16) | original_index` scratch slice of length `versions.len()`.
+    #[inline]
+    fn sort_and_permute_u64<T>(versions: &mut [T], packed: &mut [u64]) {
+        packed.sort_unstable();
+        Self::permute_from_packed_u64(versions, packed);
+    }
+
     /// Sorts a slice of version strings in ascending semantic order, parsing each version once.
     ///
     /// Uses a zero-allocation stack `[u64; 128]` single-word `(key48 << 16) | idx` fast path for up to
-    /// 128 numeric 3-part semver items (`major/minor/patch <= 65_535`), and a single-word `Vec<u64>`
-    /// fast path up to 1,024 items.
+    /// 128 numeric 3-part semver items (`major/minor/patch <= 65_535`), and an adaptive 8-bit LSD radix
+    /// sort over packed `u64` keys for `129..=65_535` items.
     ///
     /// # Arguments
     ///
@@ -973,15 +1050,19 @@ impl CompareVersion {
                 Self::sort_and_permute_u64(versions, slice);
                 return Ok(());
             }
-        } else if len <= 1_024 {
+        } else if len <= 65_535 {
             let mut packed: Vec<u64> = Vec::with_capacity(len);
             let mut all_packed: bool = true;
+            let mut or_keys: u64 = 0;
+            let mut and_keys: u64 = u64::MAX;
             let mut idx: usize = 0;
             while idx < len {
                 if let Some(word) = Self::try_pack_u48_with_idx(
                     unsafe { versions.get_unchecked(idx) }.as_ref(),
                     idx,
                 ) {
+                    or_keys |= word;
+                    and_keys &= word;
                     packed.push(word);
                     idx += 1;
                 } else {
@@ -990,7 +1071,13 @@ impl CompareVersion {
                 }
             }
             if all_packed {
-                Self::sort_and_permute_u64(versions, &mut packed);
+                let diff_keys: u64 = or_keys ^ and_keys;
+                let mut scratch: Vec<u64> = vec![0u64; len];
+                if Self::radix_sort_u64_keys(&mut packed, &mut scratch, diff_keys) {
+                    Self::permute_from_packed_u64(versions, &mut scratch);
+                } else {
+                    Self::permute_from_packed_u64(versions, &mut packed);
+                }
                 return Ok(());
             }
         }
@@ -1016,5 +1103,22 @@ impl CompareVersion {
             versions.swap(i, target);
         }
         Ok(())
+    }
+
+    /// Sorts a slice of version strings in place in ascending semantic order using packed `u64` radix sorting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [T]` - Mutable slice of version string items to sort in place.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), VersionError>` - `Ok(())` when all items parsed cleanly and were sorted.
+    #[inline(always)]
+    pub fn sort_versions_in_place<T>(versions: &mut [T]) -> Result<(), VersionError>
+    where
+        T: AsRef<str>,
+    {
+        Self::sort_versions(versions)
     }
 }

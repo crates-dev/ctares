@@ -21,6 +21,18 @@ pub struct WebhookEvent {
     pub(crate) signature: String,
 }
 
+/// Precomputed HMAC-SHA256 webhook verifier storing endpoint key midstates directly.
+///
+/// Eliminates per-call thread-local cache lookups and secret byte comparisons across
+/// single and batched webhook verification workloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WebhookVerifier {
+    /// Precomputed SHA-256 state after compressing `key ^ 0x36`.
+    pub(crate) inner_state: [u32; 8],
+    /// Precomputed SHA-256 state after compressing `key ^ 0x5c`.
+    pub(crate) outer_state: [u32; 8],
+}
+
 /// Thread-local cache holding precomputed HMAC-SHA256 midstates and formatted timestamp prefix.
 pub(crate) struct WebhookHmacCache {
     /// Inline secret bytes cache for secrets up to `INLINE_SECRET_CAP` bytes.

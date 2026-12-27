@@ -293,6 +293,81 @@ impl ArcRwLockStream {
         self.send_io_slices(&mut slices).await
     }
 
+    /// Sends caller-constructed `IoSlice` buffers directly via zero-copy vectored I/O (`writev`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [IoSlice<'_>]` - Ordered caller-owned vectored slices to write completely.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - `Ok(())` on full write, or `ResponseError::WriteError`.
+    #[inline]
+    pub async fn try_send_io_slices(
+        &self,
+        slices: &mut [IoSlice<'_>],
+    ) -> Result<(), ResponseError> {
+        if slices.is_empty() {
+            return Ok(());
+        }
+        self.send_io_slices(slices).await
+    }
+
+    /// Performs a zero-copy scatter read directly into caller-owned mutable byte slices.
+    ///
+    /// Attempts an immediate uncontended non-blocking `try_read` into the first non-empty buffer
+    /// before falling back to an async read lock, avoiding any intermediate heap buffer copy.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [&mut [u8]]` - Target mutable byte slices filled in order.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, ResponseError>` - Total bytes read across `bufs` (`0` on clean EOF or all-empty slices).
+    pub async fn try_read_vectored(&self, bufs: &mut [&mut [u8]]) -> Result<usize, ResponseError> {
+        let mut total: usize = 0;
+        let mut idx: usize = 0;
+        while idx < bufs.len() && bufs[idx].is_empty() {
+            idx += 1;
+        }
+        if idx >= bufs.len() {
+            return Ok(0);
+        }
+        if let Ok(guard) = self.0.try_read()
+            && let Ok(n) = guard.try_read(bufs[idx])
+        {
+            total += n;
+            if n == 0 || n < bufs[idx].len() {
+                return Ok(total);
+            }
+            idx += 1;
+            while idx < bufs.len() {
+                if bufs[idx].is_empty() {
+                    idx += 1;
+                    continue;
+                }
+                match guard.try_read(bufs[idx]) {
+                    Ok(m) if m > 0 => {
+                        total += m;
+                        if m < bufs[idx].len() {
+                            return Ok(total);
+                        }
+                    }
+                    _ => return Ok(total),
+                }
+                idx += 1;
+            }
+            return Ok(total);
+        }
+        let mut stream: RwLockWriteGuard<'_, TcpStream> = self.write().await;
+        let n: usize = stream
+            .read(bufs[idx])
+            .await
+            .map_err(Self::map_write_error)?;
+        Ok(n)
+    }
+
     /// Attempts to send data through the stream.
     ///
     /// # Arguments

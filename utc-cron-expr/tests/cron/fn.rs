@@ -843,3 +843,55 @@ fn test_cron_next_n_into_simd_uniform_and_multi_hm_weekdays() {
         dcur = ts;
     }
 }
+
+#[test]
+fn test_cron_prev_n_and_six_field_subminute_simd_streaming() {
+    let mut out: Vec<i64> = Vec::new();
+    let biz: CronSchedule = CronSchedule::parse("0,15,30,45 9-17 * * 1-5").unwrap();
+    let anchors: [i64; 3] = [
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 12 * 3600 + 5 * 60,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 9 * 3600 + 5,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600,
+    ];
+    for &anchor in &anchors {
+        for &n in &[16usize, 17, 37, 256] {
+            biz.prev_n_before_into(anchor, n, &mut out);
+            assert_eq!(out.len(), n);
+            let mut cur: i64 = anchor;
+            for &ts in &out {
+                assert_eq!(ts, biz.prev_before(cur).unwrap());
+                cur = ts;
+            }
+        }
+    }
+    let six_daily: CronSchedule = CronSchedule::parse("0,30 0,30 9,12,15 * * 1,3,5").unwrap();
+    let six_hourly: CronSchedule = CronSchedule::parse("0,15,30,45 */5 9-17 * * 1-5").unwrap();
+    let six_dense: CronSchedule = CronSchedule::parse("*/1 */2 9-17 * * 1-5").unwrap();
+    let six_single: CronSchedule = CronSchedule::parse("30 15 9 * * 1-5").unwrap();
+    let test_anchors: [i64; 4] = [
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 12 * 3600 + 5 * 60 + 10,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 9 * 3600 + 1,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 17 * 3600 + 55 * 60 + 44,
+        UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 17 * 3600 + 59 * 60 + 50,
+    ];
+    for sched in [&six_daily, &six_hourly, &six_dense, &six_single] {
+        for &anchor in &test_anchors {
+            for &n in &[16usize, 65] {
+                sched.next_n_after_into(anchor, n, &mut out);
+                assert_eq!(out.len(), n);
+                let mut fcur: i64 = anchor;
+                for &ts in &out {
+                    assert_eq!(ts, sched.next_after(fcur).unwrap());
+                    fcur = ts;
+                }
+                sched.prev_n_before_into(anchor, n, &mut out);
+                assert_eq!(out.len(), n);
+                let mut bcur: i64 = anchor;
+                for &ts in &out {
+                    assert_eq!(ts, sched.prev_before(bcur).unwrap());
+                    bcur = ts;
+                }
+            }
+        }
+    }
+}

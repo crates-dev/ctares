@@ -977,7 +977,7 @@ impl Decode {
             let mut pos: usize = 0;
             let mut out_len: usize = 0;
             while pos + 128 <= len {
-                let chunk_end: usize = len.min(pos + 8192);
+                let chunk_end: usize = len.min(pos + 65536);
                 let mut cur_pos: usize = pos;
                 let mut cur_out: usize = out_len;
                 let mut p_acc: uint8x16_t = vdupq_n_u8(0);

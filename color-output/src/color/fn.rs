@@ -151,6 +151,127 @@ pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
     let _: io::Result<()> = lock.flush();
 }
 
+/// Copies `len` bytes from `src` to `dst` inline using SIMD/word loads for `len <= 64`, avoiding `memcpy` PLT overhead.
+///
+/// # Arguments
+///
+/// - `*const u8` - Source pointer with `len` readable bytes.
+/// - `*mut u8` - Destination pointer with `len` writable bytes.
+/// - `usize` - Exact byte count to copy.
+#[inline(always)]
+unsafe fn copy_text_fast(src: *const u8, dst: *mut u8, len: usize) {
+    unsafe {
+        if len <= 64 {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            if len >= 32 {
+                let v0: uint8x16_t = vld1q_u8(src);
+                let v1: uint8x16_t = vld1q_u8(src.add(16));
+                let v2: uint8x16_t = vld1q_u8(src.add(len - 32));
+                let v3: uint8x16_t = vld1q_u8(src.add(len - 16));
+                vst1q_u8(dst, v0);
+                vst1q_u8(dst.add(16), v1);
+                vst1q_u8(dst.add(len - 32), v2);
+                vst1q_u8(dst.add(len - 16), v3);
+                return;
+            } else if len >= 16 {
+                let v0: uint8x16_t = vld1q_u8(src);
+                let v1: uint8x16_t = vld1q_u8(src.add(len - 16));
+                vst1q_u8(dst, v0);
+                vst1q_u8(dst.add(len - 16), v1);
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if len >= 32 {
+                let v0: __m128i = _mm_loadu_si128(src.cast::<__m128i>());
+                let v1: __m128i = _mm_loadu_si128(src.add(16).cast::<__m128i>());
+                let v2: __m128i = _mm_loadu_si128(src.add(len - 32).cast::<__m128i>());
+                let v3: __m128i = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
+                _mm_storeu_si128(dst.cast::<__m128i>(), v0);
+                _mm_storeu_si128(dst.add(16).cast::<__m128i>(), v1);
+                _mm_storeu_si128(dst.add(len - 32).cast::<__m128i>(), v2);
+                _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), v3);
+                return;
+            } else if len >= 16 {
+                let v0: __m128i = _mm_loadu_si128(src.cast::<__m128i>());
+                let v1: __m128i = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
+                _mm_storeu_si128(dst.cast::<__m128i>(), v0);
+                _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), v1);
+                return;
+            }
+            if len >= 8 {
+                write_unaligned(dst.cast::<u64>(), read_unaligned(src.cast::<u64>()));
+                write_unaligned(
+                    dst.add(len - 8).cast::<u64>(),
+                    read_unaligned(src.add(len - 8).cast::<u64>()),
+                );
+                return;
+            }
+            if len >= 4 {
+                write_unaligned(dst.cast::<u32>(), read_unaligned(src.cast::<u32>()));
+                write_unaligned(
+                    dst.add(len - 4).cast::<u32>(),
+                    read_unaligned(src.add(len - 4).cast::<u32>()),
+                );
+                return;
+            }
+            if len > 0 {
+                *dst = *src;
+                *dst.add(len >> 1) = *src.add(len >> 1);
+                *dst.add(len - 1) = *src.add(len - 1);
+            }
+            return;
+        }
+        copy_nonoverlapping(src, dst, len);
+    }
+}
+
+/// Copies a cached ANSI CSI prefix (`len <= 44`, padded to 48B) into `dst` (which has `>= 48B` slack) via 1-3 SIMD stores.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to cached 48-byte ANSI prefix buffer.
+/// - `*mut u8` - Destination pointer with at least 48 writable bytes of slack.
+/// - `usize` - Exact byte length of the prefix (`<= 44`).
+#[inline(always)]
+unsafe fn store_cached_prefix_simd(src: *const u8, dst: *mut u8, len: usize) {
+    unsafe {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            vst1q_u8(dst, vld1q_u8(src));
+            if len > 16 {
+                vst1q_u8(dst.add(16), vld1q_u8(src.add(16)));
+                if len > 32 {
+                    vst1q_u8(dst.add(32), vld1q_u8(src.add(32)));
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            _mm_storeu_si128(
+                dst.cast::<__m128i>(),
+                _mm_loadu_si128(src.cast::<__m128i>()),
+            );
+            if len > 16 {
+                _mm_storeu_si128(
+                    dst.add(16).cast::<__m128i>(),
+                    _mm_loadu_si128(src.add(16).cast::<__m128i>()),
+                );
+                if len > 32 {
+                    _mm_storeu_si128(
+                        dst.add(32).cast::<__m128i>(),
+                        _mm_loadu_si128(src.add(32).cast::<__m128i>()),
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            copy_nonoverlapping(src, dst, len);
+        }
+    }
+}
+
 /// Writes one complete styled segment directly into `dst` without intermediate stack copies.
 ///
 /// # Arguments
@@ -179,7 +300,7 @@ unsafe fn write_styled_segment_ptr(
     // SAFETY: Caller guarantees at least `text_len + MAX_STYLED_OVERHEAD` writable bytes at `dst`.
     unsafe {
         let mut pos: usize = build_styled_prefix_ptr(dst, color, bg_color, bold);
-        copy_nonoverlapping(text_bytes.as_ptr(), dst.add(pos), text_len);
+        copy_text_fast(text_bytes.as_ptr(), dst.add(pos), text_len);
         pos += text_len;
         write_unaligned(dst.add(pos).cast::<u32>(), SGR_RESET_U32);
         pos += 4;
@@ -227,7 +348,10 @@ pub(crate) fn write_styled_segment(
     }
 }
 
-/// Appends an entire slice of [`ColorOutput`] segments into `buf` in a single spare-capacity pass.
+/// Appends an entire slice of [`ColorOutput`] segments into `buf` in a single SIMD-batched pass.
+///
+/// Caches up to two recently encoded ANSI CSI prefixes on the stack and blasts repeated/alternating
+/// style escapes with 1-3 SIMD stores alongside inline short-text SIMD copies.
 ///
 /// # Arguments
 ///
@@ -235,11 +359,25 @@ pub(crate) fn write_styled_segment(
 /// - `&[ColorOutput<'_>]` - Ordered styled segments to append.
 #[inline(always)]
 pub(crate) fn write_styled_list(buf: &mut String, items: &[ColorOutput<'_>]) {
-    let mut need: usize = 0;
+    if items.is_empty() {
+        return;
+    }
+    let mut need: usize = MAX_STYLED_OVERHEAD;
     for item in items {
         let ColorOutput { text, .. } = item;
         need += text.len() + MAX_STYLED_OVERHEAD;
     }
+    let mut slot0_valid: bool = false;
+    let mut slot0_key: (ColorType, ColorType, bool) =
+        (ColorType::default(), ColorType::default(), false);
+    let mut slot0_buf: [u8; 48] = [0u8; 48];
+    let mut slot0_len: usize = 0;
+    let mut slot1_valid: bool = false;
+    let mut slot1_key: (ColorType, ColorType, bool) =
+        (ColorType::default(), ColorType::default(), false);
+    let mut slot1_buf: [u8; 48] = [0u8; 48];
+    let mut slot1_len: usize = 0;
+    let mut next_slot: u8 = 0;
     unsafe {
         let vec: &mut Vec<u8> = buf.as_mut_vec();
         let old_len: usize = vec.len();
@@ -254,14 +392,44 @@ pub(crate) fn write_styled_list(buf: &mut String, items: &[ColorOutput<'_>]) {
                 bold,
                 endl,
             } = item;
-            written += write_styled_segment_ptr(
-                base_ptr.add(written),
-                text,
-                color,
-                bg_color,
-                *bold,
-                *endl,
-            );
+            let key: (ColorType, ColorType, bool) = (*color, *bg_color, *bold);
+            let cur_dst: *mut u8 = base_ptr.add(written);
+            let pref_len: usize = if slot0_valid && slot0_key == key {
+                store_cached_prefix_simd(slot0_buf.as_ptr(), cur_dst, slot0_len);
+                slot0_len
+            } else if slot1_valid && slot1_key == key {
+                store_cached_prefix_simd(slot1_buf.as_ptr(), cur_dst, slot1_len);
+                slot1_len
+            } else if next_slot == 0 {
+                let len: usize =
+                    build_styled_prefix_ptr(slot0_buf.as_mut_ptr(), color, bg_color, *bold);
+                slot0_key = key;
+                slot0_len = len;
+                slot0_valid = true;
+                next_slot = 1;
+                store_cached_prefix_simd(slot0_buf.as_ptr(), cur_dst, len);
+                len
+            } else {
+                let len: usize =
+                    build_styled_prefix_ptr(slot1_buf.as_mut_ptr(), color, bg_color, *bold);
+                slot1_key = key;
+                slot1_len = len;
+                slot1_valid = true;
+                next_slot = 0;
+                store_cached_prefix_simd(slot1_buf.as_ptr(), cur_dst, len);
+                len
+            };
+            let text_bytes: &[u8] = text.as_bytes();
+            let text_len: usize = text_bytes.len();
+            copy_text_fast(text_bytes.as_ptr(), cur_dst.add(pref_len), text_len);
+            let mut pos: usize = pref_len + text_len;
+            write_unaligned(cur_dst.add(pos).cast::<u32>(), SGR_RESET_U32);
+            pos += 4;
+            if *endl {
+                *cur_dst.add(pos) = LINE_FEED_BYTE;
+                pos += 1;
+            }
+            written += pos;
         }
         vec.set_len(old_len + written);
     }
