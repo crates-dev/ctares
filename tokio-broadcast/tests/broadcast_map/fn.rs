@@ -1190,6 +1190,54 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     });
     assert_eq!(slice_rx.try_recv(), Ok(77u64));
     assert_eq!(slice_rx.try_recv(), Ok(88u64));
+    let mut oct_rxs: Vec<BroadcastReceiver<u64>> = Vec::with_capacity(8);
+    let mut oct_handles: Vec<TopicHandle<u64>> = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        let name: String = format!("oct-edge-{idx}");
+        oct_rxs.push(slice_map.subscribe_or_insert(&name, 16));
+        oct_handles.push(slice_map.topic_handle(&name).unwrap());
+    }
+    let oct_items: [(&TopicHandle<u64>, u64); 8] = [
+        (&oct_handles[0], 100u64),
+        (&oct_handles[1], 101u64),
+        (&oct_handles[2], 102u64),
+        (&oct_handles[3], 103u64),
+        (&oct_handles[4], 104u64),
+        (&oct_handles[5], 105u64),
+        (&oct_handles[6], 106u64),
+        (&oct_handles[7], 107u64),
+    ];
+    assert_eq!(slice_map.try_send_handles(&oct_items), 8);
+    assert_eq!(slice_map.try_send_handles(&oct_items), 8);
+    assert_eq!(slice_map.try_send_handles(&oct_items[..4]), 4);
+    let oct_burst_64: Vec<(&TopicHandle<u64>, u64)> =
+        (0..64u64).map(|v: u64| (&oct_handles[0], v)).collect();
+    assert_eq!(slice_map.try_send_handles(&oct_burst_64), 64);
+    let oct_burst_65: Vec<(&TopicHandle<u64>, u64)> =
+        (0..65u64).map(|v: u64| (&oct_handles[1], v)).collect();
+    assert_eq!(slice_map.try_send_handles(&oct_burst_65), 65);
+    while !matches!(oct_rxs[0].try_recv(), Err(TryRecvError::Empty)) {}
+    poll_pending_then(oct_rxs[0].recv(), || {
+        assert_eq!(slice_map.try_send_handles(&oct_items), 8);
+    });
+    assert_eq!(oct_rxs[0].try_recv(), Ok(100u64));
+    let _oct_empty_rx: BroadcastReceiver<u64> = slice_map.subscribe_or_insert("oct-empty", 8);
+    let oct_empty_handle: TopicHandle<u64> = slice_map.topic_handle("oct-empty").unwrap();
+    drop(_oct_empty_rx);
+    let oct_with_empty: [(&TopicHandle<u64>, u64); 8] = [
+        (&oct_handles[0], 1u64),
+        (&oct_handles[1], 2u64),
+        (&oct_handles[2], 3u64),
+        (&oct_handles[3], 4u64),
+        (&oct_handles[4], 5u64),
+        (&oct_handles[5], 6u64),
+        (&oct_handles[6], 7u64),
+        (&oct_empty_handle, 8u64),
+    ];
+    assert_eq!(slice_map.try_send_handles(&oct_with_empty), 7);
+    let oct_empty_burst: [(&TopicHandle<u64>, u64); 8] = [(&oct_empty_handle, 9u64); 8];
+    assert_eq!(slice_map.try_send_handles(&oct_empty_burst), 0);
+    drop(oct_rxs);
     println!(
         "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op topic_handle_try_send={handle_ns:.2}ns/op topic_handle_try_send_batch={th_batch_ns:.2}ns/op topic_handle_try_send_slice={th_slice_ns:.2}ns/op try_send_handles={handles_ns:.2}ns/op try_send_prehashed={pre_single_ns:.2}ns/op try_send_batch_prehashed={pre_batch_ns:.2}ns/op try_send_slice_prehashed={pre_slice_ns:.2}ns/op"
     );

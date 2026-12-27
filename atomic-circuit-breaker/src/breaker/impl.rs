@@ -54,11 +54,16 @@ impl CircuitBreaker {
         let fast_no_trip_limit: u64 = consec_lim.min(fail_lim).min(rate_lim);
         let fast_no_trip_lane_limit: u64 = fast_no_trip_limit / (OWNER_ILP_LANES as u64);
         #[cfg(target_arch = "aarch64")]
-        let first_bucket_ticks: u64 = {
+        let first_bucket_deadline_ticks: u64 = {
             let scale: u64 = clock.get_scale_q32();
             if scale != 0 {
-                ((u128::from(window.get_bucket_ns()) << CLOCK_Q32_SHIFT) / u128::from(scale))
-                    .min(u128::from(u64::MAX)) as u64
+                let first_ticks: u64 = ((u128::from(window.get_bucket_ns()) << CLOCK_Q32_SHIFT)
+                    / u128::from(scale))
+                .min(u128::from(u64::MAX)) as u64;
+                clock
+                    .get_origin_ticks()
+                    .checked_add(first_ticks)
+                    .unwrap_or(0)
             } else {
                 0
             }
@@ -69,7 +74,7 @@ impl CircuitBreaker {
             fast_no_trip_lane_limit,
             clock,
             #[cfg(target_arch = "aarch64")]
-            first_bucket_ticks,
+            first_bucket_deadline_ticks,
             #[cfg(target_arch = "aarch64")]
             open_tick_guard: AtomicU64::new(0),
             state_word: CachePadded::new(AtomicU64::new(Self::pack_state(STATE_CLOSED, 0, 0, 0))),
@@ -112,15 +117,15 @@ impl CircuitBreaker {
         self.fast_no_trip_lane_limit
     }
 
-    /// Returns the maximum ARM64 hardware tick delta guaranteed to fall in bucket epoch `0`.
+    /// Returns the absolute ARM64 hardware tick deadline guaranteed to fall in bucket epoch `0`.
     ///
     /// # Returns
     ///
-    /// - `u64` - Tick threshold for epoch `0` (`0` when `Instant` fallback is active).
+    /// - `u64` - Absolute tick threshold for epoch `0` (`0` when `Instant` fallback is active).
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    pub(crate) fn get_first_bucket_ticks(&self) -> u64 {
-        self.first_bucket_ticks
+    pub(crate) fn get_first_bucket_deadline_ticks(&self) -> u64 {
+        self.first_bucket_deadline_ticks
     }
 
     /// Returns the generation-tagged ARM64 coarse open tick deadline atomic.
@@ -369,15 +374,13 @@ impl CircuitBreaker {
         let current: u64 = self.get_state_word().load(Ordering::Relaxed);
         let tag: u64 = current >> STATE_SHIFT;
         #[cfg(target_arch = "aarch64")]
-        if tag == STATE_CLOSED {
-            let delta_ticks: u64 =
-                CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
-            if delta_ticks < self.get_first_bucket_ticks() {
-                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-                self.get_window()
-                    .record_success_batch_epoch0_and_clear_consec(generation, count as u64);
-                return count;
-            }
+        if tag == STATE_CLOSED
+            && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+        {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            self.get_window()
+                .record_success_batch_epoch0_and_clear_consec(generation, count as u64);
+            return count;
         }
         let now_ns: u64 = self.get_clock().now_ns();
         if tag == STATE_CLOSED {
@@ -869,15 +872,13 @@ impl CircuitBreaker {
         #[cfg(target_arch = "aarch64")]
         {
             let current: u64 = self.get_state_word().load(Ordering::Relaxed);
-            if (current >> STATE_SHIFT) == STATE_CLOSED {
-                let delta_ticks: u64 =
-                    CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
-                if delta_ticks < self.get_first_bucket_ticks() {
-                    let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-                    self.get_window()
-                        .record_success_epoch0_and_clear_consec(generation);
-                    return;
-                }
+            if (current >> STATE_SHIFT) == STATE_CLOSED
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+            {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                self.get_window()
+                    .record_success_epoch0_and_clear_consec(generation);
+                return;
             }
         }
         self.record_success_at_ns(self.get_clock().now_ns());
@@ -978,15 +979,13 @@ impl CircuitBreaker {
         #[cfg(target_arch = "aarch64")]
         if count != 0 {
             let current: u64 = self.get_state_word().load(Ordering::Relaxed);
-            if (current >> STATE_SHIFT) == STATE_CLOSED {
-                let delta_ticks: u64 =
-                    CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
-                if delta_ticks < self.get_first_bucket_ticks() {
-                    let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-                    self.get_window()
-                        .record_success_batch_epoch0_and_clear_consec(generation, count);
-                    return;
-                }
+            if (current >> STATE_SHIFT) == STATE_CLOSED
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+            {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                self.get_window()
+                    .record_success_batch_epoch0_and_clear_consec(generation, count);
+                return;
             }
         }
         self.record_success_batch_at_ns(count, self.get_clock().now_ns());
@@ -1028,18 +1027,16 @@ impl CircuitBreaker {
         #[cfg(target_arch = "aarch64")]
         if count != 0 {
             let current: u64 = self.get_state_word().load(Ordering::Relaxed);
-            if (current >> STATE_SHIFT) == STATE_CLOSED {
-                let delta_ticks: u64 =
-                    CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
-                if delta_ticks < self.get_first_bucket_ticks() {
-                    let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-                    if self.get_window().record_failure_batch_epoch0_no_trip(
-                        generation,
-                        count,
-                        self.get_fast_no_trip_limit(),
-                    ) {
-                        return;
-                    }
+            if (current >> STATE_SHIFT) == STATE_CLOSED
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+            {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                if self.get_window().record_failure_batch_epoch0_no_trip(
+                    generation,
+                    count,
+                    self.get_fast_no_trip_limit(),
+                ) {
+                    return;
                 }
             }
         }

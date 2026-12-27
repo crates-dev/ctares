@@ -682,13 +682,10 @@ impl SlidingWindow {
         let cur_shifted_tag: u64 = (generation as u64) << 54;
         let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
         if (owner == tid)
-            & ((flags & FLAG_OWNER_SUCCESSES) != 0)
+            & ((flags & FLAG_OWNER_SUCCESS_CLEAN_MASK) == FLAG_OWNER_SUCCESSES)
             & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
         {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
-            if (flags & FLAG_NEEDS_CONSEC_CLEAR) != 0 {
-                self.clear_closed_consecutive(generation);
-            }
             return;
         }
         self.record_success_general(generation, 0, tid, owner, 0, 0);
@@ -718,13 +715,10 @@ impl SlidingWindow {
         let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
         let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
         if (owner == tid)
-            & ((flags & FLAG_OWNER_SUCCESSES_MULTI_LANE) != 0)
+            & ((flags & FLAG_OWNER_SUCCESS_MULTI_CLEAN_MASK) == FLAG_OWNER_SUCCESSES_MULTI_LANE)
             & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
         {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
-            if (flags & FLAG_NEEDS_CONSEC_CLEAR) != 0 {
-                self.clear_closed_consecutive(generation);
-            }
             return;
         }
         self.record_success_general(generation, now_ns, tid, owner, slot, cycle);
@@ -1048,13 +1042,12 @@ impl SlidingWindow {
         let cur_shifted_tag: u64 = (generation as u64) << 54;
         let cur_count: u64 = prev ^ cur_shifted_tag;
         let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
-        if (owner == tid) & ((flags & FLAG_OWNER_SUCCESSES) != 0) & (cur_count <= BUCKET_COUNT_MASK)
+        if (owner == tid)
+            & ((flags & FLAG_OWNER_SUCCESS_CLEAN_MASK) == FLAG_OWNER_SUCCESSES)
+            & (cur_count <= BUCKET_COUNT_MASK)
         {
             let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
             atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
-            if (flags & FLAG_NEEDS_CONSEC_CLEAR) != 0 {
-                self.clear_closed_consecutive(generation);
-            }
             return;
         }
         self.record_success_batch_general(generation, tid, owner, (0, 0), count);

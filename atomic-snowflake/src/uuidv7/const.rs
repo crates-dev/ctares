@@ -24,12 +24,9 @@ pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
 };
 
 /// Single-register SIMD shuffle mask emitting bytes `0..16` of a hyphenated UUID from `hex0` (`0xff` zeros hyphen lanes).
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(
-        target_arch = "x86_64",
-        any(target_feature = "ssse3", not(debug_assertions))
-    )
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_feature = "ssse3", not(debug_assertions))
 ))]
 pub(crate) const UUID_ENC_SHUF0: [u8; 16] =
     [0, 1, 2, 3, 4, 5, 6, 7, 0xff, 8, 9, 10, 11, 0xff, 12, 13];
@@ -78,12 +75,6 @@ pub(crate) const HEX_NEON_LUT64: [u8; 64] = {
     }
     table
 };
-
-/// Two-register NEON `vqtbl2q_u8` shuffle mask emitting bytes `16..32` of a hyphenated UUID (`0xff` zeros hyphen lanes).
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const UUID_ENC_SHUF1: [u8; 16] = [
-    14, 15, 0xff, 16, 17, 18, 19, 0xff, 20, 21, 22, 23, 24, 25, 26, 27,
-];
 
 /// Zero-bswap LE NEON `vqtbl1q_u8` mask emitting bytes `0..16` directly from `zipped.1`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

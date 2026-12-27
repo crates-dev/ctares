@@ -434,6 +434,75 @@ pub(crate) unsafe fn fill_decorrelated_avx2_u32(
     }
 }
 
+/// Computes NEON `(secs_u32x4, nanos_u32x4)` vectors for four millisecond delays (`<= i32::MAX`) via `vqdmulhq_s32`.
+///
+/// # Arguments
+///
+/// - `(u64, u64, u64, u64)` - Four millisecond delays each in `0..=i32::MAX`.
+/// - `(int32x4_t, uint32x4_t, uint32x4_t)` - Broadcast `(NEON_DIV_1000_MAGIC, 1000, 1_000_000)` vectors.
+///
+/// # Returns
+///
+/// - `(uint32x4_t, uint32x4_t)` - Pair of 4-lane `(seconds, subsec_nanos)` NEON vectors.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn compute_durations_ms_quad_neon(
+    ms: (u64, u64, u64, u64),
+    consts: (int32x4_t, uint32x4_t, uint32x4_t),
+) -> (uint32x4_t, uint32x4_t) {
+    let (m0, m1, m2, m3): (u64, u64, u64, u64) = ms;
+    let (m1000_v, v1000_v, v1m_v): (int32x4_t, uint32x4_t, uint32x4_t) = consts;
+    unsafe {
+        let ms_v: uint32x4_t = vreinterpretq_u32_u64(vcombine_u64(
+            vcreate_u64(m0 | (m1 << 32)),
+            vcreate_u64(m2 | (m3 << 32)),
+        ));
+        let secs_v: uint32x4_t = vshrq_n_u32::<9>(vreinterpretq_u32_s32(vqdmulhq_s32(
+            vreinterpretq_s32_u32(ms_v),
+            m1000_v,
+        )));
+        let rem_v: uint32x4_t = vmlsq_u32(ms_v, secs_v, v1000_v);
+        let nanos_v: uint32x4_t = vmulq_u32(rem_v, v1m_v);
+        (secs_v, nanos_v)
+    }
+}
+
+/// Writes four `Duration`s constructed from precomputed NEON `(secs_v, nanos_v)` vectors into `dst`.
+///
+/// # Arguments
+///
+/// - `*mut Duration` - Destination buffer for 4 `Duration` values.
+/// - `uint32x4_t` - Four whole-second lanes.
+/// - `uint32x4_t` - Four sub-second nanosecond lanes guaranteed `< 1_000_000_000`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn write_durations_quad_neon(
+    dst: *mut Duration,
+    secs_v: uint32x4_t,
+    nanos_v: uint32x4_t,
+) {
+    unsafe {
+        let secs_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(secs_v));
+        let secs_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(secs_v));
+        let nanos_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(nanos_v));
+        let nanos_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(nanos_v));
+        let n0: u32 = nanos_lo as u32;
+        let n1: u32 = (nanos_lo >> 32) as u32;
+        let n2: u32 = nanos_hi as u32;
+        let n3: u32 = (nanos_hi >> 32) as u32;
+        assert_unchecked(n0 < NANOS_PER_SEC_U32);
+        assert_unchecked(n1 < NANOS_PER_SEC_U32);
+        assert_unchecked(n2 < NANOS_PER_SEC_U32);
+        assert_unchecked(n3 < NANOS_PER_SEC_U32);
+        dst.write(Duration::new(secs_lo & 0xffff_ffff, n0));
+        dst.add(1).write(Duration::new(secs_lo >> 32, n1));
+        dst.add(2).write(Duration::new(secs_hi & 0xffff_ffff, n2));
+        dst.add(3).write(Duration::new(secs_hi >> 32, n3));
+    }
+}
+
 /// Mixes a 64-bit Weyl counter state into uniform pseudo-random entropy using a single 64-bit multiply.
 ///
 /// # Arguments

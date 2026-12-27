@@ -3056,6 +3056,50 @@ where
         self.send_batch_prehashed_contended(key, data, guard)
     }
 
+    /// Commits a contiguous run of identical `TopicHandle` pointers starting at `start`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TopicHandle<T>` - Leading topic handle of the burst run.
+    /// - `&[(&TopicHandle<T>, T)]` - Full handle batch slice.
+    /// - `usize` - Starting index of the run (`items[start].0 == items[start + 1].0`).
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize)` - Delivered message count and exclusive ending index of the run.
+    #[inline]
+    fn commit_handle_slice_run(
+        h0: &TopicHandle<T>,
+        items: &[(&TopicHandle<T>, T)],
+        start: usize,
+    ) -> (usize, usize) {
+        let len: usize = items.len();
+        let mut run_end: usize = start + 2;
+        while run_end < len && ptr::eq(h0, unsafe { items.get_unchecked(run_end) }.0) {
+            run_end += 1;
+        }
+        let mut sent: usize = 0;
+        let sender: &Broadcast<T> = h0.channel();
+        if sender.has_receivers() {
+            let mut chunk: StackChunk<T> = StackChunk::new();
+            let mut j: usize = start;
+            while j < run_end {
+                unsafe {
+                    chunk.push_unchecked(items.get_unchecked(j).1.clone());
+                }
+                sent += 1;
+                if chunk.len == SEND_BATCH_CHUNK {
+                    sender.commit_staged_chunk(&mut chunk);
+                }
+                j += 1;
+            }
+            if chunk.len > 0 {
+                sender.commit_staged_chunk(&mut chunk);
+            }
+        }
+        (sent, run_end)
+    }
+
     /// Sends four pre-hashed messages together using bound slot hints and 4-way overlapped biased-owner commits.
     ///
     /// # Arguments
@@ -3377,44 +3421,70 @@ where
         let tid: u64 = current_thread_token();
         let mut sent: usize = 0;
         let mut i: usize = 0;
+        while i + 7 < len {
+            let (h0, d0): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
+            let (h1, d1): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 1) };
+            if ptr::eq(*h0, *h1) {
+                let (run_sent, run_end): (usize, usize) =
+                    Self::commit_handle_slice_run(h0, items, i);
+                sent += run_sent;
+                i = run_end;
+                continue;
+            }
+            let (h2, d2): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 2) };
+            let (h3, d3): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 3) };
+            let (h4, d4): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 4) };
+            let (h5, d5): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 5) };
+            let (h6, d6): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 6) };
+            let (h7, d7): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 7) };
+            if i + 15 < len {
+                unsafe {
+                    prefetch_l1(items.get_unchecked(i + 8).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 9).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 10).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 11).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 12).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 13).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 14).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 15).0.channel().inner_ptr());
+                }
+            }
+            sent += Broadcast::send_oct_with_tid(
+                [
+                    h0.channel(),
+                    h1.channel(),
+                    h2.channel(),
+                    h3.channel(),
+                    h4.channel(),
+                    h5.channel(),
+                    h6.channel(),
+                    h7.channel(),
+                ],
+                [
+                    d0.clone(),
+                    d1.clone(),
+                    d2.clone(),
+                    d3.clone(),
+                    d4.clone(),
+                    d5.clone(),
+                    d6.clone(),
+                    d7.clone(),
+                ],
+                tid,
+            );
+            i += 8;
+        }
         while i + 3 < len {
             let (h0, d0): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
             let (h1, d1): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 1) };
             let (h2, d2): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 2) };
             let (h3, d3): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 3) };
             if ptr::eq(*h0, *h1) {
-                let mut run_end: usize = i + 2;
-                while run_end < len && ptr::eq(*h0, unsafe { items.get_unchecked(run_end) }.0) {
-                    run_end += 1;
-                }
-                let sender: &Broadcast<T> = h0.channel();
-                if sender.has_receivers() {
-                    let mut chunk: StackChunk<T> = StackChunk::new();
-                    let mut j: usize = i;
-                    while j < run_end {
-                        unsafe {
-                            chunk.push_unchecked(items.get_unchecked(j).1.clone());
-                        }
-                        sent += 1;
-                        if chunk.len == SEND_BATCH_CHUNK {
-                            sender.commit_staged_chunk(&mut chunk);
-                        }
-                        j += 1;
-                    }
-                    if chunk.len > 0 {
-                        sender.commit_staged_chunk(&mut chunk);
-                    }
-                }
+                let (run_sent, run_end): (usize, usize) =
+                    Self::commit_handle_slice_run(h0, items, i);
+                sent += run_sent;
                 i = run_end;
                 continue;
-            }
-            if i + 7 < len {
-                unsafe {
-                    prefetch_l1(items.get_unchecked(i + 4).0.channel().inner_ptr());
-                    prefetch_l1(items.get_unchecked(i + 5).0.channel().inner_ptr());
-                    prefetch_l1(items.get_unchecked(i + 6).0.channel().inner_ptr());
-                    prefetch_l1(items.get_unchecked(i + 7).0.channel().inner_ptr());
-                }
             }
             sent += Broadcast::send_quad_with_tid(
                 (h0.channel(), h1.channel(), h2.channel(), h3.channel()),

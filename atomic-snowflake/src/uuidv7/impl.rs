@@ -187,11 +187,11 @@ impl UuidV7 {
     #[inline(always)]
     unsafe fn encode_into_ptr(self, dst: *mut u8) {
         let raw: u128 = self.as_u128();
-        let hi_be: u64 = ((raw >> 64) as u64).swap_bytes();
-        let lo_be: u64 = (raw as u64).swap_bytes();
         unsafe {
-            let v: uint8x16_t =
-                vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(hi_be), vcreate_u64(lo_be)));
+            let v: uint8x16_t = vreinterpretq_u8_u64(vcombine_u64(
+                vcreate_u64(raw as u64),
+                vcreate_u64((raw >> 64) as u64),
+            ));
             let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
             let hi_n: uint8x16_t = vshrq_n_u8::<4>(v);
             let lo_n: uint8x16_t = vandq_u8(v, vdupq_n_u8(0x0f));
@@ -199,18 +199,18 @@ impl UuidV7 {
             let lo_ch: uint8x16_t = vqtbl1q_u8(lut, lo_n);
             let zipped: uint8x16x2_t = vzipq_u8(hi_ch, lo_ch);
             let out0: uint8x16_t = vorrq_u8(
-                vqtbl1q_u8(zipped.0, vld1q_u8(UUID_ENC_SHUF0.as_ptr())),
+                vqtbl1q_u8(zipped.1, vld1q_u8(UUID_ENC_SHUF0_LE.as_ptr())),
                 vld1q_u8(UUID_ENC_HYPHEN0.as_ptr()),
             );
             let out1: uint8x16_t = vorrq_u8(
-                vqtbl2q_u8(zipped, vld1q_u8(UUID_ENC_SHUF1.as_ptr())),
+                vqtbl2q_u8(zipped, vld1q_u8(UUID_ENC_SHUF1_LE.as_ptr())),
                 vld1q_u8(UUID_ENC_HYPHEN1.as_ptr()),
             );
             vst1q_u8(dst, out0);
             vst1q_u8(dst.add(16), out1);
-            dst.add(32)
-                .cast::<u32>()
-                .write_unaligned(vgetq_lane_u32::<3>(vreinterpretq_u32_u8(zipped.1)));
+            dst.add(32).cast::<u32>().write_unaligned(
+                vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zipped.0)).rotate_right(16),
+            );
         }
     }
 
