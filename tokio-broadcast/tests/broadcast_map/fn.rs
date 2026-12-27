@@ -723,6 +723,34 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     assert_eq!(pin_ok, pin_iters);
     let owned_ch: Broadcast<u64> = pinned_again.into_channel();
     assert_eq!(owned_ch.receiver_count(), 1);
+    assert!(map.topic_handle("missing-handle-topic").is_none());
+    let handle: TopicHandle<u64> = map.topic_handle_or_insert("handle-topic", 128);
+    let mut handle_rx: BroadcastReceiver<u64> = handle.subscribe();
+    let handle_again: TopicHandle<u64> = map.topic_handle("handle-topic").unwrap();
+    let handle_cloned: TopicHandle<u64> = handle_again.clone();
+    assert!(format!("{handle_cloned:?}").contains("TopicHandle"));
+    assert_eq!(handle_cloned.receiver_count(), 1);
+    assert_eq!(handle_cloned.channel().receiver_count(), 1);
+    assert_eq!(handle_cloned.try_send(601).unwrap(), 1);
+    assert_eq!(handle_cloned.try_send_batch(602..605u64), 3);
+    assert_eq!(handle_cloned.try_send_slice(&[605u64, 606u64]), 2);
+    let mut handle_out: Vec<u64> = Vec::new();
+    assert_eq!(handle_rx.try_recv_batch_into(&mut handle_out, 16), Ok(6));
+    assert_eq!(handle_out, vec![601, 602, 603, 604, 605, 606]);
+    let handle_iters: usize = 200_000;
+    let start_handle: Instant = Instant::now();
+    let mut handle_ok: usize = 0;
+    for i in 0..handle_iters {
+        if handle.try_send(black_box(i as u64)).is_ok() {
+            handle_ok += 1;
+        }
+    }
+    let handle_ns: f64 = start_handle.elapsed().as_nanos() as f64 / handle_iters as f64;
+    assert_eq!(handle_ok, handle_iters);
+    let handle_owned: Broadcast<u64> = handle_cloned.into_channel();
+    assert_eq!(handle_owned.receiver_count(), 1);
+    drop(handle_rx);
+    assert!(handle.try_send(700).is_err());
     drop(pin_rx);
     drop(run_rx_a);
     drop(run_rx_b);
@@ -904,12 +932,62 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
     let pre_batch_ns: f64 =
         start_pre_batch.elapsed().as_nanos() as f64 / (pre_batch_rounds * 64) as f64;
     assert_eq!(pre_batch_ok, pre_batch_rounds * 64);
+    let pre_slice_items: Vec<(&PrehashedKey, u64)> = pre_keys
+        .iter()
+        .enumerate()
+        .map(|(idx, key): (usize, &PrehashedKey)| (key, idx as u64))
+        .collect();
+    let start_pre_slice: Instant = Instant::now();
+    let mut pre_slice_ok: usize = 0;
+    for _ in 0..pre_batch_rounds {
+        pre_slice_ok += pre_map.try_send_slice_prehashed(black_box(&pre_slice_items));
+    }
+    let pre_slice_ns: f64 =
+        start_pre_slice.elapsed().as_nanos() as f64 / (pre_batch_rounds * 64) as f64;
+    assert_eq!(pre_slice_ok, pre_batch_rounds * 64);
+    assert_eq!(pre_map.try_send_slice_prehashed(&[]), 0);
+    assert_eq!(
+        pre_map.try_send_slice_prehashed(&[(&pk_missing, 1u64), (&pre_keys[0], 2u64)]),
+        1
+    );
+    let pre_burst_exact: Vec<(&PrehashedKey, u64)> =
+        (0..64u64).map(|v: u64| (&pre_keys[2], v)).collect();
+    assert_eq!(pre_map.try_send_slice_prehashed(&pre_burst_exact), 64);
+    let pre_burst_large: Vec<(&PrehashedKey, u64)> =
+        (0..70u64).map(|v: u64| (&pre_keys[2], v)).collect();
+    assert_eq!(pre_map.try_send_slice_prehashed(&pre_burst_large), 70);
+    let pre_burst_empty: Vec<(&PrehashedKey, u64)> =
+        (0..20u64).map(|v: u64| (&pk_empty, v)).collect();
+    assert_eq!(pre_map.try_send_slice_prehashed(&pre_burst_empty), 0);
+    let mut pre_burst_missing: Vec<(&PrehashedKey, u64)> =
+        (0..18u64).map(|v: u64| (&pk_missing, v)).collect();
+    pre_burst_missing.push((&pre_keys[3], 99));
+    assert_eq!(pre_map.try_send_slice_prehashed(&pre_burst_missing), 1);
+    let mut pre_mixed_slice: Vec<(&PrehashedKey, u64)> = Vec::with_capacity(40);
+    for v in 0..10u64 {
+        pre_mixed_slice.push((&pre_keys[4], v));
+    }
+    pre_mixed_slice.push((&pk_missing, 100));
+    pre_mixed_slice.push((&pk_empty, 101));
+    for v in 0..10u64 {
+        pre_mixed_slice.push((&pre_keys[5], v));
+    }
+    assert_eq!(pre_map.try_send_slice_prehashed(&pre_mixed_slice), 20);
     assert_eq!(
         pre_map.try_send_batch_prehashed(Vec::<(&PrehashedKey, u64)>::new()),
         0
     );
     assert_eq!(
         pre_map.try_send_batch_prehashed([(&pk_missing, 1u64), (&pre_keys[0], 2u64)]),
+        1
+    );
+    assert_eq!(
+        pre_map.try_send_batch_prehashed([
+            (&pk_missing, 1u64),
+            (&pk_missing, 2u64),
+            (&pk_missing, 3u64),
+            (&pre_keys[0], 4u64),
+        ]),
         1
     );
     assert_eq!(
@@ -945,9 +1023,15 @@ fn test_broadcast_map_batch_and_throughput_benchmark() {
         ),
         512
     );
+    let pre_ov_slice: Vec<(&PrehashedKey, u64)> = pre_ov_keys
+        .iter()
+        .map(|k: &PrehashedKey| (k, 4u64))
+        .chain([(&pre_ov_miss, 5u64)])
+        .collect();
+    assert_eq!(pre_ov_map.try_send_slice_prehashed(&pre_ov_slice), 512);
     drop(pre_ov_rxs);
     drop(pre_rxs);
     println!(
-        "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op try_send_prehashed={pre_single_ns:.2}ns/op try_send_batch_prehashed={pre_batch_ns:.2}ns/op"
+        "[bench tokio-broadcast] try_send={single_ns:.2}ns/op try_send_batch={batch_ns:.2}ns/op try_send_burst={burst_ns:.2}ns/op pinned_try_send={pin_ns:.2}ns/op topic_handle_try_send={handle_ns:.2}ns/op try_send_prehashed={pre_single_ns:.2}ns/op try_send_batch_prehashed={pre_batch_ns:.2}ns/op try_send_slice_prehashed={pre_slice_ns:.2}ns/op"
     );
 }

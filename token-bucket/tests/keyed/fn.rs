@@ -1591,4 +1591,411 @@ fn test_keyed_padded_batch_prefetch_and_low_limit_contention_coverage() {
             pad_evict.check_at_ns(&CollidingKey(k), 20_000_000 + u64::from(k) * 10);
     }
     assert_eq!(pad_evict.len(), 4);
+    assert!(
+        pad_evict
+            .peek_at_ns(&CollidingKey(7), 20_000_100)
+            .is_allowed()
+    );
+    assert!(pad_evict.evict_older_than_ns(20_000_050) > 0);
+    let _: usize = pad_evict.evict_idle_at_ns(50_000_000_000);
+}
+
+#[test]
+fn test_keyed_prehashed_key_token_direct_slot_and_cross_limiter_safety() {
+    let policy: RateLimitPolicy =
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 100).unwrap());
+    let lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(policy, 512).unwrap();
+    let cold_tok: KeyToken<String> = lim.key_token("tenant-cold");
+    assert_eq!(cold_tok.key(), "tenant-cold");
+    assert_ne!(cold_tok.hash(), 0);
+    assert!(lim.check_prehashed_at_ns(&cold_tok, 1_000).is_allowed());
+    assert!(
+        lim.check_prehashed_n_at_ns(&cold_tok, 1_010, 2)
+            .is_allowed()
+    );
+    let live_tok: KeyToken<String> = lim.key_token("tenant-live");
+    assert!(lim.check_prehashed(&live_tok).is_allowed());
+    let warm_tok: PrehashedKey<String> = lim.prehash("tenant-cold");
+    assert!(lim.check_prehashed_at_ns(&warm_tok, 1_030).is_allowed());
+    let other_lim: KeyedRateLimiter<String> = KeyedRateLimiter::new(policy, 512).unwrap();
+    assert!(
+        other_lim
+            .check_prehashed_at_ns(&warm_tok, 2_000)
+            .is_allowed()
+    );
+    let mut keys: Vec<String> = Vec::with_capacity(40);
+    for idx in 0..40usize {
+        let name: String = format!("pre-k-{idx:02}");
+        assert!(lim.check_at_ns(name.as_str(), 100).is_allowed());
+        keys.push(name);
+    }
+    let tokens: Vec<PrehashedKey<String>> = keys
+        .iter()
+        .map(|k: &String| lim.prehash(k.as_str()))
+        .collect();
+    let tok_refs: Vec<&PrehashedKey<String>> = tokens.iter().collect();
+    let mut out: Vec<RateLimitDecision> = Vec::new();
+    lim.check_prehashed_batch_at_ns_into(&tok_refs, 5_000, &mut out);
+    assert_eq!(out.len(), 40);
+    assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+    lim.check_prehashed_batch_at_ns_into(&tok_refs[..4], 5_100, &mut out);
+    assert_eq!(out.len(), 4);
+    lim.check_prehashed_batch_at_ns_into(&[], 5_200, &mut out);
+    assert!(out.is_empty());
+    assert!(lim.remove("pre-k-00"));
+    assert!(lim.check_prehashed_at_ns(&tokens[0], 6_000).is_allowed());
+    let inline_lim: KeyedRateLimiter<InlineKey> = KeyedRateLimiter::new(policy, 512).unwrap();
+    let inline_cold: PrehashedKey<InlineKey> = inline_lim.prehash_str("10.0.0.1");
+    assert!(
+        inline_lim
+            .check_prehashed_str_at_ns(&inline_cold, 100)
+            .is_allowed()
+    );
+    let inline_long: PrehashedKey<InlineKey> =
+        inline_lim.prehash_str("very-long-inline-key-exceeding-twenty-two-bytes");
+    assert!(
+        inline_lim
+            .check_prehashed_str_at_ns(&inline_long, 100)
+            .is_allowed()
+    );
+    assert!(
+        inline_lim
+            .check_prehashed_str_at_ns(&inline_long, 200)
+            .is_allowed()
+    );
+    let inline_warm: PrehashedKey<InlineKey> = inline_lim.prehash_str("10.0.0.1");
+    assert!(
+        inline_lim
+            .check_prehashed_str_at_ns(&inline_warm, 200)
+            .is_allowed()
+    );
+    let mut inline_toks: Vec<PrehashedKey<InlineKey>> = Vec::with_capacity(40);
+    for idx in 0..40usize {
+        let ip: String = format!("10.1.0.{idx}");
+        assert!(inline_lim.check_str_at_ns(ip.as_str(), 100).is_allowed());
+        inline_toks.push(inline_lim.prehash_str(ip.as_str()));
+    }
+    let inline_refs: Vec<&PrehashedKey<InlineKey>> = inline_toks.iter().collect();
+    let mut inline_out: Vec<RateLimitDecision> = Vec::new();
+    inline_lim.check_prehashed_str_batch_at_ns_into(&inline_refs, 5_000, &mut inline_out);
+    assert_eq!(inline_out.len(), 40);
+    assert!(
+        inline_out
+            .iter()
+            .all(|d: &RateLimitDecision| d.is_allowed())
+    );
+    let other_inline: KeyedRateLimiter<InlineKey> = KeyedRateLimiter::new(policy, 512).unwrap();
+    assert!(
+        other_inline
+            .check_prehashed_str_at_ns(&inline_warm, 300)
+            .is_allowed()
+    );
+    other_inline.check_prehashed_str_batch_at_ns_into(&inline_refs, 400, &mut inline_out);
+    assert_eq!(inline_out.len(), 40);
+    let col_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(policy, 512).unwrap();
+    let mut col_toks: Vec<PrehashedKey<CollidingKey>> = Vec::new();
+    for k in 0..20u32 {
+        assert!(col_lim.check_at_ns(&CollidingKey(k), 100).is_allowed());
+        col_toks.push(col_lim.prehash(&CollidingKey(k)));
+    }
+    for k in 20..40u32 {
+        assert!(col_lim.check_at_ns(&CollidingKey(k), 100).is_allowed());
+    }
+    for tok in &col_toks {
+        assert!(col_lim.check_prehashed_at_ns(tok, 500).is_allowed());
+    }
+    let small_burst: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1_000, 8).unwrap()),
+            64,
+        )
+        .unwrap(),
+    );
+    assert!(small_burst.check_at_ns("tight", 1_000).is_allowed());
+    let sb_peer: Arc<KeyedRateLimiter<String>> = Arc::clone(&small_burst);
+    thread::spawn(move || {
+        assert!(sb_peer.check_at_ns("tight", 1_000).is_allowed());
+    })
+    .join()
+    .unwrap();
+    assert!(small_burst.check_at_ns("tight", 1_000).is_allowed());
+    let refill_exhaust: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1_000, 20).unwrap()),
+            64,
+        )
+        .unwrap(),
+    );
+    assert!(refill_exhaust.check_at_ns("bound", 1_000).is_allowed());
+    let re_peer: Arc<KeyedRateLimiter<String>> = Arc::clone(&refill_exhaust);
+    thread::spawn(move || {
+        assert!(re_peer.check_at_ns("bound", 1_000).is_allowed());
+    })
+    .join()
+    .unwrap();
+    let mut allowed_bound: usize = 0;
+    for _ in 0..22usize {
+        if refill_exhaust.check_at_ns("bound", 1_000).is_allowed() {
+            allowed_bound += 1;
+        }
+    }
+    assert_eq!(allowed_bound, 18);
+    assert_ne!(
+        InlineKey::from("short"),
+        InlineKey::from("very-long-inline-key-exceeding-twenty-two-bytes")
+    );
+    assert_eq!(InlineKey::from("short").as_bytes(), b"short");
+    let inline_hash_miss: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 100).unwrap()),
+        4_096,
+    )
+    .unwrap();
+    assert!(
+        inline_hash_miss
+            .check_at_ns(&CollidingKey(0), 100)
+            .is_allowed()
+    );
+    let ihm_tok: PrehashedKey<CollidingKey> = inline_hash_miss.prehash(&CollidingKey(0));
+    assert!(inline_hash_miss.remove(&CollidingKey(0)));
+    for k in 10_000..10_256u32 {
+        assert!(
+            inline_hash_miss
+                .check_at_ns(&CollidingKey(k), 150)
+                .is_allowed()
+        );
+    }
+    assert!(
+        inline_hash_miss
+            .check_prehashed_at_ns(&ihm_tok, 200)
+            .is_allowed()
+    );
+    let hint_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 100).unwrap()),
+        4_096,
+    )
+    .unwrap();
+    for k in 0..40u32 {
+        assert!(hint_lim.check_at_ns(&CollidingKey(k), 100).is_allowed());
+    }
+    let hint_found: PrehashedKey<CollidingKey> = hint_lim.prehash(&CollidingKey(35));
+    let hint_miss: PrehashedKey<CollidingKey> = hint_lim.prehash(&CollidingKey(999));
+    assert!(
+        hint_lim
+            .check_prehashed_at_ns(&hint_found, 200)
+            .is_allowed()
+    );
+    assert!(hint_lim.check_prehashed_at_ns(&hint_miss, 200).is_allowed());
+    assert!(
+        hint_lim
+            .check_prehashed_n_at_ns(&hint_found, 300, 2)
+            .is_allowed()
+    );
+    assert!(hint_lim.remove(&CollidingKey(35)));
+    assert!(
+        hint_lim
+            .check_prehashed_at_ns(&hint_found, 400)
+            .is_allowed()
+    );
+    let hint_other: PrehashedKey<CollidingKey> = hint_lim.prehash(&CollidingKey(36));
+    assert!(hint_lim.remove(&CollidingKey(36)));
+    assert!(hint_lim.check_at_ns(&CollidingKey(1_036), 450).is_allowed());
+    assert!(
+        hint_lim
+            .check_prehashed_at_ns(&hint_other, 500)
+            .is_allowed()
+    );
+    let mut hint_batch_out: Vec<RateLimitDecision> = Vec::new();
+    let hint_missing_tok: PrehashedKey<CollidingKey> = hint_lim.prehash(&CollidingKey(8_888));
+    hint_lim.check_prehashed_batch_at_ns_into(
+        &[&hint_found, &hint_missing_tok],
+        600,
+        &mut hint_batch_out,
+    );
+    assert_eq!(hint_batch_out.len(), 2);
+    hint_lim.clear();
+    assert!(
+        hint_lim
+            .check_prehashed_at_ns(&hint_found, 700)
+            .is_allowed()
+    );
+    let inline_clear: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(10, 100).unwrap()),
+        256,
+    )
+    .unwrap();
+    for k in 0..3usize {
+        assert!(
+            inline_clear
+                .check_at_ns(format!("ic-{k}").as_str(), 100)
+                .is_allowed()
+        );
+    }
+    let ic_tok: PrehashedKey<String> = inline_clear.prehash("ic-2");
+    inline_clear.clear();
+    assert!(
+        inline_clear
+            .check_prehashed_at_ns(&ic_tok, 200)
+            .is_allowed()
+    );
+    let gcra_u128_pre: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(u64::MAX / 2, 4).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(gcra_u128_pre.check_at_ns("u128-p", 10).is_allowed());
+    let u128_tok: PrehashedKey<String> = gcra_u128_pre.prehash("u128-p");
+    let mut pre_pol_out: Vec<RateLimitDecision> = Vec::new();
+    gcra_u128_pre.check_prehashed_batch_at_ns_into(&[&u128_tok], 20, &mut pre_pol_out);
+    assert_eq!(pre_pol_out.len(), 1);
+    assert!(pre_pol_out[0].is_allowed());
+    let fw_pre: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(10, 1_000).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(fw_pre.check_at_ns("fw-p", 10).is_allowed());
+    let fw_tok: PrehashedKey<String> = fw_pre.prehash("fw-p");
+    fw_pre.check_prehashed_batch_at_ns_into(&[&fw_tok], 20, &mut pre_pol_out);
+    assert_eq!(pre_pol_out.len(), 1);
+    assert!(pre_pol_out[0].is_allowed());
+    let tb1_pre: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(10, 1, 1).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(tb1_pre.check_at_ns("tb1-p", 10).is_allowed());
+    let tb1_tok: PrehashedKey<String> = tb1_pre.prehash("tb1-p");
+    tb1_pre.check_prehashed_batch_at_ns_into(&[&tb1_tok], 20, &mut pre_pol_out);
+    assert_eq!(pre_pol_out.len(), 1);
+    assert!(pre_pol_out[0].is_allowed());
+    let tb10_pre: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(10, 1, 10).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(tb10_pre.check_at_ns("tb10-p", 10).is_allowed());
+    let tb10_tok: PrehashedKey<String> = tb10_pre.prehash("tb10-p");
+    tb10_pre.check_prehashed_batch_at_ns_into(&[&tb10_tok], 20, &mut pre_pol_out);
+    assert_eq!(pre_pol_out.len(), 1);
+    assert!(pre_pol_out[0].is_allowed());
+    let tbm_pre: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(10, 3, 10).unwrap()),
+        128,
+    )
+    .unwrap();
+    assert!(tbm_pre.check_at_ns("tbm-p", 10).is_allowed());
+    let tbm_tok: PrehashedKey<String> = tbm_pre.prehash("tbm-p");
+    tbm_pre.check_prehashed_batch_at_ns_into(&[&tbm_tok], 20, &mut pre_pol_out);
+    assert_eq!(pre_pol_out.len(), 1);
+    assert!(pre_pol_out[0].is_allowed());
+    let pre_ov: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 100_000).unwrap()),
+            256,
+        )
+        .unwrap(),
+    );
+    let pre_hold: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let pre_entered: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let pre_seed_key: BlockingEqKey = BlockingEqKey {
+        id: 1,
+        hold: Arc::clone(&pre_hold),
+        entered: Arc::clone(&pre_entered),
+    };
+    assert!(pre_ov.check_at_ns(&pre_seed_key, 10).is_allowed());
+    let pre_tok_arc: Arc<PrehashedKey<BlockingEqKey>> = Arc::new(pre_ov.prehash(&pre_seed_key));
+    let ps_ready: Arc<Barrier> = Arc::new(Barrier::new(3));
+    let ps_go: Arc<Barrier> = Arc::new(Barrier::new(3));
+    let ps_ready_w: Arc<Barrier> = Arc::clone(&ps_ready);
+    let ps_go_w: Arc<Barrier> = Arc::clone(&ps_go);
+    let pb_single_lim: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&pre_ov);
+    let pb_single_tok: Arc<PrehashedKey<BlockingEqKey>> = Arc::clone(&pre_tok_arc);
+    let ps_handle: JoinHandle<()> = thread::spawn(move || {
+        let warm_key: BlockingEqKey = BlockingEqKey {
+            id: 99,
+            hold: Arc::new(AtomicBool::new(false)),
+            entered: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(pb_single_lim.check_at_ns(&warm_key, 100).is_allowed());
+        ps_ready_w.wait();
+        ps_go_w.wait();
+        let _: RateLimitDecision = pb_single_lim.check_prehashed_at_ns(pb_single_tok.as_ref(), 100);
+    });
+    let pb_ready_w: Arc<Barrier> = Arc::clone(&ps_ready);
+    let pb_go_w: Arc<Barrier> = Arc::clone(&ps_go);
+    let pb_lim: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&pre_ov);
+    let pb_tok: Arc<PrehashedKey<BlockingEqKey>> = Arc::clone(&pre_tok_arc);
+    let pb_handle: JoinHandle<()> = thread::spawn(move || {
+        let warm_key: BlockingEqKey = BlockingEqKey {
+            id: 98,
+            hold: Arc::new(AtomicBool::new(false)),
+            entered: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(pb_lim.check_at_ns(&warm_key, 100).is_allowed());
+        pb_ready_w.wait();
+        pb_go_w.wait();
+        let mut out: Vec<RateLimitDecision> = Vec::new();
+        pb_lim.check_prehashed_batch_at_ns_into(&[pb_tok.as_ref()], 100, &mut out);
+        assert_eq!(out.len(), 1);
+    });
+    ps_ready.wait();
+    pre_hold.store(true, Ordering::Release);
+    let mut pre_ov_readers: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8usize {
+        let l: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&pre_ov);
+        let h: Arc<AtomicBool> = Arc::clone(&pre_hold);
+        let e: Arc<AtomicUsize> = Arc::clone(&pre_entered);
+        pre_ov_readers.push(thread::spawn(move || {
+            let q: BlockingEqKey = BlockingEqKey {
+                id: 1,
+                hold: h,
+                entered: e,
+            };
+            assert!(l.contains_key(&q));
+        }));
+    }
+    while pre_entered.load(Ordering::Acquire) < 8 {
+        thread::yield_now();
+    }
+    let pw_lim: Arc<KeyedRateLimiter<BlockingEqKey>> = Arc::clone(&pre_ov);
+    let pw_key: BlockingEqKey = BlockingEqKey {
+        id: 2,
+        hold: Arc::new(AtomicBool::new(false)),
+        entered: Arc::new(AtomicUsize::new(0)),
+    };
+    let pw_handle: JoinHandle<()> = thread::spawn(move || {
+        assert!(!pw_lim.remove(&pw_key));
+    });
+    thread::sleep(Duration::from_millis(5));
+    ps_go.wait();
+    thread::sleep(Duration::from_millis(15));
+    pre_hold.store(false, Ordering::Release);
+    for h in pre_ov_readers {
+        h.join().unwrap();
+    }
+    pw_handle.join().unwrap();
+    pb_handle.join().unwrap();
+    ps_handle.join().unwrap();
+    let slot_ov_lim: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 1_000_000).unwrap()),
+            64,
+        )
+        .unwrap(),
+    );
+    assert!(slot_ov_lim.check_at_ns("ov-slot", 10).is_allowed());
+    let slot_ov_tok: Arc<PrehashedKey<String>> = Arc::new(slot_ov_lim.prehash("ov-slot"));
+    let mut slot_ov_handles: Vec<JoinHandle<()>> = Vec::with_capacity(80);
+    for _ in 0..80usize {
+        let l: Arc<KeyedRateLimiter<String>> = Arc::clone(&slot_ov_lim);
+        let t: Arc<PrehashedKey<String>> = Arc::clone(&slot_ov_tok);
+        slot_ov_handles.push(thread::spawn(move || {
+            let mut out: Vec<RateLimitDecision> = Vec::new();
+            l.check_prehashed_batch_at_ns_into(&[t.as_ref()], 20, &mut out);
+            assert_eq!(out.len(), 1);
+        }));
+    }
+    for h in slot_ov_handles {
+        h.join().unwrap();
+    }
 }

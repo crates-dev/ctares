@@ -1,5 +1,8 @@
 use super::*;
 
+/// Convenient type alias for a pre-hashed rate-limit key token bound to a [`KeyedRateLimiter`].
+pub type KeyToken<K> = PrehashedKey<K>;
+
 /// Architecture-native 16-byte control group vector loaded during SwissTable probing.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) type CtrlGroup = uint8x16_t;

@@ -409,6 +409,73 @@ impl InlineKey {
     pub fn as_bytes(&self) -> &[u8] {
         self.as_str().as_bytes()
     }
+
+    /// Compares two [`InlineKey`] values using a branchless 22-byte inline word XOR fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Second [`InlineKey`] to compare against.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when both keys hold identical UTF-8 bytes.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn eq_inline(&self, other: &Self) -> bool {
+        let Self { repr: a_repr } = self;
+        let Self { repr: b_repr } = other;
+        match (a_repr, b_repr) {
+            (
+                InlineKeyRepr::Inline {
+                    len: a_len,
+                    bytes: a_bytes,
+                },
+                InlineKeyRepr::Inline {
+                    len: b_len,
+                    bytes: b_bytes,
+                },
+            ) => {
+                let a: *const u8 = a_bytes.as_ptr();
+                let b: *const u8 = b_bytes.as_ptr();
+                unsafe {
+                    let a0: u64 = a.cast::<u64>().read_unaligned();
+                    let b0: u64 = b.cast::<u64>().read_unaligned();
+                    let a1: u64 = a.add(8).cast::<u64>().read_unaligned();
+                    let b1: u64 = b.add(8).cast::<u64>().read_unaligned();
+                    let a2: u64 = a.add(14).cast::<u64>().read_unaligned();
+                    let b2: u64 = b.add(14).cast::<u64>().read_unaligned();
+                    (*a_len == *b_len) & (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0)
+                }
+            }
+            (InlineKeyRepr::Heap(a), InlineKeyRepr::Heap(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Accessors for pre-hashed rate-limit key tokens ([`PrehashedKey`] / [`KeyToken`]).
+impl<K> PrehashedKey<K> {
+    /// Returns a reference to the owned key stored inside this pre-hashed token.
+    ///
+    /// # Returns
+    ///
+    /// - `&K` - Borrowed reference to the owned key.
+    #[inline(always)]
+    pub fn key(&self) -> &K {
+        let Self { key, .. } = self;
+        key
+    }
+
+    /// Returns the precomputed 64-bit hash digest stored in this token.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Precomputed 64-bit key digest.
+    #[inline(always)]
+    pub fn hash(&self) -> u64 {
+        let Self { hash, .. } = self;
+        *hash
+    }
 }
 
 /// Borrows [`InlineKey`] as `&str` for zero-allocation lookups in [`KeyedRateLimiter`].
@@ -465,7 +532,7 @@ impl PartialEq for InlineKey {
     /// - `bool` - `true` when both keys hold identical UTF-8 bytes.
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        self.eq_bytes(other.as_bytes())
+        self.eq_inline(other)
     }
 }
 
@@ -994,7 +1061,8 @@ impl<K> ShardMap<K> {
     /// # Returns
     ///
     /// - `&KeyEntry` - Reference to slot `idx`'s atomic entry.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn entry_at(&self, idx: usize) -> &KeyEntry {
         let padded: &[PaddedKeyEntry] = self.get_padded();
         if padded.is_empty() {
@@ -1216,6 +1284,125 @@ impl<K> ShardMap<K> {
         {
             let _: *const T = ptr;
         }
+    }
+
+    /// Locates the current slot index for `(hash, key)` to seed a speculative [`PrehashedKey`] hint.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Precomputed 64-bit key hash.
+    /// - `&Q` - Borrowed lookup key.
+    /// - `E` - Fast key-equality predicate.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - `0..SHARD_INLINE_SLOTS` for an inline slot, `SHARD_INLINE_SLOTS + idx` for an overflow slot, or `SLOT_HINT_NONE`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn find_slot_hint_with<Q, E>(&self, hash: u64, key: &Q, eq_key: E) -> u32
+    where
+        Q: ?Sized,
+        E: Fn(&K, &Q) -> bool,
+    {
+        let Self {
+            inline_len,
+            inline_slots,
+            inline_ctrl,
+            ctrl,
+            slots,
+            ..
+        } = self;
+        let inline_n: usize = *inline_len as usize;
+        let mut i: usize = 0;
+        while i < inline_n {
+            let slot: &ShardSlot<K> = unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+            if slot.key.get_hash() == hash && eq_key(slot.key.get_key(), key) {
+                return i as u32;
+            }
+            i += 1;
+        }
+        let cap: usize = self.get_cap();
+        if cap == 0 {
+            return SLOT_HINT_NONE;
+        }
+        let ctrl_ptr: *const u8 = if cap <= SHARD_INLINE_CTRL_CAP {
+            inline_ctrl.as_ptr()
+        } else {
+            ctrl.as_ptr()
+        };
+        let mask: usize = cap - 1;
+        let group_mask: usize = mask & !CTRL_GROUP_MASK;
+        let h2: u8 = Self::h2_tag(hash);
+        let mut group: usize = (hash as usize) & group_mask;
+        loop {
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut matches: CtrlMask = Self::match_byte_group(group_vec, h2);
+            while matches != 0 {
+                let idx: usize = group + ((matches.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                let slot: &ShardSlot<K> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
+                if slot.key.get_hash() == hash && eq_key(slot.key.get_key(), key) {
+                    return (SHARD_INLINE_SLOTS + idx) as u32;
+                }
+                matches &= matches - 1;
+            }
+            if Self::match_empty_group(group_vec) != 0 {
+                return SLOT_HINT_NONE;
+            }
+            group = (group + CTRL_GROUP_WIDTH) & mask;
+        }
+    }
+
+    /// Resolves `(hash, key)` in O(1) using a speculative `hint` before falling back to SIMD probing.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Speculative slot index from [`PrehashedKey`].
+    /// - `u64` - Precomputed 64-bit key hash.
+    /// - `&Q` - Borrowed lookup key.
+    /// - `E` - Fast key-equality predicate.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&KeyEntry>` - Matching entry reference if present.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn get_by_hint_or_hash_with<Q, E>(
+        &self,
+        hint: u32,
+        hash: u64,
+        key: &Q,
+        eq_key: E,
+    ) -> Option<&KeyEntry>
+    where
+        Q: ?Sized,
+        E: Fn(&K, &Q) -> bool,
+    {
+        if hint != SLOT_HINT_NONE {
+            let hint_usize: usize = hint as usize;
+            if hint_usize < SHARD_INLINE_SLOTS {
+                if hint_usize < self.get_inline_len() {
+                    let slot: &ShardSlot<K> = unsafe {
+                        self.inline_slots
+                            .get_unchecked(hint_usize)
+                            .assume_init_ref()
+                    };
+                    if slot.key.get_hash() == hash && eq_key(slot.key.get_key(), key) {
+                        return Some(&slot.entry);
+                    }
+                }
+            } else {
+                let idx: usize = hint_usize - SHARD_INLINE_SLOTS;
+                let tag: u8 = unsafe { *self.get_ctrl().get_unchecked(idx) };
+                if tag == Self::h2_tag(hash) {
+                    let slot: &ShardSlot<K> =
+                        unsafe { self.get_slots().get_unchecked(idx).assume_init_ref() };
+                    if eq_key(slot.key.get_key(), key) {
+                        return Some(self.entry_at(idx));
+                    }
+                }
+            }
+        }
+        self.get_by_hash_with(hash, key, eq_key)
     }
 
     /// Checks inline slots then scans the 16-byte SIMD/SWAR control group for `hash`, prefetching
@@ -3197,10 +3384,8 @@ where
         }
         ShardRwLock::<()>::ensure_asymmetric_barrier_ready();
         let per_shard_capacity: usize = max_entries.div_ceil(KEYED_SHARD_COUNT).max(1);
-        let addr_entropy: u64 = (&policy as *const RateLimitPolicy) as usize as u64;
-        let time_entropy: u64 = clock.now_ns();
-        let hasher: FastBuildHasher =
-            FastBuildHasher::new(addr_entropy ^ time_entropy.wrapping_mul(SEED_MIX_SALT));
+        let seq_entropy: u64 = NEXT_LIMITER_SEED.fetch_add(1, Ordering::Relaxed);
+        let hasher: FastBuildHasher = FastBuildHasher::new(seq_entropy.wrapping_mul(SEED_MIX_SALT));
         let mut reader_vec: Vec<ReaderSlot<K>> = Vec::with_capacity(READER_SLOT_COUNT);
         let mut slot_idx: usize = 0;
         while slot_idx < READER_SLOT_COUNT {
@@ -4236,8 +4421,8 @@ where
         (ptr::null(), ptr::null())
     }
 
-    /// Evaluates `keys` with hoisted policy dispatch, direct pointer writes, and 2-stage software prefetching
-    /// (`shards` -> speculative `(*const ShardKey<K>, *const KeyEntry)` handoff).
+    /// Evaluates `keys` with hoisted policy dispatch, direct pointer writes, 2-key parallel hashing,
+    /// and 2-stage software prefetching (`shards` -> speculative `(*const ShardKey<K>, *const KeyEntry)` handoff).
     ///
     /// # Arguments
     ///
@@ -4246,25 +4431,27 @@ where
     /// - `&mut BatchReaderGuard<'_>` - Active amortized Dekker reader guard.
     /// - `&mut Vec<RateLimitDecision>` - Destination buffer with capacity `>= keys.len()`.
     /// - `F` - Policy-specialized single-key atomic check closure.
-    /// - `(H, M, E)` - Tuple of hash closure, owned-key constructor, and fast key-equality predicate.
+    /// - `(H, P, M, E)` - Tuple of single hash closure, 2-key parallel hash closure, owned-key constructor, and equality predicate.
     #[inline(always)]
-    fn check_batch_loop_with<Q, F, H, M, E>(
+    fn check_batch_loop_with<Q, F, H, P, M, E>(
         &self,
         keys: &[&Q],
         now_ns: u64,
         batch_guard: &mut BatchReaderGuard<'_>,
         out: &mut Vec<RateLimitDecision>,
         check_fast: F,
-        key_ops: (H, M, E),
+        key_ops: (H, P, M, E),
     ) where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
         F: Fn(&AtomicU64) -> RateLimitDecision,
         H: Copy + Fn(&Q) -> u64,
+        P: Copy + Fn(&Q, &Q) -> (u64, u64),
         M: Copy + Fn(&Q) -> K,
         E: Copy + Fn(&K, &Q) -> bool,
     {
-        let (hash_key, _, _): (H, M, E) = key_ops;
+        let (hash_key, hash_pair, make_owned, eq_key): (H, P, M, E) = key_ops;
+        let eval_ops: (H, M, E) = (hash_key, make_owned, eq_key);
         let shards: &[KeyedShard<K>] = self.get_shards();
         let len: usize = keys.len();
         let dst: *mut RateLimitDecision = out.as_mut_ptr();
@@ -4274,13 +4461,18 @@ where
                 [(0u64, 0usize, ptr::null(), ptr::null()); BATCH_SHARD_PREFETCH];
             let mut w: usize = 0;
             while w < BATCH_SHARD_PREFETCH {
-                let h: u64 = hash_key(unsafe { *keys.get_unchecked(w) });
-                let s: usize = ((h >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
-                pipe[w] = (h, s, ptr::null(), ptr::null());
+                let (h0, h1): (u64, u64) = hash_pair(unsafe { *keys.get_unchecked(w) }, unsafe {
+                    *keys.get_unchecked(w + 1)
+                });
+                let s0: usize = ((h0 >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
+                let s1: usize = ((h1 >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
+                pipe[w] = (h0, s0, ptr::null(), ptr::null());
+                pipe[w + 1] = (h1, s1, ptr::null(), ptr::null());
                 unsafe {
-                    ShardMap::<K>::prefetch_l1(shards.as_ptr().add(s));
+                    ShardMap::<K>::prefetch_l1(shards.as_ptr().add(s0));
+                    ShardMap::<K>::prefetch_l1(shards.as_ptr().add(s1));
                 }
-                w += 1;
+                w += 2;
             }
             let mut e_warm: usize = 0;
             while e_warm < BATCH_ENTRY_PREFETCH {
@@ -4322,7 +4514,7 @@ where
                     (now_ns, i + 1 < len),
                     batch_guard,
                     &check_fast,
-                    key_ops,
+                    eval_ops,
                 );
                 if paused {
                     let mut c: usize = 0;
@@ -4348,7 +4540,7 @@ where
                     (now_ns, i + 1 < len),
                     batch_guard,
                     &check_fast,
-                    key_ops,
+                    eval_ops,
                 );
                 unsafe {
                     dst.add(i).write(decision);
@@ -4384,37 +4576,47 @@ where
             keys,
             now_ns,
             out,
-            |q: &Q| self.get_hasher().hash_value(q),
+            (
+                |q: &Q| self.get_hasher().hash_value(q),
+                |a: &Q, b: &Q| {
+                    (
+                        self.get_hasher().hash_value(a),
+                        self.get_hasher().hash_value(b),
+                    )
+                },
+            ),
             Q::to_owned,
             |stored: &K, query: &Q| stored.borrow() == query,
         );
     }
 
-    /// Internal batch evaluation accepting an explicit hash closure, owned-key constructor, and key-equality predicate.
+    /// Internal batch evaluation accepting explicit single/pair hash closures, owned-key constructor, and key-equality predicate.
     ///
     /// # Arguments
     ///
     /// - `&[&Q]` - Slice of borrowed keys to evaluate in order.
     /// - `u64` - Monotonic timestamp in nanoseconds.
     /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
-    /// - `H` - Fast hash closure producing the 64-bit key digest.
+    /// - `(H, P)` - Tuple of single-key hash closure and parallel 2-key hash closure.
     /// - `M` - Owned-key constructor for cold fallback inserts.
     /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
-    fn check_batch_at_ns_into_with<Q, H, M, E>(
+    fn check_batch_at_ns_into_with<Q, H, P, M, E>(
         &self,
         keys: &[&Q],
         now_ns: u64,
         out: &mut Vec<RateLimitDecision>,
-        hash_key: H,
+        hashers: (H, P),
         make_owned: M,
         eq_key: E,
     ) where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
         H: Copy + Fn(&Q) -> u64,
+        P: Copy + Fn(&Q, &Q) -> (u64, u64),
         M: Copy + Fn(&Q) -> K,
         E: Copy + Fn(&K, &Q) -> bool,
     {
+        let (hash_key, hash_pair): (H, P) = hashers;
         out.clear();
         let len: usize = keys.len();
         if len == 0 {
@@ -4463,7 +4665,7 @@ where
                                 idle_tat,
                             )
                         },
-                        (hash_key, make_owned, eq_key),
+                        (hash_key, hash_pair, make_owned, eq_key),
                     );
                 } else {
                     self.check_batch_loop_with(
@@ -4472,7 +4674,7 @@ where
                         &mut batch_guard,
                         out,
                         |atomic: &AtomicU64| GcraCell::check_n_atomic(atomic, cfg, now_ns, 1),
-                        (hash_key, make_owned, eq_key),
+                        (hash_key, hash_pair, make_owned, eq_key),
                     );
                 }
             }
@@ -4496,7 +4698,7 @@ where
                             base_rem_ns,
                         )
                     },
-                    (hash_key, make_owned, eq_key),
+                    (hash_key, hash_pair, make_owned, eq_key),
                 );
             }
             RateLimitPolicy::TokenBucket(cfg) => {
@@ -4523,7 +4725,7 @@ where
                                 base_rem_ns,
                             )
                         },
-                        (hash_key, make_owned, eq_key),
+                        (hash_key, hash_pair, make_owned, eq_key),
                     );
                 } else {
                     self.check_batch_loop_with(
@@ -4534,11 +4736,456 @@ where
                         |atomic: &AtomicU64| {
                             TokenBucketCell::check_n_atomic(atomic, cfg, now_ns, 1)
                         },
-                        (hash_key, make_owned, eq_key),
+                        (hash_key, hash_pair, make_owned, eq_key),
                     );
                 }
             }
         }
+    }
+
+    /// Pre-hashes `key` against this limiter's seeded hasher and snapshots its shard and slot hint.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Q` - Borrowed key reference.
+    ///
+    /// # Returns
+    ///
+    /// - `PrehashedKey<K>` - Pre-hashed token ready for zero-hash hot checks.
+    #[inline]
+    pub fn prehash<Q>(&self, key: &Q) -> PrehashedKey<K>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        let hash: u64 = self.get_hasher().hash_value(key);
+        let shard_idx: usize = ((hash >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
+        let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<K>> =
+            shard.read_map(reader_slot, self.get_overflow_readers(), tid);
+        let slot_hint: u32 =
+            guard.find_slot_hint_with(hash, key, |stored: &K, query: &Q| stored.borrow() == query);
+        drop(guard);
+        PrehashedKey {
+            hash,
+            shard_idx,
+            limiter_seed: self.get_hasher().get_seed(),
+            slot_hint,
+            key: key.to_owned(),
+        }
+    }
+
+    /// Convenience alias for [`KeyedRateLimiter::prehash`] returning a [`KeyToken`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&Q` - Borrowed key reference.
+    ///
+    /// # Returns
+    ///
+    /// - `KeyToken<K>` - Pre-hashed key token.
+    #[inline]
+    pub fn key_token<Q>(&self, key: &Q) -> KeyToken<K>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        self.prehash(key)
+    }
+
+    /// Evaluates one pre-hashed key using direct slot-hint lookup and zero hashing when seeds match.
+    ///
+    /// # Arguments
+    ///
+    /// - `&PrehashedKey<K>` - Pre-hashed key token.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of quota units to consume.
+    /// - `E` - Fast key-equality predicate comparing two `&K` references.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn check_prehashed_n_at_ns_with<E>(
+        &self,
+        token: &PrehashedKey<K>,
+        now_ns: u64,
+        cost: u64,
+        eq_key: E,
+    ) -> RateLimitDecision
+    where
+        K: Clone,
+        E: Copy + Fn(&K, &K) -> bool,
+    {
+        if token.limiter_seed != self.get_hasher().get_seed() {
+            return self.check_n_at_ns_with(
+                token.key(),
+                now_ns,
+                cost,
+                |k: &K| self.get_hasher().hash_value(k),
+                K::clone,
+                eq_key,
+            );
+        }
+        let policy: &RateLimitPolicy = self.get_policy_ref();
+        let hash: u64 = token.hash;
+        let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(token.shard_idx) };
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
+        if cost == 1 && reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid {
+            let active: &AtomicU32 = reader_slot.get_active();
+            let prev: u32 = active.load(Ordering::Relaxed);
+            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
+            if ShardRwLock::<ShardMap<K>>::enter_owned_reader(active, prev, lock.get_writer_flag())
+            {
+                let _owned_guard: OwnedShardReadGuard<'_> = OwnedShardReadGuard {
+                    counter: active,
+                    prev,
+                };
+                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+                if let Some(entry) =
+                    map_ref.get_by_hint_or_hash_with(token.slot_hint, hash, token.key(), eq_key)
+                {
+                    let decision: RateLimitDecision =
+                        policy.check_n_atomic(entry.get_state(), now_ns, 1);
+                    entry.touch(now_ns);
+                    return decision;
+                }
+                drop(_owned_guard);
+                return self.check_n_at_ns_insert(shard, hash, token.key(), now_ns, 1, K::clone);
+            }
+            ShardRwLock::<ShardMap<K>>::exit_owned_reader(active, prev);
+        }
+        self.check_n_at_ns_with(token.key(), now_ns, cost, |_: &K| hash, K::clone, eq_key)
+    }
+
+    /// Checks and consumes 1 unit for pre-hashed `key` using the embedded monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&PrehashedKey<K>` - Pre-hashed key token.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_prehashed(&self, key: &PrehashedKey<K>) -> RateLimitDecision
+    where
+        K: Clone,
+    {
+        self.check_prehashed_n_at_ns(key, self.get_clock().now_ns(), 1)
+    }
+
+    /// Checks and consumes 1 unit for pre-hashed `key` at monotonic timestamp `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&PrehashedKey<K>` - Pre-hashed key token.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_prehashed_at_ns(&self, key: &PrehashedKey<K>, now_ns: u64) -> RateLimitDecision
+    where
+        K: Clone,
+    {
+        self.check_prehashed_n_at_ns(key, now_ns, 1)
+    }
+
+    /// Checks and consumes `cost` units for pre-hashed `key` at monotonic timestamp `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&PrehashedKey<K>` - Pre-hashed key token.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `u64` - Number of quota units to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_prehashed_n_at_ns(
+        &self,
+        key: &PrehashedKey<K>,
+        now_ns: u64,
+        cost: u64,
+    ) -> RateLimitDecision
+    where
+        K: Clone,
+    {
+        self.check_prehashed_n_at_ns_with(key, now_ns, cost, |a: &K, b: &K| a == b)
+    }
+
+    /// Out-of-line fallback for a pre-hashed batch entry on seed mismatch, writer contention, or cold miss.
+    ///
+    /// # Arguments
+    ///
+    /// - `&PrehashedKey<K>` - Pre-hashed key token.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `bool` - Whether more keys follow and the batch reader guard should be resumed.
+    /// - `&mut BatchReaderGuard<'_>` - Active amortized Dekker reader guard.
+    /// - `E` - Fast key-equality predicate comparing two `&K` references.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Resolved admission decision.
+    #[cold]
+    #[inline(never)]
+    fn eval_prehashed_batch_fallback<E>(
+        &self,
+        tok: &PrehashedKey<K>,
+        now_ns: u64,
+        resume_after: bool,
+        batch_guard: &mut BatchReaderGuard<'_>,
+        eq_key: E,
+    ) -> RateLimitDecision
+    where
+        K: Clone,
+        E: Copy + Fn(&K, &K) -> bool,
+    {
+        batch_guard.pause();
+        let dec: RateLimitDecision = self.check_prehashed_n_at_ns_with(tok, now_ns, 1, eq_key);
+        if resume_after {
+            batch_guard.resume();
+        }
+        dec
+    }
+
+    /// Evaluates a slice of pre-hashed tokens inside an active batch reader epoch with hoisted policy dispatch
+    /// and direct `slot_hint` lookup.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&PrehashedKey<K>]` - Slice of pre-hashed key tokens.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `&mut BatchReaderGuard<'_>` - Active amortized Dekker reader guard.
+    /// - `&mut Vec<RateLimitDecision>` - Destination buffer with capacity `>= keys.len()`.
+    /// - `F` - Policy-specialized single-key atomic check closure.
+    /// - `E` - Fast key-equality predicate comparing two `&K` references.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn check_prehashed_batch_loop_with<F, E>(
+        &self,
+        keys: &[&PrehashedKey<K>],
+        now_ns: u64,
+        batch_guard: &mut BatchReaderGuard<'_>,
+        out: &mut Vec<RateLimitDecision>,
+        check_fast: F,
+        eq_key: E,
+    ) where
+        K: Clone,
+        F: Fn(&AtomicU64) -> RateLimitDecision,
+        E: Copy + Fn(&K, &K) -> bool,
+    {
+        let expected_seed: u64 = self.get_hasher().get_seed();
+        let shards: &[KeyedShard<K>] = self.get_shards();
+        let len: usize = keys.len();
+        let dst: *mut RateLimitDecision = out.as_mut_ptr();
+        let mut i: usize = 0;
+        while i < len {
+            let next_pf: usize = i + BATCH_ENTRY_PREFETCH;
+            if next_pf < len {
+                let pf_tok: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf) };
+                if pf_tok.limiter_seed == expected_seed {
+                    unsafe {
+                        ShardMap::<K>::prefetch_l1(shards.as_ptr().add(pf_tok.shard_idx));
+                    }
+                }
+            }
+            let tok: &PrehashedKey<K> = unsafe { keys.get_unchecked(i) };
+            let entry_opt: Option<&KeyEntry> = if tok.limiter_seed == expected_seed {
+                let lock: &ShardRwLock<ShardMap<K>> =
+                    unsafe { shards.get_unchecked(tok.shard_idx) }.get_map();
+                if lock.get_writer_flag().load(Ordering::Relaxed) == 0 {
+                    let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+                    map_ref.get_by_hint_or_hash_with(tok.slot_hint, tok.hash, tok.key(), eq_key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let decision: RateLimitDecision = if let Some(entry) = entry_opt {
+                let dec: RateLimitDecision = check_fast(entry.get_state());
+                entry.touch(now_ns);
+                dec
+            } else {
+                self.eval_prehashed_batch_fallback(tok, now_ns, i + 1 < len, batch_guard, eq_key)
+            };
+            unsafe {
+                dst.add(i).write(decision);
+            }
+            i += 1;
+        }
+        unsafe {
+            out.set_len(len);
+        }
+    }
+
+    /// Internal batch evaluation for pre-hashed keys with hoisted policy dispatch and 2-stage hinted prefetching.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&PrehashedKey<K>]` - Slice of pre-hashed key tokens.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
+    /// - `E` - Fast key-equality predicate comparing two `&K` references.
+    fn check_prehashed_batch_at_ns_into_with<E>(
+        &self,
+        keys: &[&PrehashedKey<K>],
+        now_ns: u64,
+        out: &mut Vec<RateLimitDecision>,
+        eq_key: E,
+    ) where
+        K: Clone,
+        E: Copy + Fn(&K, &K) -> bool,
+    {
+        out.clear();
+        let len: usize = keys.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
+        let owned: bool = if reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid {
+            true
+        } else {
+            reader_slot
+                .get_owner_tid()
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        };
+        if !owned {
+            for &tok in keys {
+                out.push(self.check_prehashed_n_at_ns_with(tok, now_ns, 1, eq_key));
+            }
+            return;
+        }
+        let policy: &RateLimitPolicy = self.get_policy_ref();
+        let mut batch_guard: BatchReaderGuard<'_> =
+            BatchReaderGuard::acquire(reader_slot.get_active());
+        match policy {
+            RateLimitPolicy::Gcra(cfg) => {
+                let burst_offset_u128: u128 = cfg.get_burst_offset_ns();
+                if burst_offset_u128 <= u64::MAX as u128 {
+                    let burst_offset: u64 = burst_offset_u128 as u64;
+                    let increment: u64 = cfg.get_emission_interval_ns();
+                    let max_used_before: u64 = burst_offset - increment;
+                    let idle_tat: u64 = now_ns.saturating_add(increment);
+                    self.check_prehashed_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| {
+                            GcraCell::check_one_batch_atomic(
+                                atomic,
+                                cfg,
+                                now_ns,
+                                burst_offset,
+                                increment,
+                                max_used_before,
+                                idle_tat,
+                            )
+                        },
+                        eq_key,
+                    );
+                } else {
+                    self.check_prehashed_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| GcraCell::check_n_atomic(atomic, cfg, now_ns, 1),
+                        eq_key,
+                    );
+                }
+            }
+            RateLimitPolicy::FixedWindow(cfg) => {
+                let window_ns: u64 = cfg.get_window_ns();
+                let cur_win_full: u64 = cfg.div_window(now_ns);
+                let cur_win_low: u64 = cur_win_full & cfg.get_window_mask();
+                let win_prefix: u64 = cur_win_low << cfg.get_count_bits();
+                let base_rem_ns: u64 = window_ns - (now_ns - cur_win_full.wrapping_mul(window_ns));
+                self.check_prehashed_batch_loop_with(
+                    keys,
+                    now_ns,
+                    &mut batch_guard,
+                    out,
+                    |atomic: &AtomicU64| {
+                        FixedWindowCell::check_one_batch_atomic(
+                            atomic,
+                            cfg,
+                            now_ns,
+                            win_prefix,
+                            base_rem_ns,
+                        )
+                    },
+                    eq_key,
+                );
+            }
+            RateLimitPolicy::TokenBucket(cfg) => {
+                if cfg.get_step_tokens() == 1 {
+                    let step_ns: u64 = cfg.get_step_ns();
+                    let (cur_step_full, base_rem_ns): (u64, u64) = if step_ns == 1 {
+                        (now_ns, 1)
+                    } else {
+                        let q: u64 = cfg.div_step_ns(now_ns);
+                        (q, step_ns - (now_ns - q.wrapping_mul(step_ns)))
+                    };
+                    let cur_step_shifted: u64 = cur_step_full << cfg.get_token_bits();
+                    self.check_prehashed_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| {
+                            TokenBucketCell::check_one_batch_atomic(
+                                atomic,
+                                cfg,
+                                now_ns,
+                                cur_step_shifted,
+                                base_rem_ns,
+                            )
+                        },
+                        eq_key,
+                    );
+                } else {
+                    self.check_prehashed_batch_loop_with(
+                        keys,
+                        now_ns,
+                        &mut batch_guard,
+                        out,
+                        |atomic: &AtomicU64| {
+                            TokenBucketCell::check_n_atomic(atomic, cfg, now_ns, 1)
+                        },
+                        eq_key,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Checks and consumes 1 unit for each pre-hashed key in `keys` at `now_ns` into reusable `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&PrehashedKey<K>]` - Slice of pre-hashed key tokens.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
+    #[inline]
+    pub fn check_prehashed_batch_at_ns_into(
+        &self,
+        keys: &[&PrehashedKey<K>],
+        now_ns: u64,
+        out: &mut Vec<RateLimitDecision>,
+    ) where
+        K: Clone,
+    {
+        self.check_prehashed_batch_at_ns_into_with(keys, now_ns, out, |a: &K, b: &K| a == b);
     }
 
     /// Checks and consumes 1 unit for each key in `keys` using a single monotonic clock read.
@@ -4686,9 +5333,79 @@ impl KeyedRateLimiter<InlineKey> {
             keys,
             now_ns,
             out,
-            |q: &str| self.get_hasher().hash_str(q),
+            (
+                |q: &str| self.get_hasher().hash_str(q),
+                |a: &str, b: &str| self.get_hasher().hash_str_pair(a, b),
+            ),
             InlineKey::from_str_slice,
             |stored: &InlineKey, query: &str| stored.eq_bytes(query.as_bytes()),
         );
+    }
+
+    /// Pre-hashes a `&str` into a compact SSO [`PrehashedKey<InlineKey>`] token with a snapshot slot hint.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Borrowed UTF-8 key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `PrehashedKey<InlineKey>` - Pre-hashed inline key token.
+    #[inline]
+    pub fn prehash_str(&self, key: &str) -> PrehashedKey<InlineKey> {
+        let hash: u64 = self.get_hasher().hash_str(key);
+        let shard_idx: usize = ((hash >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
+        let shard: &KeyedShard<InlineKey> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        let (tid, reader_slot): (u64, &ReaderSlot<InlineKey>) = self.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<InlineKey>> =
+            shard.read_map(reader_slot, self.get_overflow_readers(), tid);
+        let slot_hint: u32 =
+            guard.find_slot_hint_with(hash, key, |stored: &InlineKey, query: &str| {
+                stored.eq_bytes(query.as_bytes())
+            });
+        drop(guard);
+        PrehashedKey {
+            hash,
+            shard_idx,
+            limiter_seed: self.get_hasher().get_seed(),
+            slot_hint,
+            key: InlineKey::from_str_slice(key),
+        }
+    }
+
+    /// Checks and consumes 1 unit for a pre-hashed [`InlineKey`] token at `now_ns` with zero hashing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&PrehashedKey<InlineKey>` - Pre-hashed inline key token.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and nanosecond timings.
+    #[inline(always)]
+    pub fn check_prehashed_str_at_ns(
+        &self,
+        key: &PrehashedKey<InlineKey>,
+        now_ns: u64,
+    ) -> RateLimitDecision {
+        self.check_prehashed_n_at_ns_with(key, now_ns, 1, InlineKey::eq_inline)
+    }
+
+    /// Checks and consumes 1 unit for each pre-hashed [`InlineKey`] token in `keys` at `now_ns` into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&PrehashedKey<InlineKey>]` - Slice of pre-hashed inline key tokens.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in key order.
+    #[inline]
+    pub fn check_prehashed_str_batch_at_ns_into(
+        &self,
+        keys: &[&PrehashedKey<InlineKey>],
+        now_ns: u64,
+        out: &mut Vec<RateLimitDecision>,
+    ) {
+        self.check_prehashed_batch_at_ns_into_with(keys, now_ns, out, InlineKey::eq_inline);
     }
 }

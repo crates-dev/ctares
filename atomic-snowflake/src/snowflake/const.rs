@@ -68,6 +68,22 @@ pub(crate) const SWAR_QUAD_MASK: u64 = 0x0000_FFFF_0000_FFFF;
 /// Radix multiplier `10^8` for combining 8-digit SWAR decimal chunks.
 pub(crate) const POW10_8: u64 = 100_000_000;
 
+/// Radix multiplier `10^16` for parallel extraction of leading 1..=4 Snowflake decimal digits.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const POW10_16: u64 = 10_000_000_000_000_000;
+
+/// Exact NEON `vqdmulhq_s32` magic multiplier for `x / 10_000` (`>> 13`, valid for `0..10^8`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_DIV_10000_MAGIC: i32 = 1_759_218_605;
+
+/// Exact NEON `vqdmulhq_s16` magic multiplier for `y / 100` (`>> 4`, valid for `0..10_000`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_DIV_100_MAGIC: i16 = 5_243;
+
+/// Exact NEON `vqdmulhq_s16` magic multiplier for `p / 10` (`>> 0`, valid for `0..100`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_DIV_10_MAGIC: i16 = 3_277;
+
 /// Base62 ASCII decoding table (`0xff` marks invalid bytes).
 pub(crate) const BASE62_DECODE: [u8; 256] = {
     let mut table: [u8; 256] = [0xff; 256];

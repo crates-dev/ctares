@@ -156,7 +156,7 @@ pub struct ThreadPool {
 }
 
 /// Reusable batched task submitter amortizing one worker ring publish across many closures
-/// without per-call iterator allocation or atomic synchronization.
+/// using stack-resident raw write pointers on 4-worker pools.
 pub struct ProducerBatch<'a, F: RecoverableFunction> {
     /// Target shared pool queue receiving flushed worker chunks.
     pub(crate) queue: &'a SharedQueue,
@@ -164,12 +164,20 @@ pub struct ProducerBatch<'a, F: RecoverableFunction> {
     pub(crate) tid: usize,
     /// Configured number of worker slots (`0` for zero-worker pools).
     pub(crate) worker_count: usize,
-    /// Maximum jobs buffered per worker before automatic ring flush (`>= 1`).
+    /// Maximum jobs buffered per worker chunk before automatic ring flush (`>= 1`).
     pub(crate) chunk_size: usize,
-    /// Next worker slot index targeted by round-robin `push`.
+    /// Inline raw write pointers for the 4-worker zero-indirection fast path (`null` when unused).
+    pub(crate) fast_ptrs: [*mut F; 4],
+    /// Inline owned vectors backing `fast_ptrs` on the 4-worker fast path.
+    pub(crate) fast_vecs: [Vec<F>; 4],
+    /// Current round-robin worker lane (`0..worker_count`) on the general path.
     pub(crate) next_slot: usize,
-    /// Total number of jobs accepted via this batch handle.
+    /// Packed 4-worker cursor (`row * 4 + slot`, `0..fast_limit4`) on the 4-worker fast path.
+    pub(crate) fast_cursor: usize,
+    /// Packed flush threshold (`chunk_size * 4`, or `0` when the 4-worker fast path is disabled).
+    pub(crate) fast_limit4: usize,
+    /// Total jobs already flushed (plus general-path buffered jobs when `fast_limit4 == 0`).
     pub(crate) submitted: usize,
-    /// Per-worker staging vectors eliminating cross-worker stripe contention.
+    /// General per-worker staging vectors used when `worker_count != 4`.
     pub(crate) buckets: Vec<Vec<F>>,
 }

@@ -274,7 +274,7 @@ impl UuidV7 {
     /// - `UuidV7` - First UUIDv7 to encode into `dst[0..36]`.
     /// - `UuidV7` - Second UUIDv7 to encode into `dst[36..72]`.
     /// - `*mut u8` - Destination pointer with at least `72` writable bytes.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", debug_assertions))]
     #[inline(always)]
     unsafe fn encode_pair_avx2(first: UuidV7, second: UuidV7, dst: *mut u8) {
         let b0: [u8; 16] = first.to_bytes();
@@ -445,6 +445,185 @@ impl UuidV7 {
         }
     }
 
+    /// Encodes a slice of UUIDv7s contiguously on x86_64 AVX2 with hoisted constants and 4-ID ILP unrolling.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[UuidV7]` - Non-empty slice of UUIDv7s to encode.
+    /// - `*mut u8` - Destination pointer with at least `ids.len() * UUID_STR_LEN` writable bytes.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode_batch_avx2(ids: &[UuidV7], mut dst: *mut u8) {
+        let mask0f: __m256i = _mm256_set1_epi8(0x0f);
+        let lut: __m256i = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(HEX_LOWER_ALPHABET.as_ptr().cast())
+        });
+        let shuf0: __m256i =
+            _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(UUID_ENC_SHUF0.as_ptr().cast()) });
+        let hyp0: __m256i = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(UUID_ENC_HYPHEN0.as_ptr().cast())
+        });
+        let shuf1a: __m256i = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(UUID_ENC_SHUF1_A_X86.as_ptr().cast())
+        });
+        let shuf1b: __m256i = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(UUID_ENC_SHUF1_B_X86.as_ptr().cast())
+        });
+        let hyp1: __m256i = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(UUID_ENC_HYPHEN1.as_ptr().cast())
+        });
+        let len: usize = ids.len();
+        let mut idx: usize = 0;
+        while idx + 3 < len {
+            let b0: [u8; 16] = unsafe { ids.get_unchecked(idx) }.to_bytes();
+            let b1: [u8; 16] = unsafe { ids.get_unchecked(idx + 1) }.to_bytes();
+            let b2: [u8; 16] = unsafe { ids.get_unchecked(idx + 2) }.to_bytes();
+            let b3: [u8; 16] = unsafe { ids.get_unchecked(idx + 3) }.to_bytes();
+            let va: __m256i = unsafe {
+                _mm256_set_m128i(
+                    _mm_loadu_si128(b1.as_ptr().cast::<__m128i>()),
+                    _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()),
+                )
+            };
+            let vb: __m256i = unsafe {
+                _mm256_set_m128i(
+                    _mm_loadu_si128(b3.as_ptr().cast::<__m128i>()),
+                    _mm_loadu_si128(b2.as_ptr().cast::<__m128i>()),
+                )
+            };
+            let hi_a: __m256i =
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(va, 4), mask0f));
+            let lo_a: __m256i = _mm256_shuffle_epi8(lut, _mm256_and_si256(va, mask0f));
+            let hi_b: __m256i =
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(vb, 4), mask0f));
+            let lo_b: __m256i = _mm256_shuffle_epi8(lut, _mm256_and_si256(vb, mask0f));
+            let hex0_a: __m256i = _mm256_unpacklo_epi8(hi_a, lo_a);
+            let hex1_a: __m256i = _mm256_unpackhi_epi8(hi_a, lo_a);
+            let hex0_b: __m256i = _mm256_unpacklo_epi8(hi_b, lo_b);
+            let hex1_b: __m256i = _mm256_unpackhi_epi8(hi_b, lo_b);
+            let out0_a: __m256i = _mm256_or_si256(_mm256_shuffle_epi8(hex0_a, shuf0), hyp0);
+            let out1_a: __m256i = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_shuffle_epi8(hex0_a, shuf1a),
+                    _mm256_shuffle_epi8(hex1_a, shuf1b),
+                ),
+                hyp1,
+            );
+            let out0_b: __m256i = _mm256_or_si256(_mm256_shuffle_epi8(hex0_b, shuf0), hyp0);
+            let out1_b: __m256i = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_shuffle_epi8(hex0_b, shuf1a),
+                    _mm256_shuffle_epi8(hex1_b, shuf1b),
+                ),
+                hyp1,
+            );
+            unsafe {
+                _mm_storeu_si128(dst.cast::<__m128i>(), _mm256_castsi256_si128(out0_a));
+                _mm_storeu_si128(
+                    dst.add(16).cast::<__m128i>(),
+                    _mm256_castsi256_si128(out1_a),
+                );
+                let tail0: u32 =
+                    _mm_cvtsi128_si32(_mm_srli_si128(_mm256_castsi256_si128(hex1_a), 12)) as u32;
+                dst.add(32).cast::<u32>().write_unaligned(tail0);
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN).cast::<__m128i>(),
+                    _mm256_extracti128_si256::<1>(out0_a),
+                );
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN + 16).cast::<__m128i>(),
+                    _mm256_extracti128_si256::<1>(out1_a),
+                );
+                let tail1: u32 =
+                    _mm_cvtsi128_si32(_mm_srli_si128(_mm256_extracti128_si256::<1>(hex1_a), 12))
+                        as u32;
+                dst.add(UUID_STR_LEN + 32)
+                    .cast::<u32>()
+                    .write_unaligned(tail1);
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN * 2).cast::<__m128i>(),
+                    _mm256_castsi256_si128(out0_b),
+                );
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN * 2 + 16).cast::<__m128i>(),
+                    _mm256_castsi256_si128(out1_b),
+                );
+                let tail2: u32 =
+                    _mm_cvtsi128_si32(_mm_srli_si128(_mm256_castsi256_si128(hex1_b), 12)) as u32;
+                dst.add(UUID_STR_LEN * 2 + 32)
+                    .cast::<u32>()
+                    .write_unaligned(tail2);
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN * 3).cast::<__m128i>(),
+                    _mm256_extracti128_si256::<1>(out0_b),
+                );
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN * 3 + 16).cast::<__m128i>(),
+                    _mm256_extracti128_si256::<1>(out1_b),
+                );
+                let tail3: u32 =
+                    _mm_cvtsi128_si32(_mm_srli_si128(_mm256_extracti128_si256::<1>(hex1_b), 12))
+                        as u32;
+                dst.add(UUID_STR_LEN * 3 + 32)
+                    .cast::<u32>()
+                    .write_unaligned(tail3);
+                dst = dst.add(UUID_STR_LEN * 4);
+            }
+            idx += 4;
+        }
+        while idx + 1 < len {
+            let b0: [u8; 16] = unsafe { ids.get_unchecked(idx) }.to_bytes();
+            let b1: [u8; 16] = unsafe { ids.get_unchecked(idx + 1) }.to_bytes();
+            let v: __m256i = unsafe {
+                _mm256_set_m128i(
+                    _mm_loadu_si128(b1.as_ptr().cast::<__m128i>()),
+                    _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()),
+                )
+            };
+            let hi_ch: __m256i =
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f));
+            let lo_ch: __m256i = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, mask0f));
+            let hex0: __m256i = _mm256_unpacklo_epi8(hi_ch, lo_ch);
+            let hex1: __m256i = _mm256_unpackhi_epi8(hi_ch, lo_ch);
+            let out0: __m256i = _mm256_or_si256(_mm256_shuffle_epi8(hex0, shuf0), hyp0);
+            let out1: __m256i = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_shuffle_epi8(hex0, shuf1a),
+                    _mm256_shuffle_epi8(hex1, shuf1b),
+                ),
+                hyp1,
+            );
+            unsafe {
+                _mm_storeu_si128(dst.cast::<__m128i>(), _mm256_castsi256_si128(out0));
+                _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm256_castsi256_si128(out1));
+                let tail0: u32 =
+                    _mm_cvtsi128_si32(_mm_srli_si128(_mm256_castsi256_si128(hex1), 12)) as u32;
+                dst.add(32).cast::<u32>().write_unaligned(tail0);
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN).cast::<__m128i>(),
+                    _mm256_extracti128_si256::<1>(out0),
+                );
+                _mm_storeu_si128(
+                    dst.add(UUID_STR_LEN + 16).cast::<__m128i>(),
+                    _mm256_extracti128_si256::<1>(out1),
+                );
+                let tail1: u32 =
+                    _mm_cvtsi128_si32(_mm_srli_si128(_mm256_extracti128_si256::<1>(hex1), 12))
+                        as u32;
+                dst.add(UUID_STR_LEN + 32)
+                    .cast::<u32>()
+                    .write_unaligned(tail1);
+                dst = dst.add(UUID_STR_LEN * 2);
+            }
+            idx += 2;
+        }
+        if idx < len {
+            unsafe {
+                ids.get_unchecked(idx).encode_into_ptr(dst);
+            }
+        }
+    }
+
     /// Encodes a slice of UUIDv7s contiguously into `out` (`ids.len() * 36` ASCII bytes) with a single reserve.
     ///
     /// # Arguments
@@ -463,7 +642,23 @@ impl UuidV7 {
         unsafe {
             Self::encode_batch_neon(ids, out.as_mut_ptr());
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+        {
+            if ids.len() >= 2 && Self::has_avx2() {
+                unsafe {
+                    Self::encode_batch_avx2(ids, out.as_mut_ptr());
+                }
+            } else {
+                let mut dst: *mut u8 = out.as_mut_ptr();
+                for &id in ids {
+                    unsafe {
+                        id.encode_into_ptr(dst);
+                        dst = dst.add(UUID_STR_LEN);
+                    }
+                }
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", debug_assertions))]
         {
             let mut dst: *mut u8 = out.as_mut_ptr();
             let mut idx: usize = 0;
@@ -485,7 +680,8 @@ impl UuidV7 {
             }
         }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        #[cfg(not(all(target_arch = "x86_64", not(debug_assertions))))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", debug_assertions)))]
         {
             let mut dst: *mut u8 = out.as_mut_ptr();
             for &id in ids {
@@ -1084,7 +1280,7 @@ impl UuidV7 {
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
             #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
-            if len >= 2 && is_x86_feature_detected!("avx2") {
+            if len >= 2 && Self::has_avx2() {
                 return unsafe { Self::parse_batch_avx2(inputs, out) };
             }
             for item in inputs {
@@ -1092,6 +1288,17 @@ impl UuidV7 {
             }
             Ok(())
         }
+    }
+
+    /// Detects runtime x86_64 AVX2 availability in release builds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the active x86_64 CPU supports AVX2 instructions.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[inline(always)]
+    fn has_avx2() -> bool {
+        is_x86_feature_detected!("avx2")
     }
 
     /// Decodes 16 high-nibble and 16 low-nibble ASCII hex characters in NEON registers into a [`UuidV7`].

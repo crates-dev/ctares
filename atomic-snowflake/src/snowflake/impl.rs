@@ -673,6 +673,52 @@ impl SnowflakeId {
         }
     }
 
+    /// Writes the 1..=4 leading decimal digits of `top` (`0..=1844`) into `dst` and returns digit length.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Leading decimal prefix (`0..=1844`).
+    /// - `*mut u8` - Destination pointer with at least `4` writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of ASCII decimal digits written (`1..=4`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn write_top_digits_ptr(top: u32, dst: *mut u8) -> usize {
+        if top >= 1_000 {
+            let t_hi: usize = ((top * 5_243) >> 19) as usize;
+            let t_lo: usize = (top as usize) - t_hi * 100;
+            unsafe {
+                let table: *const u16 = DEC_PAIRS_U16.as_ptr();
+                dst.cast::<u16>().write_unaligned(*table.add(t_hi));
+                dst.add(2).cast::<u16>().write_unaligned(*table.add(t_lo));
+            }
+            4
+        } else if top >= 100 {
+            let t_hi: usize = ((top * 5_243) >> 19) as usize;
+            let t_lo: usize = (top as usize) - t_hi * 100;
+            unsafe {
+                dst.write(ASCII_ZERO_BYTE + (t_hi as u8));
+                dst.add(1)
+                    .cast::<u16>()
+                    .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(t_lo));
+            }
+            3
+        } else if top >= 10 {
+            unsafe {
+                dst.cast::<u16>()
+                    .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(top as usize));
+            }
+            2
+        } else {
+            unsafe {
+                dst.write(ASCII_ZERO_BYTE + (top as u8));
+            }
+            1
+        }
+    }
+
     /// Formats `value` directly into `dst` (up to `U64_MAX_DEC_LEN` bytes) and returns the digit length.
     ///
     /// # Arguments
@@ -690,37 +736,7 @@ impl SnowflakeId {
             let lo8: u32 = (value - q1 * 100_000_000) as u32;
             let top: u32 = (q1 / 100_000_000) as u32;
             let mid8: u32 = (q1 - u64::from(top) * 100_000_000) as u32;
-            let top_len: usize = if top >= 1_000 {
-                let t_hi: usize = ((top * 5_243) >> 19) as usize;
-                let t_lo: usize = (top as usize) - t_hi * 100;
-                unsafe {
-                    let table: *const u16 = DEC_PAIRS_U16.as_ptr();
-                    dst.cast::<u16>().write_unaligned(*table.add(t_hi));
-                    dst.add(2).cast::<u16>().write_unaligned(*table.add(t_lo));
-                }
-                4
-            } else if top >= 100 {
-                let t_hi: usize = ((top * 5_243) >> 19) as usize;
-                let t_lo: usize = (top as usize) - t_hi * 100;
-                unsafe {
-                    dst.write(ASCII_ZERO_BYTE + (t_hi as u8));
-                    dst.add(1)
-                        .cast::<u16>()
-                        .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(t_lo));
-                }
-                3
-            } else if top >= 10 {
-                unsafe {
-                    dst.cast::<u16>()
-                        .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(top as usize));
-                }
-                2
-            } else {
-                unsafe {
-                    dst.write(ASCII_ZERO_BYTE + (top as u8));
-                }
-                1
-            };
+            let top_len: usize = unsafe { Self::write_top_digits_ptr(top, dst) };
             unsafe {
                 Self::write_8_digits_ptr(mid8, dst.add(top_len));
                 Self::write_8_digits_ptr(lo8, dst.add(top_len + 8));
@@ -775,6 +791,156 @@ impl SnowflakeId {
         unsafe { Self::format_u64_into_ptr(self.as_u64(), dst.as_mut_ptr()) }
     }
 
+    /// Converts two 16-digit `(mid8, lo8)` pairs into two 16-byte ASCII NEON vectors with zero LUT lookups.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - Packed `(lo8 << 32) | mid8` words for ID `a` and ID `b`.
+    /// - `(int32x4_t, uint32x4_t)` - Broadcast `(NEON_DIV_10000_MAGIC, 10_000)` vectors.
+    /// - `(int16x8_t, uint16x8_t)` - Broadcast `(NEON_DIV_100_MAGIC, 100)` vectors.
+    /// - `(int16x8_t, uint16x8_t, uint8x16_t)` - Broadcast `(NEON_DIV_10_MAGIC, 10, b'0')` vectors.
+    ///
+    /// # Returns
+    ///
+    /// - `(uint8x16_t, uint8x16_t)` - Lower 16 ASCII decimal digits for ID `a` and ID `b`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn format_16_digits_pair_neon(
+        packed: (u64, u64),
+        div10000: (int32x4_t, uint32x4_t),
+        div100: (int16x8_t, uint16x8_t),
+        div10: (int16x8_t, uint16x8_t, uint8x16_t),
+    ) -> (uint8x16_t, uint8x16_t) {
+        let (packed_a, packed_b): (u64, u64) = packed;
+        let (m10000, v10000): (int32x4_t, uint32x4_t) = div10000;
+        let (m100, v100): (int16x8_t, uint16x8_t) = div100;
+        let (m10, v10, v30): (int16x8_t, uint16x8_t, uint8x16_t) = div10;
+        unsafe {
+            let v8: uint32x4_t =
+                vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(packed_a), vcreate_u64(packed_b)));
+            let hi4: uint32x4_t = vshrq_n_u32::<13>(vreinterpretq_u32_s32(vqdmulhq_s32(
+                vreinterpretq_s32_u32(v8),
+                m10000,
+            )));
+            let lo4: uint32x4_t = vmlsq_u32(v8, hi4, v10000);
+            let h16: uint16x4_t = vmovn_u32(hi4);
+            let l16: uint16x4_t = vmovn_u32(lo4);
+            let chunks4: uint16x8_t = vcombine_u16(vzip1_u16(h16, l16), vzip2_u16(h16, l16));
+            let p_hi: uint16x8_t = vshrq_n_u16::<4>(vreinterpretq_u16_s16(vqdmulhq_s16(
+                vreinterpretq_s16_u16(chunks4),
+                m100,
+            )));
+            let p_lo: uint16x8_t = vmlsq_u16(chunks4, p_hi, v100);
+            let pairs_a: uint16x8_t = vzip1q_u16(p_hi, p_lo);
+            let pairs_b: uint16x8_t = vzip2q_u16(p_hi, p_lo);
+            let tens_a: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_s16(vreinterpretq_s16_u16(pairs_a), m10));
+            let tens_b: uint16x8_t =
+                vreinterpretq_u16_s16(vqdmulhq_s16(vreinterpretq_s16_u16(pairs_b), m10));
+            let ones_a: uint16x8_t = vmlsq_u16(pairs_a, tens_a, v10);
+            let ones_b: uint16x8_t = vmlsq_u16(pairs_b, tens_b, v10);
+            let ascii_a: uint8x16_t =
+                vaddq_u8(vreinterpretq_u8_u16(vsliq_n_u16::<8>(tens_a, ones_a)), v30);
+            let ascii_b: uint8x16_t =
+                vaddq_u8(vreinterpretq_u8_u16(vsliq_n_u16::<8>(tens_b, ones_b)), v30);
+            (ascii_a, ascii_b)
+        }
+    }
+
+    /// Formats a slice of Snowflake IDs on ARM64 NEON via 4-way ILP vectorized reciprocal division
+    /// (`vqdmulhq_s32` / `vqdmulhq_s16` / `vsliq_n_u16`), writing `<id>\n` lines with zero LUT lookups.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[SnowflakeId]` - Non-empty slice of Snowflake IDs to format.
+    /// - `*mut u8` - Destination pointer with at least `ids.len() * (U64_MAX_DEC_LEN + 1)` writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `*mut u8` - End cursor pointer after the final written newline byte.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn format_batch_neon(ids: &[SnowflakeId], mut cursor: *mut u8) -> *mut u8 {
+        unsafe {
+            let m10000: int32x4_t = vdupq_n_s32(NEON_DIV_10000_MAGIC);
+            let v10000: uint32x4_t = vdupq_n_u32(10_000);
+            let m100: int16x8_t = vdupq_n_s16(NEON_DIV_100_MAGIC);
+            let v100: uint16x8_t = vdupq_n_u16(100);
+            let m10: int16x8_t = vdupq_n_s16(NEON_DIV_10_MAGIC);
+            let v10: uint16x8_t = vdupq_n_u16(10);
+            let v30: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
+            let len: usize = ids.len();
+            let mut idx: usize = 0;
+            while idx + 3 < len {
+                let a: u64 = ids.get_unchecked(idx).as_u64();
+                let b: u64 = ids.get_unchecked(idx + 1).as_u64();
+                let c: u64 = ids.get_unchecked(idx + 2).as_u64();
+                let d: u64 = ids.get_unchecked(idx + 3).as_u64();
+                if (a >= POW10_16) & (b >= POW10_16) & (c >= POW10_16) & (d >= POW10_16) {
+                    let q1_a: u64 = a / POW10_8;
+                    let top_a: u32 = (a / POW10_16) as u32;
+                    let lo8_a: u64 = a - q1_a * POW10_8;
+                    let mid8_a: u64 = q1_a - u64::from(top_a) * POW10_8;
+                    let q1_b: u64 = b / POW10_8;
+                    let top_b: u32 = (b / POW10_16) as u32;
+                    let lo8_b: u64 = b - q1_b * POW10_8;
+                    let mid8_b: u64 = q1_b - u64::from(top_b) * POW10_8;
+                    let q1_c: u64 = c / POW10_8;
+                    let top_c: u32 = (c / POW10_16) as u32;
+                    let lo8_c: u64 = c - q1_c * POW10_8;
+                    let mid8_c: u64 = q1_c - u64::from(top_c) * POW10_8;
+                    let q1_d: u64 = d / POW10_8;
+                    let top_d: u32 = (d / POW10_16) as u32;
+                    let lo8_d: u64 = d - q1_d * POW10_8;
+                    let mid8_d: u64 = q1_d - u64::from(top_d) * POW10_8;
+                    let (ascii_a, ascii_b): (uint8x16_t, uint8x16_t) =
+                        Self::format_16_digits_pair_neon(
+                            (mid8_a | (lo8_a << 32), mid8_b | (lo8_b << 32)),
+                            (m10000, v10000),
+                            (m100, v100),
+                            (m10, v10, v30),
+                        );
+                    let (ascii_c, ascii_d): (uint8x16_t, uint8x16_t) =
+                        Self::format_16_digits_pair_neon(
+                            (mid8_c | (lo8_c << 32), mid8_d | (lo8_d << 32)),
+                            (m10000, v10000),
+                            (m100, v100),
+                            (m10, v10, v30),
+                        );
+                    let len_a: usize = Self::write_top_digits_ptr(top_a, cursor);
+                    vst1q_u8(cursor.add(len_a), ascii_a);
+                    cursor.add(len_a + 16).write(b'\n');
+                    cursor = cursor.add(len_a + 17);
+                    let len_b: usize = Self::write_top_digits_ptr(top_b, cursor);
+                    vst1q_u8(cursor.add(len_b), ascii_b);
+                    cursor.add(len_b + 16).write(b'\n');
+                    cursor = cursor.add(len_b + 17);
+                    let len_c: usize = Self::write_top_digits_ptr(top_c, cursor);
+                    vst1q_u8(cursor.add(len_c), ascii_c);
+                    cursor.add(len_c + 16).write(b'\n');
+                    cursor = cursor.add(len_c + 17);
+                    let len_d: usize = Self::write_top_digits_ptr(top_d, cursor);
+                    vst1q_u8(cursor.add(len_d), ascii_d);
+                    cursor.add(len_d + 16).write(b'\n');
+                    cursor = cursor.add(len_d + 17);
+                    idx += 4;
+                    continue;
+                }
+                break;
+            }
+            while idx < len {
+                let id: u64 = ids.get_unchecked(idx).as_u64();
+                let n: usize = Self::format_u64_into_ptr(id, cursor);
+                cursor.add(n).write(b'\n');
+                cursor = cursor.add(n + 1);
+                idx += 1;
+            }
+        }
+        cursor
+    }
+
     /// Formats a slice of Snowflake IDs into newline-delimited decimal ASCII bytes in `out` with a single reserve.
     ///
     /// # Arguments
@@ -790,17 +956,23 @@ impl SnowflakeId {
         }
         out.reserve(len * (U64_MAX_DEC_LEN + 1));
         let base: *mut u8 = out.as_mut_ptr();
-        let mut cursor: *mut u8 = base;
-        let mut idx: usize = 0;
-        while idx < len {
-            let id: u64 = unsafe { ids.get_unchecked(idx) }.as_u64();
-            unsafe {
-                let n: usize = Self::format_u64_into_ptr(id, cursor);
-                cursor.add(n).write(b'\n');
-                cursor = cursor.add(n + 1);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let cursor: *mut u8 = unsafe { Self::format_batch_neon(ids, base) };
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let cursor: *mut u8 = {
+            let mut ptr: *mut u8 = base;
+            let mut idx: usize = 0;
+            while idx < len {
+                let id: u64 = unsafe { ids.get_unchecked(idx) }.as_u64();
+                unsafe {
+                    let n: usize = Self::format_u64_into_ptr(id, ptr);
+                    ptr.add(n).write(b'\n');
+                    ptr = ptr.add(n + 1);
+                }
+                idx += 1;
             }
-            idx += 1;
-        }
+            ptr
+        };
         let written: usize = (cursor as usize) - (base as usize);
         unsafe {
             out.set_len(written);
