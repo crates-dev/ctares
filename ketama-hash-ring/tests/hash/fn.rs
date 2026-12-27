@@ -1174,3 +1174,34 @@ fn test_round58_large_eytzinger_clears_radix_inline_coverage() {
         assert_eq!(ring.get(k), Some(&42));
     }
 }
+
+#[test]
+fn test_round64_inline_keys_late_length_mismatch_coverage() {
+    let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::new(128);
+    for i in 0..16usize {
+        ring.add_node(format!("r64-node-{i:02}"), i);
+    }
+    let mut keys: Vec<Vec<u8>> = (0..44usize)
+        .map(|i: usize| format!("r64-uniform-len24-k-{i:04}").into_bytes())
+        .collect();
+    keys[37] = b"short".to_vec();
+    let res: Vec<Option<&usize>> = ring.get_batch(&keys);
+    assert_eq!(res.len(), keys.len());
+    for (idx, k) in keys.iter().enumerate() {
+        assert_eq!(res[idx], ring.get(k));
+    }
+    let short_flat: Vec<Option<&usize>> =
+        ring.get_nodes_flat_batch(b"abcd1234efgh5678", &[0, 8, 16]);
+    assert_eq!(short_flat[0], ring.get(b"abcd1234"));
+    assert_eq!(short_flat[1], ring.get(b"efgh5678"));
+    let no_inline_nodes: Vec<(String, usize, usize)> = (0..4_100usize)
+        .map(|i: usize| (format!("u-flat-{i:04}"), i, 1))
+        .collect();
+    let no_inline_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(1, no_inline_nodes);
+    let flat_data: Vec<u8> = b"r64-uniform-len24-k-0000r64-uniform-len24-k-0001".to_vec();
+    let flat_res: Vec<Option<&usize>> =
+        no_inline_ring.get_nodes_flat_batch(&flat_data, &[0, 24, 48]);
+    assert_eq!(flat_res[0], no_inline_ring.get(&flat_data[..24]));
+    assert_eq!(flat_res[1], no_inline_ring.get(&flat_data[24..]));
+}

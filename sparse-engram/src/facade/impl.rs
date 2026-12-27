@@ -625,11 +625,7 @@ impl TextSparseRouter {
             return (vec![Vec::new(); queries.len()], ComputeBackend::CpuSingle);
         }
         let encoder: SdrEncoder = self.get_encoder();
-        let mut acc: TextFeatureAcc = encoder.new_text_acc();
-        let encoded: Vec<Sdr> = queries
-            .iter()
-            .map(|query: &&str| encoder.encode_text_with_acc(query, &mut acc))
-            .collect();
+        let encoded: Vec<Sdr> = encoder.encode_text_batch_with_tls(queries);
         let query_refs: Vec<&Sdr> = encoded.iter().collect();
         let effective_min: usize = usize::from(min_overlap.max(FACADE_MIN_OVERLAP_FLOOR));
         let (rows, backend): (Vec<Vec<BitOverlap>>, ComputeBackend) =

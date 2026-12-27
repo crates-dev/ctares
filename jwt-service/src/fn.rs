@@ -4614,48 +4614,36 @@ unsafe fn sha256_block_shared_w01_single_aarch64(
     }
 }
 
-/// Computes single-stream HMAC-SHA256 for an HS256 JWT signing input using the precomputed 8-round header prefix state and zero-stack NEON tail padding.
+/// Finishes remaining 64-byte blocks, zero-stack NEON SHA-256 tail padding, and outer HMAC compression on ARMv8 `sha2`.
 ///
 /// # Arguments
 ///
-/// - `&[u32; 8]` - Precomputed inner midstate `SHA256(key ^ ipad)`.
-/// - `&Sha256W01Pre` - Precomputed 8-round state for `HS256_HEADER_PREFIX[0..32]`.
+/// - `(uint32x4_t, uint32x4_t)` - Running inner SHA-256 `(abcd, efgh)` state after absorbing `message[..start_off]`.
 /// - `&[u32; 8]` - Precomputed outer midstate `SHA256(key ^ opad)`.
-/// - `&[u8]` - Signing input guaranteed to start with `HS256_HEADER_PREFIX`.
+/// - `&[u8]` - Complete signing input (`len >= start_off`, `len >= 16`).
+/// - `usize` - Number of leading bytes already absorbed (`start_off % 64 == 0`).
+/// - `*const u32` - Pointer to `SHA256_K`.
 ///
 /// # Returns
 ///
 /// - `(uint32x4_t, uint32x4_t)` - Final HMAC-SHA256 `(abcd, efgh)` words.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
-#[inline]
-unsafe fn hmac_sha256_regs_hdr_aarch64(
-    inner_state: &[u32; 8],
-    hdr_w01_pre: &Sha256W01Pre,
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn hmac_sha256_finish_tail_aarch64(
+    state: (uint32x4_t, uint32x4_t),
     outer_state: &[u32; 8],
     message: &[u8],
+    start_off: usize,
+    k_ptr: *const u32,
 ) -> (uint32x4_t, uint32x4_t) {
     let len: usize = message.len();
-    if len < SHA256_BLOCK_LEN {
-        // SAFETY: Caller guarantees ARMv8 `sha2` support; short `< 64B` messages use the standard path.
-        return unsafe { hmac_sha256_regs_aarch64(inner_state, outer_state, message) };
-    }
-    // SAFETY: Caller guarantees ARMv8 `sha2` support, `len >= 64`, and `message[..32] == HS256_HEADER_PREFIX[..32]`.
+    let p: *const u8 = message.as_ptr();
+    let (mut abcd, mut efgh): (uint32x4_t, uint32x4_t) = state;
+    // SAFETY: Caller guarantees ARMv8 `sha2` support, `start_off <= len`, and `len >= 16`.
     unsafe {
-        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
-        let p: *const u8 = message.as_ptr();
-        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
-        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
-        let m2_0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.add(32))));
-        let m3_0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.add(48))));
-        let (mut abcd, mut efgh): (uint32x4_t, uint32x4_t) = sha256_block_shared_w01_single_aarch64(
-            (in_abcd, in_efgh),
-            *hdr_w01_pre,
-            m2_0,
-            m3_0,
-            k_ptr,
-        );
-        let mut off: usize = SHA256_BLOCK_LEN;
+        let mut off: usize = start_off;
         while off + SHA256_BLOCK_LEN <= len {
             (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, p.add(off), k_ptr);
             off += SHA256_BLOCK_LEN;
@@ -4713,6 +4701,79 @@ unsafe fn hmac_sha256_regs_hdr_aarch64(
     }
 }
 
+/// Computes single-stream HMAC-SHA256 for an HS256 JWT signing input (`len >= 64`) using the precomputed 8-round header prefix state and zero-stack NEON tail padding.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate `SHA256(key ^ ipad)`.
+/// - `&Sha256W01Pre` - Precomputed 8-round state for `HS256_HEADER_PREFIX[0..32]`.
+/// - `&[u32; 8]` - Precomputed outer midstate `SHA256(key ^ opad)`.
+/// - `&[u8]` - Signing input guaranteed to start with `HS256_HEADER_PREFIX` and have `len >= 64`.
+///
+/// # Returns
+///
+/// - `(uint32x4_t, uint32x4_t)` - Final HMAC-SHA256 `(abcd, efgh)` words.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline]
+unsafe fn hmac_sha256_regs_hdr_aarch64(
+    inner_state: &[u32; 8],
+    hdr_w01_pre: &Sha256W01Pre,
+    outer_state: &[u32; 8],
+    message: &[u8],
+) -> (uint32x4_t, uint32x4_t) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support, `message.len() >= 64`, and `message[..32] == HS256_HEADER_PREFIX[..32]`.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let p: *const u8 = message.as_ptr();
+        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+        let m2_0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.add(32))));
+        let m3_0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p.add(48))));
+        let state: (uint32x4_t, uint32x4_t) = sha256_block_shared_w01_single_aarch64(
+            (in_abcd, in_efgh),
+            *hdr_w01_pre,
+            m2_0,
+            m3_0,
+            k_ptr,
+        );
+        hmac_sha256_finish_tail_aarch64(state, outer_state, message, SHA256_BLOCK_LEN, k_ptr)
+    }
+}
+
+/// Computes and writes a 43-byte Base64URL HS256 signature starting from a pre-absorbed multi-block prefix midstate on ARMv8 `sha2`.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Inner midstate after absorbing `ipad` and `message[..prefix_byte_off]`.
+/// - `&[u32; 8]` - Precomputed outer midstate `SHA256(key ^ opad)`.
+/// - `&[u8]` - Complete signing input (`len >= prefix_byte_off`, `len >= 16`).
+/// - `usize` - Number of leading prefix bytes already absorbed (`prefix_byte_off % 64 == 0`).
+/// - `*mut u8` - Destination pointer holding at least 43 writable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(target_feature = "sha2", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline]
+pub(crate) unsafe fn hmac_sha256_b64_into_prefixed_aarch64(
+    prefix_inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+    prefix_byte_off: usize,
+    out_ptr: *mut u8,
+) {
+    // SAFETY: ARMv8 `sha2` is guaranteed on this target; caller guarantees 43 writable bytes at `out_ptr`.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let st: (uint32x4_t, uint32x4_t) = (
+            vld1q_u32(prefix_inner_state.as_ptr()),
+            vld1q_u32(prefix_inner_state.as_ptr().add(4)),
+        );
+        let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+            hmac_sha256_finish_tail_aarch64(st, outer_state, message, prefix_byte_off, k_ptr);
+        b64url_encode_sig_regs_into_aarch64(abcd, efgh, out_ptr);
+    }
+}
+
 /// Computes and writes a 43-byte Base64URL HS256 signature using the cached 8-round header prefix state.
 ///
 /// # Arguments
@@ -4741,13 +4802,14 @@ pub(crate) unsafe fn hmac_sha256_b64_into_hdr_aarch64(
     }
 }
 
-/// Verifies a 43-byte Base64URL HS256 signature in constant time using the cached 8-round header prefix state.
+/// Verifies a 43-byte Base64URL HS256 signature in constant time using a 2-block thread-local SHA-256 prefix midstate cache on ARMv8 `sha2`.
+///
+/// Reuses the cached block-0 midstate (`message[0..64]`) whenever the same issuer/header prefix recurs across
+/// tokens, and reuses the cached block-1 midstate (`message[0..128]`) when both leading SHA-256 blocks match.
 ///
 /// # Arguments
 ///
-/// - `&[u32; 8]` - Precomputed inner midstate.
-/// - `&Sha256W01Pre` - Precomputed 8-round state for `HS256_HEADER_PREFIX[0..32]`.
-/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&mut JwtTlsScratch` - Thread-local scratch buffer holding initialized HMAC states and prefix cache.
 /// - `&[u8]` - Signing input starting with `HS256_HEADER_PREFIX`.
 /// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature.
 ///
@@ -4756,19 +4818,131 @@ pub(crate) unsafe fn hmac_sha256_b64_into_hdr_aarch64(
 /// - `bool` - `true` iff all 43 signature bytes match in constant time.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) unsafe fn hmac_sha256_verify_b64_hdr_aarch64(
-    inner_state: &[u32; 8],
-    hdr_w01_pre: &Sha256W01Pre,
-    outer_state: &[u32; 8],
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline(never)]
+pub(crate) unsafe fn hmac_sha256_verify_b64_cached_aarch64(
+    scratch: &mut JwtTlsScratch,
     message: &[u8],
     sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
 ) -> bool {
-    // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+    let JwtTlsScratch {
+        inner_state,
+        outer_state,
+        hdr_w01_pre,
+        verify_prefix_bytes,
+        verify_blk0_state,
+        verify_blk1_state,
+        verify_prefix_blocks,
+        ..
+    } = scratch;
+    let len: usize = message.len();
+    if len < SHA256_BLOCK_LEN {
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+        return unsafe {
+            let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+                hmac_sha256_regs_aarch64(inner_state, outer_state, message);
+            b64url_verify_sig_regs_aarch64(abcd, efgh, sig_b64)
+        };
+    }
+    // SAFETY: ARMv8 `sha2` is guaranteed on this target, `len >= 64`, and `message[..32] == HS256_HEADER_PREFIX[..32]`.
     unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let p: *const u8 = message.as_ptr();
+        let vp: *mut u8 = verify_prefix_bytes.as_mut_ptr();
+        let m2_raw: uint8x16_t = vld1q_u8(p.add(32));
+        let m3_raw: uint8x16_t = vld1q_u8(p.add(48));
+        let blk0_hit: bool = *verify_prefix_blocks >= 1
+            && vmaxvq_u8(vorrq_u8(
+                veorq_u8(m2_raw, vld1q_u8(vp)),
+                veorq_u8(m3_raw, vld1q_u8(vp.add(16))),
+            )) == 0;
+        let (state, start_off): ((uint32x4_t, uint32x4_t), usize) = if blk0_hit {
+            if len >= 2 * SHA256_BLOCK_LEN {
+                let b1_0: uint8x16_t = vld1q_u8(p.add(64));
+                let b1_1: uint8x16_t = vld1q_u8(p.add(80));
+                let b1_2: uint8x16_t = vld1q_u8(p.add(96));
+                let b1_3: uint8x16_t = vld1q_u8(p.add(112));
+                let blk1_hit: bool = *verify_prefix_blocks >= 2
+                    && vmaxvq_u8(vorrq_u8(
+                        vorrq_u8(
+                            veorq_u8(b1_0, vld1q_u8(vp.add(32))),
+                            veorq_u8(b1_1, vld1q_u8(vp.add(48))),
+                        ),
+                        vorrq_u8(
+                            veorq_u8(b1_2, vld1q_u8(vp.add(64))),
+                            veorq_u8(b1_3, vld1q_u8(vp.add(80))),
+                        ),
+                    )) == 0;
+                if blk1_hit {
+                    (
+                        (
+                            vld1q_u32(verify_blk1_state.as_ptr()),
+                            vld1q_u32(verify_blk1_state.as_ptr().add(4)),
+                        ),
+                        2 * SHA256_BLOCK_LEN,
+                    )
+                } else {
+                    let b0_abcd: uint32x4_t = vld1q_u32(verify_blk0_state.as_ptr());
+                    let b0_efgh: uint32x4_t = vld1q_u32(verify_blk0_state.as_ptr().add(4));
+                    let (b1_abcd, b1_efgh): (uint32x4_t, uint32x4_t) =
+                        sha256_block_ptr_aarch64(b0_abcd, b0_efgh, p.add(64), k_ptr);
+                    vst1q_u8(vp.add(32), b1_0);
+                    vst1q_u8(vp.add(48), b1_1);
+                    vst1q_u8(vp.add(64), b1_2);
+                    vst1q_u8(vp.add(80), b1_3);
+                    vst1q_u32(verify_blk1_state.as_mut_ptr(), b1_abcd);
+                    vst1q_u32(verify_blk1_state.as_mut_ptr().add(4), b1_efgh);
+                    *verify_prefix_blocks = 2;
+                    ((b1_abcd, b1_efgh), 2 * SHA256_BLOCK_LEN)
+                }
+            } else {
+                (
+                    (
+                        vld1q_u32(verify_blk0_state.as_ptr()),
+                        vld1q_u32(verify_blk0_state.as_ptr().add(4)),
+                    ),
+                    SHA256_BLOCK_LEN,
+                )
+            }
+        } else {
+            let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+            let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+            let m2_0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(m2_raw));
+            let m3_0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(m3_raw));
+            let (b0_abcd, b0_efgh): (uint32x4_t, uint32x4_t) =
+                sha256_block_shared_w01_single_aarch64(
+                    (in_abcd, in_efgh),
+                    *hdr_w01_pre,
+                    m2_0,
+                    m3_0,
+                    k_ptr,
+                );
+            vst1q_u8(vp, m2_raw);
+            vst1q_u8(vp.add(16), m3_raw);
+            vst1q_u32(verify_blk0_state.as_mut_ptr(), b0_abcd);
+            vst1q_u32(verify_blk0_state.as_mut_ptr().add(4), b0_efgh);
+            if len >= 2 * SHA256_BLOCK_LEN {
+                let b1_0: uint8x16_t = vld1q_u8(p.add(64));
+                let b1_1: uint8x16_t = vld1q_u8(p.add(80));
+                let b1_2: uint8x16_t = vld1q_u8(p.add(96));
+                let b1_3: uint8x16_t = vld1q_u8(p.add(112));
+                let (b1_abcd, b1_efgh): (uint32x4_t, uint32x4_t) =
+                    sha256_block_ptr_aarch64(b0_abcd, b0_efgh, p.add(64), k_ptr);
+                vst1q_u8(vp.add(32), b1_0);
+                vst1q_u8(vp.add(48), b1_1);
+                vst1q_u8(vp.add(64), b1_2);
+                vst1q_u8(vp.add(80), b1_3);
+                vst1q_u32(verify_blk1_state.as_mut_ptr(), b1_abcd);
+                vst1q_u32(verify_blk1_state.as_mut_ptr().add(4), b1_efgh);
+                *verify_prefix_blocks = 2;
+                ((b1_abcd, b1_efgh), 2 * SHA256_BLOCK_LEN)
+            } else {
+                *verify_prefix_blocks = 1;
+                ((b0_abcd, b0_efgh), SHA256_BLOCK_LEN)
+            }
+        };
         let (abcd, efgh): (uint32x4_t, uint32x4_t) =
-            hmac_sha256_regs_hdr_aarch64(inner_state, hdr_w01_pre, outer_state, message);
+            hmac_sha256_finish_tail_aarch64(state, outer_state, message, start_off, k_ptr);
         b64url_verify_sig_regs_aarch64(abcd, efgh, sig_b64)
     }
 }
@@ -9064,6 +9238,37 @@ pub(crate) unsafe fn hmac_sha256_b64_into(
     }
 }
 
+/// Computes and writes a 43-byte Base64URL HS256 signature starting from a pre-absorbed multi-block prefix midstate on portable targets.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Inner midstate after absorbing `ipad` and `message[..prefix_byte_off]`.
+/// - `&[u32; 8]` - Precomputed outer midstate `SHA256(key ^ opad)`.
+/// - `&[u8]` - Complete signing input (`len >= prefix_byte_off`).
+/// - `usize` - Number of leading prefix bytes already absorbed (`prefix_byte_off % 64 == 0`).
+/// - `*mut u8` - Destination pointer holding at least 43 writable bytes.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+#[inline]
+pub(crate) unsafe fn hmac_sha256_b64_into_prefixed_portable(
+    prefix_inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+    prefix_byte_off: usize,
+    out_ptr: *mut u8,
+) {
+    let digest: [u8; SHA256_DIGEST_LEN] = hmac_sha256_from_midstate_portable(
+        prefix_inner_state,
+        outer_state,
+        prefix_byte_off,
+        &message[prefix_byte_off..],
+    );
+    // SAFETY: Caller guarantees 43 writable bytes at `out_ptr`.
+    unsafe {
+        b64url_encode_raw(&digest, out_ptr);
+    }
+}
+
 /// Computes four canonical 43-byte Base64URL HS256 signatures in parallel starting from a pre-hashed constant prefix.
 ///
 /// # Arguments
@@ -9563,6 +9768,89 @@ pub(crate) fn hmac_sha256_verify_b64_batch_2(
             ]
         }
     }
+}
+
+/// Verifies a 43-byte Base64URL HS256 signature in constant time using a 2-block prefix midstate cache on portable targets.
+///
+/// # Arguments
+///
+/// - `&mut JwtTlsScratch` - Thread-local scratch buffer holding initialized HMAC states and prefix cache.
+/// - `&[u8]` - Signing input starting with `HS256_HEADER_PREFIX`.
+/// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all 43 signature bytes match in constant time.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+#[inline]
+pub(crate) fn hmac_sha256_verify_b64_cached_portable(
+    scratch: &mut JwtTlsScratch,
+    message: &[u8],
+    sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+) -> bool {
+    let JwtTlsScratch {
+        inner_state,
+        outer_state,
+        verify_prefix_bytes,
+        verify_blk0_state,
+        verify_blk1_state,
+        verify_prefix_blocks,
+        ..
+    } = scratch;
+    let len: usize = message.len();
+    if len < SHA256_BLOCK_LEN {
+        return hmac_sha256_verify_b64(inner_state, outer_state, message, sig_b64);
+    }
+    let blk0_hit: bool =
+        *verify_prefix_blocks >= 1 && verify_prefix_bytes[..32] == message[32..SHA256_BLOCK_LEN];
+    let (state, start_off): ([u32; 8], usize) = if blk0_hit {
+        if len >= 2 * SHA256_BLOCK_LEN {
+            if *verify_prefix_blocks >= 2
+                && verify_prefix_bytes[32..96] == message[SHA256_BLOCK_LEN..(2 * SHA256_BLOCK_LEN)]
+            {
+                (*verify_blk1_state, 2 * SHA256_BLOCK_LEN)
+            } else {
+                let mut s: [u32; 8] = *verify_blk0_state;
+                let mut b1: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+                b1.copy_from_slice(&message[SHA256_BLOCK_LEN..(2 * SHA256_BLOCK_LEN)]);
+                sha256_compress(&mut s, &b1);
+                verify_prefix_bytes[32..96].copy_from_slice(&b1);
+                *verify_blk1_state = s;
+                *verify_prefix_blocks = 2;
+                (s, 2 * SHA256_BLOCK_LEN)
+            }
+        } else {
+            (*verify_blk0_state, SHA256_BLOCK_LEN)
+        }
+    } else {
+        let mut s: [u32; 8] = *inner_state;
+        let mut b0: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+        b0.copy_from_slice(&message[..SHA256_BLOCK_LEN]);
+        sha256_compress(&mut s, &b0);
+        verify_prefix_bytes[..32].copy_from_slice(&b0[32..]);
+        *verify_blk0_state = s;
+        if len >= 2 * SHA256_BLOCK_LEN {
+            let mut b1: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            b1.copy_from_slice(&message[SHA256_BLOCK_LEN..(2 * SHA256_BLOCK_LEN)]);
+            sha256_compress(&mut s, &b1);
+            verify_prefix_bytes[32..96].copy_from_slice(&b1);
+            *verify_blk1_state = s;
+            *verify_prefix_blocks = 2;
+            (s, 2 * SHA256_BLOCK_LEN)
+        } else {
+            *verify_prefix_blocks = 1;
+            (s, SHA256_BLOCK_LEN)
+        }
+    };
+    let digest: [u8; SHA256_DIGEST_LEN] =
+        hmac_sha256_from_midstate_portable(&state, outer_state, start_off, &message[start_off..]);
+    let mut expected: [u8; HS256_SIGNATURE_B64_LEN] = [0u8; HS256_SIGNATURE_B64_LEN];
+    // SAFETY: `expected` holds 43 writable bytes.
+    unsafe {
+        b64url_encode_raw(&digest, expected.as_mut_ptr());
+    }
+    constant_time_eq_43(&expected, sig_b64)
 }
 
 /// Verifies a 43-byte Base64URL HS256 signature directly against precomputed midstates in constant time.
@@ -10877,9 +11165,9 @@ fn scan_plain_json_str(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
     let len: usize = bytes.len();
     let mut ascii_or: u8 = 0;
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if idx + 16 <= len {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is baseline on little-endian aarch64 and `idx + 16 <= len` keeps every load in bounds.
+        // SAFETY: NEON is baseline on little-endian aarch64 and `len >= 16` keeps every 16-byte load in bounds.
         unsafe {
             let vquote: uint8x16_t = vdupq_n_u8(JSON_QUOTE);
             let vbackslash: uint8x16_t = vdupq_n_u8(JSON_BACKSLASH);
@@ -10906,6 +11194,31 @@ fn scan_plain_json_str(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
                     break;
                 }
                 idx += 16;
+            }
+            if ascii_or == 0 && idx < len {
+                let tail_start: usize = len - 16;
+                let skip: usize = idx - tail_start;
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(tail_start));
+                let special: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbackslash)),
+                    vcltq_s8(vreinterpretq_s8_u8(chunk), vctrl_s8),
+                );
+                let mask: u64 = neon_byte_mask(special) >> (skip << 2);
+                if mask != 0 {
+                    let pos: usize = idx + ((mask.trailing_zeros() as usize) >> 2);
+                    let hit: u8 = *ptr.add(pos);
+                    if hit == JSON_QUOTE {
+                        // SAFETY: Every byte in `start..pos` passed signed `>= 0x20`, hence pure ASCII (`0x20..=0x7F`).
+                        return Some((from_utf8_unchecked(&bytes[start..pos]), pos));
+                    }
+                    if hit < JSON_CONTROL_LIMIT || hit == JSON_BACKSLASH {
+                        return None;
+                    }
+                    ascii_or = hit;
+                    idx = pos + 1;
+                } else {
+                    return None;
+                }
             }
         }
     }
@@ -10984,6 +11297,19 @@ fn scan_json_usize(bytes: &[u8], start: usize, terminator: u8) -> Option<(usize,
         return None;
     }
     let mut val: usize = d0 as usize;
+    if start + 10 < len && unsafe { *bytes.get_unchecked(start + 10) } == terminator {
+        // SAFETY: `start + 10 < len` guarantees 10 readable bytes starting at `start`.
+        if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(start)) } {
+            let d8: u8 = unsafe { *bytes.get_unchecked(start + 8) }.wrapping_sub(ASCII_DIGIT_ZERO);
+            let d9: u8 = unsafe { *bytes.get_unchecked(start + 9) }.wrapping_sub(ASCII_DIGIT_ZERO);
+            if d8 <= 9 && d9 <= 9 {
+                return Some((
+                    (chunk8 as usize) * 100 + (d8 as usize) * 10 + (d9 as usize),
+                    start + 10,
+                ));
+            }
+        }
+    }
     if start + 8 <= len {
         // SAFETY: `start + 8 <= len` guarantees 8 readable bytes at `bytes.as_ptr().add(start)`.
         if let Some(chunk8) = unsafe { parse_8_digits_swar(bytes.as_ptr().add(start)) } {
@@ -11019,7 +11345,48 @@ fn scan_json_usize(bytes: &[u8], start: usize, terminator: u8) -> Option<(usize,
     None
 }
 
-/// Fast-parses canonical standard JWT claims (`{"sub":"...","iss":"...","exp":N,"iat":N,"nbf":N}`).
+/// Fast-parses legacy `sub`-first canonical JWT claims (`{"sub":"...","iss":"...","exp":N,"iat":N,"nbf":N}`).
+///
+/// Outlined so callers only inline the primary `iss`-first schema emitted by standard token generation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Decoded JSON payload bytes starting with `{"sub":"`.
+///
+/// # Returns
+///
+/// - `Option<(&str, &str, usize, usize, usize)>` - `(sub, iss, exp, iat, nbf)` or `None`.
+#[inline(never)]
+fn parse_standard_claims_sub_first(bytes: &[u8]) -> Option<(&str, &str, usize, usize, usize)> {
+    let (sub, sub_end): (&str, usize) = scan_plain_json_str(bytes, JSON_SUB_PREFIX.len())?;
+    let iss_prefix_start: usize = sub_end;
+    if !bytes[iss_prefix_start..].starts_with(JSON_ISS_PREFIX) {
+        return None;
+    }
+    let (iss, iss_end): (&str, usize) =
+        scan_plain_json_str(bytes, iss_prefix_start + JSON_ISS_PREFIX.len())?;
+    if !bytes[iss_end..].starts_with(JSON_EXP_PREFIX) {
+        return None;
+    }
+    let (exp, exp_end): (usize, usize) =
+        scan_json_usize(bytes, iss_end + JSON_EXP_PREFIX.len(), JSON_COMMA)?;
+    if !bytes[exp_end..].starts_with(JSON_IAT_PREFIX) {
+        return None;
+    }
+    let (iat, iat_end): (usize, usize) =
+        scan_json_usize(bytes, exp_end + JSON_IAT_PREFIX.len(), JSON_COMMA)?;
+    if !bytes[iat_end..].starts_with(JSON_NBF_PREFIX) {
+        return None;
+    }
+    let (nbf, nbf_end): (usize, usize) =
+        scan_json_usize(bytes, iat_end + JSON_NBF_PREFIX.len(), JSON_CLOSE_BRACE)?;
+    if nbf_end + 1 != bytes.len() {
+        return None;
+    }
+    Some((sub, iss, exp, iat, nbf))
+}
+
+/// Fast-parses canonical standard JWT claims (`{"iss":"...","exp":N,"iat":N,"nbf":N,"sub":"..."}` or `sub`-first).
 ///
 /// Returns `None` on any escaped string, whitespace, reordered keys, or extra fields so callers
 /// seamlessly fall back to full `serde_json` deserialization.
@@ -11035,34 +11402,6 @@ fn scan_json_usize(bytes: &[u8], start: usize, terminator: u8) -> Option<(usize,
 pub(crate) fn parse_standard_claims_fast(
     bytes: &[u8],
 ) -> Option<(&str, &str, usize, usize, usize)> {
-    if bytes.starts_with(JSON_SUB_PREFIX) {
-        let (sub, sub_end): (&str, usize) = scan_plain_json_str(bytes, JSON_SUB_PREFIX.len())?;
-        let iss_prefix_start: usize = sub_end;
-        if !bytes[iss_prefix_start..].starts_with(JSON_ISS_PREFIX) {
-            return None;
-        }
-        let (iss, iss_end): (&str, usize) =
-            scan_plain_json_str(bytes, iss_prefix_start + JSON_ISS_PREFIX.len())?;
-        if !bytes[iss_end..].starts_with(JSON_EXP_PREFIX) {
-            return None;
-        }
-        let (exp, exp_end): (usize, usize) =
-            scan_json_usize(bytes, iss_end + JSON_EXP_PREFIX.len(), JSON_COMMA)?;
-        if !bytes[exp_end..].starts_with(JSON_IAT_PREFIX) {
-            return None;
-        }
-        let (iat, iat_end): (usize, usize) =
-            scan_json_usize(bytes, exp_end + JSON_IAT_PREFIX.len(), JSON_COMMA)?;
-        if !bytes[iat_end..].starts_with(JSON_NBF_PREFIX) {
-            return None;
-        }
-        let (nbf, nbf_end): (usize, usize) =
-            scan_json_usize(bytes, iat_end + JSON_NBF_PREFIX.len(), JSON_CLOSE_BRACE)?;
-        if nbf_end + 1 != bytes.len() {
-            return None;
-        }
-        return Some((sub, iss, exp, iat, nbf));
-    }
     if bytes.starts_with(JSON_ISS_FIRST_PREFIX) {
         let (iss, iss_end): (&str, usize) =
             scan_plain_json_str(bytes, JSON_ISS_FIRST_PREFIX.len())?;
@@ -11090,6 +11429,9 @@ pub(crate) fn parse_standard_claims_fast(
             return None;
         }
         return Some((sub, iss, exp, iat, nbf));
+    }
+    if bytes.starts_with(JSON_SUB_PREFIX) {
+        return parse_standard_claims_sub_first(bytes);
     }
     None
 }

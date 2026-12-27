@@ -1577,6 +1577,434 @@ impl<N> ConsistentHashRing<N> {
         unsafe { self.resolve_overflow_packed32_cold(qh, entry, k20_shift, p32_ptr, val_ptr) }
     }
 
+    /// Resolves four `radix_inline` entries directly into `dst` with a single combined fast-path branch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Non-empty consistent hash ring.
+    /// - `[u64; 4]` - Four query hashes.
+    /// - `[u32; 4]` - Four loaded `radix_inline` entries.
+    /// - `(u32, u32)` - `(k6_shift, k20_shift)` bit shifts.
+    /// - `*const u32` - Base pointer to `self.ring_packed32`.
+    /// - `*const N` - Base pointer to `self.values`.
+    /// - `*mut Option<&'a N>` - Destination pointer for four output slots.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn write_quad_inline<'a>(
+        &'a self,
+        qhs: [u64; 4],
+        es: [u32; 4],
+        shifts: (u32, u32),
+        p32_ptr: *const u32,
+        val_ptr: *const N,
+        dst: *mut Option<&'a N>,
+    ) {
+        let (k6_shift, k20_shift): (u32, u32) = shifts;
+        let e0: u32 = es[0];
+        let e1: u32 = es[1];
+        let e2: u32 = es[2];
+        let e3: u32 = es[3];
+        let k0: u32 = e0 >> INLINE32_KEY_SHIFT;
+        let k1: u32 = e1 >> INLINE32_KEY_SHIFT;
+        let k2: u32 = e2 >> INLINE32_KEY_SHIFT;
+        let k3: u32 = e3 >> INLINE32_KEY_SHIFT;
+        let tk0: u32 = ((qhs[0] >> k6_shift) as u32) & INLINE32_KEY_MASK;
+        let tk1: u32 = ((qhs[1] >> k6_shift) as u32) & INLINE32_KEY_MASK;
+        let tk2: u32 = ((qhs[2] >> k6_shift) as u32) & INLINE32_KEY_MASK;
+        let tk3: u32 = ((qhs[3] >> k6_shift) as u32) & INLINE32_KEY_MASK;
+        let e_lo: u32 = e0 | e1;
+        let e_hi: u32 = e2 | e3;
+        let ov_neg: bool = ((e_lo | e_hi) as i32) < 0;
+        let tie_lo: bool = (tk0 == k0) | (tk1 == k1);
+        let tie_hi: bool = (tk2 == k2) | (tk3 == k3);
+        let tie_any: bool = tie_lo | tie_hi;
+        unsafe {
+            if ov_neg | tie_any {
+                dst.write(Some(self.resolve_inline_entry(
+                    qhs[0], e0, k6_shift, k20_shift, p32_ptr, val_ptr,
+                )));
+                dst.add(1).write(Some(
+                    self.resolve_inline_entry(qhs[1], e1, k6_shift, k20_shift, p32_ptr, val_ptr),
+                ));
+                dst.add(2).write(Some(
+                    self.resolve_inline_entry(qhs[2], e2, k6_shift, k20_shift, p32_ptr, val_ptr),
+                ));
+                dst.add(3).write(Some(
+                    self.resolve_inline_entry(qhs[3], e3, k6_shift, k20_shift, p32_ptr, val_ptr),
+                ));
+            } else {
+                let n0: usize = if tk0 < k0 {
+                    (e0 & PACKED32_NODE_MASK) as usize
+                } else {
+                    ((e0 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
+                };
+                let n1: usize = if tk1 < k1 {
+                    (e1 & PACKED32_NODE_MASK) as usize
+                } else {
+                    ((e1 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
+                };
+                let n2: usize = if tk2 < k2 {
+                    (e2 & PACKED32_NODE_MASK) as usize
+                } else {
+                    ((e2 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
+                };
+                let n3: usize = if tk3 < k3 {
+                    (e3 & PACKED32_NODE_MASK) as usize
+                } else {
+                    ((e3 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
+                };
+                dst.write(Some(&*val_ptr.add(n0)));
+                dst.add(1).write(Some(&*val_ptr.add(n1)));
+                dst.add(2).write(Some(&*val_ptr.add(n2)));
+                dst.add(3).write(Some(&*val_ptr.add(n3)));
+            }
+        }
+    }
+
+    /// Fuses 4-way ARMv8 `aes` hashing, 32-ahead `radix_inline` prefetching, and direct resolution for uniform-length `17..=32`-byte key slices.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Non-empty ring with populated `radix_inline`.
+    /// - `&[K]` - Slice of byte-key references (`len >= 4`, `keys[0].len() in 17..=32`).
+    /// - `usize` - Expected uniform key length (`17..=32`).
+    /// - `*mut Option<&'a N>` - Destination pointer with capacity `>= keys.len()`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of leading keys resolved into `dst` (all `keys.len()` when uniform).
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn resolve_inline_keys_aes_aarch64<'a, K>(
+        &'a self,
+        keys: &[K],
+        spec_len: usize,
+        dst: *mut Option<&'a N>,
+    ) -> usize
+    where
+        K: AsRef<[u8]>,
+    {
+        let Self {
+            values,
+            ring_packed32,
+            radix_inline,
+            radix_shift,
+            ..
+        } = self;
+        let len: usize = keys.len();
+        let inl_ptr: *const u32 = radix_inline.as_ptr();
+        let p32_ptr: *const u32 = ring_packed32.as_ptr();
+        let val_ptr: *const N = values.as_ptr();
+        let rshift: u32 = *radix_shift;
+        let k6_shift: u32 = rshift - INLINE32_KEY_BITS;
+        let k20_shift: u32 = rshift - PACKED32_KEY_BITS;
+        let tail_off: usize = spec_len - 16;
+        let pf_dist: usize = RING_BATCH_BUCKET_PREFETCH;
+        let mut ring_h: [u64; RING_BATCH_BUCKET_PREFETCH] = [0u64; RING_BATCH_BUCKET_PREFETCH];
+        unsafe {
+            let key0: uint64x2_t = vld1q_u64(AES_HASH_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_HASH_KEY1.as_ptr());
+            let rk0: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(
+                key0,
+                vsetq_lane_u64(0, vdupq_n_u64(spec_len as u64), 1),
+            ));
+            let warm_target: usize = len.min(pf_dist);
+            let mut hashed: usize = 0;
+            while hashed + 4 <= warm_target {
+                let k0: &[u8] = keys.get_unchecked(hashed).as_ref();
+                let k1: &[u8] = keys.get_unchecked(hashed + 1).as_ref();
+                let k2: &[u8] = keys.get_unchecked(hashed + 2).as_ref();
+                let k3: &[u8] = keys.get_unchecked(hashed + 3).as_ref();
+                let diff_lo: usize = (k0.len() ^ spec_len) | (k1.len() ^ spec_len);
+                let diff_hi: usize = (k2.len() ^ spec_len) | (k3.len() ^ spec_len);
+                if (diff_lo | diff_hi) != 0 {
+                    break;
+                }
+                let p0: *const u8 = k0.as_ptr();
+                let p1: *const u8 = k1.as_ptr();
+                let p2: *const u8 = k2.as_ptr();
+                let p3: *const u8 = k3.as_ptr();
+                let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
+                let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
+                let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
+                let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
+                let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
+                let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
+                let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
+                let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+                let h0: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
+                let h1: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
+                let h2: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
+                let h3: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
+                Self::prefetch_l1(inl_ptr.add((h0 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h1 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h2 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h3 >> rshift) as usize));
+                *ring_h.get_unchecked_mut(hashed) = h0;
+                *ring_h.get_unchecked_mut(hashed + 1) = h1;
+                *ring_h.get_unchecked_mut(hashed + 2) = h2;
+                *ring_h.get_unchecked_mut(hashed + 3) = h3;
+                hashed += 4;
+            }
+            let mut i: usize = 0;
+            if hashed == pf_dist {
+                let main_end: usize = len - pf_dist;
+                while i + 4 <= main_end {
+                    let pn: usize = i + pf_dist;
+                    let k0: &[u8] = keys.get_unchecked(pn).as_ref();
+                    let k1: &[u8] = keys.get_unchecked(pn + 1).as_ref();
+                    let k2: &[u8] = keys.get_unchecked(pn + 2).as_ref();
+                    let k3: &[u8] = keys.get_unchecked(pn + 3).as_ref();
+                    let diff_lo: usize = (k0.len() ^ spec_len) | (k1.len() ^ spec_len);
+                    let diff_hi: usize = (k2.len() ^ spec_len) | (k3.len() ^ spec_len);
+                    if (diff_lo | diff_hi) != 0 {
+                        break;
+                    }
+                    let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                    let qh0: u64 = *ring_h.get_unchecked(slot);
+                    let qh1: u64 = *ring_h.get_unchecked(slot + 1);
+                    let qh2: u64 = *ring_h.get_unchecked(slot + 2);
+                    let qh3: u64 = *ring_h.get_unchecked(slot + 3);
+                    let p0: *const u8 = k0.as_ptr();
+                    let p1: *const u8 = k1.as_ptr();
+                    let p2: *const u8 = k2.as_ptr();
+                    let p3: *const u8 = k3.as_ptr();
+                    let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
+                    let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
+                    let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
+                    let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
+                    let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
+                    let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
+                    let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
+                    let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+                    let nh0: u64 =
+                        vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
+                    let nh1: u64 =
+                        vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
+                    let nh2: u64 =
+                        vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
+                    let nh3: u64 =
+                        vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
+                    Self::prefetch_l1(inl_ptr.add((nh0 >> rshift) as usize));
+                    Self::prefetch_l1(inl_ptr.add((nh1 >> rshift) as usize));
+                    Self::prefetch_l1(inl_ptr.add((nh2 >> rshift) as usize));
+                    Self::prefetch_l1(inl_ptr.add((nh3 >> rshift) as usize));
+                    *ring_h.get_unchecked_mut(slot) = nh0;
+                    *ring_h.get_unchecked_mut(slot + 1) = nh1;
+                    *ring_h.get_unchecked_mut(slot + 2) = nh2;
+                    *ring_h.get_unchecked_mut(slot + 3) = nh3;
+                    let e0: u32 = *inl_ptr.add((qh0 >> rshift) as usize);
+                    let e1: u32 = *inl_ptr.add((qh1 >> rshift) as usize);
+                    let e2: u32 = *inl_ptr.add((qh2 >> rshift) as usize);
+                    let e3: u32 = *inl_ptr.add((qh3 >> rshift) as usize);
+                    self.write_quad_inline(
+                        [qh0, qh1, qh2, qh3],
+                        [e0, e1, e2, e3],
+                        (k6_shift, k20_shift),
+                        p32_ptr,
+                        val_ptr,
+                        dst.add(i),
+                    );
+                    i += 4;
+                    hashed += 4;
+                }
+            }
+            while i + 4 <= hashed {
+                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                let qh0: u64 = *ring_h.get_unchecked(slot);
+                let qh1: u64 = *ring_h.get_unchecked(slot + 1);
+                let qh2: u64 = *ring_h.get_unchecked(slot + 2);
+                let qh3: u64 = *ring_h.get_unchecked(slot + 3);
+                let e0: u32 = *inl_ptr.add((qh0 >> rshift) as usize);
+                let e1: u32 = *inl_ptr.add((qh1 >> rshift) as usize);
+                let e2: u32 = *inl_ptr.add((qh2 >> rshift) as usize);
+                let e3: u32 = *inl_ptr.add((qh3 >> rshift) as usize);
+                self.write_quad_inline(
+                    [qh0, qh1, qh2, qh3],
+                    [e0, e1, e2, e3],
+                    (k6_shift, k20_shift),
+                    p32_ptr,
+                    val_ptr,
+                    dst.add(i),
+                );
+                i += 4;
+            }
+            hashed
+        }
+    }
+
+    /// Fuses 4-way ARMv8 `aes` hashing, 32-ahead `radix_inline` prefetching, and direct resolution for contiguous uniform-stride `17..=32`-byte flat buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Non-empty ring with populated `radix_inline`.
+    /// - `*const u8` - Pointer to the first key byte in the contiguous buffer.
+    /// - `usize` - Uniform key byte stride (`17..=32`).
+    /// - `usize` - Number of keys to resolve.
+    /// - `*mut Option<&'a N>` - Destination pointer with capacity `>= len`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn resolve_inline_flat_aes_aarch64<'a>(
+        &'a self,
+        mut cur_p: *const u8,
+        stride: usize,
+        len: usize,
+        dst: *mut Option<&'a N>,
+    ) {
+        let Self {
+            values,
+            ring_packed32,
+            radix_inline,
+            radix_shift,
+            ..
+        } = self;
+        let inl_ptr: *const u32 = radix_inline.as_ptr();
+        let p32_ptr: *const u32 = ring_packed32.as_ptr();
+        let val_ptr: *const N = values.as_ptr();
+        let rshift: u32 = *radix_shift;
+        let k6_shift: u32 = rshift - INLINE32_KEY_BITS;
+        let k20_shift: u32 = rshift - PACKED32_KEY_BITS;
+        let tail_off: usize = stride - 16;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let pf_dist: usize = RING_BATCH_BUCKET_PREFETCH;
+        let mut ring_h: [u64; RING_BATCH_BUCKET_PREFETCH] = [0u64; RING_BATCH_BUCKET_PREFETCH];
+        unsafe {
+            let key0: uint64x2_t = vld1q_u64(AES_HASH_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_HASH_KEY1.as_ptr());
+            let rk0: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(
+                key0,
+                vsetq_lane_u64(0, vdupq_n_u64(stride as u64), 1),
+            ));
+            let warm_target: usize = len.min(pf_dist);
+            let mut hashed: usize = 0;
+            while hashed + 4 <= warm_target {
+                let p0: *const u8 = cur_p;
+                let p1: *const u8 = cur_p.add(stride);
+                let p2: *const u8 = cur_p.add(stride2);
+                let p3: *const u8 = cur_p.add(stride3);
+                cur_p = cur_p.add(stride4);
+                let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
+                let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
+                let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
+                let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
+                let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
+                let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
+                let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
+                let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+                let h0: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
+                let h1: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
+                let h2: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
+                let h3: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
+                Self::prefetch_l1(inl_ptr.add((h0 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h1 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h2 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h3 >> rshift) as usize));
+                *ring_h.get_unchecked_mut(hashed) = h0;
+                *ring_h.get_unchecked_mut(hashed + 1) = h1;
+                *ring_h.get_unchecked_mut(hashed + 2) = h2;
+                *ring_h.get_unchecked_mut(hashed + 3) = h3;
+                hashed += 4;
+            }
+            let mut i: usize = 0;
+            let main_end: usize = len.saturating_sub(pf_dist);
+            while i + 4 <= main_end {
+                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                let qh0: u64 = *ring_h.get_unchecked(slot);
+                let qh1: u64 = *ring_h.get_unchecked(slot + 1);
+                let qh2: u64 = *ring_h.get_unchecked(slot + 2);
+                let qh3: u64 = *ring_h.get_unchecked(slot + 3);
+                let p0: *const u8 = cur_p;
+                let p1: *const u8 = cur_p.add(stride);
+                let p2: *const u8 = cur_p.add(stride2);
+                let p3: *const u8 = cur_p.add(stride3);
+                cur_p = cur_p.add(stride4);
+                let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
+                let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
+                let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
+                let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
+                let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
+                let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
+                let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
+                let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+                let nh0: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
+                let nh1: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
+                let nh2: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
+                let nh3: u64 =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
+                Self::prefetch_l1(inl_ptr.add((nh0 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((nh1 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((nh2 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((nh3 >> rshift) as usize));
+                *ring_h.get_unchecked_mut(slot) = nh0;
+                *ring_h.get_unchecked_mut(slot + 1) = nh1;
+                *ring_h.get_unchecked_mut(slot + 2) = nh2;
+                *ring_h.get_unchecked_mut(slot + 3) = nh3;
+                let e0: u32 = *inl_ptr.add((qh0 >> rshift) as usize);
+                let e1: u32 = *inl_ptr.add((qh1 >> rshift) as usize);
+                let e2: u32 = *inl_ptr.add((qh2 >> rshift) as usize);
+                let e3: u32 = *inl_ptr.add((qh3 >> rshift) as usize);
+                self.write_quad_inline(
+                    [qh0, qh1, qh2, qh3],
+                    [e0, e1, e2, e3],
+                    (k6_shift, k20_shift),
+                    p32_ptr,
+                    val_ptr,
+                    dst.add(i),
+                );
+                i += 4;
+                hashed += 4;
+            }
+            while i + 4 <= hashed {
+                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                let qh0: u64 = *ring_h.get_unchecked(slot);
+                let qh1: u64 = *ring_h.get_unchecked(slot + 1);
+                let qh2: u64 = *ring_h.get_unchecked(slot + 2);
+                let qh3: u64 = *ring_h.get_unchecked(slot + 3);
+                let e0: u32 = *inl_ptr.add((qh0 >> rshift) as usize);
+                let e1: u32 = *inl_ptr.add((qh1 >> rshift) as usize);
+                let e2: u32 = *inl_ptr.add((qh2 >> rshift) as usize);
+                let e3: u32 = *inl_ptr.add((qh3 >> rshift) as usize);
+                self.write_quad_inline(
+                    [qh0, qh1, qh2, qh3],
+                    [e0, e1, e2, e3],
+                    (k6_shift, k20_shift),
+                    p32_ptr,
+                    val_ptr,
+                    dst.add(i),
+                );
+                i += 4;
+            }
+            while i < len {
+                let a: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(cur_p), rk0));
+                let b: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(cur_p.add(tail_off)), key1));
+                cur_p = cur_p.add(stride);
+                let qh: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a, b))), 0);
+                let e: u32 = *inl_ptr.add((qh >> rshift) as usize);
+                dst.add(i).write(Some(
+                    self.resolve_inline_entry(qh, e, k6_shift, k20_shift, p32_ptr, val_ptr),
+                ));
+                i += 1;
+            }
+        }
+    }
+
     /// Appends resolved node references for a non-empty ring across `hashes` using 4-way unrolled 32-ahead software prefetching.
     ///
     /// # Arguments
@@ -1638,76 +2066,14 @@ impl<N> ConsistentHashRing<N> {
                     let e1: u32 = *inl_ptr.add((qh1 >> rshift) as usize);
                     let e2: u32 = *inl_ptr.add((qh2 >> rshift) as usize);
                     let e3: u32 = *inl_ptr.add((qh3 >> rshift) as usize);
-                    if (((e0 | e1) | (e2 | e3)) as i32) >= 0 {
-                        let k0: u32 = e0 >> INLINE32_KEY_SHIFT;
-                        let k1: u32 = e1 >> INLINE32_KEY_SHIFT;
-                        let k2: u32 = e2 >> INLINE32_KEY_SHIFT;
-                        let k3: u32 = e3 >> INLINE32_KEY_SHIFT;
-                        let tk0: u32 = ((qh0 >> k6_shift) as u32) & INLINE32_KEY_MASK;
-                        let tk1: u32 = ((qh1 >> k6_shift) as u32) & INLINE32_KEY_MASK;
-                        let tk2: u32 = ((qh2 >> k6_shift) as u32) & INLINE32_KEY_MASK;
-                        let tk3: u32 = ((qh3 >> k6_shift) as u32) & INLINE32_KEY_MASK;
-                        let n0: usize = if tk0 < k0 {
-                            (e0 & PACKED32_NODE_MASK) as usize
-                        } else {
-                            ((e0 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
-                        };
-                        let n1: usize = if tk1 < k1 {
-                            (e1 & PACKED32_NODE_MASK) as usize
-                        } else {
-                            ((e1 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
-                        };
-                        let n2: usize = if tk2 < k2 {
-                            (e2 & PACKED32_NODE_MASK) as usize
-                        } else {
-                            ((e2 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
-                        };
-                        let n3: usize = if tk3 < k3 {
-                            (e3 & PACKED32_NODE_MASK) as usize
-                        } else {
-                            ((e3 >> RADIX_BITS) & PACKED32_NODE_MASK) as usize
-                        };
-                        if (tk0 == k0) | (tk1 == k1) | (tk2 == k2) | (tk3 == k3) {
-                            dst.add(i).write(Some(self.resolve_inline_entry(
-                                qh0, e0, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            )));
-                            dst.add(i + 1).write(Some(self.resolve_inline_entry(
-                                qh1, e1, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            )));
-                            dst.add(i + 2).write(Some(self.resolve_inline_entry(
-                                qh2, e2, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            )));
-                            dst.add(i + 3).write(Some(self.resolve_inline_entry(
-                                qh3, e3, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            )));
-                        } else {
-                            dst.add(i).write(Some(&*val_ptr.add(n0)));
-                            dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
-                            dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
-                            dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
-                        }
-                    } else {
-                        dst.add(i).write(Some(
-                            self.resolve_inline_entry(
-                                qh0, e0, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            ),
-                        ));
-                        dst.add(i + 1).write(Some(
-                            self.resolve_inline_entry(
-                                qh1, e1, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            ),
-                        ));
-                        dst.add(i + 2).write(Some(
-                            self.resolve_inline_entry(
-                                qh2, e2, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            ),
-                        ));
-                        dst.add(i + 3).write(Some(
-                            self.resolve_inline_entry(
-                                qh3, e3, k6_shift, k20_shift, p32_ptr, val_ptr,
-                            ),
-                        ));
-                    }
+                    self.write_quad_inline(
+                        [qh0, qh1, qh2, qh3],
+                        [e0, e1, e2, e3],
+                        (k6_shift, k20_shift),
+                        p32_ptr,
+                        val_ptr,
+                        dst.add(i),
+                    );
                 }
                 i += 4;
             }
@@ -1921,35 +2287,35 @@ impl<N> ConsistentHashRing<N> {
             let inl_ptr: *const u32 = radix_inline.as_ptr();
             let spec_len: usize = unsafe { keys.get_unchecked(0) }.as_ref().len();
             let spec_17_32: bool = spec_len.wrapping_sub(17) < 16;
-            let mut chunk_h: [u64; 1024] = [0u64; 1024];
             let mut base: usize = 0;
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_feature = "aes", target_os = "macos"))]
+            if spec_17_32 && len >= 4 {
+                base = unsafe { self.resolve_inline_keys_aes_aarch64(keys, spec_len, dst) };
+                unsafe {
+                    out.set_len(base);
+                }
+                if base == len {
+                    return;
+                }
+            }
+            let mut chunk_h: [u64; 1024] = [0u64; 1024];
             while base < len {
                 let take: usize = (len - base).min(1024);
                 let mut k: usize = 0;
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
                 if spec_17_32 {
                     while k + 4 <= take {
                         let k0: &[u8] = unsafe { keys.get_unchecked(base + k) }.as_ref();
                         let k1: &[u8] = unsafe { keys.get_unchecked(base + k + 1) }.as_ref();
                         let k2: &[u8] = unsafe { keys.get_unchecked(base + k + 2) }.as_ref();
                         let k3: &[u8] = unsafe { keys.get_unchecked(base + k + 3) }.as_ref();
-                        if ((k0.len() ^ spec_len)
-                            | (k1.len() ^ spec_len)
-                            | (k2.len() ^ spec_len)
-                            | (k3.len() ^ spec_len))
-                            != 0
-                        {
+                        let diff_lo: usize = (k0.len() ^ spec_len) | (k1.len() ^ spec_len);
+                        let diff_hi: usize = (k2.len() ^ spec_len) | (k3.len() ^ spec_len);
+                        if (diff_lo | diff_hi) != 0 {
                             break;
                         }
-                        #[cfg(target_arch = "aarch64")]
-                        #[cfg(any(target_feature = "aes", target_os = "macos"))]
-                        let hs: [u64; 4] = unsafe {
-                            hash_aes_17_32_4_same_len_aarch64(
-                                [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()],
-                                spec_len,
-                            )
-                        };
-                        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-                        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
                         let hs: [u64; 4] = [
                             hash_aes_17_32(k0, 0),
                             hash_aes_17_32(k1, 0),
@@ -2322,6 +2688,23 @@ impl<N> ConsistentHashRing<N> {
         let rshift: u32 = *radix_shift;
         let data_ptr: *const u8 = data.as_ptr();
         let off_ptr: *const u32 = offsets.as_ptr();
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_feature = "aes", target_os = "macos"))]
+        if has_inline
+            && let Some((first_start, stride)) = uniform_info
+            && (17..=32).contains(&stride)
+        {
+            unsafe {
+                self.resolve_inline_flat_aes_aarch64(
+                    data_ptr.add(first_start),
+                    stride,
+                    len,
+                    out.as_mut_ptr(),
+                );
+                out.set_len(len);
+            }
+            return;
+        }
         let mut chunk_h: [u64; 1024] = [0u64; 1024];
         let mut base: usize = 0;
         while base < len {

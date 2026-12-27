@@ -2683,3 +2683,140 @@ async fn test_fast_rust_target_scanner_edges_and_fallbacks() {
         WorkspaceFormatter::execute_unified_fmt(&no_pkg_ws.join("Cargo.toml"), true).await;
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[test]
+fn test_round64_toml_and_yaml_comment_fast_path_parity_and_bench() {
+    let mut tidy_opts: tidy::Options = tidy::Options::default();
+    let shared: Shared = Shared {
+        width: Some(80),
+        indent: Some(2),
+        tabs: Some(false),
+        eol: Some(Eol::Lf),
+        whitespace: Some(Whitespace::Auto),
+        single_quote: Some(true),
+        trailing_comma: Some(true),
+        bracket_spacing: Some(true),
+        bracket_same_line: Some(false),
+        single_attribute_per_line: Some(false),
+        format_embedded: Some(true),
+        ..Shared::default()
+    };
+    tidy_opts.share(&shared);
+    tidy_opts.yaml.wrap = Wrap::Preserve;
+    tidy_opts.toml.column_width = 80;
+    tidy_opts.toml.tab_width = 4;
+    tidy_opts.toml.tabs = false;
+    tidy_opts.toml.eol = Eol::Lf;
+    tidy_opts.toml.align_entries = false;
+    tidy_opts.toml.align_comments = true;
+    tidy_opts.toml.align_single_comments = true;
+    tidy_opts.toml.array_trailing_comma = true;
+    tidy_opts.toml.array_auto_expand = true;
+    tidy_opts.toml.array_auto_collapse = true;
+    tidy_opts.toml.inline_table_expand = true;
+    tidy_opts.toml.compact_arrays = true;
+    tidy_opts.toml.compact_inline_tables = false;
+    tidy_opts.toml.compact_entries = false;
+    tidy_opts.toml.indent_tables = false;
+    tidy_opts.toml.indent_entries = false;
+    tidy_opts.toml.trailing_newline = true;
+    tidy_opts.toml.reorder_keys = false;
+    tidy_opts.toml.reorder_arrays = false;
+    tidy_opts.toml.reorder_inline_tables = false;
+    tidy_opts.toml.allowed_blank_lines = 2;
+
+    let toml_cases: [&str; 10] = [
+        "# Workspace package manifest\n[package]\nname = \"demo\"\nversion = \"1.0.0\"\n# Hash inside string\nurl = \"https:a#b\"\n",
+        "   # Trimmed header comment   \n#\n\n[dependencies]\n# Core dependency\nfoo = { version = \"1.0\", default-features = false }\n",
+        "# Only a comment\n",
+        "# Comment with control byte\x01\nk = 1\n",
+        "# Inline comment triggers fallback\nk = 1 # inline\n",
+        "[pkg] # header inline comment\nk = 1\n",
+        "# Very long comment exceeding eighty columns triggers the conservative fallback path safely\nk = 1\n",
+        "a = 1\n\n# trailing comment\n\n",
+        "key_with_long_name_and_single_quote = 'ok'\n",
+        "key_with_long_name_and_backslash = \"a\\nb\"\n",
+    ];
+    for case in toml_cases {
+        let actual: String = TomlFormatter::format_toml(case);
+        let expected: String = tidy::toml::format(case, &tidy_opts.toml)
+            .unwrap_or_else(|_: tidy::Error| case.to_owned());
+        assert_eq!(actual, expected, "TOML parity mismatch for: {case:?}");
+    }
+
+    let yaml_cases: [&str; 12] = [
+        "# Top-level CI configuration\nname: build\n\n# Runtime settings\nenv:\n  rust_log: info\n  # Nested sibling comment\n  mode: \"prod#1\"\n",
+        "# Only a comment\n",
+        "root:\n  # Comment right after pending parent falls back\n  a: 1\n",
+        "root:\n  a: 1\n# Outdented comment falls back\n  b: 2\n",
+        "seq:\n- a\n# Comment inside zero-indent sequence falls back\n- b\n",
+        "# Control byte\x01 in comment falls back\na: 1\n",
+        "a: 1 # inline comment falls back\n",
+        "a: plain#hash\n",
+        "long_ascii_yaml_key_clean: value_without_forbidden_bytes\n",
+        "long_ascii_yaml_key_dollar: value_with_$dollar\n",
+        "long_ascii_yaml_key_brace: value_with_{brace}\n",
+        "long_ascii_yaml_key_qmark: value_with_?qmark\n",
+    ];
+    for case in yaml_cases {
+        let actual: String = YamlFormatter::format_yaml(case);
+        let expected: String = tidy::yaml::format(case, &tidy_opts.yaml)
+            .unwrap_or_else(|_: tidy::Error| case.to_owned());
+        assert_eq!(actual, expected, "YAML parity mismatch for: {case:?}");
+    }
+
+    let mut big_toml: String = String::from(
+        "# Generated Cargo manifest\n[package]\nname = \"bench-crate\"\nversion = \"1.2.3\"\nedition = \"2024\"\n\n[dependencies]\n",
+    );
+    for idx in 0..40usize {
+        big_toml.push_str(&format!(
+            "# Dependency group {idx}\ndep_{idx} = {{ version = \"1.{idx}.0\", features = [\"fast\", \"simd\"] }}\n"
+        ));
+    }
+    let mut big_yaml: String = String::from(
+        "# CI pipeline config\nname: workspace-ci\n\nenv:\n  cargo_term_color: always\n  # Global flags\n  rust_backtrace: \"1\"\n\nsettings:\n  enabled: true\n",
+    );
+    for idx in 0..40usize {
+        big_yaml.push_str(&format!(
+            "  # Worker setting {idx}\n  worker_{idx}: \"enabled-{idx}\"\n"
+        ));
+    }
+    assert_eq!(
+        TomlFormatter::format_toml(&big_toml),
+        tidy::toml::format(&big_toml, &tidy_opts.toml).unwrap()
+    );
+    assert_eq!(
+        YamlFormatter::format_yaml(&big_yaml),
+        tidy::yaml::format(&big_yaml, &tidy_opts.yaml).unwrap()
+    );
+    let rounds: usize = 200;
+    let t0: Instant = Instant::now();
+    let mut acc: usize = 0;
+    for _ in 0..rounds {
+        acc += TomlFormatter::format_toml(black_box(&big_toml)).len();
+    }
+    let toml_us: f64 = t0.elapsed().as_nanos() as f64 / (rounds as f64 * 1_000.0);
+    let t1: Instant = Instant::now();
+    for _ in 0..rounds {
+        acc += tidy::toml::format(black_box(&big_toml), &tidy_opts.toml)
+            .unwrap()
+            .len();
+    }
+    let tidy_toml_us: f64 = t1.elapsed().as_nanos() as f64 / (rounds as f64 * 1_000.0);
+    let t2: Instant = Instant::now();
+    for _ in 0..rounds {
+        acc += YamlFormatter::format_yaml(black_box(&big_yaml)).len();
+    }
+    let yaml_us: f64 = t2.elapsed().as_nanos() as f64 / (rounds as f64 * 1_000.0);
+    let t3: Instant = Instant::now();
+    for _ in 0..rounds {
+        acc += tidy::yaml::format(black_box(&big_yaml), &tidy_opts.yaml)
+            .unwrap()
+            .len();
+    }
+    let tidy_yaml_us: f64 = t3.elapsed().as_nanos() as f64 / (rounds as f64 * 1_000.0);
+    black_box(acc);
+    println!(
+        "[bench crate-cli] toml_commented={toml_us:.2}us (tidy={tidy_toml_us:.2}us) yaml_commented={yaml_us:.2}us (tidy={tidy_yaml_us:.2}us)"
+    );
+}

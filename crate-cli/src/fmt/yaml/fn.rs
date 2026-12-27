@@ -58,6 +58,7 @@ pub(crate) fn is_fast_yaml_plain_scalar(val: &[u8]) -> bool {
         }
         if !(YAML_BYTE_SPACE..YAML_BYTE_DEL).contains(&b)
             || b == YAML_BYTE_DQUOTE
+            || b == YAML_BYTE_HASH
             || b == YAML_BYTE_LBRACKET
             || b == YAML_BYTE_RBRACKET
             || b == YAML_BYTE_COMMA
@@ -191,7 +192,7 @@ pub(crate) fn write_fast_yaml_value(val: &str, out: &mut String) -> bool {
     }
 }
 
-/// Scans `bytes` for any non-ASCII or syntax byte disqualifying the YAML fast path using NEON table lookup or unrolled LUT.
+/// Scans `bytes` for any non-ASCII or syntax byte disqualifying the YAML fast path using NEON table lookup, x86_64 SSE2 SIMD, or scalar LUT.
 ///
 /// # Arguments
 ///
@@ -234,6 +235,52 @@ fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if len >= 16 {
+            let vcr: __m128i = _mm_set1_epi8(b'\r' as i8);
+            let vtab: __m128i = _mm_set1_epi8(b'\t' as i8);
+            let vsquote: __m128i = _mm_set1_epi8(YAML_BYTE_SQUOTE as i8);
+            let vbslash: __m128i = _mm_set1_epi8(YAML_BYTE_BACKSLASH as i8);
+            let vdollar: __m128i = _mm_set1_epi8(YAML_BYTE_DOLLAR as i8);
+            let vlbrace: __m128i = _mm_set1_epi8(b'{' as i8);
+            let vrbrace: __m128i = _mm_set1_epi8(b'}' as i8);
+            let vpipe: __m128i = _mm_set1_epi8(b'|' as i8);
+            let vgt: __m128i = _mm_set1_epi8(b'>' as i8);
+            let vamp: __m128i = _mm_set1_epi8(b'&' as i8);
+            let vstar: __m128i = _mm_set1_epi8(b'*' as i8);
+            let vbang: __m128i = _mm_set1_epi8(b'!' as i8);
+            let vqmark: __m128i = _mm_set1_epi8(b'?' as i8);
+            while p + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(p).cast::<__m128i>());
+                let m0: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vcr), _mm_cmpeq_epi8(chunk, vtab));
+                let m1: __m128i = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, vsquote),
+                    _mm_cmpeq_epi8(chunk, vbslash),
+                );
+                let m2: __m128i = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, vdollar),
+                    _mm_cmpeq_epi8(chunk, vlbrace),
+                );
+                let m3: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vrbrace), _mm_cmpeq_epi8(chunk, vpipe));
+                let m4: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vgt), _mm_cmpeq_epi8(chunk, vamp));
+                let m5: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vstar), _mm_cmpeq_epi8(chunk, vbang));
+                let m6: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3)),
+                    _mm_or_si128(_mm_or_si128(m4, m5), _mm_cmpeq_epi8(chunk, vqmark)),
+                );
+                let mask: i32 = _mm_movemask_epi8(chunk) | _mm_movemask_epi8(m6);
+                if mask != 0 {
+                    return true;
+                }
+                p += 16;
+            }
+        }
+    }
     while p < len {
         if YAML_FORBIDDEN_LUT[unsafe { *ptr.add(p) } as usize] != 0 {
             return true;
@@ -243,7 +290,7 @@ fn has_yaml_forbidden_byte(bytes: &[u8]) -> bool {
     false
 }
 
-/// Attempts zero-CST Prettier 3.7.4 formatting for clean block ASCII YAML without comments, block scalars, anchors, escapes, or lines exceeding 80 columns.
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean block ASCII YAML (including aligned full-line `#` comments) without block scalars, anchors, escapes, or lines exceeding 80 columns.
 ///
 /// # Arguments
 ///
@@ -296,6 +343,20 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
         }
         let rest: &str = &line[raw_indent..];
         let rest_bytes: &[u8] = &line_bytes[raw_indent..];
+        if rest_bytes[0] == YAML_BYTE_HASH {
+            let top: (usize, usize, bool) = scopes[scope_len - 1];
+            let printable: bool = rest_bytes
+                .iter()
+                .all(|&b: &u8| (YAML_BYTE_SPACE..YAML_BYTE_DEL).contains(&b));
+            if pending_parent.is_some() || raw_indent != top.0 || raw_indent != top.1 || !printable
+            {
+                return None;
+            }
+            push_spaces(&mut out, top.1);
+            out.push_str(rest);
+            out.push(TEXT_LF);
+            continue;
+        }
         let is_seq_item: bool = rest_bytes.len() >= 2
             && rest_bytes[0] == YAML_BYTE_DASH
             && rest_bytes[1] == YAML_BYTE_SPACE;

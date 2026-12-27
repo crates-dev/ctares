@@ -268,6 +268,8 @@ fn encoder_covers_geometry_and_feature_toggle_branches() {
         TextSparseRouter::with_config(no_char_router_cfg).unwrap();
     no_char_router.upsert_batch(&[("d1", "alpha beta")]);
     assert_eq!(no_char_router.len(), 1);
+    assert_eq!(no_char_router.query_batch(&["alpha"], 1, 1).0.len(), 1);
+    assert_eq!(no_char.encode_text("café alpha").len(), 32);
     let tiny_with_ngrams: SdrEncoder =
         SdrEncoder::new(SdrConfig::new(16, 2, 8), EncoderConfig::default());
     assert_eq!(tiny_with_ngrams.encode_text("alpha beta").len(), 2);
@@ -384,4 +386,22 @@ fn encoder_triple_fallback_and_cjk_stopword_and_negation_edges() {
     cfg_ng4.set_char_ngram_len(4);
     let enc_ng4: SdrEncoder = SdrEncoder::new(SdrConfig::new(80, 4, 20), cfg_ng4);
     assert!(!enc_ng4.encode_text("routing protocol gateway").is_empty());
+}
+
+#[test]
+fn encoder_round64_ascii_and_unicode_fast_path_coverage() {
+    let enc: SdrEncoder = SdrEncoder::new(SdrConfig::default(), EncoderConfig::default());
+    let long_upper: String = "A".repeat(72);
+    assert_eq!(enc.encode_text(&long_upper).len(), 32);
+    assert_eq!(
+        enc.encode_text("-hello- '45.6' 12345 foo.bar foo--bar about between")
+            .len(),
+        32
+    );
+    assert_eq!(enc.encode_text("CAFÉ café-bar café.baz café-123").len(), 32);
+    let mut many_words: String = String::with_capacity(8_300 * 7);
+    for idx in 0..8_250usize {
+        many_words.push_str(&format!("w{idx} "));
+    }
+    assert_eq!(enc.encode_text(&many_words).len(), 32);
 }

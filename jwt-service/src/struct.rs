@@ -273,6 +273,14 @@ pub(crate) struct JwtTlsScratch {
     pub(crate) batch_prefix_inner_state: [u32; 8],
     /// Cached maximum unescaped subject byte length supported by the batch fast path.
     pub(crate) batch_max_sub_len: usize,
+    /// Cached `message[32..128]` prefix bytes for single-token HS256 verification midstate reuse.
+    pub(crate) verify_prefix_bytes: [u8; 96],
+    /// Cached inner SHA-256 midstate after absorbing `ipad` and block 0 (`message[0..64]`).
+    pub(crate) verify_blk0_state: [u32; 8],
+    /// Cached inner SHA-256 midstate after absorbing `ipad` and blocks 0..2 (`message[0..128]`).
+    pub(crate) verify_blk1_state: [u32; 8],
+    /// Number of valid cached verification prefix blocks (`0`, `1`, or `2`).
+    pub(crate) verify_prefix_blocks: u8,
     /// Reusable JSON serialization scratch buffer.
     pub(crate) json_buf: Vec<u8>,
     /// Reusable base64url-decoded payload scratch buffer.
