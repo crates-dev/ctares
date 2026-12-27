@@ -421,3 +421,163 @@ fn test_try_send_slice_edge_cases_burst_chunk_and_overflow_fallback() {
     }
     assert_eq!(total, 72);
 }
+
+#[test]
+fn test_wave25_direct_send_batch_and_unsubscribe_if_empty_coverage() {
+    let ch: Broadcast<u64> = Broadcast::new(16);
+    let mut rx_opt: Option<BroadcastReceiver<u64>> = Some(ch.subscribe());
+    let first_rx: BroadcastReceiver<u64> = rx_opt.take().unwrap();
+    assert!(ch.send(1u64).is_ok());
+    let mut rx_drop_holder: Option<BroadcastReceiver<u64>> = Some(first_rx);
+    let sent_stop: usize = ch.send_batch((0..4u64).inspect(|v: &u64| {
+        if *v == 1 {
+            drop(rx_drop_holder.take());
+        }
+    }));
+    assert_eq!(sent_stop, 1);
+    let _rx_live: BroadcastReceiver<u64> = ch.subscribe();
+    let ch_owned_wrap: Broadcast<u64> = Broadcast::new(8);
+    let _rx_wrap: BroadcastReceiver<u64> = ch_owned_wrap.subscribe();
+    assert!(ch_owned_wrap.send(0u64).is_ok());
+    let mut chunk_a: StackChunk<u64> = StackChunk::new();
+    for v in 1..=5u64 {
+        unsafe {
+            chunk_a.push_unchecked(v);
+        }
+    }
+    ch_owned_wrap.commit_staged_chunk(&mut chunk_a);
+    let mut chunk_b: StackChunk<u64> = StackChunk::new();
+    for v in 6..=10u64 {
+        unsafe {
+            chunk_b.push_unchecked(v);
+        }
+    }
+    ch_owned_wrap.commit_staged_chunk(&mut chunk_b);
+    let ch_rev: Arc<Broadcast<u64>> = Arc::new(Broadcast::new(128));
+    let rx_rev: BroadcastReceiver<u64> = ch_rev.subscribe();
+    assert!(ch_rev.send(1u64).is_ok());
+    let ch_rev_peer: Arc<Broadcast<u64>> = Arc::clone(&ch_rev);
+    let rev_sent: usize = thread::spawn(move || {
+        let a: usize = ch_rev_peer.send_batch(0..70u64);
+        let b: usize = ch_rev_peer.send_batch(0..64u64);
+        let mut rx_hold: Option<BroadcastReceiver<u64>> = Some(rx_rev);
+        let c: usize = ch_rev_peer.send_batch((0..4u64).inspect(|v: &u64| {
+            if *v == 1 {
+                drop(rx_hold.take());
+            }
+        }));
+        a + b + c
+    })
+    .join()
+    .unwrap();
+    assert_eq!(rev_sent, 135);
+    let ch_locked: Arc<Broadcast<u64>> = Arc::new(Broadcast::new(32));
+    let _rx_locked: BroadcastReceiver<u64> = ch_locked.subscribe();
+    assert!(ch_locked.send(1u64).is_ok());
+    let lock_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let ch_lock_t: Arc<Broadcast<u64>> = Arc::clone(&ch_locked);
+    let lock_bar_t: Arc<Barrier> = Arc::clone(&lock_bar);
+    let lock_holder: JoinHandle<()> = thread::spawn(move || {
+        let _guard: TailLockGuard<'_> = ch_lock_t.get_inner().lock_tail();
+        lock_bar_t.wait();
+        thread::sleep(Duration::from_millis(30));
+    });
+    lock_bar.wait();
+    assert_eq!(ch_locked.send_batch(0..4u64), 4);
+    lock_holder.join().unwrap();
+    let drop_map: BroadcastMap<String> = BroadcastMap::new();
+    let _rx_d1: BroadcastReceiver<String> = drop_map.subscribe_or_insert("drop-k1", 128);
+    let _rx_d2: BroadcastReceiver<String> = drop_map.subscribe_or_insert("drop-k2", 128);
+    let pk_d1: PrehashedKey = PrehashedKey::new("drop-k1");
+    let pk_d2: PrehashedKey = PrehashedKey::new("drop-k2");
+    let mut drop_batch: Vec<(&PrehashedKey, String)> = Vec::with_capacity(71);
+    for idx in 0..70u64 {
+        drop_batch.push((&pk_d1, format!("msg-{idx}")));
+    }
+    drop_batch.push((&pk_d2, String::from("tail")));
+    assert_eq!(drop_map.try_send_batch_prehashed(drop_batch), 71);
+    let drop_exact_64: Vec<(&PrehashedKey, String)> = (0..64u64)
+        .map(|idx: u64| (&pk_d1, format!("exact-{idx}")))
+        .collect();
+    assert_eq!(drop_map.try_send_batch_prehashed(drop_exact_64), 64);
+    let u64_map: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let _rx_u1: BroadcastReceiver<u64> = u64_map.subscribe_or_insert("u-k1", 128);
+    let pk_u1: Arc<PrehashedKey> = Arc::new(PrehashedKey::new("u-k1"));
+    assert_eq!(u64_map.try_send_prehashed(&pk_u1, 1u64).unwrap(), Some(1));
+    let map_peer: Arc<BroadcastMap<u64>> = Arc::clone(&u64_map);
+    let pk_peer: Arc<PrehashedKey> = Arc::clone(&pk_u1);
+    let peer_sent: usize = thread::spawn(move || {
+        map_peer.try_send_batch_prehashed([(pk_peer.as_ref(), 2u64), (pk_peer.as_ref(), 3u64)])
+    })
+    .join()
+    .unwrap();
+    assert_eq!(peer_sent, 2);
+    let u64_lock_map: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let _rx_ul: BroadcastReceiver<u64> = u64_lock_map.subscribe_or_insert("u-lock", 32);
+    let pk_ul: PrehashedKey = PrehashedKey::new("u-lock");
+    assert_eq!(
+        u64_lock_map.try_send_prehashed(&pk_ul, 1u64).unwrap(),
+        Some(1)
+    );
+    let ul_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let ul_map_t: Arc<BroadcastMap<u64>> = Arc::clone(&u64_lock_map);
+    let ul_bar_t: Arc<Barrier> = Arc::clone(&ul_bar);
+    let ul_holder: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = ul_map_t.0.hash_and_shard("u-lock");
+        let ch_ref: Broadcast<u64> = {
+            let guard: BroadcastWriteGuard<'_, u64> = ul_map_t.0.write_shard(shard);
+            let tbl: &ShardStorage<u64> = unsafe { &*shard.storage.get() };
+            let c: Broadcast<u64> = tbl
+                .get_by_prehashed(&PrehashedKey::new("u-lock"))
+                .unwrap()
+                .clone();
+            drop(guard);
+            c
+        };
+        let _tail_guard: TailLockGuard<'_> = ch_ref.get_inner().lock_tail();
+        ul_bar_t.wait();
+        thread::sleep(Duration::from_millis(30));
+    });
+    ul_bar.wait();
+    assert_eq!(
+        u64_lock_map.try_send_batch_prehashed([(&pk_ul, 2u64), (&pk_ul, 3u64)]),
+        2
+    );
+    ul_holder.join().unwrap();
+    let unsub_map: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let mut live_rxs: Vec<BroadcastReceiver<u64>> = Vec::with_capacity(128);
+    for idx in 0..128usize {
+        live_rxs.push(unsub_map.subscribe_or_insert(format!("live-{idx}"), 8));
+    }
+    assert!(!unsub_map.unsubscribe_if_empty("live-0"));
+    assert!(!unsub_map.unsubscribe_if_empty("absent-key-nonempty-shard"));
+    let empty_rx: BroadcastReceiver<u64> = unsub_map.subscribe_or_insert("will-empty", 8);
+    drop(empty_rx);
+    assert!(unsub_map.unsubscribe_if_empty("will-empty"));
+    let uw_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let uw_map_t: Arc<BroadcastMap<u64>> = Arc::clone(&unsub_map);
+    let uw_bar_t: Arc<Barrier> = Arc::clone(&uw_bar);
+    let uw_holder: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = uw_map_t.0.hash_and_shard("live-0");
+        let _guard: BroadcastWriteGuard<'_, u64> = uw_map_t.0.write_shard(shard);
+        uw_bar_t.wait();
+        thread::sleep(Duration::from_millis(30));
+    });
+    uw_bar.wait();
+    assert!(!unsub_map.unsubscribe_if_empty("live-0"));
+    uw_holder.join().unwrap();
+    let uw_miss_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let uw_miss_map: Arc<BroadcastMap<u64>> = Arc::clone(&unsub_map);
+    let uw_miss_bar_t: Arc<Barrier> = Arc::clone(&uw_miss_bar);
+    let uw_miss_holder: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) =
+            uw_miss_map.0.hash_and_shard("absent-key-nonempty-shard");
+        let _guard: BroadcastWriteGuard<'_, u64> = uw_miss_map.0.write_shard(shard);
+        uw_miss_bar_t.wait();
+        thread::sleep(Duration::from_millis(30));
+    });
+    uw_miss_bar.wait();
+    assert!(!unsub_map.unsubscribe_if_empty("absent-key-nonempty-shard"));
+    uw_miss_holder.join().unwrap();
+    drop(live_rxs);
+}

@@ -266,3 +266,27 @@ fn test_fixed_window_edge_paths_rewind_and_contention() {
         mw_writer.join().unwrap();
     }
 }
+
+#[test]
+fn test_wave25_fixed_window_denied_tail_non_monotonic_coverage() {
+    let cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(2, 1_000).unwrap();
+    let lim_a: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let lim_b: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let mut out: Vec<RateLimitDecision> = Vec::new();
+    let rewind_ts: [u64; 5] = [100, 110, 120, 115, 130];
+    lim_a.check_batch_at_ns_into(&rewind_ts, &mut out);
+    let exp_rewind: Vec<RateLimitDecision> = rewind_ts
+        .iter()
+        .map(|&t: &u64| lim_b.check_at_ns(t))
+        .collect();
+    assert_eq!(out, exp_rewind);
+    let lim_c: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let lim_d: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let cross_ts: [u64; 5] = [100, 110, 120, 150, 130];
+    lim_c.check_batch_at_ns_into(&cross_ts, &mut out);
+    let exp_cross: Vec<RateLimitDecision> = cross_ts
+        .iter()
+        .map(|&t: &u64| lim_d.check_at_ns(t))
+        .collect();
+    assert_eq!(out, exp_cross);
+}

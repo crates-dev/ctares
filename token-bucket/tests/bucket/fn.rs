@@ -330,3 +330,102 @@ fn test_token_bucket_edge_paths_step_tokens_rewind_and_clock() {
         ovf_ts.iter().map(|&t: &u64| ovf_b.check_at_ns(t)).collect();
     assert_eq!(out_a, ovf_exp);
 }
+
+#[test]
+fn test_wave25_same_ts_batch_and_try_acquire_batch_coverage() {
+    let unit_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(4, 1, 1).unwrap();
+    let unit_lim: TokenBucketLimiter = TokenBucketLimiter::new(unit_cfg);
+    assert_eq!(unit_lim.try_acquire_batch_at_ns(0, 0), (0, 4));
+    assert_eq!(unit_lim.try_acquire_batch_at_ns(0, 4), (4, 0));
+    assert_eq!(unit_lim.try_acquire_batch_at_ns(0, 2), (0, 0));
+    assert_eq!(unit_lim.try_acquire_batch_at_ns(10, 2), (2, 2));
+    assert_eq!(unit_lim.try_acquire_batch_at_ns(0, 1), (1, 1));
+    let multi_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(6, 3, 10).unwrap();
+    let multi_lim: TokenBucketLimiter = TokenBucketLimiter::new(multi_cfg);
+    assert_eq!(multi_lim.try_acquire_batch_at_ns(0, 6), (6, 0));
+    assert_eq!(multi_lim.try_acquire_batch_at_ns(0, 2), (0, 0));
+    let mut out: Vec<RateLimitDecision> = Vec::new();
+    let batch_unit: TokenBucketLimiter = TokenBucketLimiter::new(unit_cfg);
+    batch_unit.check_batch_into(0, &mut out);
+    assert!(out.is_empty());
+    batch_unit.check_batch_into(2, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+    batch_unit.check_batch_into(6, &mut out);
+    assert_eq!(out.len(), 6);
+    assert!(out[0].is_allowed());
+    assert!(!out[5].is_allowed());
+    let drained_unit: TokenBucketLimiter = TokenBucketLimiter::with_initial_tokens(
+        TokenBucketConfig::from_nanos(4, 1, 1_000_000_000).unwrap(),
+        0,
+    );
+    drained_unit.check_batch_into(3, &mut out);
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().all(|d: &RateLimitDecision| !d.is_allowed()));
+    let batch_multi: TokenBucketLimiter =
+        TokenBucketLimiter::new(TokenBucketConfig::from_nanos(4, 3, 10_000_000_000).unwrap());
+    batch_multi.check_batch_into(6, &mut out);
+    assert_eq!(out.len(), 6);
+    assert!(out[3].is_allowed());
+    assert!(!out[4].is_allowed());
+    batch_multi.check_batch_into(2, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|d: &RateLimitDecision| !d.is_allowed()));
+    let rewind_lim: TokenBucketLimiter =
+        TokenBucketLimiter::new(TokenBucketConfig::from_nanos(10, 1, 1_000_000_000).unwrap());
+    let _: RateLimitDecision = rewind_lim.check_at_ns(1_000_000_000_000_000);
+    rewind_lim.check_batch_into(4, &mut out);
+    assert_eq!(out.len(), 4);
+    assert!(out.iter().all(|d: &RateLimitDecision| d.is_allowed()));
+    let conc_acq_lim: Arc<TokenBucketLimiter> = Arc::new(TokenBucketLimiter::new(
+        TokenBucketConfig::from_nanos(1_000_000, 1, 1_000).unwrap(),
+    ));
+    let acq_bar: Arc<Barrier> = Arc::new(Barrier::new(3));
+    let acq_stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let mut acq_writers: Vec<JoinHandle<()>> = Vec::with_capacity(2);
+    for _ in 0..2usize {
+        let l: Arc<TokenBucketLimiter> = Arc::clone(&conc_acq_lim);
+        let b: Arc<Barrier> = Arc::clone(&acq_bar);
+        let s: Arc<AtomicBool> = Arc::clone(&acq_stop);
+        acq_writers.push(thread::spawn(move || {
+            b.wait();
+            while !s.load(Ordering::Relaxed) {
+                let _: (u64, u64) = l.try_acquire_batch_at_ns(10_000, 1);
+                let _: u64 = l.refund_at_ns(10_000, 1);
+            }
+        }));
+    }
+    acq_bar.wait();
+    for _ in 0..16_384usize {
+        let _: (u64, u64) = conc_acq_lim.try_acquire_batch_at_ns(10_000, 1);
+    }
+    acq_stop.store(true, Ordering::Relaxed);
+    for w in acq_writers {
+        w.join().unwrap();
+    }
+    let conc_lim: Arc<TokenBucketLimiter> = Arc::new(TokenBucketLimiter::new(
+        TokenBucketConfig::from_nanos(1_000_000, 1, 1_000).unwrap(),
+    ));
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(3));
+    let stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let mut writers: Vec<JoinHandle<()>> = Vec::with_capacity(2);
+    for _ in 0..2usize {
+        let l: Arc<TokenBucketLimiter> = Arc::clone(&conc_lim);
+        let b: Arc<Barrier> = Arc::clone(&bar);
+        let s: Arc<AtomicBool> = Arc::clone(&stop);
+        writers.push(thread::spawn(move || {
+            b.wait();
+            while !s.load(Ordering::Relaxed) {
+                let _: RateLimitDecision = l.check();
+            }
+        }));
+    }
+    bar.wait();
+    for _ in 0..4_096usize {
+        conc_lim.check_batch_into(1, &mut out);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for w in writers {
+        w.join().unwrap();
+    }
+}

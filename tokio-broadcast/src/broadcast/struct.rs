@@ -45,6 +45,14 @@ pub(crate) struct BiasedOwnerGuard<'a, T: BroadcastTrait> {
     pub(crate) inner: &'a BroadcastInner<T>,
 }
 
+/// Panic-safe RAII guard committing the updated ring tail and releasing biased ownership on exit or unwind.
+pub(crate) struct BiasedOwnerTailGuard<'a, T: BroadcastTrait> {
+    /// Target channel inner state whose biased ownership is held.
+    pub(crate) inner: &'a BroadcastInner<T>,
+    /// Next unpublished monotonic tail index committed on drop.
+    pub(crate) pos: u64,
+}
+
 /// Panic-safe fixed-capacity stack buffer staging values outside the ring lock.
 pub(crate) struct StackChunk<T> {
     /// Uninitialized stack storage for up to `SEND_BATCH_CHUNK` values.

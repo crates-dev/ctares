@@ -1,5 +1,104 @@
 use super::*;
 
+/// Reads the ARMv8 virtual timer count register in one userspace instruction.
+///
+/// # Returns
+///
+/// - `u64` - Monotonic hardware counter value.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn read_hw_counter() -> u64 {
+    let ticks: u64;
+    unsafe {
+        asm!(
+            "mrs {}, cntvct_el0",
+            out(reg) ticks,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ticks
+}
+
+/// Re-anchors the per-thread ARM64 wall-clock second cache against `SystemTime::now()`.
+///
+/// # Arguments
+///
+/// - `&mut HttpDateClockCache` - Thread-local Unix second cache.
+/// - `u64` - Observed hardware counter ticks.
+///
+/// # Returns
+///
+/// - `u64` - Current whole Unix seconds.
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+fn reanchor_http_date_clock(cache: &mut HttpDateClockCache, ticks: u64) -> u64 {
+    let freq_raw: u64;
+    unsafe {
+        asm!(
+            "mrs {}, cntfrq_el0",
+            out(reg) freq_raw,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let freq: u64 = freq_raw.max(1_000);
+    let base_ns: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let sec: u64 = base_ns / 1_000_000_000;
+    let subsec_ns: u64 = base_ns - sec * 1_000_000_000;
+    let max_resync: u64 = (freq / 1_000).max(1);
+    let rem_ns_to_sec: u64 = 1_000_000_000 - subsec_ns;
+    let ticks_to_sec: u64 = (((rem_ns_to_sec as u128) * (freq as u128)) / 1_000_000_000u128) as u64;
+    let resync_ticks: u64 = max_resync.min(ticks_to_sec);
+    cache.resync_deadline_ticks = ticks.wrapping_add(resync_ticks);
+    cache.anchor_sec = sec;
+    sec
+}
+
+/// Returns the current whole Unix timestamp in seconds using a 1ms-anchored per-thread cache.
+///
+/// # Returns
+///
+/// - `u64` - Whole UTC seconds since `UNIX_EPOCH`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn cached_now_unix_secs() -> u64 {
+    HTTP_DATE_CLOCK_CACHE.with(|cell: &UnsafeCell<HttpDateClockCache>| {
+        let cache: &mut HttpDateClockCache = unsafe { &mut *cell.get() };
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ticks: u64 = read_hw_counter();
+            if ticks < cache.resync_deadline_ticks {
+                return cache.anchor_sec;
+            }
+            reanchor_http_date_clock(cache, ticks)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let now_inst: Instant = Instant::now();
+            if let Some(origin) = cache.clock_origin {
+                let elapsed_ns: u64 = now_inst.duration_since(origin).as_nanos() as u64;
+                if elapsed_ns < cache.resync_ns {
+                    return cache.anchor_sec;
+                }
+            }
+            let base_ns: u64 = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let sec: u64 = base_ns / 1_000_000_000;
+            let subsec_ns: u64 = base_ns - sec * 1_000_000_000;
+            cache.clock_origin = Some(now_inst);
+            cache.resync_ns = 1_000_000u64.min(1_000_000_000 - subsec_ns);
+            cache.anchor_sec = sec;
+            sec
+        }
+    })
+}
+
 /// Trims leading and trailing Unicode whitespace with an O(1) fast path for trimmed ASCII inputs.
 ///
 /// # Arguments

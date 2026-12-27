@@ -1132,3 +1132,44 @@ fn test_thread_pool_throughput_benchmark() {
         "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s producer_batch_4w={pb_mops:.2}M/s producer_batch_quad_4w={pbq_mops:.2}M/s producer_batch_fn_4w={pbfn_mops:.2}M/s submit_many_4w={sm_mops:.2}M/s submit_many_static_4w={sms_mops:.2}M/s"
     );
 }
+
+#[test]
+fn test_wave25_small_batch_and_strided_range_coverage() {
+    let pool4: ThreadPool = ThreadPool::new(4);
+    let done4: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected4: usize = 0;
+    for count in [1usize, 3, 6, 7, 11] {
+        let d: Arc<AtomicUsize> = Arc::clone(&done4);
+        assert_eq!(
+            pool4.submit_many(count, move |_: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&d);
+                move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            count
+        );
+        expected4 += count;
+    }
+    while done4.load(Ordering::Acquire) < expected4 {
+        yield_now();
+    }
+    drop(pool4);
+    let pool2: ThreadPool = ThreadPool::new(2);
+    static STRIDED_SUM: AtomicUsize = AtomicUsize::new(0);
+    STRIDED_SUM.store(0, Ordering::SeqCst);
+    assert_eq!(
+        pool2.submit_many_static(11, |i: usize| {
+            if i == 3 {
+                panic!("strided test panic");
+            }
+            STRIDED_SUM.fetch_add(i + 1, Ordering::Relaxed);
+        }),
+        11
+    );
+    let target_sum: usize = (1..=11usize).sum::<usize>() - 4;
+    while STRIDED_SUM.load(Ordering::Acquire) < target_sum {
+        yield_now();
+    }
+    drop(pool2);
+}

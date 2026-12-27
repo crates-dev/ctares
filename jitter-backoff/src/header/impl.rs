@@ -48,10 +48,7 @@ impl RetryAfterHeader {
             return Some(Duration::from_secs(secs));
         }
         let target_secs: u64 = parse_imf_fixdate_bytes(bytes)?;
-        let now_secs: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_secs: u64 = cached_now_unix_secs();
         Some(Duration::from_secs(target_secs.saturating_sub(now_secs)))
     }
 }

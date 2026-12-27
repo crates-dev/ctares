@@ -126,28 +126,37 @@ impl SnowflakeId {
                     return (uninit.assume_init(), BASE62_STACK_CAP);
                 }
             }
+            if hi >= BASE62_RADIX_CUBE {
+                let h_hi: u32 = hi / (BASE62_RADIX_SQ as u32);
+                let h_lo: u32 = hi - h_hi * (BASE62_RADIX_SQ as u32);
+                let mut uninit: MaybeUninit<[u8; 11]> = MaybeUninit::uninit();
+                let dst: *mut u8 = uninit.as_mut_ptr().cast::<u8>();
+                unsafe {
+                    let pairs: *mut u16 = dst.cast::<u16>();
+                    pairs.write_unaligned(BASE62_PAIRS_U16[h_hi as usize]);
+                    pairs
+                        .add(1)
+                        .write_unaligned(BASE62_PAIRS_U16[h_lo as usize]);
+                    pairs
+                        .add(2)
+                        .write_unaligned(BASE62_PAIRS_U16[lo_q2 as usize]);
+                    pairs.add(3).write_unaligned(BASE62_PAIRS_U16[lo_r1]);
+                    pairs.add(4).write_unaligned(BASE62_PAIRS_U16[lo_r0]);
+                    dst.add(10).write(0);
+                    return (uninit.assume_init(), 10);
+                }
+            }
             let dst: *mut u8 = out.as_mut_ptr();
             let hi_len: usize = if hi >= BASE62_RADIX_SQ as u32 {
                 let h_hi: u32 = hi / (BASE62_RADIX_SQ as u32);
                 let h_lo: u32 = hi - h_hi * (BASE62_RADIX_SQ as u32);
-                if h_hi >= 62 {
-                    unsafe {
-                        dst.cast::<u16>()
-                            .write_unaligned(BASE62_PAIRS_U16[h_hi as usize]);
-                        dst.add(2)
-                            .cast::<u16>()
-                            .write_unaligned(BASE62_PAIRS_U16[h_lo as usize]);
-                    }
-                    4
-                } else {
-                    unsafe {
-                        dst.write(BASE62_ALPHABET[h_hi as usize]);
-                        dst.add(1)
-                            .cast::<u16>()
-                            .write_unaligned(BASE62_PAIRS_U16[h_lo as usize]);
-                    }
-                    3
+                unsafe {
+                    dst.write(BASE62_ALPHABET[h_hi as usize]);
+                    dst.add(1)
+                        .cast::<u16>()
+                        .write_unaligned(BASE62_PAIRS_U16[h_lo as usize]);
                 }
+                3
             } else if hi >= 62 {
                 unsafe {
                     dst.cast::<u16>()
@@ -273,6 +282,43 @@ impl SnowflakeId {
                     return String::from_utf8_unchecked(out);
                 }
             }
+            if hi_val >= BASE62_RADIX_CUBE {
+                let h_hi: u32 = hi_val / (BASE62_RADIX_SQ as u32);
+                let h_lo: u32 = hi_val - h_hi * (BASE62_RADIX_SQ as u32);
+                let mut out: Vec<u8> = Vec::with_capacity(10);
+                unsafe {
+                    let pairs: *mut u16 = out.as_mut_ptr().cast::<u16>();
+                    pairs.write_unaligned(BASE62_PAIRS_U16[h_hi as usize]);
+                    pairs
+                        .add(1)
+                        .write_unaligned(BASE62_PAIRS_U16[h_lo as usize]);
+                    pairs
+                        .add(2)
+                        .write_unaligned(BASE62_PAIRS_U16[lo_q2 as usize]);
+                    pairs.add(3).write_unaligned(BASE62_PAIRS_U16[lo_r1]);
+                    pairs.add(4).write_unaligned(BASE62_PAIRS_U16[lo_r0]);
+                    out.set_len(10);
+                    return String::from_utf8_unchecked(out);
+                }
+            }
+            if hi_val >= BASE62_RADIX_SQ as u32 {
+                let h_hi: u32 = hi_val / (BASE62_RADIX_SQ as u32);
+                let h_lo: u32 = hi_val - h_hi * (BASE62_RADIX_SQ as u32);
+                let mut out: Vec<u8> = Vec::with_capacity(9);
+                unsafe {
+                    let dst: *mut u8 = out.as_mut_ptr();
+                    dst.write(BASE62_ALPHABET[h_hi as usize]);
+                    let pairs: *mut u16 = dst.add(1).cast::<u16>();
+                    pairs.write_unaligned(BASE62_PAIRS_U16[h_lo as usize]);
+                    pairs
+                        .add(1)
+                        .write_unaligned(BASE62_PAIRS_U16[lo_q2 as usize]);
+                    pairs.add(2).write_unaligned(BASE62_PAIRS_U16[lo_r1]);
+                    pairs.add(3).write_unaligned(BASE62_PAIRS_U16[lo_r0]);
+                    out.set_len(9);
+                    return String::from_utf8_unchecked(out);
+                }
+            }
             unsafe {
                 let dst: *mut u16 = buf.as_mut_ptr().add(6).cast::<u16>();
                 dst.write_unaligned(BASE62_PAIRS_U16[lo_q2 as usize]);
@@ -280,19 +326,7 @@ impl SnowflakeId {
                 dst.add(2).write_unaligned(BASE62_PAIRS_U16[lo_r0]);
             }
             idx = 6;
-            let mut rem_hi: u32 = hi_val;
-            while rem_hi >= BASE62_RADIX_SQ as u32 {
-                let q: u32 = rem_hi / (BASE62_RADIX_SQ as u32);
-                let r: usize = (rem_hi - q * (BASE62_RADIX_SQ as u32)) as usize;
-                rem_hi = q;
-                idx -= 2;
-                unsafe {
-                    buf.as_mut_ptr()
-                        .add(idx)
-                        .cast::<u16>()
-                        .write_unaligned(BASE62_PAIRS_U16[r]);
-                }
-            }
+            let rem_hi: u32 = hi_val;
             if rem_hi >= 62 {
                 idx -= 2;
                 unsafe {
@@ -517,24 +551,6 @@ impl SnowflakeId {
         (val, invalid)
     }
 
-    /// Parses an 8-byte ASCII decimal chunk into `0..=99_999_999` using branchless SWAR arithmetic.
-    ///
-    /// # Arguments
-    ///
-    /// - `*const u8` - Pointer to at least 8 readable bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<u64>` - Parsed 8-digit integer, or `None` if any byte is not `'0'..='9'`.
-    #[inline(always)]
-    unsafe fn parse_8_digits_swar(ptr: *const u8) -> Option<u64> {
-        let (val, invalid): (u64, u64) = unsafe { Self::parse_8_digits_swar_raw(ptr) };
-        if invalid != 0 {
-            return None;
-        }
-        Some(val)
-    }
-
     /// Parses a base-10 unsigned 64-bit string into a [`SnowflakeId`] using 8-digit SWAR chunks.
     ///
     /// # Arguments
@@ -571,29 +587,92 @@ impl SnowflakeId {
             let prefix: u64 = u64::from((head_pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
             return Ok(Self::from_u64(prefix * POW10_16 + hi8 * POW10_8 + lo8));
         }
-        let mut acc: u64 = 0;
-        let mut pos: usize = 0;
-        while pos + 8 <= len {
-            let Some(chunk_val) = (unsafe { Self::parse_8_digits_swar(ptr.add(pos)) }) else {
-                return Err(IdError::InvalidSnowflakeString);
-            };
-            acc = acc * POW10_8 + chunk_val;
-            pos += 8;
-        }
-        while pos < len {
-            let d: u8 = unsafe { *ptr.add(pos) }.wrapping_sub(ASCII_ZERO_BYTE);
-            if d > 9 {
+        if len == U64_MAX_DEC_LEN {
+            let head_raw: u32 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() });
+            let head_dig: u32 = head_raw.wrapping_sub(0x3030_3030);
+            let inv_head: u32 = (head_raw.wrapping_add(0x4646_4646) | head_dig) & 0x8080_8080;
+            let (mid8, inv_mid): (u64, u64) = unsafe { Self::parse_8_digits_swar_raw(ptr.add(4)) };
+            let (lo8, inv_lo): (u64, u64) = unsafe { Self::parse_8_digits_swar_raw(ptr.add(12)) };
+            if ((inv_mid | inv_lo) | u64::from(inv_head)) != 0 {
                 return Err(IdError::InvalidSnowflakeString);
             }
-            let Some(next_acc) = acc
-                .checked_mul(10)
-                .and_then(|v: u64| v.checked_add(u64::from(d)))
-            else {
+            let head_pairs: u32 = (head_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+            let top4: u64 = u64::from((head_pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+            let tail16: u64 = mid8 * POW10_8 + lo8;
+            if top4 > 1_844 || (top4 == 1_844 && tail16 > U64_MAX_TAIL16) {
                 return Err(IdError::InvalidSnowflakeString);
-            };
-            acc = next_acc;
-            pos += 1;
+            }
+            return Ok(Self::from_u64(top4 * POW10_16 + tail16));
         }
+        if len >= 8 {
+            let (hi8, inv_hi): (u64, u64) = unsafe { Self::parse_8_digits_swar_raw(ptr) };
+            if len == 8 {
+                if inv_hi != 0 {
+                    return Err(IdError::InvalidSnowflakeString);
+                }
+                return Ok(Self::from_u64(hi8));
+            }
+            let rem: usize = len - 8;
+            let tail_raw: u64 =
+                u64::from_le(unsafe { ptr.add(rem).cast::<u64>().read_unaligned() });
+            let tail_dig: u64 = tail_raw.wrapping_sub(SWAR_ASCII_ZERO);
+            let inv_tail: u64 =
+                (tail_raw.wrapping_add(SWAR_ABOVE_NINE_BIAS) | tail_dig) & SWAR_SIGN_BITS;
+            if (inv_hi | inv_tail) != 0 {
+                return Err(IdError::InvalidSnowflakeString);
+            }
+            let shift: u32 = ((8 - rem) << 3) as u32;
+            let masked: u64 = tail_dig & (!0u64 << shift);
+            let pairs: u64 = (masked.wrapping_mul(SWAR_PAIR_MUL) >> 8) & SWAR_PAIR_MASK;
+            let quads: u64 = (pairs.wrapping_mul(SWAR_QUAD_MUL) >> 16) & SWAR_QUAD_MASK;
+            let tail: u64 = quads.wrapping_mul(SWAR_OCT_MUL) >> 32;
+            let pow: u64 = unsafe { *POW10_SWAR.get_unchecked(rem) };
+            return Ok(Self::from_u64(hi8 * pow + tail));
+        }
+        if len >= 4 {
+            let chunk0: u32 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() });
+            let dig0: u32 = chunk0.wrapping_sub(0x3030_3030);
+            let inv0: u32 = (dig0 | chunk0.wrapping_add(0x4646_4646)) & 0x8080_8080;
+            if inv0 != 0 {
+                return Err(IdError::InvalidSnowflakeString);
+            }
+            let pairs0: u32 = (dig0.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+            let acc: u64 = u64::from((pairs0.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+            let rem: usize = len - 4;
+            if rem == 0 {
+                return Ok(Self::from_u64(acc));
+            }
+            let chunk1: u32 = u32::from_le(unsafe { ptr.add(rem).cast::<u32>().read_unaligned() });
+            let dig1: u32 = chunk1.wrapping_sub(0x3030_3030);
+            if ((dig1 | chunk1.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
+                return Err(IdError::InvalidSnowflakeString);
+            }
+            let shift: u32 = ((4 - rem) << 3) as u32;
+            let masked: u32 = dig1 & (!0u32 << shift);
+            let pairs1: u32 = (masked.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+            let tail: u64 = u64::from((pairs1.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+            let pow: u64 = unsafe { *POW10_SWAR.get_unchecked(rem) };
+            return Ok(Self::from_u64(acc * pow + tail));
+        }
+        let b0: u8 = unsafe { *ptr }.wrapping_sub(ASCII_ZERO_BYTE);
+        let b1: u8 = unsafe { *ptr.add(len >> 1) }.wrapping_sub(ASCII_ZERO_BYTE);
+        let b2: u8 = unsafe { *ptr.add(len - 1) }.wrapping_sub(ASCII_ZERO_BYTE);
+        let mut bad: u8 = b0 | b0.wrapping_add(0x76);
+        bad |= b1 | b1.wrapping_add(0x76);
+        bad |= b2 | b2.wrapping_add(0x76);
+        if (bad & 0x80) != 0 {
+            return Err(IdError::InvalidSnowflakeString);
+        }
+        let d0: u64 = u64::from(b0);
+        let d1: u64 = u64::from(b1);
+        let d2: u64 = u64::from(b2);
+        let acc: u64 = if len == 3 {
+            d0 * 100 + d1 * 10 + d2
+        } else if len == 2 {
+            d0 * 10 + d2
+        } else {
+            d0
+        };
         Ok(Self::from_u64(acc))
     }
 

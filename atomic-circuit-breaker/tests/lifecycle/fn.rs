@@ -767,3 +767,110 @@ fn test_live_epoch0_batch_and_open_tick_guard_fallbacks() {
     assert_eq!(multi_f_snap.get_window_failures(), 2);
     assert_eq!(multi_f_snap.get_consecutive_failures(), 2);
 }
+
+#[test]
+fn test_wave25_closed_call_guard_and_live_record_failure_coverage() {
+    let panic_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(10))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(1_000_000),
+    )
+    .unwrap();
+    let unwound: bool = catch_unwind(AssertUnwindSafe(|| {
+        let _: Result<(), CallError<&str>> = panic_cb.call(|| -> Result<(), &str> {
+            panic!("intentional unwind");
+        });
+    }))
+    .is_err();
+    assert!(unwound);
+    assert_eq!(panic_cb.snapshot().get_consecutive_failures(), 1);
+    let non_closed_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(2))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(1_000_000)
+            .with_half_open_max_probes(2)
+            .with_half_open_success_threshold(1),
+    )
+    .unwrap();
+    non_closed_cb.force_open();
+    let rej_res: Result<u32, CallError<&str>> = non_closed_cb.call(|| Ok(1u32));
+    assert!(matches!(rej_res, Err(CallError::Rejected { .. })));
+    non_closed_cb.record_failure();
+    thread::sleep(Duration::from_millis(2));
+    let ho_err: Result<u32, CallError<&str>> = non_closed_cb.call(|| Err("probe-err"));
+    assert_eq!(ho_err, Err(CallError::Inner("probe-err")));
+    assert_eq!(non_closed_cb.state(), CircuitState::Open);
+    thread::sleep(Duration::from_millis(2));
+    let ho_ok: Result<u32, CallError<&str>> = non_closed_cb.call(|| Ok(42u32));
+    assert_eq!(ho_ok, Ok(42u32));
+    assert_eq!(non_closed_cb.state(), CircuitState::Closed);
+    let mut_state_ok_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(5))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    let ok_mut: Result<u32, CallError<&str>> = mut_state_ok_cb.call(|| {
+        mut_state_ok_cb.force_open();
+        Ok(7u32)
+    });
+    assert_eq!(ok_mut, Ok(7u32));
+    let mut_state_err_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(5))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    let err_mut: Result<u32, CallError<&str>> = mut_state_err_cb.call(|| {
+        mut_state_err_cb.force_open();
+        Err("mutated")
+    });
+    assert_eq!(err_mut, Err(CallError::Inner("mutated")));
+    let trip_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(1))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    let trip_res: Result<u32, CallError<&str>> = trip_cb.call(|| Err("trip"));
+    assert_eq!(trip_res, Err(CallError::Inner("trip")));
+    assert_eq!(trip_cb.state(), CircuitState::Open);
+    let no_trip_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(10))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    let no_trip_res: Result<u32, CallError<&str>> = no_trip_cb.call(|| Err("no-trip"));
+    assert_eq!(no_trip_res, Err(CallError::Inner("no-trip")));
+    let no_trip_res2: Result<u32, CallError<&str>> = no_trip_cb.call(|| Err("no-trip-2"));
+    assert_eq!(no_trip_res2, Err(CallError::Inner("no-trip-2")));
+    assert_eq!(no_trip_cb.state(), CircuitState::Closed);
+    let short_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(10))
+            .with_failure_rate_bps(None)
+            .with_window_ns(1_600_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(2));
+    let short_ok: Result<u32, CallError<&str>> = short_cb.call(|| Ok(1u32));
+    assert_eq!(short_ok, Ok(1u32));
+    let short_err: Result<u32, CallError<&str>> = short_cb.call(|| Err("slow-fail"));
+    assert_eq!(short_err, Err(CallError::Inner("slow-fail")));
+    short_cb.record_failure();
+    assert_eq!(short_cb.state(), CircuitState::Closed);
+}

@@ -1798,6 +1798,42 @@ impl<K> ShardMap<K> {
         }
     }
 
+    /// Returns `true` when at least one entry in this shard is idle at `now_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RateLimitPolicy` - Active rate-limiting policy.
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when one or more inline or table entries are idle.
+    #[inline]
+    pub(crate) fn has_idle(&self, policy: &RateLimitPolicy, now_ns: u64) -> bool {
+        let inline_len: usize = self.get_inline_len();
+        let Self { inline_slots, .. } = self;
+        let mut i: usize = 0;
+        while i < inline_len {
+            let slot: &ShardSlot<K> = unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+            if policy.is_idle_atomic(slot.entry.get_state(), now_ns) {
+                return true;
+            }
+            i += 1;
+        }
+        let ctrl: &[u8] = self.get_ctrl();
+        let cap: usize = ctrl.len();
+        let mut idx: usize = 0;
+        while idx < cap {
+            if ctrl[idx] >= SLOT_OCCUPIED_BIT
+                && policy.is_idle_atomic(self.entry_at(idx).get_state(), now_ns)
+            {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
     /// Evicts all idle entries according to `policy` at `now_ns`, returning the evicted count.
     ///
     /// # Arguments
@@ -4463,9 +4499,18 @@ where
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let reader_slots: &[ReaderSlot<K>] = self.get_reader_slots();
         let overflow: &OverflowReaders = self.get_overflow_readers();
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
         let mut removed: usize = 0;
         for shard in self.get_shards() {
             if shard.get_count().load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let has_idle: bool = {
+                let read_guard: ShardReadGuard<'_, ShardMap<K>> =
+                    shard.read_map(reader_slot, overflow, tid);
+                read_guard.has_idle(policy, now_ns)
+            };
+            if !has_idle {
                 continue;
             }
             let mut guard: ShardWriteGuard<'_, ShardMap<K>> =

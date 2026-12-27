@@ -24,3 +24,11 @@ pub struct CircuitBreaker {
     /// Inline 16-bucket lock-free sliding window for failure-count and failure-rate evaluation.
     pub(crate) window: SlidingWindow,
 }
+
+/// Minimal panic guard for closed-state `CircuitBreaker::call` fast paths without `CircuitDecision` overhead.
+pub(crate) struct ClosedCallGuard<'a> {
+    /// Owning circuit breaker receiving failure notification if the closure unwinds.
+    pub(crate) breaker: &'a CircuitBreaker,
+    /// Packed `STATE_CLOSED` word observed on call entry.
+    pub(crate) closed_word: u64,
+}

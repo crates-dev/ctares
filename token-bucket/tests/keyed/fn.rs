@@ -2535,3 +2535,21 @@ fn test_key_handle_self_healing_repin_and_eviction() {
     let check_after_clear: RateLimitDecision = handle.check_at_ns(20_000_000_100);
     assert!(check_after_clear.is_allowed());
 }
+
+#[test]
+fn test_wave25_keyed_evict_idle_prescan_coverage() {
+    let lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
+        RateLimitPolicy::FixedWindow(FixedWindowConfig::from_nanos(10, 1_000).unwrap()),
+        1_024,
+    )
+    .unwrap();
+    for k in 1..=6u32 {
+        assert!(lim.check_at_ns(&CollidingKey(k), 100).is_allowed());
+    }
+    assert_eq!(lim.evict_idle_at_ns(500), 0);
+    for k in 1..=4u32 {
+        assert!(lim.check_at_ns(&CollidingKey(k), 1_500).is_allowed());
+    }
+    assert_eq!(lim.evict_idle_at_ns(1_600), 2);
+    assert_eq!(lim.len(), 4);
+}

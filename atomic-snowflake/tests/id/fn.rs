@@ -1364,3 +1364,76 @@ fn test_snowflake_base62_all_lengths_and_ten_char_decode() {
         Err(IdError::InvalidSnowflakeString)
     );
 }
+
+#[test]
+fn test_wave25_parse_swar_and_compact_uuidv7_batch_coverage() {
+    for (text, expected) in [
+        ("0", 0u64),
+        ("9", 9u64),
+        ("42", 42u64),
+        ("999", 999u64),
+        ("1234", 1_234u64),
+        ("12345", 12_345u64),
+        ("123456", 123_456u64),
+        ("1234567", 1_234_567u64),
+        ("12345678", 12_345_678u64),
+        ("123456789", 123_456_789u64),
+        ("123456789012345", 123_456_789_012_345u64),
+        ("10000000000000000000", 10_000_000_000_000_000_000u64),
+        ("18446744073709551615", u64::MAX),
+    ] {
+        assert_eq!(
+            SnowflakeId::parse(text),
+            Ok(SnowflakeId::from_u64(expected))
+        );
+    }
+    for bad in [
+        "a",
+        "1a",
+        "12a",
+        "12a4",
+        "1234a",
+        "12345a",
+        "123456a",
+        "1234567a",
+        "1234567890a2345",
+        "18446744073709551616",
+        "18450000000000000000",
+        "1844674407370955161a",
+    ] {
+        assert_eq!(
+            SnowflakeId::parse(bad),
+            Err(IdError::InvalidSnowflakeString)
+        );
+    }
+    let gen_v7: UuidV7Generator = UuidV7Generator::new();
+    let ids: Vec<UuidV7> = (0..5usize).map(|_: usize| gen_v7.next_uuid()).collect();
+    let compact: Vec<String> = ids
+        .iter()
+        .map(|id: &UuidV7| {
+            let mut s: String = String::with_capacity(32);
+            for byte in id.to_bytes() {
+                assert!(write!(s, "{byte:02x}").is_ok());
+            }
+            s
+        })
+        .collect();
+    let compact_refs: Vec<&str> = compact.iter().map(String::as_str).collect();
+    let mut parsed: Vec<UuidV7> = Vec::new();
+    assert!(UuidV7::parse_batch_into(&compact_refs, &mut parsed).is_ok());
+    assert_eq!(parsed, ids);
+    let bad_compact: [&str; 4] = [
+        compact_refs[0],
+        compact_refs[1],
+        compact_refs[2],
+        "018f4b7e1c2d7a3b8c9d0e1f2a3b4c5z",
+    ];
+    assert_eq!(
+        UuidV7::parse_batch_into(&bad_compact, &mut parsed),
+        Err(IdError::InvalidUuidFormat)
+    );
+    let hyphen: String = ids[3].to_string();
+    let mixed: [&str; 4] = [compact_refs[0], compact_refs[1], compact_refs[2], &hyphen];
+    assert!(UuidV7::parse_batch_into(&mixed, &mut parsed).is_ok());
+    assert_eq!(parsed.as_slice(), &ids[..4]);
+}

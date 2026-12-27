@@ -2621,11 +2621,13 @@ where
         let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
         if slot.owner_tid.load(Ordering::Relaxed) == tid {
             let prev: u32 = slot.active.load(Ordering::Relaxed);
-            if BroadcastShard::<T>::enter_owned_reader(&slot.active, prev, &shard.writer_flag) {
-                let _guard: OwnedReadGuard<'_> = OwnedReadGuard {
-                    counter: &slot.active,
-                    prev,
-                };
+            let ok: bool =
+                BroadcastShard::<T>::enter_owned_reader(&slot.active, prev, &shard.writer_flag);
+            let _guard: OwnedReadGuard<'_> = OwnedReadGuard {
+                counter: &slot.active,
+                prev,
+            };
+            if ok {
                 let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
                 return match table.get_by_hash(hash, key_ref) {
                     Some(sender) => sender.send_with_tid(data, tid).map(Some),
@@ -2692,11 +2694,13 @@ where
         let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
         if slot.owner_tid.load(Ordering::Relaxed) == tid {
             let prev: u32 = slot.active.load(Ordering::Relaxed);
-            if BroadcastShard::<T>::enter_owned_reader(&slot.active, prev, &shard.writer_flag) {
-                let _guard: OwnedReadGuard<'_> = OwnedReadGuard {
-                    counter: &slot.active,
-                    prev,
-                };
+            let ok: bool =
+                BroadcastShard::<T>::enter_owned_reader(&slot.active, prev, &shard.writer_flag);
+            let _guard: OwnedReadGuard<'_> = OwnedReadGuard {
+                counter: &slot.active,
+                prev,
+            };
+            if ok {
                 let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
                 let sender_opt: Option<&Broadcast<T>> = if (key.map_id == map.map_id)
                     & (key.shard_epoch == shard.epoch.load(Ordering::Relaxed))
@@ -2805,6 +2809,7 @@ where
     /// - `T` - First payload in the run.
     /// - `T` - Second payload in the run.
     /// - `&mut I` - Remaining batch iterator.
+    /// - `u64` - Hoisted calling thread token.
     ///
     /// # Returns
     ///
@@ -2816,6 +2821,7 @@ where
         d0: T,
         d1: T,
         iter: &mut I,
+        tid: u64,
     ) -> (usize, Option<(K, T)>)
     where
         K: AsRef<str>,
@@ -2824,6 +2830,13 @@ where
         let mut pending: Option<(K, T)> = None;
         let mut sent: usize = 0;
         if sender.has_receivers() {
+            let (d0, d1): (T, T) =
+                match sender.try_send_burst_direct(d0, d1, iter, tid, |rk: &K| {
+                    fast_bytes_eq(key0.as_bytes(), rk.as_ref().as_bytes())
+                }) {
+                    Ok(done) => return done,
+                    Err(pair) => pair,
+                };
             let mut chunk: StackChunk<T> = StackChunk::new();
             unsafe {
                 chunk.push_unchecked(d0);
@@ -2866,6 +2879,7 @@ where
     /// - `T` - First payload in the run.
     /// - `T` - Second payload in the run.
     /// - `&mut I` - Remaining pre-hashed batch iterator.
+    /// - `u64` - Hoisted calling thread token.
     ///
     /// # Returns
     ///
@@ -2877,6 +2891,7 @@ where
         d0: T,
         d1: T,
         iter: &mut I,
+        tid: u64,
     ) -> (usize, Option<(&'a PrehashedKey, T)>)
     where
         I: Iterator<Item = (&'a PrehashedKey, T)>,
@@ -2884,6 +2899,13 @@ where
         let mut pending: Option<(&'a PrehashedKey, T)> = None;
         let mut sent: usize = 0;
         if sender.has_receivers() {
+            let (d0, d1): (T, T) =
+                match sender.try_send_burst_direct(d0, d1, iter, tid, |rk: &&'a PrehashedKey| {
+                    ptr::eq(*rk, cur_key)
+                }) {
+                    Ok(done) => return done,
+                    Err(pair) => pair,
+                };
             let mut chunk: StackChunk<T> = StackChunk::new();
             unsafe {
                 chunk.push_unchecked(d0);
@@ -3135,10 +3157,11 @@ where
                 let s0: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k0.shard_idx) };
                 let pending: Option<(&'a PrehashedKey, T)> =
                     if s0.writer_flag.load(Ordering::Relaxed) == 0 {
-                        let table: &ShardStorage<T> = unsafe { &*s0.storage.get() };
-                        if let Some(sender) = table.get_by_prehashed(k0) {
+                        if let Some(sender) = Self::resolve_prehashed_in_shard(s0, map.map_id, k0) {
                             let (run_sent, run_pending): (usize, Option<(&'a PrehashedKey, T)>) =
-                                Self::commit_burst_run_prehashed(sender, k0, d0, d1, &mut iter);
+                                Self::commit_burst_run_prehashed(
+                                    sender, k0, d0, d1, &mut iter, tid,
+                                );
                             sent += run_sent;
                             run_pending
                         } else {
@@ -3623,7 +3646,7 @@ where
                     let table: &ShardStorage<T> = unsafe { &*s0.storage.get() };
                     if let Some(sender) = table.get_by_hash(h0, key0) {
                         let (run_sent, run_pending): (usize, Option<(K, T)>) =
-                            Self::commit_burst_run(sender, key0, d0, d1, &mut iter);
+                            Self::commit_burst_run(sender, key0, d0, d1, &mut iter, tid);
                         sent += run_sent;
                         pending = run_pending;
                     } else {
@@ -4270,6 +4293,26 @@ where
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
         if shard.count.load(Ordering::Relaxed) == 0 {
             return false;
+        }
+        let (tid, slot): (u64, &ReaderSlot) = map.current_thread_reader();
+        if slot.owner_tid.load(Ordering::Relaxed) == tid {
+            let prev: u32 = slot.active.load(Ordering::Relaxed);
+            let ok: bool =
+                BroadcastShard::<T>::enter_owned_reader(&slot.active, prev, &shard.writer_flag);
+            let _guard: OwnedReadGuard<'_> = OwnedReadGuard {
+                counter: &slot.active,
+                prev,
+            };
+            if ok {
+                let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                let maybe_empty: bool = match table.get_by_hash(hash, key_ref) {
+                    Some(sender) => sender.receiver_count() == 0,
+                    None => false,
+                };
+                if !maybe_empty {
+                    return false;
+                }
+            }
         }
         Self::unsubscribe_if_empty_cold(map, shard, hash, key_ref)
     }

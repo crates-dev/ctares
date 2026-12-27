@@ -182,6 +182,35 @@ pub(crate) const EAF_MONTH_BIAS: u32 = 197_913;
 /// Shifted day-of-year threshold (`>= 306`) identifying January and February without waiting for `raw_month`.
 pub(crate) const EAF_JAN_FEB_DOY_THRESHOLD: u32 = 306;
 
+/// Days between `1968-03-01` and `1970-01-01` anchoring the century-free 1970..2100 civil date fast path.
+pub(crate) const EPOCH_1968_OFFSET: u32 = 671;
+
+/// Base year for the century-free 4-year-cycle civil date fast path (`1968-03-01`..=`2100-02-28`).
+pub(crate) const FAST_1968_BASE_YEAR: u32 = 1_968;
+
+/// Inclusive upper bound (`2100-02-28`) where every 4-year cycle from `1968-03-01` has exactly 1,461 days.
+pub(crate) const FAST_2100_MAX_DAYS: u64 = 47_540;
+
+/// Precomputed `(is_jan_feb << 12) | (month << 8) | day` lookup table indexed by shifted March-based day-of-year (`0..=365`).
+pub(crate) const DOY_MONTH_DAY_LUT: [u16; 366] = {
+    let mut table: [u16; 366] = [0u16; 366];
+    let mut doy: u32 = 0;
+    while doy < 366 {
+        let n3: u32 = EAF_MONTH_MUL * doy + EAF_MONTH_BIAS;
+        let raw_month: u32 = n3 >> 16;
+        let day: u32 = (((n3 & 0xFFFF).wrapping_mul(EAF_DAY_DIV_MUL)) >> EAF_DAY_DIV_SHIFT) + 1;
+        let is_jan_feb: u32 = if doy >= EAF_JAN_FEB_DOY_THRESHOLD {
+            1
+        } else {
+            0
+        };
+        let month: u32 = raw_month - 12 * is_jan_feb;
+        table[doy as usize] = ((is_jan_feb as u16) << 12) | ((month as u16) << 8) | (day as u16);
+        doy += 1;
+    }
+    table
+};
+
 /// Odd modular multiplicative inverse of `25` modulo `2^64` for branchless divisibility checks.
 pub(crate) const LEAP_INV_25: u64 = 0x8F5C_28F5_C28F_5C29;
 

@@ -17,6 +17,8 @@ use std::arch::aarch64::{
     vreinterpretq_u32_s32, vreinterpretq_u32_u64, vreinterpretq_u64_u32, vshrq_n_u32, vshrq_n_u64,
     vsraq_n_u64, vst1q_u64,
 };
+#[cfg(target_arch = "aarch64")]
+use std::arch::asm;
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 use std::arch::x86_64::{
     __m128i, _mm_cvtsi128_si64, _mm_mul_epu32, _mm_set_epi32, _mm_set1_epi32, _mm_srli_epi64,
@@ -34,6 +36,7 @@ use std::arch::x86_64::{
 ))]
 use std::hint::assert_unchecked;
 use std::{
+    cell::{Cell, UnsafeCell},
     slice,
     str::{Split, SplitAsciiWhitespace, from_utf8},
     sync::atomic::{AtomicU64, Ordering},
