@@ -1106,3 +1106,34 @@ fn test_parse_bytes_into_simd_and_all_edge_cases() {
         2
     );
 }
+
+#[test]
+fn test_dotenv_duration_u64_lengths_and_simd_get_list_r56() {
+    let doc: &str = concat!(
+        "D_MAX=18446744073709551615ms\n",
+        "D_OVF=18446744073709551616ms\n",
+        "D_BAD20=1844674407370955161ams\n",
+        "D_BADSHORT=12x3ms\n",
+        "D_EMPTY=ms\n",
+        "LIST_LONG=alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, , trailing,\n",
+        "LIST_EMPTY=   \n",
+    );
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(doc).unwrap();
+    assert_eq!(
+        cfg.get_duration_or("D_MAX", Duration::ZERO).unwrap(),
+        Duration::from_millis(u64::MAX)
+    );
+    assert!(cfg.get_duration_or("D_OVF", Duration::ZERO).is_err());
+    assert!(cfg.get_duration_or("D_BAD20", Duration::ZERO).is_err());
+    assert!(cfg.get_duration_or("D_BADSHORT", Duration::ZERO).is_err());
+    assert!(cfg.get_duration_or("D_EMPTY", Duration::ZERO).is_err());
+    assert_eq!(
+        cfg.get_list("LIST_LONG"),
+        vec![
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+            "trailing"
+        ]
+    );
+    assert!(cfg.get_list("LIST_EMPTY").is_empty());
+    assert!(cfg.get_list("LIST_MISSING").is_empty());
+}

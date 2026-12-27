@@ -150,22 +150,65 @@ impl GlobPattern {
     #[inline]
     pub fn is_match(&self, candidate: &str) -> bool {
         let Self {
-            case_insensitive, ..
+            case_insensitive,
+            min_len,
+            first_ascii_lo,
+            first_ascii_hi,
+            last_ascii_lo,
+            last_ascii_hi,
+            ..
         } = self;
         if *case_insensitive {
             let bytes: &[u8] = candidate.as_bytes();
             let len: usize = bytes.len();
+            if len < *min_len {
+                return false;
+            }
+            if len > 0 {
+                let f_raw: u8 = unsafe { *bytes.get_unchecked(0) };
+                let f_low: u8 = if f_raw.wrapping_sub(b'A') <= 25 {
+                    f_raw | 0x20
+                } else {
+                    f_raw
+                };
+                if f_low < 128 {
+                    let fw: u64 = if f_low < 64 {
+                        *first_ascii_lo
+                    } else {
+                        *first_ascii_hi
+                    };
+                    if ((fw >> (f_low & 63)) & 1) == 0 {
+                        return false;
+                    }
+                }
+                let l_raw: u8 = unsafe { *bytes.get_unchecked(len - 1) };
+                let l_low: u8 = if l_raw.wrapping_sub(b'A') <= 25 {
+                    l_raw | 0x20
+                } else {
+                    l_raw
+                };
+                if l_low < 128 {
+                    let lw: u64 = if l_low < 64 {
+                        *last_ascii_lo
+                    } else {
+                        *last_ascii_hi
+                    };
+                    if ((lw >> (l_low & 63)) & 1) == 0 {
+                        return false;
+                    }
+                }
+            }
             if len <= 256 {
                 let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
                 let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
                 unsafe {
                     ascii_lowercase_simd_into(bytes, dst);
                     let lowered: &str = from_utf8_unchecked(from_raw_parts(dst.cast_const(), len));
-                    return self.is_match_raw(lowered);
+                    return self.is_match_branches(lowered);
                 }
             }
             let lowered: String = candidate.to_ascii_lowercase();
-            return self.is_match_raw(&lowered);
+            return self.is_match_branches(&lowered);
         }
         self.is_match_raw(candidate)
     }
@@ -211,24 +254,69 @@ impl GlobPattern {
         if *case_insensitive {
             let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
             let stack_ptr: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            let single_branch: Option<&CompiledBranch> = if branches.len() == 1 {
+                Some(unsafe { branches.get_unchecked(0) })
+            } else {
+                None
+            };
             let mut i: usize = 0;
             while i < len {
                 let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
                 let bytes: &[u8] = s.as_bytes();
                 let blen: usize = bytes.len();
-                let hit: bool = if blen < min_l {
-                    false
-                } else if blen <= 256 {
-                    unsafe {
-                        ascii_lowercase_simd_into(bytes, stack_ptr);
-                        let lowered: &str =
-                            from_utf8_unchecked(from_raw_parts(stack_ptr.cast_const(), blen));
-                        self.is_match_raw(lowered)
+                let mut hit: bool = false;
+                if blen >= min_l {
+                    let mut anchor_ok: bool = true;
+                    if blen > 0 {
+                        let f_raw: u8 = unsafe { *bytes.get_unchecked(0) };
+                        let f_low: u8 = if f_raw.wrapping_sub(b'A') <= 25 {
+                            f_raw | 0x20
+                        } else {
+                            f_raw
+                        };
+                        if f_low < 128 {
+                            let fw: u64 = if f_low < 64 { f_lo } else { f_hi };
+                            if ((fw >> (f_low & 63)) & 1) == 0 {
+                                anchor_ok = false;
+                            }
+                        }
+                        if anchor_ok {
+                            let l_raw: u8 = unsafe { *bytes.get_unchecked(blen - 1) };
+                            let l_low: u8 = if l_raw.wrapping_sub(b'A') <= 25 {
+                                l_raw | 0x20
+                            } else {
+                                l_raw
+                            };
+                            if l_low < 128 {
+                                let lw: u64 = if l_low < 64 { l_lo } else { l_hi };
+                                if ((lw >> (l_low & 63)) & 1) == 0 {
+                                    anchor_ok = false;
+                                }
+                            }
+                        }
                     }
-                } else {
-                    let lowered: String = s.to_ascii_lowercase();
-                    self.is_match_raw(&lowered)
-                };
+                    if anchor_ok {
+                        if blen <= 256 {
+                            unsafe {
+                                ascii_lowercase_simd_into(bytes, stack_ptr);
+                                let lowered: &str = from_utf8_unchecked(from_raw_parts(
+                                    stack_ptr.cast_const(),
+                                    blen,
+                                ));
+                                hit = match single_branch {
+                                    Some(branch) => match_branch(branch, lowered, pa),
+                                    None => self.is_match_branches(lowered),
+                                };
+                            }
+                        } else {
+                            let lowered: String = s.to_ascii_lowercase();
+                            hit = match single_branch {
+                                Some(branch) => match_branch(branch, &lowered, pa),
+                                None => self.is_match_branches(&lowered),
+                            };
+                        }
+                    }
+                }
                 unsafe {
                     *dst.add(i) = hit;
                 }
@@ -306,6 +394,31 @@ impl GlobPattern {
     #[inline]
     pub fn is_match_bytes(&self, candidate: &[u8]) -> bool {
         from_utf8(candidate).is_ok_and(|text: &str| self.is_match(text))
+    }
+
+    /// Evaluates compiled branches directly against `candidate` after length and anchor guards pass.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized candidate string already verified against length and anchor bitmasks.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if any compiled branch matches.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn is_match_branches(&self, candidate: &str) -> bool {
+        let Self {
+            path_aware,
+            branches,
+            ..
+        } = self;
+        for branch in branches {
+            if match_branch(branch, candidate, *path_aware) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Evaluates compiled branches directly against `candidate` without case folding.

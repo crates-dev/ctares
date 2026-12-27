@@ -111,70 +111,21 @@ impl Base64Url {
                         vld1q_u8(lo_ptr.add(48)),
                     );
                     let tbl_hi: uint8x16_t = vld1q_u8(B64URL_NEON_HI.as_ptr());
-                    let v45: uint8x16_t = vdupq_n_u8(45);
-                    let v109: uint8x16_t = vdupq_n_u8(109);
-                    let v80: uint8x16_t = vdupq_n_u8(0x80);
+                    let consts: (uint8x16_t, uint8x16_t, uint8x16_t) =
+                        (vdupq_n_u8(45), vdupq_n_u8(109), vdupq_n_u8(0x80));
                     let mut err: uint8x16_t = vdupq_n_u8(0);
                     let mut src_off: usize = 0;
                     while src_off + 128 <= aligned {
                         let r0: uint8x16x4_t = vld4q_u8(src_base.add(src_off));
                         let r1: uint8x16x4_t = vld4q_u8(src_base.add(src_off + 64));
-                        let a0: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r0.0, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r0.0, v109)),
-                            ),
-                            v80,
-                        );
-                        let a1: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r0.1, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r0.1, v109)),
-                            ),
-                            v80,
-                        );
-                        let a2: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r0.2, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r0.2, v109)),
-                            ),
-                            v80,
-                        );
-                        let a3: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r0.3, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r0.3, v109)),
-                            ),
-                            v80,
-                        );
-                        let e0: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r1.0, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r1.0, v109)),
-                            ),
-                            v80,
-                        );
-                        let e1: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r1.1, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r1.1, v109)),
-                            ),
-                            v80,
-                        );
-                        let e2: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r1.2, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r1.2, v109)),
-                            ),
-                            v80,
-                        );
-                        let e3: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(r1.3, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(r1.3, v109)),
-                            ),
-                            v80,
-                        );
+                        let a0: uint8x16_t = neon_b64url_decode_tbx16(r0.0, tbl_lo, tbl_hi, consts);
+                        let a1: uint8x16_t = neon_b64url_decode_tbx16(r0.1, tbl_lo, tbl_hi, consts);
+                        let a2: uint8x16_t = neon_b64url_decode_tbx16(r0.2, tbl_lo, tbl_hi, consts);
+                        let a3: uint8x16_t = neon_b64url_decode_tbx16(r0.3, tbl_lo, tbl_hi, consts);
+                        let e0: uint8x16_t = neon_b64url_decode_tbx16(r1.0, tbl_lo, tbl_hi, consts);
+                        let e1: uint8x16_t = neon_b64url_decode_tbx16(r1.1, tbl_lo, tbl_hi, consts);
+                        let e2: uint8x16_t = neon_b64url_decode_tbx16(r1.2, tbl_lo, tbl_hi, consts);
+                        let e3: uint8x16_t = neon_b64url_decode_tbx16(r1.3, tbl_lo, tbl_hi, consts);
                         let err_a: uint8x16_t = vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3));
                         let err_e: uint8x16_t = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
                         err = vorrq_u8(err, vorrq_u8(err_a, err_e));
@@ -199,34 +150,14 @@ impl Base64Url {
                     }
                     while src_off + 64 <= aligned {
                         let raw: uint8x16x4_t = vld4q_u8(src_base.add(src_off));
-                        let d0: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.0, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.0, v109)),
-                            ),
-                            v80,
-                        );
-                        let d1: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.1, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.1, v109)),
-                            ),
-                            v80,
-                        );
-                        let d2: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.2, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.2, v109)),
-                            ),
-                            v80,
-                        );
-                        let d3: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.3, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.3, v109)),
-                            ),
-                            v80,
-                        );
+                        let d0: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.0, tbl_lo, tbl_hi, consts);
+                        let d1: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.1, tbl_lo, tbl_hi, consts);
+                        let d2: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.2, tbl_lo, tbl_hi, consts);
+                        let d3: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.3, tbl_lo, tbl_hi, consts);
                         err = vorrq_u8(err, vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3)));
                         let b0: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d1, 4), d0, 2);
                         let b1: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d2, 2), d1, 4);
@@ -239,34 +170,14 @@ impl Base64Url {
                         let tail_src: usize = aligned - 64;
                         let tail_dst: usize = (tail_src >> 2) * 3;
                         let raw: uint8x16x4_t = vld4q_u8(src_base.add(tail_src));
-                        let d0: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.0, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.0, v109)),
-                            ),
-                            v80,
-                        );
-                        let d1: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.1, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.1, v109)),
-                            ),
-                            v80,
-                        );
-                        let d2: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.2, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.2, v109)),
-                            ),
-                            v80,
-                        );
-                        let d3: uint8x16_t = veorq_u8(
-                            vorrq_u8(
-                                vqtbl4q_u8(tbl_lo, vsubq_u8(raw.3, v45)),
-                                vqtbl1q_u8(tbl_hi, vsubq_u8(raw.3, v109)),
-                            ),
-                            v80,
-                        );
+                        let d0: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.0, tbl_lo, tbl_hi, consts);
+                        let d1: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.1, tbl_lo, tbl_hi, consts);
+                        let d2: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.2, tbl_lo, tbl_hi, consts);
+                        let d3: uint8x16_t =
+                            neon_b64url_decode_tbx16(raw.3, tbl_lo, tbl_hi, consts);
                         err = vorrq_u8(err, vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3)));
                         let b0: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d1, 4), d0, 2);
                         let b1: uint8x16_t = vsliq_n_u8(vshrq_n_u8(d2, 2), d1, 4);
@@ -291,38 +202,13 @@ impl Base64Url {
                         vld1q_u8(lo_ptr.add(48)),
                     );
                     let tbl_hi: uint8x16_t = vld1q_u8(B64URL_NEON_HI.as_ptr());
-                    let v45: uint8x8_t = vdup_n_u8(45);
-                    let v109: uint8x8_t = vdup_n_u8(109);
-                    let v80: uint8x8_t = vdup_n_u8(0x80);
+                    let consts: (uint8x8_t, uint8x8_t, uint8x8_t) =
+                        (vdup_n_u8(45), vdup_n_u8(109), vdup_n_u8(0x80));
                     let r0: uint8x8x4_t = vld4_u8(src_base);
-                    let d0: uint8x8_t = veor_u8(
-                        vorr_u8(
-                            vqtbl4_u8(tbl_lo, vsub_u8(r0.0, v45)),
-                            vqtbl1_u8(tbl_hi, vsub_u8(r0.0, v109)),
-                        ),
-                        v80,
-                    );
-                    let d1: uint8x8_t = veor_u8(
-                        vorr_u8(
-                            vqtbl4_u8(tbl_lo, vsub_u8(r0.1, v45)),
-                            vqtbl1_u8(tbl_hi, vsub_u8(r0.1, v109)),
-                        ),
-                        v80,
-                    );
-                    let d2: uint8x8_t = veor_u8(
-                        vorr_u8(
-                            vqtbl4_u8(tbl_lo, vsub_u8(r0.2, v45)),
-                            vqtbl1_u8(tbl_hi, vsub_u8(r0.2, v109)),
-                        ),
-                        v80,
-                    );
-                    let d3: uint8x8_t = veor_u8(
-                        vorr_u8(
-                            vqtbl4_u8(tbl_lo, vsub_u8(r0.3, v45)),
-                            vqtbl1_u8(tbl_hi, vsub_u8(r0.3, v109)),
-                        ),
-                        v80,
-                    );
+                    let d0: uint8x8_t = neon_b64url_decode_tbx8(r0.0, tbl_lo, tbl_hi, consts);
+                    let d1: uint8x8_t = neon_b64url_decode_tbx8(r0.1, tbl_lo, tbl_hi, consts);
+                    let d2: uint8x8_t = neon_b64url_decode_tbx8(r0.2, tbl_lo, tbl_hi, consts);
+                    let d3: uint8x8_t = neon_b64url_decode_tbx8(r0.3, tbl_lo, tbl_hi, consts);
                     let mut err8: uint8x8_t = vorr_u8(vorr_u8(d0, d1), vorr_u8(d2, d3));
                     vst3_u8(
                         dst_base,
@@ -336,34 +222,10 @@ impl Base64Url {
                         let tail_src: usize = aligned - 32;
                         let tail_dst: usize = (tail_src >> 2) * 3;
                         let r1: uint8x8x4_t = vld4_u8(src_base.add(tail_src));
-                        let e0: uint8x8_t = veor_u8(
-                            vorr_u8(
-                                vqtbl4_u8(tbl_lo, vsub_u8(r1.0, v45)),
-                                vqtbl1_u8(tbl_hi, vsub_u8(r1.0, v109)),
-                            ),
-                            v80,
-                        );
-                        let e1: uint8x8_t = veor_u8(
-                            vorr_u8(
-                                vqtbl4_u8(tbl_lo, vsub_u8(r1.1, v45)),
-                                vqtbl1_u8(tbl_hi, vsub_u8(r1.1, v109)),
-                            ),
-                            v80,
-                        );
-                        let e2: uint8x8_t = veor_u8(
-                            vorr_u8(
-                                vqtbl4_u8(tbl_lo, vsub_u8(r1.2, v45)),
-                                vqtbl1_u8(tbl_hi, vsub_u8(r1.2, v109)),
-                            ),
-                            v80,
-                        );
-                        let e3: uint8x8_t = veor_u8(
-                            vorr_u8(
-                                vqtbl4_u8(tbl_lo, vsub_u8(r1.3, v45)),
-                                vqtbl1_u8(tbl_hi, vsub_u8(r1.3, v109)),
-                            ),
-                            v80,
-                        );
+                        let e0: uint8x8_t = neon_b64url_decode_tbx8(r1.0, tbl_lo, tbl_hi, consts);
+                        let e1: uint8x8_t = neon_b64url_decode_tbx8(r1.1, tbl_lo, tbl_hi, consts);
+                        let e2: uint8x8_t = neon_b64url_decode_tbx8(r1.2, tbl_lo, tbl_hi, consts);
+                        let e3: uint8x8_t = neon_b64url_decode_tbx8(r1.3, tbl_lo, tbl_hi, consts);
                         err8 = vorr_u8(err8, vorr_u8(vorr_u8(e0, e1), vorr_u8(e2, e3)));
                         vst3_u8(
                             dst_base.add(tail_dst),

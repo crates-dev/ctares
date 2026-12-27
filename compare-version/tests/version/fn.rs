@@ -600,4 +600,28 @@ fn test_sort_versions_in_place_radix_paths() {
     assert_eq!(refs_unsorted[71], "2.0.0");
     assert!(CompareVersion::compare_version("1.1234567.1", "1.0.0").is_ok());
     assert!(CompareVersion::compare_version("1.12a.1", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("1.123a.1", "1.0.0").is_err());
+    assert!(CompareVersion::compare_version("12a.1.1", "1.0.0").is_err());
+    let mut wide_radix_fallback: Vec<String> = (0..66u32)
+        .rev()
+        .map(|i: u32| {
+            if i == 33 {
+                String::from("70000.0.0")
+            } else {
+                format!("{}.0.0", i)
+            }
+        })
+        .collect();
+    CompareVersion::sort_versions_in_place(&mut wide_radix_fallback).unwrap();
+    assert_eq!(wide_radix_fallback[65], "70000.0.0");
+    let mut odd_len_radix: Vec<String> = (0..65u32)
+        .rev()
+        .map(|i: u32| format!("{}.{}.{}", i % 7, i % 11, i))
+        .collect();
+    CompareVersion::sort_versions_in_place(&mut odd_len_radix).unwrap();
+    for pair in odd_len_radix.windows(2) {
+        assert!(
+            CompareVersion::compare_version(&pair[0], &pair[1]).unwrap() != VersionLevel::Greater
+        );
+    }
 }

@@ -1560,3 +1560,53 @@ fn test_glob_wave11_dir_slot_masks_bytes_eq_and_dir_only_batch() {
     assert_eq!(dir1_chain_miss.first_match("a/x.ts"), Some(1));
     assert_eq!(dir1_chain_miss.first_match("a/sub/x.rs"), None);
 }
+
+#[test]
+fn test_glob_pattern_ci_anchor_prefilter_all_branches_r56() {
+    let mut out: Vec<bool> = Vec::new();
+    let ci_single: GlobPattern = GlobPattern::compile_case_insensitive("0*Z").unwrap();
+    let long_match: String = format!("0{}z", "A".repeat(260));
+    let long_miss: String = format!("0{}x", "A".repeat(260));
+    let cands_single: Vec<&str> = vec![
+        "",
+        "0",
+        "0az",
+        "0AZ",
+        "1az",
+        "Aaz",
+        "éaz",
+        "0a9",
+        "0aA",
+        "0aé",
+        &long_match,
+        &long_miss,
+    ];
+    ci_single.match_batch_into(&cands_single, &mut out);
+    for (idx, &cand) in cands_single.iter().enumerate() {
+        assert_eq!(out[idx], ci_single.is_match(cand));
+    }
+    let ci_multi: GlobPattern = GlobPattern::compile_case_insensitive("{0*z,a*9}").unwrap();
+    let long_multi: String = format!("A{}9", "B".repeat(260));
+    let cands_multi: Vec<&str> = vec![
+        "",
+        "0",
+        "0XZ",
+        "aX9",
+        "AX9",
+        "zX9",
+        "0Xa",
+        "éX9",
+        "aXé",
+        &long_multi,
+    ];
+    ci_multi.match_batch_into(&cands_multi, &mut out);
+    for (idx, &cand) in cands_multi.iter().enumerate() {
+        assert_eq!(out[idx], ci_multi.is_match(cand));
+    }
+    let ci_star: GlobPattern = GlobPattern::compile_case_insensitive("*").unwrap();
+    ci_star.match_batch_into(&["", "A", "é"], &mut out);
+    assert_eq!(out, vec![true, true, true]);
+    assert!(ci_star.is_match(""));
+    assert!(ci_star.is_match("A"));
+    assert!(ci_star.is_match("é"));
+}

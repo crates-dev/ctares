@@ -483,6 +483,107 @@ impl Encode {
         Some(Ok(()))
     }
 
+    /// Baseline SSE2 encoder for contiguous 64-byte ASCII charsets (`charset[i] == c0 + i`) with zero table lookups.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Base ASCII byte `charset[0]`.
+    /// - `*const u8` - Input byte pointer.
+    /// - `usize` - Input byte length (`>= 16`).
+    /// - `*mut u8` - Output byte pointer with capacity `>= len * 4`.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn encode_sse2_contiguous(c0: u8, in_ptr: *const u8, len: usize, out_ptr: *mut u8) {
+        unsafe {
+            let c0_vec: __m128i = _mm_set1_epi8(c0 as i8);
+            let mask63: __m128i = _mm_set1_epi8(SIX_BIT_MASK as i8);
+            let mask3: __m128i = _mm_set1_epi8(3);
+            let mut idx: usize = 0;
+            while idx + 16 <= len {
+                let raw: __m128i = _mm_loadu_si128(in_ptr.add(idx).cast::<__m128i>());
+                let b2: __m128i =
+                    _mm_add_epi8(_mm_and_si128(_mm_srli_epi16::<6>(raw), mask3), c0_vec);
+                let b3: __m128i = _mm_add_epi8(_mm_and_si128(raw, mask63), c0_vec);
+                let b23_lo: __m128i = _mm_unpacklo_epi8(b2, b3);
+                let b23_hi: __m128i = _mm_unpackhi_epi8(b2, b3);
+                let dst: *mut __m128i = out_ptr.add(idx * 4).cast::<__m128i>();
+                _mm_storeu_si128(dst, _mm_unpacklo_epi16(c0_vec, b23_lo));
+                _mm_storeu_si128(dst.add(1), _mm_unpackhi_epi16(c0_vec, b23_lo));
+                _mm_storeu_si128(dst.add(2), _mm_unpacklo_epi16(c0_vec, b23_hi));
+                _mm_storeu_si128(dst.add(3), _mm_unpackhi_epi16(c0_vec, b23_hi));
+                idx += 16;
+            }
+            if idx < len {
+                let tail: usize = len - 16;
+                let raw: __m128i = _mm_loadu_si128(in_ptr.add(tail).cast::<__m128i>());
+                let b2: __m128i =
+                    _mm_add_epi8(_mm_and_si128(_mm_srli_epi16::<6>(raw), mask3), c0_vec);
+                let b3: __m128i = _mm_add_epi8(_mm_and_si128(raw, mask63), c0_vec);
+                let b23_lo: __m128i = _mm_unpacklo_epi8(b2, b3);
+                let b23_hi: __m128i = _mm_unpackhi_epi8(b2, b3);
+                let dst: *mut __m128i = out_ptr.add(tail * 4).cast::<__m128i>();
+                _mm_storeu_si128(dst, _mm_unpacklo_epi16(c0_vec, b23_lo));
+                _mm_storeu_si128(dst.add(1), _mm_unpackhi_epi16(c0_vec, b23_lo));
+                _mm_storeu_si128(dst.add(2), _mm_unpacklo_epi16(c0_vec, b23_hi));
+                _mm_storeu_si128(dst.add(3), _mm_unpackhi_epi16(c0_vec, b23_hi));
+            }
+        }
+    }
+
+    /// Vectorized NEON encoder for contiguous 64-byte ASCII charsets (`charset[i] == c0 + i`) with zero table lookups.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Base ASCII byte `charset[0]`.
+    /// - `*const u8` - Input byte pointer.
+    /// - `usize` - Input byte length (`>= 16`).
+    /// - `*mut u8` - Output byte pointer with capacity `>= len * 4`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn encode_neon_contiguous(c0: u8, in_ptr: *const u8, len: usize, out_ptr: *mut u8) {
+        unsafe {
+            let c0_vec: uint8x16_t = vdupq_n_u8(c0);
+            let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+            let mut idx: usize = 0;
+            while idx + 64 <= len {
+                let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
+                let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
+                let b2_0: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw0), c0_vec);
+                let b3_0: uint8x16_t = vaddq_u8(vandq_u8(raw0, mask63), c0_vec);
+                let b2_1: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw1), c0_vec);
+                let b3_1: uint8x16_t = vaddq_u8(vandq_u8(raw1, mask63), c0_vec);
+                let b2_2: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw2), c0_vec);
+                let b3_2: uint8x16_t = vaddq_u8(vandq_u8(raw2, mask63), c0_vec);
+                let b2_3: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw3), c0_vec);
+                let b3_3: uint8x16_t = vaddq_u8(vandq_u8(raw3, mask63), c0_vec);
+                let dst0: *mut u8 = out_ptr.add(idx * 4);
+                vst4q_u8(dst0, uint8x16x4_t(c0_vec, c0_vec, b2_0, b3_0));
+                vst4q_u8(dst0.add(64), uint8x16x4_t(c0_vec, c0_vec, b2_1, b3_1));
+                vst4q_u8(dst0.add(128), uint8x16x4_t(c0_vec, c0_vec, b2_2, b3_2));
+                vst4q_u8(dst0.add(192), uint8x16x4_t(c0_vec, c0_vec, b2_3, b3_3));
+                idx += 64;
+            }
+            while idx + 16 <= len {
+                let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                let b2: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw), c0_vec);
+                let b3: uint8x16_t = vaddq_u8(vandq_u8(raw, mask63), c0_vec);
+                vst4q_u8(out_ptr.add(idx * 4), uint8x16x4_t(c0_vec, c0_vec, b2, b3));
+                idx += 16;
+            }
+            if idx < len {
+                let tail: usize = len - 16;
+                let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
+                let b2: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw), c0_vec);
+                let b3: uint8x16_t = vaddq_u8(vandq_u8(raw, mask63), c0_vec);
+                vst4q_u8(out_ptr.add(tail * 4), uint8x16x4_t(c0_vec, c0_vec, b2, b3));
+            }
+        }
+    }
+
     /// Vectorized NEON encoder parameterized by a zero-cost `b2` mapper using zero-permute `vst4q_u8` stores.
     ///
     /// # Arguments
@@ -569,7 +670,11 @@ impl Encode {
         let in_ptr: *const u8 = input.as_ptr();
         #[cfg(target_arch = "aarch64")]
         if len >= 16 {
-            if cache.c2_contiguous {
+            if cache.all_contiguous {
+                unsafe {
+                    Self::encode_neon_contiguous(cache.charset[0], in_ptr, len, out.as_mut_ptr());
+                }
+            } else if cache.c2_contiguous {
                 unsafe {
                     Self::encode_neon_with(
                         cache,
@@ -663,6 +768,33 @@ impl Encode {
                 }
                 idx = len;
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(debug_assertions))]
+        if idx == 0 && len >= 16 && cache.all_contiguous {
+            unsafe {
+                Self::encode_sse2_contiguous(cache.charset[0], in_ptr, len, out.as_mut_ptr());
+            }
+            idx = len;
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(debug_assertions)]
+        #[cfg(any(target_feature = "avx512vbmi", target_feature = "avx2"))]
+        if idx == 0 && len >= 16 && cache.all_contiguous {
+            unsafe {
+                Self::encode_sse2_contiguous(cache.charset[0], in_ptr, len, out.as_mut_ptr());
+            }
+            idx = len;
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(debug_assertions)]
+        #[cfg(not(target_feature = "avx512vbmi"))]
+        #[cfg(not(target_feature = "avx2"))]
+        if len >= 16 && cache.all_contiguous {
+            unsafe {
+                Self::encode_sse2_contiguous(cache.charset[0], in_ptr, len, out.as_mut_ptr());
+            }
+            idx = len;
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
         if idx == 0 && len >= 16 {

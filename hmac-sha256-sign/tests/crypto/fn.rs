@@ -738,3 +738,42 @@ fn test_hkdf_expand_all_info_and_output_buckets() {
         }
     }
 }
+
+#[test]
+fn test_signed_token_verify_dots_and_u64_lengths_r56() {
+    let codec: SignedTokenCodec = SignedTokenCodec::new(b"r56-token-secret");
+    let tok_max: String = codec.sign(b"max-exp", u64::MAX);
+    assert_eq!(codec.verify(&tok_max, u64::MAX), Some(b"max-exp".to_vec()));
+    let tok_empty: String = codec.sign(b"", 1_900_000_000);
+    assert_eq!(codec.verify(&tok_empty, 1_800_000_000), Some(Vec::new()));
+    let tok_padded: String = format!("{tok_empty}=");
+    assert_eq!(codec.verify(&tok_padded, 1_800_000_000), Some(Vec::new()));
+    assert_eq!(codec.verify("nodotatall", 0), None);
+    assert_eq!(codec.verify("short.sig", 0), None);
+    let key: HmacSha256Key = HmacSha256Key::new(b"r56-token-secret");
+    let no_first_dot_sig: String = Base64Url::encode(&key.sign(b"onlyonepart"));
+    assert_eq!(
+        codec.verify(&format!("onlyonepart.{no_first_dot_sig}"), 0),
+        None
+    );
+    let bad_short_exp_sig: String = Base64Url::encode(&key.sign(b"abc.12x34"));
+    assert_eq!(
+        codec.verify(&format!("abc.12x34.{bad_short_exp_sig}"), 0),
+        None
+    );
+    let bad_long_exp_sig: String = Base64Url::encode(&key.sign(b"abc.1844674407370955161a"));
+    assert_eq!(
+        codec.verify(&format!("abc.1844674407370955161a.{bad_long_exp_sig}"), 0),
+        None
+    );
+    let overflow_exp_sig: String = Base64Url::encode(&key.sign(b"abc.18446744073709551616"));
+    assert_eq!(
+        codec.verify(&format!("abc.18446744073709551616.{overflow_exp_sig}"), 0),
+        None
+    );
+    let overflow21_sig: String = Base64Url::encode(&key.sign(b"abc.999999999999999999999"));
+    assert_eq!(
+        codec.verify(&format!("abc.999999999999999999999.{overflow21_sig}"), 0),
+        None
+    );
+}

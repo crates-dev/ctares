@@ -25,30 +25,30 @@ pub(crate) const B64URL_DECODE: [u8; 256] = {
     table
 };
 
-/// NEON lookup table for ASCII bytes `45..=108` (`val | 0x80` for valid chars, `0x00` for invalid).
+/// NEON lookup table for ASCII bytes `45..=108` (`val` in `0..=63` for valid chars, `0x80` for invalid).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const B64URL_NEON_LO: [u8; 64] = {
-    let mut table: [u8; 64] = [0x00; 64];
+    let mut table: [u8; 64] = [0x80; 64];
     let mut i: usize = 0;
     while i < 64 {
         let val: u8 = B64URL_DECODE[45 + i];
         if val != 0xff {
-            table[i] = val | 0x80;
+            table[i] = val;
         }
         i += 1;
     }
     table
 };
 
-/// NEON lookup table for ASCII bytes `109..=124` (`val | 0x80` for valid chars, `0x00` for invalid).
+/// NEON lookup table for ASCII bytes `109..=124` (`val` in `0..=63` for valid chars, `0x80` for invalid).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const B64URL_NEON_HI: [u8; 16] = {
-    let mut table: [u8; 16] = [0x00; 16];
+    let mut table: [u8; 16] = [0x80; 16];
     let mut i: usize = 0;
     while i < 16 {
         let val: u8 = B64URL_DECODE[109 + i];
         if val != 0xff {
-            table[i] = val | 0x80;
+            table[i] = val;
         }
         i += 1;
     }

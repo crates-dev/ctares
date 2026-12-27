@@ -165,7 +165,12 @@ impl<'a> Version<'a> {
             if b2 == DOT_SEP {
                 i = 3;
             } else {
-                i = 2;
+                let d2: u8 = b2.wrapping_sub(ASCII_ZERO);
+                if d2 > 9 {
+                    return None;
+                }
+                major = major * 10 + u64::from(d2);
+                i = 3;
                 loop {
                     if i >= len {
                         return None;
@@ -206,7 +211,12 @@ impl<'a> Version<'a> {
             if mb2 == DOT_SEP {
                 i += 3;
             } else {
-                i += 2;
+                let md2: u8 = mb2.wrapping_sub(ASCII_ZERO);
+                if md2 > 9 {
+                    return None;
+                }
+                minor = minor * 10 + u64::from(md2);
+                i += 3;
                 loop {
                     if i >= len {
                         return None;
@@ -981,31 +991,47 @@ impl CompareVersion {
         shift: u32,
         limit: usize,
     ) {
-        let mut cursors: [u16; 256] = [0u16; 256];
+        let mut cursors: [MaybeUninit<u16>; 256] = [MaybeUninit::uninit(); 256];
+        let cur_ptr: *mut u16 = cursors.as_mut_ptr().cast::<u16>();
         let mut sum: u32 = 0;
         let mut c_idx: usize = 0;
         while c_idx < limit {
             unsafe {
-                *cursors.get_unchecked_mut(c_idx) = sum as u16;
+                *cur_ptr.add(c_idx) = sum as u16;
                 sum += u32::from(*counts.get_unchecked(c_idx));
             }
             c_idx += 1;
         }
         let len: usize = src.len();
+        let src_ptr: *const u64 = src.as_ptr();
+        let dst_ptr: *mut u64 = dst.as_mut_ptr();
         let mut i: usize = 0;
-        while i < len {
-            let v: u64 = unsafe { *src.get_unchecked(i) };
-            let b: usize = ((v >> shift) & 0xFF) as usize;
-            let pos: usize = unsafe {
-                let slot: &mut u16 = cursors.get_unchecked_mut(b);
-                let p: usize = usize::from(*slot);
-                *slot = slot.wrapping_add(1);
-                p
-            };
+        while i + 2 <= len {
             unsafe {
-                *dst.get_unchecked_mut(pos) = v;
+                let v0: u64 = *src_ptr.add(i);
+                let v1: u64 = *src_ptr.add(i + 1);
+                let b0: usize = ((v0 >> shift) & 0xFF) as usize;
+                let s0: *mut u16 = cur_ptr.add(b0);
+                let p0: usize = usize::from(*s0);
+                *s0 = (p0 + 1) as u16;
+                *dst_ptr.add(p0) = v0;
+                let b1: usize = ((v1 >> shift) & 0xFF) as usize;
+                let s1: *mut u16 = cur_ptr.add(b1);
+                let p1: usize = usize::from(*s1);
+                *s1 = (p1 + 1) as u16;
+                *dst_ptr.add(p1) = v1;
             }
-            i += 1;
+            i += 2;
+        }
+        if i < len {
+            unsafe {
+                let v: u64 = *src_ptr.add(i);
+                let b: usize = ((v >> shift) & 0xFF) as usize;
+                let s: *mut u16 = cur_ptr.add(b);
+                let p: usize = usize::from(*s);
+                *s = (p + 1) as u16;
+                *dst_ptr.add(p) = v;
+            }
         }
     }
 
@@ -1198,19 +1224,20 @@ impl CompareVersion {
                 let dst: *mut u64 = packed.as_mut_ptr();
                 let mut idx: usize = 0;
                 while idx < len {
-                    if let Some(word) = Self::try_pack_u48_with_idx(
+                    if let Some((maj, min, pat)) = Version::try_parse_u64_parts(
                         unsafe { versions.get_unchecked(idx) }.as_ref(),
-                        idx,
-                    ) {
-                        let key48: u64 = word >> 16;
+                    ) && (((maj | pat) | min) >> 16) == 0
+                    {
+                        let key48: u64 = (maj << 32) | (min << 16) | pat;
+                        let word: u64 = (key48 << 16) | (idx as u64);
                         already_sorted &= key48 >= prev_key;
                         prev_key = key48;
                         or_keys |= word;
                         and_keys &= word;
                         unsafe {
-                            *c_pat.get_unchecked_mut(((word >> 16) & 0xFF) as usize) += 1;
-                            *c_min.get_unchecked_mut(((word >> 32) & 0xFF) as usize) += 1;
-                            *c_maj.get_unchecked_mut(((word >> 48) & 0xFF) as usize) += 1;
+                            *c_pat.get_unchecked_mut((pat & 0xFF) as usize) += 1;
+                            *c_min.get_unchecked_mut((min & 0xFF) as usize) += 1;
+                            *c_maj.get_unchecked_mut((maj & 0xFF) as usize) += 1;
                             dst.add(idx).write(word);
                         }
                         idx += 1;

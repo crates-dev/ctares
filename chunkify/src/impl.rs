@@ -903,6 +903,58 @@ impl Utf8Chunker {
             // SAFETY: SSE2 is baseline on x86_64 and every load stays within `bytes`.
             unsafe {
                 let v_thresh: __m128i = _mm_set1_epi8(UTF8_CONT_THRESHOLD);
+                let v_zero: __m128i = _mm_setzero_si128();
+                while idx + 64 <= len {
+                    let batch_end: usize = (idx + 255 * 64).min(len - 63);
+                    let mut a0: __m128i = v_zero;
+                    let mut a1: __m128i = v_zero;
+                    let mut a2: __m128i = v_zero;
+                    let mut a3: __m128i = v_zero;
+                    while idx < batch_end {
+                        a0 = _mm_sub_epi8(
+                            a0,
+                            _mm_cmpgt_epi8(
+                                _mm_loadu_si128(ptr.add(idx).cast::<__m128i>()),
+                                v_thresh,
+                            ),
+                        );
+                        a1 = _mm_sub_epi8(
+                            a1,
+                            _mm_cmpgt_epi8(
+                                _mm_loadu_si128(ptr.add(idx + 16).cast::<__m128i>()),
+                                v_thresh,
+                            ),
+                        );
+                        a2 = _mm_sub_epi8(
+                            a2,
+                            _mm_cmpgt_epi8(
+                                _mm_loadu_si128(ptr.add(idx + 32).cast::<__m128i>()),
+                                v_thresh,
+                            ),
+                        );
+                        a3 = _mm_sub_epi8(
+                            a3,
+                            _mm_cmpgt_epi8(
+                                _mm_loadu_si128(ptr.add(idx + 48).cast::<__m128i>()),
+                                v_thresh,
+                            ),
+                        );
+                        idx += 64;
+                    }
+                    let s0: __m128i = _mm_sad_epu8(a0, v_zero);
+                    let s1: __m128i = _mm_sad_epu8(a1, v_zero);
+                    let s2: __m128i = _mm_sad_epu8(a2, v_zero);
+                    let s3: __m128i = _mm_sad_epu8(a3, v_zero);
+                    let sum01: usize = (_mm_cvtsi128_si64(s0) as usize)
+                        + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s0)) as usize)
+                        + (_mm_cvtsi128_si64(s1) as usize)
+                        + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s1)) as usize);
+                    let sum23: usize = (_mm_cvtsi128_si64(s2) as usize)
+                        + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s2)) as usize)
+                        + (_mm_cvtsi128_si64(s3) as usize)
+                        + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(s3)) as usize);
+                    count += sum01 + sum23;
+                }
                 while idx + 16 <= len {
                     let v: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                     let mask: i32 = _mm_movemask_epi8(_mm_cmpgt_epi8(v, v_thresh));
@@ -967,26 +1019,54 @@ impl Utf8Chunker {
             // SAFETY: NEON is baseline on aarch64 and every load stays within `bytes`.
             unsafe {
                 let v_thresh: int8x16_t = vdupq_n_s8(UTF8_CONT_THRESHOLD);
-                let v_zero: uint8x16_t = vdupq_n_u8(0);
-                let v_one: uint8x16_t = vdupq_n_u8(1);
                 let v_weights: uint8x16_t = vld1q_u8(NEON_LANE_BIT_WEIGHTS.as_ptr());
+                while target > 256 && pos + 256 <= len {
+                    let mut a0: int8x16_t = vdupq_n_s8(0);
+                    let mut a1: int8x16_t = vdupq_n_s8(0);
+                    let mut a2: int8x16_t = vdupq_n_s8(0);
+                    let mut a3: int8x16_t = vdupq_n_s8(0);
+                    let mut step: usize = 0;
+                    while step < 4 {
+                        let base: usize = pos + step * 64;
+                        a0 = vaddq_s8(
+                            a0,
+                            vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(base)), v_thresh)),
+                        );
+                        a1 = vaddq_s8(
+                            a1,
+                            vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(base + 16)), v_thresh)),
+                        );
+                        a2 = vaddq_s8(
+                            a2,
+                            vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(base + 32)), v_thresh)),
+                        );
+                        a3 = vaddq_s8(
+                            a3,
+                            vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(base + 48)), v_thresh)),
+                        );
+                        step += 1;
+                    }
+                    let sum256: int8x16_t = vaddq_s8(vaddq_s8(a0, a1), vaddq_s8(a2, a3));
+                    target -= (-vaddlvq_s8(sum256)) as usize;
+                    pos += 256;
+                }
                 while target > 64 && pos + 64 <= len {
-                    let a0: uint8x16_t =
-                        vsubq_u8(v_zero, vcgtq_s8(vld1q_s8(ptr.add(pos)), v_thresh));
-                    let a1: uint8x16_t =
-                        vsubq_u8(v_zero, vcgtq_s8(vld1q_s8(ptr.add(pos + 16)), v_thresh));
-                    let a2: uint8x16_t =
-                        vsubq_u8(v_zero, vcgtq_s8(vld1q_s8(ptr.add(pos + 32)), v_thresh));
-                    let a3: uint8x16_t =
-                        vsubq_u8(v_zero, vcgtq_s8(vld1q_s8(ptr.add(pos + 48)), v_thresh));
-                    let sum64: uint8x16_t = vaddq_u8(vaddq_u8(a0, a1), vaddq_u8(a2, a3));
-                    target -= usize::from(vaddlvq_u8(sum64));
+                    let a0: int8x16_t =
+                        vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(pos)), v_thresh));
+                    let a1: int8x16_t =
+                        vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(pos + 16)), v_thresh));
+                    let a2: int8x16_t =
+                        vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(pos + 32)), v_thresh));
+                    let a3: int8x16_t =
+                        vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(pos + 48)), v_thresh));
+                    let sum64: int8x16_t = vaddq_s8(vaddq_s8(a0, a1), vaddq_s8(a2, a3));
+                    target -= (-vaddlvq_s8(sum64)) as usize;
                     pos += 64;
                 }
                 while pos + 16 <= len {
                     let v: int8x16_t = vld1q_s8(ptr.add(pos));
                     let lead: uint8x16_t = vcgtq_s8(v, v_thresh);
-                    let chunk_chars: usize = usize::from(vaddlvq_u8(vandq_u8(lead, v_one)));
+                    let chunk_chars: usize = (-vaddlvq_s8(vreinterpretq_s8_u8(lead))) as usize;
                     if chunk_chars < target {
                         target -= chunk_chars;
                         pos += 16;
@@ -1067,17 +1147,20 @@ impl Utf8Chunker {
         while pos < len {
             let limit: usize = pos.saturating_add(max_bytes);
             if limit >= len {
-                out.push(&input[pos..len]);
+                out.push(unsafe { input.get_unchecked(pos..len) });
                 break;
             }
-            let mut end: usize = Self::floor_char_boundary(input, limit);
+            let mut end: usize = limit;
+            while (unsafe { *bytes.get_unchecked(end) } as i8) < UTF8_LEAD_MIN_I8 {
+                end -= 1;
+            }
             if end == pos {
                 end = pos + 1;
-                while end < len && (bytes[end] as i8) < UTF8_LEAD_MIN_I8 {
+                while end < len && (unsafe { *bytes.get_unchecked(end) } as i8) < UTF8_LEAD_MIN_I8 {
                     end += 1;
                 }
             }
-            out.push(&input[pos..end]);
+            out.push(unsafe { input.get_unchecked(pos..end) });
             pos = end;
         }
     }
@@ -1114,10 +1197,13 @@ impl Utf8Chunker {
         if len == 0 || max_chars == 0 {
             return;
         }
+        if out.capacity() < len.div_ceil(max_chars) {
+            out.reserve((len / max_chars).max(1));
+        }
         let mut pos: usize = 0;
         while pos < len {
             let end: usize = Self::advance_chars(bytes, pos, max_chars);
-            out.push(&input[pos..end]);
+            out.push(unsafe { input.get_unchecked(pos..end) });
             pos = end;
         }
     }

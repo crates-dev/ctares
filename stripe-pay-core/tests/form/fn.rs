@@ -906,3 +906,65 @@ fn test_extract_json_fields_2_and_3_comprehensive() {
         (None, None, None)
     );
 }
+
+#[test]
+fn test_percent_encode_neon_64_16_8_and_long_fused_scan_r56() {
+    let clean_8: &str = "abcd1234";
+    assert_eq!(FormField::percent_encode(clean_8), clean_8);
+    let space_8: &str = "ab cd ef";
+    assert_eq!(FormField::percent_encode(space_8), "ab+cd+ef");
+    let dirty_8: &str = "ab&cd=ef";
+    assert_eq!(FormField::percent_encode(dirty_8), "ab%26cd%3Def");
+    let clean_72: String = "a".repeat(72);
+    assert_eq!(FormField::percent_encode(&clean_72), clean_72);
+    let dirty_lane0: String = format!("&{}", "a".repeat(63));
+    assert_eq!(
+        FormField::percent_encode(&dirty_lane0),
+        format!("%26{}", "a".repeat(63))
+    );
+    let dirty_lane1: String = format!("{}&{}", "a".repeat(16), "b".repeat(47));
+    assert_eq!(
+        FormField::percent_encode(&dirty_lane1),
+        format!("{}%26{}", "a".repeat(16), "b".repeat(47))
+    );
+    let dirty_lane2: String = format!("{}&{}", "a".repeat(32), "b".repeat(31));
+    assert_eq!(
+        FormField::percent_encode(&dirty_lane2),
+        format!("{}%26{}", "a".repeat(32), "b".repeat(31))
+    );
+    let dirty_lane3: String = format!("{}&{}", "a".repeat(48), "b".repeat(15));
+    assert_eq!(
+        FormField::percent_encode(&dirty_lane3),
+        format!("{}%26{}", "a".repeat(48), "b".repeat(15))
+    );
+    let long_clean_400: String = "x".repeat(400);
+    assert_eq!(FormField::percent_encode(&long_clean_400), long_clean_400);
+    let long_space_in_64: String = format!("{} {}", "x".repeat(20), "y".repeat(380));
+    assert_eq!(
+        FormField::percent_encode(&long_space_in_64),
+        format!("{}+{}", "x".repeat(20), "y".repeat(380))
+    );
+    let long_space_in_tail: String = format!("{} ", "x".repeat(390));
+    assert_eq!(
+        FormField::percent_encode(&long_space_in_tail),
+        format!("{}+", "x".repeat(390))
+    );
+    let long_escape_tail: String = format!("{}&", "x".repeat(390));
+    assert_eq!(
+        FormField::percent_encode(&long_escape_tail),
+        format!("{}%26", "x".repeat(390))
+    );
+    let long_escape_mid: String = format!("{}={} {}", "a".repeat(200), "b".repeat(180), "c");
+    assert_eq!(
+        FormField::percent_encode(&long_escape_mid),
+        format!("{}%3D{}+c", "a".repeat(200), "b".repeat(180))
+    );
+    let mut wide_params: FormParams = FormParams::new();
+    let mut idx: usize = 0;
+    while idx < 18 {
+        wide_params.set(format!("k{idx:02}"), "v".repeat(30));
+        idx += 1;
+    }
+    let encoded_wide: String = wide_params.encode();
+    assert!(encoded_wide.contains("k00="));
+}

@@ -59,8 +59,8 @@ impl FormField {
     #[inline(never)]
     fn percent_encode_long(raw: &str) -> String {
         let bytes: &[u8] = raw.as_bytes();
-        let extra: usize = Self::encoded_extra_len(bytes);
-        if extra == 0 && !bytes.contains(&SPACE) {
+        let (extra, has_space): (usize, bool) = Self::encoded_extra_len_and_space(bytes);
+        if extra == 0 && !has_space {
             return String::from(raw);
         }
         let total: usize = bytes.len() + extra;
@@ -133,7 +133,70 @@ impl FormField {
         }
     }
 
-    /// Percent-encodes `bytes` directly to `dst` using 16-byte SIMD and 4-byte fast chunks.
+    /// Escapes a 16-byte NEON block with at least one non-unreserved byte using pre-mapped `mapped_v`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Source pointer at the start of the 16-byte block.
+    /// - `*mut u8` - Destination pointer where `mapped_v` has already been speculatively stored.
+    /// - `uint8x16_t` - Space-to-plus mapped 16-byte vector.
+    /// - `uint8x16_t` - Nibble validity mask (`0xFF` clean, `0x00` needs `%XX`).
+    ///
+    /// # Returns
+    ///
+    /// - `*mut u8` - Updated destination pointer past the encoded 16-byte block.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn encode_dirty_block_16_neon(
+        src_block: *const u8,
+        mut p: *mut u8,
+        mapped_v: uint8x16_t,
+        ok: uint8x16_t,
+    ) -> *mut u8 {
+        unsafe {
+            let mut bad_mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(vmvnq_u8(ok)),
+            )));
+            let mut mapped_buf: MaybeUninit<[u8; 16]> = MaybeUninit::uninit();
+            let mapped_ptr: *mut u8 = mapped_buf.as_mut_ptr().cast::<u8>();
+            vst1q_u8(mapped_ptr, mapped_v);
+            let first_lane: usize = (bad_mask.trailing_zeros() as usize) >> 2;
+            bad_mask &= !(0xFu64 << (first_lane * 4));
+            p = p.add(first_lane);
+            let first_byte: u8 = *src_block.add(first_lane);
+            let first_hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(first_byte as usize);
+            *p = PERCENT_BYTE;
+            *p.add(1) = first_hex[0];
+            *p.add(2) = first_hex[1];
+            p = p.add(3);
+            let mut last: usize = first_lane + 1;
+            while bad_mask != 0 {
+                let lane: usize = (bad_mask.trailing_zeros() as usize) >> 2;
+                bad_mask &= !(0xFu64 << (lane * 4));
+                let clean_len: usize = lane - last;
+                if clean_len > 0 {
+                    Self::copy_short_le16(mapped_ptr.add(last), p, clean_len);
+                    p = p.add(clean_len);
+                }
+                let byte: u8 = *src_block.add(lane);
+                let hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(byte as usize);
+                *p = PERCENT_BYTE;
+                *p.add(1) = hex[0];
+                *p.add(2) = hex[1];
+                p = p.add(3);
+                last = lane + 1;
+            }
+            if last < 16 {
+                let tail_len: usize = 16 - last;
+                Self::copy_short_le16(mapped_ptr.add(last), p, tail_len);
+                p = p.add(tail_len);
+            }
+            p
+        }
+    }
+
+    /// Percent-encodes `bytes` directly to `dst` using 64/16/8-byte SIMD and 4-byte fast chunks.
     ///
     /// # Arguments
     ///
@@ -143,7 +206,8 @@ impl FormField {
     /// # Returns
     ///
     /// - `usize` - Number of ASCII bytes written.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) unsafe fn percent_encode_raw(bytes: &[u8], dst: *mut u8) -> usize {
         let mut p: *mut u8 = dst;
         let src: *const u8 = bytes.as_ptr();
@@ -152,63 +216,101 @@ impl FormField {
         // SAFETY: Caller guarantees sufficient writable capacity at `dst`.
         unsafe {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            if len >= 16 {
+            if len >= 8 {
                 let hi_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_HI.as_ptr());
                 let lo_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_LO.as_ptr());
                 let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
                 let vspace: uint8x16_t = vdupq_n_u8(SPACE);
                 let vplus: uint8x16_t = vdupq_n_u8(PLUS_BYTE);
-                let mut mapped_buf: MaybeUninit<[u8; 16]> = MaybeUninit::uninit();
-                let mapped_ptr: *mut u8 = mapped_buf.as_mut_ptr().cast::<u8>();
+                while idx + 64 <= len {
+                    let v0: uint8x16_t = vld1q_u8(src.add(idx));
+                    let v1: uint8x16_t = vld1q_u8(src.add(idx + 16));
+                    let v2: uint8x16_t = vld1q_u8(src.add(idx + 32));
+                    let v3: uint8x16_t = vld1q_u8(src.add(idx + 48));
+                    let ok0: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v0)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v0, mask0f)),
+                    );
+                    let ok1: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v1)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v1, mask0f)),
+                    );
+                    let ok2: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v2)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v2, mask0f)),
+                    );
+                    let ok3: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v3)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v3, mask0f)),
+                    );
+                    let all_ok: uint8x16_t = vandq_u8(vandq_u8(ok0, ok1), vandq_u8(ok2, ok3));
+                    let m0: uint8x16_t = vbslq_u8(vceqq_u8(v0, vspace), vplus, v0);
+                    let m1: uint8x16_t = vbslq_u8(vceqq_u8(v1, vspace), vplus, v1);
+                    let m2: uint8x16_t = vbslq_u8(vceqq_u8(v2, vspace), vplus, v2);
+                    let m3: uint8x16_t = vbslq_u8(vceqq_u8(v3, vspace), vplus, v3);
+                    if vminvq_u8(all_ok) != 0 {
+                        vst1q_u8(p, m0);
+                        vst1q_u8(p.add(16), m1);
+                        vst1q_u8(p.add(32), m2);
+                        vst1q_u8(p.add(48), m3);
+                        p = p.add(64);
+                        idx += 64;
+                        continue;
+                    }
+                    vst1q_u8(p, m0);
+                    p = if vminvq_u8(ok0) != 0 {
+                        p.add(16)
+                    } else {
+                        Self::encode_dirty_block_16_neon(src.add(idx), p, m0, ok0)
+                    };
+                    vst1q_u8(p, m1);
+                    p = if vminvq_u8(ok1) != 0 {
+                        p.add(16)
+                    } else {
+                        Self::encode_dirty_block_16_neon(src.add(idx + 16), p, m1, ok1)
+                    };
+                    vst1q_u8(p, m2);
+                    p = if vminvq_u8(ok2) != 0 {
+                        p.add(16)
+                    } else {
+                        Self::encode_dirty_block_16_neon(src.add(idx + 32), p, m2, ok2)
+                    };
+                    vst1q_u8(p, m3);
+                    p = if vminvq_u8(ok3) != 0 {
+                        p.add(16)
+                    } else {
+                        Self::encode_dirty_block_16_neon(src.add(idx + 48), p, m3, ok3)
+                    };
+                    idx += 64;
+                }
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
                     let ok: uint8x16_t = vtstq_u8(
-                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4)),
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
                         vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
                     );
                     let mapped_v: uint8x16_t = vbslq_u8(vceqq_u8(v, vspace), vplus, v);
                     vst1q_u8(p, mapped_v);
-                    let mut bad_mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
-                        vshrn_n_u16::<4>(vreinterpretq_u16_u8(vmvnq_u8(ok))),
-                    ));
-                    if bad_mask == 0 {
+                    if vminvq_u8(ok) != 0 {
                         p = p.add(16);
-                        idx += 16;
-                        continue;
-                    }
-                    vst1q_u8(mapped_ptr, mapped_v);
-                    let first_lane: usize = (bad_mask.trailing_zeros() as usize) >> 2;
-                    bad_mask &= !(0xFu64 << (first_lane * 4));
-                    p = p.add(first_lane);
-                    let first_byte: u8 = *src.add(idx + first_lane);
-                    let first_hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(first_byte as usize);
-                    *p = PERCENT_BYTE;
-                    *p.add(1) = first_hex[0];
-                    *p.add(2) = first_hex[1];
-                    p = p.add(3);
-                    let mut last: usize = first_lane + 1;
-                    while bad_mask != 0 {
-                        let lane: usize = (bad_mask.trailing_zeros() as usize) >> 2;
-                        bad_mask &= !(0xFu64 << (lane * 4));
-                        let clean_len: usize = lane - last;
-                        if clean_len > 0 {
-                            Self::copy_short_le16(mapped_ptr.add(last), p, clean_len);
-                            p = p.add(clean_len);
-                        }
-                        let byte: u8 = *src.add(idx + lane);
-                        let hex: [u8; 2] = *HEX_UPPER_PAIRS.get_unchecked(byte as usize);
-                        *p = PERCENT_BYTE;
-                        *p.add(1) = hex[0];
-                        *p.add(2) = hex[1];
-                        p = p.add(3);
-                        last = lane + 1;
-                    }
-                    if last < 16 {
-                        let tail_len: usize = 16 - last;
-                        Self::copy_short_le16(mapped_ptr.add(last), p, tail_len);
-                        p = p.add(tail_len);
+                    } else {
+                        p = Self::encode_dirty_block_16_neon(src.add(idx), p, mapped_v, ok);
                     }
                     idx += 16;
+                }
+                if idx + 8 <= len {
+                    let v8: uint8x8_t = vld1_u8(src.add(idx));
+                    let ok8: uint8x8_t = vtst_u8(
+                        vqtbl1_u8(hi_tbl, vshr_n_u8::<4>(v8)),
+                        vqtbl1_u8(lo_tbl, vand_u8(v8, vdup_n_u8(0x0F))),
+                    );
+                    if vminv_u8(ok8) != 0 {
+                        let mapped8: uint8x8_t =
+                            vbsl_u8(vceq_u8(v8, vdup_n_u8(SPACE)), vdup_n_u8(PLUS_BYTE), v8);
+                        vst1_u8(p, mapped8);
+                        p = p.add(8);
+                        idx += 8;
+                    }
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -314,7 +416,7 @@ impl FormField {
         }
     }
 
-    /// Computes additional bytes beyond `bytes.len()` required by `%XX` escapes.
+    /// Computes additional bytes beyond `bytes.len()` required by `%XX` escapes and whether any space occurs.
     ///
     /// # Arguments
     ///
@@ -322,10 +424,12 @@ impl FormField {
     ///
     /// # Returns
     ///
-    /// - `usize` - Extra bytes needed (`2` per percent-escaped byte).
-    #[inline(always)]
-    pub(crate) fn encoded_extra_len(bytes: &[u8]) -> usize {
+    /// - `(usize, bool)` - `(extra_bytes_for_escapes, contains_space)`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn encoded_extra_len_and_space(bytes: &[u8]) -> (usize, bool) {
         let mut extra: usize = 0;
+        let mut has_space: bool = false;
         let mut idx: usize = 0;
         let len: usize = bytes.len();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -335,16 +439,65 @@ impl FormField {
                 let hi_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_HI.as_ptr());
                 let lo_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_LO.as_ptr());
                 let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
-                let v_two: uint8x16_t = vdupq_n_u8(2);
+                let vspace: uint8x16_t = vdupq_n_u8(SPACE);
+                let v_one: uint8x16_t = vdupq_n_u8(1);
+                let v_zero: uint8x16_t = vdupq_n_u8(0);
+                let mut sp_acc: uint8x16_t = v_zero;
+                while idx + 64 <= len {
+                    let batch_end: usize = (idx + 255 * 64).min(len - 63);
+                    let mut a0: uint8x16_t = v_zero;
+                    let mut a1: uint8x16_t = v_zero;
+                    let mut a2: uint8x16_t = v_zero;
+                    let mut a3: uint8x16_t = v_zero;
+                    while idx < batch_end {
+                        let v0: uint8x16_t = vld1q_u8(src.add(idx));
+                        let v1: uint8x16_t = vld1q_u8(src.add(idx + 16));
+                        let v2: uint8x16_t = vld1q_u8(src.add(idx + 32));
+                        let v3: uint8x16_t = vld1q_u8(src.add(idx + 48));
+                        let ok0: uint8x16_t = vtstq_u8(
+                            vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v0)),
+                            vqtbl1q_u8(lo_tbl, vandq_u8(v0, mask0f)),
+                        );
+                        let ok1: uint8x16_t = vtstq_u8(
+                            vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v1)),
+                            vqtbl1q_u8(lo_tbl, vandq_u8(v1, mask0f)),
+                        );
+                        let ok2: uint8x16_t = vtstq_u8(
+                            vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v2)),
+                            vqtbl1q_u8(lo_tbl, vandq_u8(v2, mask0f)),
+                        );
+                        let ok3: uint8x16_t = vtstq_u8(
+                            vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v3)),
+                            vqtbl1q_u8(lo_tbl, vandq_u8(v3, mask0f)),
+                        );
+                        a0 = vaddq_u8(a0, vbicq_u8(v_one, ok0));
+                        a1 = vaddq_u8(a1, vbicq_u8(v_one, ok1));
+                        a2 = vaddq_u8(a2, vbicq_u8(v_one, ok2));
+                        a3 = vaddq_u8(a3, vbicq_u8(v_one, ok3));
+                        let sp01: uint8x16_t = vorrq_u8(vceqq_u8(v0, vspace), vceqq_u8(v1, vspace));
+                        let sp23: uint8x16_t = vorrq_u8(vceqq_u8(v2, vspace), vceqq_u8(v3, vspace));
+                        sp_acc = vorrq_u8(sp_acc, vorrq_u8(sp01, sp23));
+                        idx += 64;
+                    }
+                    let bad_cnt: usize = usize::from(vaddlvq_u8(a0))
+                        + usize::from(vaddlvq_u8(a1))
+                        + usize::from(vaddlvq_u8(a2))
+                        + usize::from(vaddlvq_u8(a3));
+                    extra += bad_cnt * 2;
+                }
+                let mut tail_acc: uint8x16_t = v_zero;
                 while idx + 16 <= len {
                     let v: uint8x16_t = vld1q_u8(src.add(idx));
                     let ok: uint8x16_t = vtstq_u8(
-                        vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4)),
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
                         vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
                     );
-                    extra += usize::from(vaddlvq_u8(vbicq_u8(v_two, ok)));
+                    tail_acc = vaddq_u8(tail_acc, vbicq_u8(v_one, ok));
+                    sp_acc = vorrq_u8(sp_acc, vceqq_u8(v, vspace));
                     idx += 16;
                 }
+                extra += usize::from(vaddlvq_u8(tail_acc)) * 2;
+                has_space = vmaxvq_u8(sp_acc) != 0;
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -361,6 +514,7 @@ impl FormField {
                 let vunder: __m128i = _mm_set1_epi8(UNRESERVED_UNDERSCORE as i8);
                 let vtilde: __m128i = _mm_set1_epi8(UNRESERVED_TILDE as i8);
                 let vspace: __m128i = _mm_set1_epi8(SPACE as i8);
+                let mut sp_mask: i32 = 0;
                 while idx + 16 <= len {
                     let v: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
                     let is_alpha: __m128i =
@@ -371,6 +525,7 @@ impl FormField {
                     let is_punct: __m128i =
                         _mm_or_si128(_mm_cmpeq_epi8(v, vunder), _mm_cmpeq_epi8(v, vtilde));
                     let is_space: __m128i = _mm_cmpeq_epi8(v, vspace);
+                    sp_mask |= _mm_movemask_epi8(is_space);
                     let ok: __m128i = _mm_or_si128(
                         _mm_or_si128(is_alpha, is_digit),
                         _mm_or_si128(_mm_or_si128(is_dash_dot, is_punct), is_space),
@@ -379,16 +534,34 @@ impl FormField {
                     extra += (bad_bits.count_ones() as usize) * 2;
                     idx += 16;
                 }
+                has_space = sp_mask != 0;
             }
         }
         while idx < len {
             let byte: u8 = bytes[idx];
             if FORM_ENCODE_LUT[byte as usize] == 0 {
                 extra += 2;
+            } else if byte == SPACE {
+                has_space = true;
             }
             idx += 1;
         }
-        extra
+        (extra, has_space)
+    }
+
+    /// Computes additional bytes beyond `bytes.len()` required by `%XX` escapes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Extra bytes needed (`2` per percent-escaped byte).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn encoded_extra_len(bytes: &[u8]) -> usize {
+        Self::encoded_extra_len_and_space(bytes).0
     }
 
     /// Appends the percent-encoded representation of `bytes` into `out`, assuming caller already reserved sufficient capacity.
@@ -397,7 +570,8 @@ impl FormField {
     ///
     /// - `&[u8]` - Raw bytes to encode.
     /// - `&mut Vec<u8>` - Destination ASCII byte buffer with pre-reserved spare capacity.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) unsafe fn percent_encode_into_prealloc(bytes: &[u8], out: &mut Vec<u8>) {
         let base: usize = out.len();
         // SAFETY: Caller guarantees `out` has spare capacity for all encoded bytes of `bytes`.
@@ -413,7 +587,8 @@ impl FormField {
     ///
     /// - `&[u8]` - Raw bytes to encode.
     /// - `&mut Vec<u8>` - Destination ASCII byte buffer.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn percent_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
         let max_add: usize = bytes.len() * 3;
         if out.capacity() - out.len() < max_add {
@@ -435,7 +610,8 @@ impl FormField {
     /// # Returns
     ///
     /// - `&[u8]` - Formatted ASCII slice inside `buf`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn format_i64_stack(value: i64, buf: &mut [u8; 20]) -> &[u8] {
         let negative: bool = value < 0;
         let mut abs: u64 = value.unsigned_abs();

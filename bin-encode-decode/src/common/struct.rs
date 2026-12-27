@@ -30,6 +30,8 @@ pub(crate) struct AsciiCharsetCache {
     pub(crate) compact_80_ok: bool,
     /// Whether `charset[0..4]` consists of four consecutive ASCII byte values (`c0, c0+1, c0+2, c0+3`).
     pub(crate) c2_contiguous: bool,
+    /// Whether all 64 symbols form a single contiguous ASCII range (`charset[i] == c0 + i`).
+    pub(crate) all_contiguous: bool,
     /// Whether `charset[0..4]` is contiguous and `delta_hi` + `<= 2` exceptions exactly decode all 64 symbols.
     pub(crate) fast_decode_ok: bool,
     /// 16-byte low-nibble ASCII membership bitmask (`bit h` set iff `(h << 4) | lo` is in `charset`).

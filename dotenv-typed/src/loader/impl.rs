@@ -620,10 +620,23 @@ impl EnvConfig {
     /// # Returns
     ///
     /// - `Option<u64>` - Parsed integer or `None` on empty, non-digit, or overflow.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
-        if bytes.is_empty() {
+        let len: usize = bytes.len();
+        if len == 0 {
             return None;
+        }
+        if len <= 19 {
+            let mut val: u64 = 0;
+            for &b in bytes {
+                let d: u8 = b.wrapping_sub(LOADER_BYTE_ZERO);
+                if d > 9 {
+                    return None;
+                }
+                val = val * 10 + u64::from(d);
+            }
+            return Some(val);
         }
         let mut val: u64 = 0;
         for &b in bytes {
@@ -819,33 +832,26 @@ impl EnvConfig {
         };
         let bytes: &[u8] = raw.as_bytes();
         let len: usize = bytes.len();
-        let mut commas: usize = 0;
-        let mut idx: usize = 0;
-        while idx < len {
-            if unsafe { *bytes.get_unchecked(idx) } == LOADER_BYTE_COMMA {
-                commas += 1;
-            }
-            idx += 1;
-        }
-        let mut out: Vec<String> = Vec::with_capacity(commas + 1);
+        let mut out: Vec<String> = Vec::with_capacity((len >> 3).clamp(4, 32));
+        let swar_comma: u64 = 0x0101_0101_0101_0101u64 * u64::from(LOADER_BYTE_COMMA);
         let mut part_start: usize = 0;
-        let mut p: usize = 0;
-        while p <= len {
-            if p == len || unsafe { *bytes.get_unchecked(p) } == LOADER_BYTE_COMMA {
-                let mut s: usize = part_start;
-                let mut e: usize = p;
-                while s < e && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {
-                    s += 1;
-                }
-                while e > s && unsafe { *bytes.get_unchecked(e - 1) }.is_ascii_whitespace() {
-                    e -= 1;
-                }
-                if s < e {
-                    out.push(unsafe { raw.get_unchecked(s..e) }.to_owned());
-                }
-                part_start = p + 1;
+        loop {
+            let comma: usize = find_byte_simd(bytes, part_start, LOADER_BYTE_COMMA, swar_comma);
+            let mut s: usize = part_start;
+            let mut e: usize = comma;
+            while s < e && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {
+                s += 1;
             }
-            p += 1;
+            while e > s && unsafe { *bytes.get_unchecked(e - 1) }.is_ascii_whitespace() {
+                e -= 1;
+            }
+            if s < e {
+                out.push(unsafe { raw.get_unchecked(s..e) }.to_owned());
+            }
+            if comma == len {
+                break;
+            }
+            part_start = comma + 1;
         }
         out
     }

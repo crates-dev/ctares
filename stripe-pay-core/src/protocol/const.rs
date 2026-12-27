@@ -160,11 +160,11 @@ pub(crate) const HEX_UPPER_PAIRS: [[u8; 2]; 256] = {
 /// Inline field capacity of [`FormParams`] before spilling to heap storage.
 pub(crate) const FORM_INLINE_CAP: usize = 8;
 
-/// Maximum input byte length percent-encoded in a single pass on the stack (`170 * 3 <= 512`).
-pub(crate) const STACK_PERCENT_ENCODE_LIMIT: usize = 170;
+/// Maximum input byte length percent-encoded in a single pass on the stack (`341 * 3 <= 1024`).
+pub(crate) const STACK_PERCENT_ENCODE_LIMIT: usize = 341;
 
 /// Stack scratch buffer size for single-pass `FormField::percent_encode`.
-pub(crate) const STACK_PERCENT_ENCODE_BUF: usize = 512;
+pub(crate) const STACK_PERCENT_ENCODE_BUF: usize = 1024;
 
 /// Stack scratch buffer size for single-pass `FormParams::encode`.
 pub(crate) const STACK_FORM_ENCODE_BUF: usize = 512;
