@@ -608,3 +608,91 @@ fn test_delay_batch_into_all_modes_and_benchmark() {
         "[bench jitter-backoff] delay_batch_full={full_ns:.3}ns/op delay_batch_equal={eq_ns:.3}ns/op delay_batch_decorr={dec_ns:.3}ns/op sched_delay_batch={sched_ns:.3}ns/op"
     );
 }
+
+#[test]
+fn test_schedule_delay_batch_modes_parity_and_swar_header_parsing() {
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("12345", 0),
+        Some(Duration::from_secs(12_345))
+    );
+    assert_eq!(
+        RetryAfterHeader::parse_retry_after_at("123456789", 0),
+        Some(Duration::from_secs(123_456_789))
+    );
+    assert_eq!(RetryAfterHeader::parse_retry_after_at("12a45", 0), None);
+    let mut dur_out: Vec<Duration> = Vec::new();
+    let none_cap_p: RetryPolicy = RetryPolicy::new(40, 100, 800).with_jitter(JitterMode::None);
+    for count in [3usize, 11, 36] {
+        let mut s_batch: RetrySchedule = none_cap_p.start_with_seed(11);
+        let s_ref: RetrySchedule = none_cap_p.start_with_seed(11);
+        s_batch.delay_batch_into(count, &mut dur_out);
+        let expected: Vec<Duration> = s_ref.take(count).collect();
+        assert_eq!(dur_out, expected);
+    }
+    let none_slow_p: RetryPolicy = RetryPolicy::new(40, 10, u64::MAX / 2)
+        .with_multiplier_tenths(11)
+        .with_jitter(JitterMode::None);
+    let mut none_slow_batch: RetrySchedule = none_slow_p.start_with_seed(12);
+    let none_slow_ref: RetrySchedule = none_slow_p.start_with_seed(12);
+    none_slow_batch.delay_batch_into(36, &mut dur_out);
+    let expected_none_slow: Vec<Duration> = none_slow_ref.take(36).collect();
+    assert_eq!(dur_out, expected_none_slow);
+    let eq_cap_p: RetryPolicy = RetryPolicy::new(40, 100, 800).with_jitter(JitterMode::Equal);
+    for count in [3usize, 7, 11, 15, 36] {
+        let mut s_batch: RetrySchedule = eq_cap_p.start_with_seed(21);
+        let s_ref: RetrySchedule = eq_cap_p.start_with_seed(21);
+        s_batch.delay_batch_into(count, &mut dur_out);
+        let expected: Vec<Duration> = s_ref.take(count).collect();
+        assert_eq!(dur_out, expected);
+    }
+    let huge_cap: u64 = u64::from(i32::MAX as u32) + 1_000;
+    let eq_huge_p: RetryPolicy =
+        RetryPolicy::new(40, huge_cap, huge_cap).with_jitter(JitterMode::Equal);
+    for count in [3usize, 7, 11, 15] {
+        let mut s_batch: RetrySchedule = eq_huge_p.start_with_seed(22);
+        let s_ref: RetrySchedule = eq_huge_p.start_with_seed(22);
+        s_batch.delay_batch_into(count, &mut dur_out);
+        let expected: Vec<Duration> = s_ref.take(count).collect();
+        assert_eq!(dur_out, expected);
+    }
+    let eq_slow_p: RetryPolicy = RetryPolicy::new(40, 10, u64::MAX / 2)
+        .with_multiplier_tenths(11)
+        .with_jitter(JitterMode::Equal);
+    let mut eq_slow_batch: RetrySchedule = eq_slow_p.start_with_seed(23);
+    let eq_slow_ref: RetrySchedule = eq_slow_p.start_with_seed(23);
+    eq_slow_batch.delay_batch_into(36, &mut dur_out);
+    let expected_eq_slow: Vec<Duration> = eq_slow_ref.take(36).collect();
+    assert_eq!(dur_out, expected_eq_slow);
+    let eq_max_p: RetryPolicy =
+        RetryPolicy::new(10, u64::MAX, u64::MAX).with_jitter(JitterMode::Equal);
+    let mut eq_max_batch: RetrySchedule = eq_max_p.start_with_seed(24);
+    let eq_max_ref: RetrySchedule = eq_max_p.start_with_seed(24);
+    eq_max_batch.delay_batch_into(10, &mut dur_out);
+    let expected_eq_max: Vec<Duration> = eq_max_ref.take(10).collect();
+    assert_eq!(dur_out, expected_eq_max);
+    let dec_cap_p: RetryPolicy =
+        RetryPolicy::new(20, 100, 800).with_jitter(JitterMode::Decorrelated);
+    for count in [1usize, 3, 4, 7, 11] {
+        let mut s_batch: RetrySchedule = dec_cap_p.start_with_seed(31);
+        let s_ref: RetrySchedule = dec_cap_p.start_with_seed(31);
+        s_batch.delay_batch_into(count, &mut dur_out);
+        let expected: Vec<Duration> = s_ref.take(count).collect();
+        assert_eq!(dur_out, expected);
+    }
+    let dec_huge_p: RetryPolicy =
+        RetryPolicy::new(12, 100, huge_cap).with_jitter(JitterMode::Decorrelated);
+    for count in [3usize, 7, 11] {
+        let mut s_batch: RetrySchedule = dec_huge_p.start_with_seed(32);
+        let s_ref: RetrySchedule = dec_huge_p.start_with_seed(32);
+        s_batch.delay_batch_into(count, &mut dur_out);
+        let expected: Vec<Duration> = s_ref.take(count).collect();
+        assert_eq!(dur_out, expected);
+    }
+    let dec_max_p: RetryPolicy =
+        RetryPolicy::new(8, 100, u64::MAX).with_jitter(JitterMode::Decorrelated);
+    let mut dec_max_batch: RetrySchedule = dec_max_p.start_with_seed(33);
+    let dec_max_ref: RetrySchedule = dec_max_p.start_with_seed(33);
+    dec_max_batch.delay_batch_into(8, &mut dur_out);
+    let expected_dec_max: Vec<Duration> = dec_max_ref.take(8).collect();
+    assert_eq!(dur_out, expected_dec_max);
+}

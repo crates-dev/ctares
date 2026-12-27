@@ -1187,36 +1187,6 @@ impl UuidV7 {
         is_x86_feature_detected!("avx2")
     }
 
-    /// Decodes 16 high-nibble and 16 low-nibble ASCII hex characters already ordered in little-endian `u128` byte order.
-    ///
-    /// # Arguments
-    ///
-    /// - `uint8x16_t` - 16 high-nibble ASCII hex characters in little-endian byte order.
-    /// - `uint8x16_t` - 16 low-nibble ASCII hex characters in little-endian byte order.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Self, IdError>` - Decoded UUIDv7 or `IdError::InvalidUuidFormat`.
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    unsafe fn decode_hex_vecs_le_neon(
-        hi_ch: uint8x16_t,
-        lo_ch: uint8x16_t,
-    ) -> Result<Self, IdError> {
-        unsafe {
-            let v30: uint8x16_t = vdupq_n_u8(b'0');
-            let hex_lut: uint8x16x4_t = vld1q_u8_x4(HEX_NEON_LUT64.as_ptr());
-            let d_hi: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(hi_ch, v30));
-            let d_lo: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(lo_ch, v30));
-            if vminvq_u8(vandq_u8(d_hi, d_lo)) < 0x80 {
-                return Err(IdError::InvalidUuidFormat);
-            }
-            let raw: u128 = transmute::<uint8x16_t, u128>(vsliq_n_u8::<4>(d_lo, d_hi));
-            Ok(Self::from_u128(raw))
-        }
-    }
-
     /// Decodes 16 high-nibble and 16 low-nibble ASCII hex characters in NEON registers into a [`UuidV7`].
     ///
     /// # Arguments
@@ -1334,6 +1304,36 @@ impl UuidV7 {
     pub fn parse(input: &str) -> Result<Self, IdError> {
         let bytes: &[u8] = input.as_bytes();
         if let Ok(b) = <&[u8; 36]>::try_from(bytes) {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                let ptr: *const u8 = b.as_ptr();
+                return unsafe {
+                    let v0: uint8x16_t = vld1q_u8(ptr);
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(16));
+                    let v_hyp: uint8x16_t = vdupq_n_u8(UUID_HYPHEN_BYTE);
+                    let hyp0: uint8x16_t = vorrq_u8(
+                        vceqq_u8(v0, v_hyp),
+                        vceqzq_u8(vld1q_u8(UUID_ENC_HYPHEN0.as_ptr())),
+                    );
+                    let hyp1: uint8x16_t = vorrq_u8(
+                        vceqq_u8(v1, v_hyp),
+                        vceqzq_u8(vld1q_u8(UUID_ENC_HYPHEN1.as_ptr())),
+                    );
+                    let tbl: uint8x16x3_t = uint8x16x3_t(v0, v1, vld1q_u8(ptr.add(20)));
+                    let hi_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_HI_SHUF_LE.as_ptr()));
+                    let lo_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_LO_SHUF_LE.as_ptr()));
+                    let v30: uint8x16_t = vdupq_n_u8(b'0');
+                    let hex_lut: uint8x16x4_t = vld1q_u8_x4(HEX_NEON_LUT64.as_ptr());
+                    let d_hi: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(hi_ch, v30));
+                    let d_lo: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(lo_ch, v30));
+                    if vminvq_u8(vandq_u8(vandq_u8(d_hi, d_lo), vandq_u8(hyp0, hyp1))) < 0x80 {
+                        return Err(IdError::InvalidUuidFormat);
+                    }
+                    let raw: u128 = transmute::<uint8x16_t, u128>(vsliq_n_u8::<4>(d_lo, d_hi));
+                    Ok(Self::from_u128(raw))
+                };
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
             if ((b[8] ^ UUID_HYPHEN_BYTE)
                 | (b[13] ^ UUID_HYPHEN_BYTE)
                 | (b[18] ^ UUID_HYPHEN_BYTE)
@@ -1341,18 +1341,6 @@ impl UuidV7 {
                 != 0
             {
                 return Err(IdError::InvalidUuidFormat);
-            }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            {
-                let ptr: *const u8 = b.as_ptr();
-                // SAFETY: `b` has 36 readable bytes and NEON is baseline on little-endian aarch64.
-                return unsafe {
-                    let tbl: uint8x16x3_t =
-                        uint8x16x3_t(vld1q_u8(ptr), vld1q_u8(ptr.add(16)), vld1q_u8(ptr.add(20)));
-                    let hi_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_HI_SHUF_LE.as_ptr()));
-                    let lo_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_LO_SHUF_LE.as_ptr()));
-                    Self::decode_hex_vecs_le_neon(hi_ch, lo_ch)
-                };
             }
             #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
             {

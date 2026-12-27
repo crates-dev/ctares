@@ -65,9 +65,16 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
     cache.us_to_ticks_q32 = (((freq as u128) << 32) / (MICROS_PER_SEC as u128)) as u64;
     cache.anchor_sec = sec;
     cache.anchor_subsec_ns = subsec_ns;
+    cache.anchor_unix_ns = base_ns;
+    cache.anchor_unix_ms = sec * 1_000;
+    cache.anchor_unix_us = sec * 1_000_000;
     if cache.formatted_sec != sec {
         populate_formatted_buffers(cache, sec);
     }
+    let local_sec: u64 = sec.saturating_add(cache.tz_offset);
+    cache.anchor_local_sec = local_sec;
+    cache.anchor_local_ms = local_sec * 1_000;
+    cache.anchor_local_us = local_sec * 1_000_000;
     (sec, subsec_ns)
 }
 
@@ -143,9 +150,16 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
     cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
     cache.anchor_sec = sec;
     cache.anchor_subsec_ns = subsec_ns;
+    cache.anchor_unix_ns = base_ns;
+    cache.anchor_unix_ms = sec * 1_000;
+    cache.anchor_unix_us = sec * 1_000_000;
     if cache.formatted_sec != sec {
         populate_formatted_buffers(cache, sec);
     }
+    let local_sec: u64 = sec.saturating_add(cache.tz_offset);
+    cache.anchor_local_sec = local_sec;
+    cache.anchor_local_ms = local_sec * 1_000;
+    cache.anchor_local_us = local_sec * 1_000_000;
     (sec, subsec_ns)
 }
 
@@ -189,14 +203,51 @@ pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64
         cache.resync_ns = CLOCK_RESYNC_NS.min(NANOS_PER_SEC - subsec_ns);
         cache.anchor_sec = sec;
         cache.anchor_subsec_ns = subsec_ns;
+        cache.anchor_unix_ns = base_ns;
+        cache.anchor_unix_ms = sec * 1_000;
+        cache.anchor_unix_us = sec * 1_000_000;
         if cache.formatted_sec != sec {
             populate_formatted_buffers(cache, sec);
         }
+        let local_sec: u64 = sec.saturating_add(cache.tz_offset);
+        cache.anchor_local_sec = local_sec;
+        cache.anchor_local_ms = local_sec * 1_000;
+        cache.anchor_local_us = local_sec * 1_000_000;
         (sec, subsec_ns)
     }
 }
 
-/// Returns `(total_seconds, subsec_millis)` from an observed hardware tick counter `ticks`.
+/// Returns the current UTC Unix timestamp in nanoseconds in one multiply-shift from `anchor_unix_ns`.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+///
+/// # Returns
+///
+/// - `u64` - UTC nanoseconds since `UNIX_EPOCH`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn cached_unix_ns(cache: &mut TimeFormatCache) -> u64 {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let ticks: u64 = read_hw_counter();
+        let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
+        if delta < cache.resync_ticks {
+            let elapsed_ns: u64 = delta.wrapping_mul(cache.ticks_to_ns_mul) >> 32;
+            return cache.anchor_unix_ns + elapsed_ns;
+        }
+        let _: (u64, u64) = reanchor_hw_clock(cache, ticks);
+        cache.anchor_unix_ns
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (sec, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+        sec * NANOS_PER_SEC + subsec_ns
+    }
+}
+
+/// Returns sub-second milliseconds (`0..=999`) from an observed hardware tick counter `ticks`.
 ///
 /// # Arguments
 ///
@@ -205,24 +256,23 @@ pub(crate) fn cached_sec_and_subsec_ns(cache: &mut TimeFormatCache) -> (u64, u64
 ///
 /// # Returns
 ///
-/// - `(u64, u64)` - Whole Unix seconds and sub-second milliseconds (`0..=999`).
+/// - `u64` - Sub-second milliseconds (`0..=999`).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-fn cached_sec_and_subsec_ms_at(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
+fn cached_subsec_ms_at(cache: &mut TimeFormatCache, ticks: u64) -> u64 {
     let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
     if delta < cache.resync_ticks {
-        let ms: u64 = cache
+        return cache
             .anchor_subsec_ms_q32
             .wrapping_add(delta.wrapping_mul(cache.ticks_to_ms_mul))
             >> 32;
-        return (cache.anchor_sec, ms);
     }
-    let (sec, subsec_ns): (u64, u64) = reanchor_hw_clock(cache, ticks);
-    (sec, (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT)
+    let (_, subsec_ns): (u64, u64) = reanchor_hw_clock(cache, ticks);
+    (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT
 }
 
-/// Returns `(total_seconds, subsec_millis)` in a single Q32.32 fused multiply-add on `aarch64`/`x86_64`.
+/// Returns sub-second milliseconds (`0..=999`) in a single Q32.32 fused multiply-add on `aarch64`/`x86_64`.
 ///
 /// # Arguments
 ///
@@ -230,22 +280,22 @@ fn cached_sec_and_subsec_ms_at(cache: &mut TimeFormatCache, ticks: u64) -> (u64,
 ///
 /// # Returns
 ///
-/// - `(u64, u64)` - Whole Unix seconds and sub-second milliseconds (`0..=999`).
+/// - `u64` - Sub-second milliseconds (`0..=999`).
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn cached_sec_and_subsec_ms(cache: &mut TimeFormatCache) -> (u64, u64) {
+pub(crate) fn cached_subsec_ms(cache: &mut TimeFormatCache) -> u64 {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
-        cached_sec_and_subsec_ms_at(cache, read_hw_counter())
+        cached_subsec_ms_at(cache, read_hw_counter())
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let (sec, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-        (sec, (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT)
+        let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+        (subsec_ns * DIV_MILLI_MUL) >> DIV_MILLI_SHIFT
     }
 }
 
-/// Returns `(total_seconds, subsec_micros)` from an observed hardware tick counter `ticks`.
+/// Returns sub-second microseconds (`0..=999_999`) from an observed hardware tick counter `ticks`.
 ///
 /// # Arguments
 ///
@@ -254,24 +304,23 @@ pub(crate) fn cached_sec_and_subsec_ms(cache: &mut TimeFormatCache) -> (u64, u64
 ///
 /// # Returns
 ///
-/// - `(u64, u64)` - Whole Unix seconds and sub-second microseconds (`0..=999_999`).
+/// - `u64` - Sub-second microseconds (`0..=999_999`).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-fn cached_sec_and_subsec_us_at(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
+fn cached_subsec_us_at(cache: &mut TimeFormatCache, ticks: u64) -> u64 {
     let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
     if delta < cache.resync_ticks {
-        let us: u64 = cache
+        return cache
             .anchor_subsec_us_q32
             .wrapping_add(delta.wrapping_mul(cache.ticks_to_us_mul))
             >> 32;
-        return (cache.anchor_sec, us);
     }
-    let (sec, subsec_ns): (u64, u64) = reanchor_hw_clock(cache, ticks);
-    (sec, (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT)
+    let (_, subsec_ns): (u64, u64) = reanchor_hw_clock(cache, ticks);
+    (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT
 }
 
-/// Returns `(total_seconds, subsec_micros)` in a single Q32.32 fused multiply-add on `aarch64`/`x86_64`.
+/// Returns sub-second microseconds (`0..=999_999`) in a single Q32.32 fused multiply-add on `aarch64`/`x86_64`.
 ///
 /// # Arguments
 ///
@@ -279,18 +328,18 @@ fn cached_sec_and_subsec_us_at(cache: &mut TimeFormatCache, ticks: u64) -> (u64,
 ///
 /// # Returns
 ///
-/// - `(u64, u64)` - Whole Unix seconds and sub-second microseconds (`0..=999_999`).
+/// - `u64` - Sub-second microseconds (`0..=999_999`).
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn cached_sec_and_subsec_us(cache: &mut TimeFormatCache) -> (u64, u64) {
+pub(crate) fn cached_subsec_us(cache: &mut TimeFormatCache) -> u64 {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
-        cached_sec_and_subsec_us_at(cache, read_hw_counter())
+        cached_subsec_us_at(cache, read_hw_counter())
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let (sec, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
-        (sec, (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT)
+        let (_, subsec_ns): (u64, u64) = cached_sec_and_subsec_ns(cache);
+        (subsec_ns * DIV_MICRO_MUL) >> DIV_MICRO_SHIFT
     }
 }
 
@@ -467,7 +516,7 @@ pub(crate) fn refresh_time_millis_cache(cache: &mut TimeFormatCache) {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let (_, millisecond): (u64, u64) = cached_sec_and_subsec_ms(cache);
+        let millisecond: u64 = cached_subsec_ms(cache);
         if cache.cached_ms != millisecond {
             write_millis_digits(cache, millisecond);
             cache.cached_ms = millisecond;
@@ -492,7 +541,7 @@ pub(crate) fn refresh_time_micros_cache(cache: &mut TimeFormatCache) {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let (_, microsecond): (u64, u64) = cached_sec_and_subsec_us(cache);
+        let microsecond: u64 = cached_subsec_us(cache);
         if cache.cached_us != microsecond {
             unsafe {
                 write_micros_digits_at(cache.datetime_micros_buf.bytes.as_mut_ptr(), microsecond);
@@ -519,7 +568,7 @@ pub(crate) fn refresh_rfc3339_micros_cache(cache: &mut TimeFormatCache) {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let (_, microsecond): (u64, u64) = cached_sec_and_subsec_us(cache);
+        let microsecond: u64 = cached_subsec_us(cache);
         if cache.cached_rfc_us != microsecond {
             unsafe {
                 write_micros_digits_at(cache.rfc3339_micros_buf.bytes.as_mut_ptr(), microsecond);

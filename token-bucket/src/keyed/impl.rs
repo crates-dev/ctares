@@ -5370,8 +5370,8 @@ where
             exact_window_reset: Cell::new(false),
             remaining_lease: Cell::new(0),
             shard_ptr,
-            shard_epoch,
-            entry_ptr,
+            shard_epoch: Cell::new(shard_epoch),
+            entry_ptr: Cell::new(entry_ptr),
             hash,
             limiter: self.clone(),
             key: key.to_owned(),
@@ -5787,111 +5787,148 @@ where
             let seeds_bad: u64 = ((tok0.limiter_seed ^ expected_seed)
                 | (tok1.limiter_seed ^ expected_seed))
                 | ((tok2.limiter_seed ^ expected_seed) | (tok3.limiter_seed ^ expected_seed));
-            let d0: RateLimitDecision = {
-                let tags0: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
-                let set0: &mut [LeaseState<K>] =
-                    unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) };
-                if seeds_bad == 0
-                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
+            if seeds_bad == 0 {
+                let d0: RateLimitDecision = {
+                    let tags0: &mut [u32; LEASE_CACHE_WAYS] =
+                        unsafe { ext_tags.get_unchecked_mut(s0) };
+                    let set0: &mut [LeaseState<K>] =
+                        unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) };
+                    if let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags0,
                         set0,
                         (LeaseCache::<K>::ext_tag(tok0.hash), cur_ge, now_ns, limit),
                         tok0.key(),
                         eq_key,
-                    )
-                {
-                    d
-                } else {
-                    self.eval_prehashed_lease_miss_with(
-                        reader_slot,
-                        set0,
-                        tags0,
-                        &mut cur_ge,
-                        (tok0, expected_seed, now_ns),
-                        eq_key,
-                    )
-                }
-            };
-            let d1: RateLimitDecision = {
-                let tags1: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
-                let set1: &mut [LeaseState<K>] =
-                    unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) };
-                if seeds_bad == 0
-                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
+                    ) {
+                        d
+                    } else {
+                        self.eval_prehashed_lease_miss_with(
+                            reader_slot,
+                            set0,
+                            tags0,
+                            &mut cur_ge,
+                            (tok0, expected_seed, now_ns),
+                            eq_key,
+                        )
+                    }
+                };
+                let d1: RateLimitDecision = {
+                    let tags1: &mut [u32; LEASE_CACHE_WAYS] =
+                        unsafe { ext_tags.get_unchecked_mut(s1) };
+                    let set1: &mut [LeaseState<K>] =
+                        unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) };
+                    if let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags1,
                         set1,
                         (LeaseCache::<K>::ext_tag(tok1.hash), cur_ge, now_ns, limit),
                         tok1.key(),
                         eq_key,
-                    )
-                {
-                    d
-                } else {
-                    self.eval_prehashed_lease_miss_with(
-                        reader_slot,
-                        set1,
-                        tags1,
-                        &mut cur_ge,
-                        (tok1, expected_seed, now_ns),
-                        eq_key,
-                    )
-                }
-            };
-            let d2: RateLimitDecision = {
-                let tags2: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s2) };
-                let set2: &mut [LeaseState<K>] =
-                    unsafe { ext_table.get_unchecked_mut(b2..b2 + LEASE_CACHE_WAYS) };
-                if seeds_bad == 0
-                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
+                    ) {
+                        d
+                    } else {
+                        self.eval_prehashed_lease_miss_with(
+                            reader_slot,
+                            set1,
+                            tags1,
+                            &mut cur_ge,
+                            (tok1, expected_seed, now_ns),
+                            eq_key,
+                        )
+                    }
+                };
+                let d2: RateLimitDecision = {
+                    let tags2: &mut [u32; LEASE_CACHE_WAYS] =
+                        unsafe { ext_tags.get_unchecked_mut(s2) };
+                    let set2: &mut [LeaseState<K>] =
+                        unsafe { ext_table.get_unchecked_mut(b2..b2 + LEASE_CACHE_WAYS) };
+                    if let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags2,
                         set2,
                         (LeaseCache::<K>::ext_tag(tok2.hash), cur_ge, now_ns, limit),
                         tok2.key(),
                         eq_key,
-                    )
-                {
-                    d
-                } else {
-                    self.eval_prehashed_lease_miss_with(
-                        reader_slot,
-                        set2,
-                        tags2,
-                        &mut cur_ge,
-                        (tok2, expected_seed, now_ns),
-                        eq_key,
-                    )
-                }
-            };
-            let d3: RateLimitDecision = {
-                let tags3: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s3) };
-                let set3: &mut [LeaseState<K>] =
-                    unsafe { ext_table.get_unchecked_mut(b3..b3 + LEASE_CACHE_WAYS) };
-                if seeds_bad == 0
-                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
+                    ) {
+                        d
+                    } else {
+                        self.eval_prehashed_lease_miss_with(
+                            reader_slot,
+                            set2,
+                            tags2,
+                            &mut cur_ge,
+                            (tok2, expected_seed, now_ns),
+                            eq_key,
+                        )
+                    }
+                };
+                let d3: RateLimitDecision = {
+                    let tags3: &mut [u32; LEASE_CACHE_WAYS] =
+                        unsafe { ext_tags.get_unchecked_mut(s3) };
+                    let set3: &mut [LeaseState<K>] =
+                        unsafe { ext_table.get_unchecked_mut(b3..b3 + LEASE_CACHE_WAYS) };
+                    if let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags3,
                         set3,
                         (LeaseCache::<K>::ext_tag(tok3.hash), cur_ge, now_ns, limit),
                         tok3.key(),
                         eq_key,
-                    )
-                {
-                    d
-                } else {
-                    self.eval_prehashed_lease_miss_with(
-                        reader_slot,
-                        set3,
-                        tags3,
-                        &mut cur_ge,
-                        (tok3, expected_seed, now_ns),
-                        eq_key,
-                    )
+                    ) {
+                        d
+                    } else {
+                        self.eval_prehashed_lease_miss_with(
+                            reader_slot,
+                            set3,
+                            tags3,
+                            &mut cur_ge,
+                            (tok3, expected_seed, now_ns),
+                            eq_key,
+                        )
+                    }
+                };
+                unsafe {
+                    dst.add(i).write(d0);
+                    dst.add(i + 1).write(d1);
+                    dst.add(i + 2).write(d2);
+                    dst.add(i + 3).write(d3);
                 }
-            };
-            unsafe {
-                dst.add(i).write(d0);
-                dst.add(i + 1).write(d1);
-                dst.add(i + 2).write(d2);
-                dst.add(i + 3).write(d3);
+            } else {
+                let d0: RateLimitDecision = self.eval_prehashed_lease_miss_with(
+                    reader_slot,
+                    unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) },
+                    unsafe { ext_tags.get_unchecked_mut(s0) },
+                    &mut cur_ge,
+                    (tok0, expected_seed, now_ns),
+                    eq_key,
+                );
+                let d1: RateLimitDecision = self.eval_prehashed_lease_miss_with(
+                    reader_slot,
+                    unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) },
+                    unsafe { ext_tags.get_unchecked_mut(s1) },
+                    &mut cur_ge,
+                    (tok1, expected_seed, now_ns),
+                    eq_key,
+                );
+                let d2: RateLimitDecision = self.eval_prehashed_lease_miss_with(
+                    reader_slot,
+                    unsafe { ext_table.get_unchecked_mut(b2..b2 + LEASE_CACHE_WAYS) },
+                    unsafe { ext_tags.get_unchecked_mut(s2) },
+                    &mut cur_ge,
+                    (tok2, expected_seed, now_ns),
+                    eq_key,
+                );
+                let d3: RateLimitDecision = self.eval_prehashed_lease_miss_with(
+                    reader_slot,
+                    unsafe { ext_table.get_unchecked_mut(b3..b3 + LEASE_CACHE_WAYS) },
+                    unsafe { ext_tags.get_unchecked_mut(s3) },
+                    &mut cur_ge,
+                    (tok3, expected_seed, now_ns),
+                    eq_key,
+                );
+                unsafe {
+                    dst.add(i).write(d0);
+                    dst.add(i + 1).write(d1);
+                    dst.add(i + 2).write(d2);
+                    dst.add(i + 3).write(d3);
+                }
             }
             i += 4;
         }
@@ -6156,8 +6193,12 @@ where
             let p23: usize =
                 ((h2.inner_ptr as usize) ^ self_addr) | ((h3.inner_ptr as usize) ^ self_addr);
             let meta_diff: usize = ((g01 | g23) as usize) | (p01 | p23);
-            let s01: bool = (e0 < h0.valid_span_ns.get()) & (e1 < h1.valid_span_ns.get());
-            let s23: bool = (e2 < h2.valid_span_ns.get()) & (e3 < h3.valid_span_ns.get());
+            let v0: u64 = h0.valid_span_ns.get();
+            let v1: u64 = h1.valid_span_ns.get();
+            let v2: u64 = h2.valid_span_ns.get();
+            let v3: u64 = h3.valid_span_ns.get();
+            let s01: bool = (e0 < v0) & (e1 < v1);
+            let s23: bool = (e2 < v2) & (e3 < v3);
             let min_rem: u32 = r0.min(r1).min(r2.min(r3));
             if (meta_diff == 0) & (min_rem > 0) & (s01 & s23) {
                 let n0: u32 = r0 - 1;
@@ -6169,12 +6210,7 @@ where
                 h2.remaining_lease.set(n2);
                 h3.remaining_lease.set(n3);
                 let (rst0, rst1, rst2, rst3): (u64, u64, u64, u64) = if is_fixed_window {
-                    (
-                        h0.valid_span_ns.get() - e0,
-                        h1.valid_span_ns.get() - e1,
-                        h2.valid_span_ns.get() - e2,
-                        h3.valid_span_ns.get() - e3,
-                    )
+                    (v0 - e0, v1 - e1, v2 - e2, v3 - e3)
                 } else {
                     (
                         h0.reset_after_ns.get(),
@@ -6272,6 +6308,12 @@ where
         let dst: *mut bool = out.as_mut_ptr();
         let mut i: usize = 0;
         while i + 3 < len {
+            if i + 8 < len {
+                unsafe {
+                    ShardMap::<K>::prefetch_l1(handles.as_ptr().add(i + 8));
+                    ShardMap::<K>::prefetch_l1(handles.as_ptr().add(i + 9));
+                }
+            }
             let h0: &KeyHandle<K> = unsafe { handles.get_unchecked(i) };
             let h1: &KeyHandle<K> = unsafe { handles.get_unchecked(i + 1) };
             let h2: &KeyHandle<K> = unsafe { handles.get_unchecked(i + 2) };
@@ -6607,8 +6649,8 @@ impl KeyedRateLimiter<InlineKey> {
             exact_window_reset: Cell::new(false),
             remaining_lease: Cell::new(0),
             shard_ptr,
-            shard_epoch,
-            entry_ptr,
+            shard_epoch: Cell::new(shard_epoch),
+            entry_ptr: Cell::new(entry_ptr),
             hash,
             limiter: self.clone(),
             key: InlineKey::from_str_slice(key),
@@ -6670,8 +6712,8 @@ where
             exact_window_reset: Cell::new(false),
             remaining_lease: Cell::new(0),
             shard_ptr: *shard_ptr,
-            shard_epoch: *shard_epoch,
-            entry_ptr: *entry_ptr,
+            shard_epoch: Cell::new(shard_epoch.get()),
+            entry_ptr: Cell::new(entry_ptr.get()),
             hash: *hash,
             limiter: limiter.clone(),
             key: key.clone(),
@@ -6695,8 +6737,8 @@ where
     /// - `fmt::Result` - Formatting outcome.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyHandle")
-            .field("shard_epoch", &self.shard_epoch)
-            .field("pinned", &!self.entry_ptr.is_null())
+            .field("shard_epoch", &self.shard_epoch.get())
+            .field("pinned", &!self.entry_ptr.get().is_null())
             .field("remaining_lease", &self.remaining_lease.get())
             .field("key", &self.key)
             .finish()
@@ -6863,53 +6905,61 @@ where
         } = self;
         let shard: &KeyedShard<K> = unsafe { &**shard_ptr };
         let policy: &RateLimitPolicy = limiter.get_policy_ref();
-        if shard.get_epoch().load(Ordering::Relaxed) == *shard_epoch {
-            let (tid, reader_slot): (u64, &ReaderSlot<K>) = limiter.current_thread_reader();
-            let guard: ShardReadGuard<'_, ShardMap<K>> =
-                shard.read_map(reader_slot, limiter.get_overflow_readers(), tid);
-            if shard.get_epoch().load(Ordering::Relaxed) == *shard_epoch {
-                global_epoch.set(limiter.get_global_epoch().load(Ordering::Relaxed) as u32);
-                let entry: &KeyEntry = unsafe { &**entry_ptr };
-                if cost == 1 && *policy_limit >= LEASE_MIN_CAPACITY {
-                    let batch_size: u64 = LeaseState::<K>::lease_batch_size(*policy_limit);
-                    let batch_decision: RateLimitDecision =
-                        policy.check_n_atomic(entry.get_state(), now_ns, batch_size);
-                    entry.touch(now_ns);
-                    if batch_decision.is_allowed() {
-                        let is_fixed_window: bool =
-                            matches!(policy, RateLimitPolicy::FixedWindow(_));
-                        let batch_rem: u64 = batch_decision.get_remaining();
-                        let batch_reset: u64 = batch_decision.get_reset_after_ns();
-                        let extra: u32 = (batch_size - 1) as u32;
-                        remaining_lease.set(extra);
-                        anchor_ns.set(now_ns);
-                        let valid_until: u64 = if is_fixed_window {
-                            now_ns.saturating_add(batch_reset)
-                        } else {
-                            now_ns.saturating_add(LEASE_MAX_DRIFT_NS)
-                        };
-                        valid_span_ns.set(valid_until - now_ns);
-                        base_remaining.set(batch_rem);
-                        reset_after_ns.set(batch_reset);
-                        exact_window_reset.set(is_fixed_window);
-                        return RateLimitDecision::new(
-                            true,
-                            batch_rem + u64::from(extra),
-                            batch_reset,
-                            0,
-                            *policy_limit,
-                        );
-                    }
-                    remaining_lease.set(0);
-                    return policy.check_n_atomic(entry.get_state(), now_ns, 1);
-                }
-                let decision: RateLimitDecision =
-                    policy.check_n_atomic(entry.get_state(), now_ns, cost);
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = limiter.current_thread_reader();
+        let guard: ShardReadGuard<'_, ShardMap<K>> =
+            shard.read_map(reader_slot, limiter.get_overflow_readers(), tid);
+        let cur_se: u64 = shard.get_epoch().load(Ordering::Relaxed);
+        let entry_opt: Option<&KeyEntry> = if cur_se == shard_epoch.get() {
+            Some(unsafe { &*entry_ptr.get() })
+        } else if let Some(found) =
+            guard.get_by_hash_with(*hash, key, |stored: &K, query: &K| stored == query)
+        {
+            entry_ptr.set(found as *const KeyEntry);
+            shard_epoch.set(cur_se);
+            Some(found)
+        } else {
+            None
+        };
+        if let Some(entry) = entry_opt {
+            global_epoch.set(limiter.get_global_epoch().load(Ordering::Relaxed) as u32);
+            if cost == 1 && *policy_limit >= LEASE_MIN_CAPACITY {
+                let batch_size: u64 = LeaseState::<K>::lease_batch_size(*policy_limit);
+                let batch_decision: RateLimitDecision =
+                    policy.check_n_atomic(entry.get_state(), now_ns, batch_size);
                 entry.touch(now_ns);
-                return decision;
+                if batch_decision.is_allowed() {
+                    let is_fixed_window: bool = matches!(policy, RateLimitPolicy::FixedWindow(_));
+                    let batch_rem: u64 = batch_decision.get_remaining();
+                    let batch_reset: u64 = batch_decision.get_reset_after_ns();
+                    let extra: u32 = (batch_size - 1) as u32;
+                    remaining_lease.set(extra);
+                    anchor_ns.set(now_ns);
+                    let valid_until: u64 = if is_fixed_window {
+                        now_ns.saturating_add(batch_reset)
+                    } else {
+                        now_ns.saturating_add(LEASE_MAX_DRIFT_NS)
+                    };
+                    valid_span_ns.set(valid_until - now_ns);
+                    base_remaining.set(batch_rem);
+                    reset_after_ns.set(batch_reset);
+                    exact_window_reset.set(is_fixed_window);
+                    return RateLimitDecision::new(
+                        true,
+                        batch_rem + u64::from(extra),
+                        batch_reset,
+                        0,
+                        *policy_limit,
+                    );
+                }
+                remaining_lease.set(0);
+                return policy.check_n_atomic(entry.get_state(), now_ns, 1);
             }
-            drop(guard);
+            let decision: RateLimitDecision =
+                policy.check_n_atomic(entry.get_state(), now_ns, cost);
+            entry.touch(now_ns);
+            return decision;
         }
+        drop(guard);
         remaining_lease.set(0);
         limiter.check_n_at_ns_with(
             key,
@@ -6948,6 +6998,7 @@ where
             shard_ptr,
             shard_epoch,
             entry_ptr,
+            hash,
             key,
             ..
         } = self;
@@ -6955,10 +7006,20 @@ where
         let (tid, reader_slot): (u64, &ReaderSlot<K>) = limiter.current_thread_reader();
         let guard: ShardReadGuard<'_, ShardMap<K>> =
             shard.read_map(reader_slot, limiter.get_overflow_readers(), tid);
-        if shard.get_epoch().load(Ordering::Relaxed) == *shard_epoch {
+        let cur_se: u64 = shard.get_epoch().load(Ordering::Relaxed);
+        if cur_se == shard_epoch.get() {
             return limiter
                 .get_policy_ref()
-                .peek_atomic(unsafe { &**entry_ptr }.get_state(), now_ns);
+                .peek_atomic(unsafe { &*entry_ptr.get() }.get_state(), now_ns);
+        }
+        if let Some(found) =
+            guard.get_by_hash_with(*hash, key, |stored: &K, query: &K| stored == query)
+        {
+            entry_ptr.set(found as *const KeyEntry);
+            shard_epoch.set(cur_se);
+            return limiter
+                .get_policy_ref()
+                .peek_atomic(found.get_state(), now_ns);
         }
         drop(guard);
         limiter.peek_at_ns(key, now_ns)

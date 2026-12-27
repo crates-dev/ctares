@@ -1104,6 +1104,18 @@ impl<T: BroadcastTrait> Broadcast<T> {
         Self::commit_send_chunk(self.get_inner(), chunk);
     }
 
+    /// Commits a non-empty staged chunk using a caller-hoisted thread token.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut StackChunk<T>` - Non-empty staged chunk drained into the ring.
+    /// - `u64` - Calling thread token from `current_thread_token()`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn commit_staged_chunk_with_tid(&self, chunk: &mut StackChunk<T>, tid: u64) {
+        Self::commit_send_chunk_with_tid(self.get_inner(), chunk, tid);
+    }
+
     /// Implements the `write_chunk_into_ring` operation on [`Self`].
     ///
     /// # Arguments

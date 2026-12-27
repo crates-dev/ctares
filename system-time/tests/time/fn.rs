@@ -318,3 +318,29 @@ fn test_unix_utc_timestamp_accessors_consistency() {
     let nanos_calib_2: u64 = SystemClock::unix_nanos();
     assert!(nanos_calib_2 >= nanos_calib_1);
 }
+
+#[test]
+fn test_compute_date_large_and_cold_unix_micros() {
+    let boundary_fast: (u64, u64, u64) = SystemClock::compute_date(1_000_000_000);
+    let boundary_large: (u64, u64, u64) = SystemClock::compute_date(1_000_000_001);
+    assert_eq!(boundary_fast.0, boundary_large.0);
+    assert!(boundary_large.0 > 2_700_000);
+    let far_future: (u64, u64, u64) = SystemClock::compute_date(2_000_000_000);
+    assert!(far_future.0 > 5_400_000);
+    assert!((1..=12).contains(&far_future.1));
+    assert!((1..=31).contains(&far_future.2));
+    let handle: thread::JoinHandle<()> = thread::spawn(|| {
+        let u1: u64 = SystemClock::unix_micros();
+        let u2: u64 = SystemClock::unix_micros();
+        thread::sleep(Duration::from_millis(2));
+        let u3: u64 = SystemClock::unix_micros();
+        let m1: u64 = SystemClock::timestamp_millis();
+        let m2: u64 = SystemClock::timestamp_micros();
+        assert!(u1 > 1_500_000_000_000_000);
+        assert!(u2 >= u1);
+        assert!(u3 >= u2);
+        assert!(m1 > 1_500_000_000_000);
+        assert!(m2 > 1_500_000_000_000_000);
+    });
+    handle.join().unwrap();
+}

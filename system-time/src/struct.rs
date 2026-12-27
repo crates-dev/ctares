@@ -76,6 +76,18 @@ pub(crate) struct TimeFormatCache {
     pub(crate) resync_ns: u64,
     /// Sub-second nanoseconds (`0..999_999_999`) at calibration anchor.
     pub(crate) anchor_subsec_ns: u64,
+    /// Precomputed UTC Unix timestamp in nanoseconds at calibration anchor (`anchor_sec * 1e9 + anchor_subsec_ns`).
+    pub(crate) anchor_unix_ns: u64,
+    /// Precomputed UTC Unix timestamp in whole-second milliseconds (`anchor_sec * 1_000`).
+    pub(crate) anchor_unix_ms: u64,
+    /// Precomputed UTC Unix timestamp in whole-second microseconds (`anchor_sec * 1_000_000`).
+    pub(crate) anchor_unix_us: u64,
+    /// Precomputed local Unix timestamp in whole seconds (`anchor_sec.saturating_add(tz_offset)`).
+    pub(crate) anchor_local_sec: u64,
+    /// Precomputed local Unix timestamp in whole-second milliseconds (`anchor_local_sec * 1_000`).
+    pub(crate) anchor_local_ms: u64,
+    /// Precomputed local Unix timestamp in whole-second microseconds (`anchor_local_sec * 1_000_000`).
+    pub(crate) anchor_local_us: u64,
     /// Unix second for which formatted buffers and H/M/S fields were populated.
     pub(crate) formatted_sec: u64,
     /// Cached UTC timezone offset in seconds for the active locale.

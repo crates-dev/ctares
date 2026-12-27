@@ -261,9 +261,9 @@ pub struct KeyHandle<K> {
     /// Direct pointer to the owning shard eliminating `Arc` and `Box` dereferences on cold refills.
     pub(crate) shard_ptr: *const KeyedShard<K>,
     /// Shard structural epoch captured when `entry_ptr` was pinned (`0` when unpinned).
-    pub(crate) shard_epoch: u64,
+    pub(crate) shard_epoch: Cell<u64>,
     /// Direct pointer to the pinned `KeyEntry` valid while `shard.epoch == shard_epoch` under a read guard.
-    pub(crate) entry_ptr: *const KeyEntry,
+    pub(crate) entry_ptr: Cell<*const KeyEntry>,
     /// Precomputed 64-bit hash matching the originating limiter's seeded hasher.
     pub(crate) hash: u64,
     /// Shared owning handle keeping the originating limiter and shard storage alive.
