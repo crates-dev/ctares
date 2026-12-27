@@ -22,7 +22,8 @@ pub use {
     kernel::*, memory::*,
 };
 
-#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "crc", target_os = "macos"))]
 use std::arch::aarch64::{__crc32b, __crc32d};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{

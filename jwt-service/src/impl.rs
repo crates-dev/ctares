@@ -2545,7 +2545,53 @@ impl JwtTlsScratch {
         *slot = buf;
     }
 
-    /// Encodes `BorrowedExtraClaims` into `json_buf` and signs with HS256.
+    /// Formats a `u64` as ASCII decimal digits directly into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination byte buffer.
+    /// - `u64` - Non-negative 64-bit integer to append.
+    #[inline]
+    pub(crate) fn push_u64_ascii(out: &mut Vec<u8>, mut value: u64) {
+        let mut digits: [u8; 20] = [0u8; 20];
+        let mut pos: usize = 20;
+        while value >= 100 {
+            let pair_idx: usize = ((value % 100) as usize) * 2;
+            value /= 100;
+            pos -= 2;
+            digits[pos] = DIGIT_PAIRS[pair_idx];
+            digits[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        }
+        if value >= 10 {
+            let pair_idx: usize = (value as usize) * 2;
+            pos -= 2;
+            digits[pos] = DIGIT_PAIRS[pair_idx];
+            digits[pos + 1] = DIGIT_PAIRS[pair_idx + 1];
+        } else {
+            pos -= 1;
+            digits[pos] = ASCII_DIGIT_ZERO + (value as u8);
+        }
+        out.extend_from_slice(&digits[pos..]);
+    }
+
+    /// Appends a JSON-quoted string directly into `out`, escaping only when required.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination JSON byte buffer.
+    /// - `&[u8]` - Raw UTF-8 string bytes.
+    #[inline]
+    fn push_json_quoted(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.push(JSON_QUOTE);
+        if Self::needs_json_escape(bytes) {
+            Self::push_json_escaped(out, bytes);
+        } else {
+            out.extend_from_slice(bytes);
+        }
+        out.push(JSON_QUOTE);
+    }
+
+    /// Encodes `BorrowedExtraClaims` directly into `json_buf` without `serde(flatten)` reflection overhead and signs with HS256.
     ///
     /// # Arguments
     ///
@@ -2562,7 +2608,57 @@ impl JwtTlsScratch {
     ) -> String {
         let buf: &mut Vec<u8> = self.get_mut_json_buf();
         buf.clear();
-        let _: Result<(), serde_json::Error> = serde_json::to_writer(buf, claims);
+        let iss_bytes: &[u8] = claims.iss.as_bytes();
+        let sub_bytes: &[u8] = claims.sub.as_bytes();
+        buf.extend_from_slice(JSON_ISS_FIRST_PREFIX);
+        if Self::needs_json_escape(iss_bytes) {
+            Self::push_json_escaped(buf, iss_bytes);
+        } else {
+            buf.extend_from_slice(iss_bytes);
+        }
+        buf.extend_from_slice(JSON_EXP_PREFIX);
+        Self::push_usize_ascii(buf, claims.exp);
+        buf.extend_from_slice(JSON_IAT_PREFIX);
+        Self::push_usize_ascii(buf, claims.iat);
+        buf.extend_from_slice(JSON_SUB_LAST_PREFIX);
+        if Self::needs_json_escape(sub_bytes) {
+            Self::push_json_escaped(buf, sub_bytes);
+        } else {
+            buf.extend_from_slice(sub_bytes);
+        }
+        buf.push(JSON_QUOTE);
+        for (extra_key, extra_val) in claims.extra {
+            buf.push(JSON_COMMA);
+            Self::push_json_quoted(buf, extra_key.as_bytes());
+            buf.push(JSON_COLON);
+            match extra_val {
+                Value::Null => buf.extend_from_slice(JSON_NULL_BYTES),
+                Value::Bool(flag) => {
+                    buf.extend_from_slice(if *flag {
+                        JSON_TRUE_BYTES
+                    } else {
+                        JSON_FALSE_BYTES
+                    });
+                }
+                Value::String(text) => Self::push_json_quoted(buf, text.as_bytes()),
+                Value::Number(num) => {
+                    if let Some(u) = num.as_u64() {
+                        Self::push_u64_ascii(buf, u);
+                    } else if let Some(i) = num.as_i64() {
+                        buf.push(b'-');
+                        Self::push_u64_ascii(buf, i.unsigned_abs());
+                    } else {
+                        let _: Result<(), serde_json::Error> =
+                            serde_json::to_writer(&mut *buf, num);
+                    }
+                }
+                Value::Array(_) | Value::Object(_) => {
+                    let _: Result<(), serde_json::Error> =
+                        serde_json::to_writer(&mut *buf, extra_val);
+                }
+            }
+        }
+        buf.push(JSON_CLOSE_BRACE);
         self.finalize_hs256_token(key)
     }
 

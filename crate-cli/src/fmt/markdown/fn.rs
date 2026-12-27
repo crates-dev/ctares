@@ -202,6 +202,33 @@ pub(crate) fn write_fast_md_table_row(
     out.push_str(MD_TABLE_ROW_CLOSE);
 }
 
+/// Flushes any accumulated clean Markdown slice into `out` and inserts a separator blank line when needed.
+///
+/// # Arguments
+///
+/// - `&str` - Original Markdown input text.
+/// - `&mut String` - Destination formatted buffer.
+/// - `usize` - Current clean-run start byte offset.
+/// - `usize` - Current clean-run end byte offset.
+/// - `bool` - Whether a blank separator line is required before the incoming block.
+/// - `bool` - Whether a single clean blank line is already buffered at the end of the clean run.
+#[inline]
+fn flush_md_clean_run(
+    input: &str,
+    out: &mut String,
+    clean_run_start: usize,
+    clean_run_end: usize,
+    need_sep_blank: bool,
+    has_clean_sep: bool,
+) {
+    if clean_run_end > clean_run_start {
+        out.push_str(&input[clean_run_start..clean_run_end]);
+    }
+    if need_sep_blank && !has_clean_sep {
+        out.push(TEXT_LF);
+    }
+}
+
 /// Attempts zero-CST Prettier 3.7.4 formatting for clean top-level ASCII Markdown composed of ATX headings, tight lists, ASCII GFM tables, and fenced code blocks.
 ///
 /// # Arguments
@@ -218,29 +245,56 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
         return None;
     }
     let mut out: String = String::with_capacity(total_len + 16);
+    let mut clean_run_start: usize = 0;
+    let mut clean_run_end: usize = 0;
     let mut prev_block: FastMdBlockKind = FastMdBlockKind::None;
     let mut saw_blank: bool = false;
+    let mut blank_count: usize = 0;
+    let mut has_clean_sep: bool = false;
     let mut prev_ul_indent: usize = 0;
     let mut expected_ol_num: usize = 1;
     let mut cursor: usize = 0;
     while cursor < total_len {
         let line_start: usize = cursor;
         cursor = find_byte_simd(bytes, cursor, MD_BYTE_LF);
+        let has_lf: bool = cursor < total_len;
         let mut line_end: usize = cursor;
-        if cursor < total_len {
+        if has_lf {
             cursor += 1;
         }
-        if line_end > line_start && bytes[line_end - 1] == MD_BYTE_CR {
+        let has_cr: bool = line_end > line_start && bytes[line_end - 1] == MD_BYTE_CR;
+        if has_cr {
             line_end -= 1;
         }
         let raw_line: &str = &input[line_start..line_end];
         let raw_bytes: &[u8] = &bytes[line_start..line_end];
         let trimmed_all: &str = raw_line.trim_matches(TEXT_SPACE);
+        let line_clean: bool = has_lf && !has_cr;
         if trimmed_all.is_empty() {
+            if prev_block != FastMdBlockKind::None
+                && blank_count == 0
+                && raw_bytes.is_empty()
+                && line_clean
+            {
+                clean_run_end = cursor;
+                has_clean_sep = true;
+            } else {
+                if clean_run_end > clean_run_start {
+                    let flush_end: usize = clean_run_end - usize::from(has_clean_sep);
+                    out.push_str(&input[clean_run_start..flush_end]);
+                }
+                clean_run_start = cursor;
+                clean_run_end = cursor;
+                has_clean_sep = false;
+            }
             saw_blank = true;
+            blank_count += 1;
             continue;
         }
         if !raw_line.is_ascii() {
+            return None;
+        }
+        if prev_block == FastMdBlockKind::Paragraph && !saw_blank {
             return None;
         }
         let first: u8 = raw_bytes[0];
@@ -262,15 +316,34 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             {
                 return None;
             }
-            if prev_block != FastMdBlockKind::None {
+            let need_sep_blank: bool = prev_block != FastMdBlockKind::None;
+            let sep_clean: bool = if need_sep_blank {
+                has_clean_sep
+            } else {
+                blank_count == 0
+            };
+            if line_clean && sep_clean && heading_text.len() == raw_bytes.len() - (level + 1) {
+                clean_run_end = cursor;
+            } else {
+                flush_md_clean_run(
+                    input,
+                    &mut out,
+                    clean_run_start,
+                    clean_run_end,
+                    need_sep_blank,
+                    has_clean_sep,
+                );
+                out.push_str(&MD_HASHES_CHUNK[..level]);
+                out.push(TEXT_SPACE);
+                out.push_str(heading_text);
                 out.push(TEXT_LF);
+                clean_run_start = cursor;
+                clean_run_end = cursor;
             }
-            out.push_str(&MD_HASHES_CHUNK[..level]);
-            out.push(TEXT_SPACE);
-            out.push_str(heading_text);
-            out.push(TEXT_LF);
             prev_block = FastMdBlockKind::Heading;
             saw_blank = false;
+            blank_count = 0;
+            has_clean_sep = false;
             continue;
         }
         if let Some(after_fence) = raw_line.strip_prefix(MD_FENCE_BACKTICK) {
@@ -295,19 +368,23 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             let body_start: usize = cursor;
             let mut body_end: usize = cursor;
             let mut found_close: bool = false;
+            let mut close_clean: bool = false;
             while cursor < total_len {
                 let fl_start: usize = cursor;
                 cursor = find_byte_simd(bytes, cursor, MD_BYTE_LF);
+                let fl_has_lf: bool = cursor < total_len;
                 let mut fl_end: usize = cursor;
-                if cursor < total_len {
+                if fl_has_lf {
                     cursor += 1;
                 }
-                if fl_end > fl_start && bytes[fl_end - 1] == MD_BYTE_CR {
+                let fl_has_cr: bool = fl_end > fl_start && bytes[fl_end - 1] == MD_BYTE_CR;
+                if fl_has_cr {
                     fl_end -= 1;
                 }
                 if &input[fl_start..fl_end] == MD_FENCE_BACKTICK {
                     body_end = fl_start;
                     found_close = true;
+                    close_clean = fl_has_lf && !fl_has_cr;
                     break;
                 }
             }
@@ -320,25 +397,51 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
                 MD_EMBED_YAML_FULL | MD_EMBED_YML => Some(try_format_yaml_fast(body)?),
                 _ => None,
             };
-            if prev_block != FastMdBlockKind::None {
+            let need_sep_blank: bool = prev_block != FastMdBlockKind::None;
+            let sep_clean: bool = if need_sep_blank {
+                has_clean_sep
+            } else {
+                blank_count == 0
+            };
+            let body_unchanged: bool = match &formatted_body {
+                Some(fmt_str) => fmt_str.as_str() == body,
+                None => !body.as_bytes().contains(&MD_BYTE_CR),
+            };
+            if formatted_body.is_none() && !body_unchanged {
+                return None;
+            }
+            if line_clean
+                && close_clean
+                && sep_clean
+                && lang_raw.len() == after_fence.len()
+                && body_unchanged
+            {
+                clean_run_end = cursor;
+            } else {
+                flush_md_clean_run(
+                    input,
+                    &mut out,
+                    clean_run_start,
+                    clean_run_end,
+                    need_sep_blank,
+                    has_clean_sep,
+                );
+                out.push_str(MD_FENCE_BACKTICK);
+                out.push_str(lang_raw);
                 out.push(TEXT_LF);
-            }
-            out.push_str(MD_FENCE_BACKTICK);
-            out.push_str(lang_raw);
-            out.push(TEXT_LF);
-            match formatted_body {
-                Some(fmt_str) => out.push_str(&fmt_str),
-                None => {
-                    if body.as_bytes().contains(&MD_BYTE_CR) {
-                        return None;
-                    }
-                    out.push_str(body);
+                match formatted_body {
+                    Some(fmt_str) => out.push_str(&fmt_str),
+                    None => out.push_str(body),
                 }
+                out.push_str(MD_FENCE_BACKTICK);
+                out.push(TEXT_LF);
+                clean_run_start = cursor;
+                clean_run_end = cursor;
             }
-            out.push_str(MD_FENCE_BACKTICK);
-            out.push(TEXT_LF);
             prev_block = FastMdBlockKind::CodeFence;
             saw_blank = false;
+            blank_count = 0;
+            has_clean_sep = false;
             continue;
         }
         if first == MD_BYTE_PIPE {
@@ -399,9 +502,14 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             if row_count < 2 {
                 return None;
             }
-            if prev_block != FastMdBlockKind::None {
-                out.push(TEXT_LF);
-            }
+            flush_md_clean_run(
+                input,
+                &mut out,
+                clean_run_start,
+                clean_run_end,
+                prev_block != FastMdBlockKind::None,
+                has_clean_sep,
+            );
             write_fast_md_table_row(&rows[0][..cols], &widths[..cols], &aligns[..cols], &mut out);
             out.push_str(MD_TABLE_CELL_OPEN);
             for col in 0..cols {
@@ -430,8 +538,12 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             for row in rows.iter().take(row_count).skip(1) {
                 write_fast_md_table_row(&row[..cols], &widths[..cols], &aligns[..cols], &mut out);
             }
+            clean_run_start = cursor;
+            clean_run_end = cursor;
             prev_block = FastMdBlockKind::Table;
             saw_blank = false;
+            blank_count = 0;
+            has_clean_sep = false;
             continue;
         }
         let indent: usize = raw_bytes
@@ -458,16 +570,40 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             if !is_fast_md_plain_text(item) {
                 return None;
             }
-            if prev_block != FastMdBlockKind::None && prev_block != FastMdBlockKind::UnorderedList {
+            let need_sep_blank: bool =
+                prev_block != FastMdBlockKind::None && prev_block != FastMdBlockKind::UnorderedList;
+            let sep_clean: bool = if need_sep_blank {
+                has_clean_sep
+            } else {
+                blank_count == 0
+            };
+            if line_clean
+                && sep_clean
+                && rest_bytes[0] == MD_BYTE_DASH
+                && item.len() == rest_bytes.len() - 2
+            {
+                clean_run_end = cursor;
+            } else {
+                flush_md_clean_run(
+                    input,
+                    &mut out,
+                    clean_run_start,
+                    clean_run_end,
+                    need_sep_blank,
+                    has_clean_sep,
+                );
+                push_spaces(&mut out, indent);
+                out.push_str(MD_UNORDERED_PREFIX);
+                out.push_str(item);
                 out.push(TEXT_LF);
+                clean_run_start = cursor;
+                clean_run_end = cursor;
             }
-            push_spaces(&mut out, indent);
-            out.push_str(MD_UNORDERED_PREFIX);
-            out.push_str(item);
-            out.push(TEXT_LF);
             prev_block = FastMdBlockKind::UnorderedList;
             prev_ul_indent = indent;
             saw_blank = false;
+            blank_count = 0;
+            has_clean_sep = false;
             continue;
         }
         if indent == 0 && first.is_ascii_digit() {
@@ -494,21 +630,73 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
                 } else {
                     expected_ol_num = 1;
                 }
-                if prev_block != FastMdBlockKind::None && prev_block != FastMdBlockKind::OrderedList
-                {
+                let need_sep_blank: bool = prev_block != FastMdBlockKind::None
+                    && prev_block != FastMdBlockKind::OrderedList;
+                let sep_clean: bool = if need_sep_blank {
+                    has_clean_sep
+                } else {
+                    blank_count == 0
+                };
+                if line_clean && sep_clean && item.len() == raw_bytes.len() - (d + 2) {
+                    clean_run_end = cursor;
+                } else {
+                    flush_md_clean_run(
+                        input,
+                        &mut out,
+                        clean_run_start,
+                        clean_run_end,
+                        need_sep_blank,
+                        has_clean_sep,
+                    );
+                    out.push_str(&raw_line[..d]);
+                    out.push_str(MD_ORDERED_SEP);
+                    out.push_str(item);
                     out.push(TEXT_LF);
+                    clean_run_start = cursor;
+                    clean_run_end = cursor;
                 }
-                out.push_str(&raw_line[..d]);
-                out.push_str(MD_ORDERED_SEP);
-                out.push_str(item);
-                out.push(TEXT_LF);
                 prev_block = FastMdBlockKind::OrderedList;
                 expected_ol_num += 1;
                 saw_blank = false;
+                blank_count = 0;
+                has_clean_sep = false;
                 continue;
             }
         }
+        if indent == 0 && first.is_ascii_alphabetic() && is_fast_md_plain_text(trimmed_all) {
+            let need_sep_blank: bool = prev_block != FastMdBlockKind::None;
+            let sep_clean: bool = if need_sep_blank {
+                has_clean_sep
+            } else {
+                blank_count == 0
+            };
+            if line_clean && sep_clean && trimmed_all.len() == raw_bytes.len() {
+                clean_run_end = cursor;
+            } else {
+                flush_md_clean_run(
+                    input,
+                    &mut out,
+                    clean_run_start,
+                    clean_run_end,
+                    need_sep_blank,
+                    has_clean_sep,
+                );
+                out.push_str(trimmed_all);
+                out.push(TEXT_LF);
+                clean_run_start = cursor;
+                clean_run_end = cursor;
+            }
+            prev_block = FastMdBlockKind::Paragraph;
+            saw_blank = false;
+            blank_count = 0;
+            has_clean_sep = false;
+            continue;
+        }
         return None;
+    }
+    if clean_run_end > clean_run_start {
+        let flush_end: usize = clean_run_end - usize::from(has_clean_sep);
+        out.push_str(&input[clean_run_start..flush_end]);
     }
     if out.is_empty() {
         return None;

@@ -669,7 +669,10 @@ impl TextSparseRouter {
         });
         let sdr_cfg: SdrConfig = self.get_sdr_config();
         let enc_cfg: EncoderConfig = self.get_encoder_config();
-        let mut writer: CodecWriter = CodecWriter::with_capacity(entries.len().saturating_mul(64));
+        let mut writer: CodecWriter = CodecWriter::with_capacity(
+            FACADE_HEADER_LEN.saturating_add(entries.len().saturating_mul(64)),
+        );
+        writer.write_bytes(&[0_u8; FACADE_HEADER_LEN]);
         writer.write_u16_varint(sdr_cfg.get_width());
         writer.write_u16_varint(sdr_cfg.get_target_active());
         writer.write_u16_varint(sdr_cfg.get_block_size());
@@ -693,8 +696,7 @@ impl TextSparseRouter {
                 writer.write_usize_varint(0);
             }
         }
-        let payload: Vec<u8> = writer.into_bytes();
-        encode_facade_envelope(ROUTER_SNAPSHOT_MAGIC, &payload)
+        finalize_facade_envelope(ROUTER_SNAPSHOT_MAGIC, writer)
     }
 
     /// Restores a [`TextSparseRouter`] from canonical `SERT` snapshot bytes with detailed [`EngramError`] diagnostics.
@@ -725,15 +727,23 @@ impl TextSparseRouter {
         let _: &mut TextSparseRouterConfig = router_cfg.set_sdr(sdr_cfg).set_encoder(enc_cfg);
         let mut router: Self = Self::with_config(router_cfg)?;
         let entry_count: usize = reader.read_usize_varint(FACADE_MAX_ENTRY_COUNT)?;
+        let prealloc: usize = entry_count.min(4_096);
+        router.get_mut_slots().reserve(prealloc);
+        router.get_mut_id_to_slot().reserve(prealloc);
         for _ in 0..entry_count {
             let raw_id: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
-            let trimmed_id: &str = raw_id.trim();
-            if trimmed_id.is_empty() {
+            let trimmed_len: usize = raw_id.trim().len();
+            if trimmed_len == 0 {
                 return Err(EngramError::CorruptData(
                     FACADE_ERR_EMPTY_ROUTER_ID.to_string(),
                 ));
             }
-            if router.get_id_to_slot().contains_key(trimmed_id) {
+            let owned_id: String = if trimmed_len == raw_id.len() {
+                raw_id
+            } else {
+                raw_id.trim().to_string()
+            };
+            if router.get_id_to_slot().contains_key(&owned_id) {
                 return Err(EngramError::CorruptData(
                     FACADE_ERR_DUP_ROUTER_ID.to_string(),
                 ));
@@ -744,14 +754,18 @@ impl TextSparseRouter {
             let mut tags: BTreeSet<String> = BTreeSet::new();
             for _ in 0..tag_count {
                 let tag: String = reader.read_str(FACADE_MAX_STRING_LEN)?;
-                let trimmed_tag: &str = tag.trim();
-                if !trimmed_tag.is_empty() {
-                    let _: bool = tags.insert(trimmed_tag.to_string());
+                let trimmed_tag_len: usize = tag.trim().len();
+                if trimmed_tag_len > 0 {
+                    let owned_tag: String = if trimmed_tag_len == tag.len() {
+                        tag
+                    } else {
+                        tag.trim().to_string()
+                    };
+                    let _: bool = tags.insert(owned_tag);
                 }
             }
             let slot: u32 = router.get_slots().len() as u32;
             router.get_mut_index().insert(slot, &sdr);
-            let owned_id: String = trimmed_id.to_string();
             let _: Option<u32> = router.get_mut_id_to_slot().insert(owned_id.clone(), slot);
             router.get_mut_slots().push(Some((owned_id, sdr)));
             if !tags.is_empty() {
@@ -1520,8 +1534,10 @@ impl GroundedMemory {
     /// - `Result<Vec<u8>, EngramError>` - Canonical `GMEN` binary payload or an encoding error.
     pub fn to_bytes(&self) -> Result<Vec<u8>, EngramError> {
         self.get_brain().to_bytes().map(|raw_brain: Vec<u8>| {
-            let mut writer: CodecWriter =
-                CodecWriter::with_capacity(raw_brain.len().saturating_add(128));
+            let mut writer: CodecWriter = CodecWriter::with_capacity(
+                FACADE_HEADER_LEN.saturating_add(raw_brain.len().saturating_add(128)),
+            );
+            writer.write_bytes(&[0_u8; FACADE_HEADER_LEN]);
             writer.write_len_bytes(&raw_brain);
             let metadata: &BTreeMap<String, (u64, String)> = self.get_text_metadata();
             writer.write_usize_varint(metadata.len());
@@ -1536,8 +1552,7 @@ impl GroundedMemory {
                 writer.write_str(key);
                 writer.write_str(content);
             }
-            let payload: Vec<u8> = writer.into_bytes();
-            encode_facade_envelope(MEMORY_SNAPSHOT_MAGIC, &payload)
+            finalize_facade_envelope(MEMORY_SNAPSHOT_MAGIC, writer)
         })
     }
 
@@ -2153,8 +2168,10 @@ impl AliasRouter {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let router_bytes: Vec<u8> = self.get_router().to_bytes();
-        let mut writer: CodecWriter =
-            CodecWriter::with_capacity(router_bytes.len().saturating_add(64));
+        let mut writer: CodecWriter = CodecWriter::with_capacity(
+            FACADE_HEADER_LEN.saturating_add(router_bytes.len().saturating_add(64)),
+        );
+        writer.write_bytes(&[0_u8; FACADE_HEADER_LEN]);
         writer.write_len_bytes(&router_bytes);
         let aliases: &[(String, String)] = self.get_aliases();
         writer.write_usize_varint(aliases.len());
@@ -2162,8 +2179,7 @@ impl AliasRouter {
             writer.write_str(trigger);
             writer.write_str(expansion);
         }
-        let payload: Vec<u8> = writer.into_bytes();
-        encode_facade_envelope(ALIAS_SNAPSHOT_MAGIC, &payload)
+        finalize_facade_envelope(ALIAS_SNAPSHOT_MAGIC, writer)
     }
 
     /// Restores an [`AliasRouter`] from canonical `SEAL` snapshot bytes with detailed [`EngramError`] diagnostics.

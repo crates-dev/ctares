@@ -56,6 +56,123 @@ impl KetamaHasher {
         )
     }
 
+    /// Appends `vcount` consecutive seeded digests (`seeds = 1..=vcount`) for one node ID while updating a 10-bit MSB histogram.
+    ///
+    /// Hoists invariant byte loads and key preprocessing outside the virtual-node loop for `<= 32`-byte node IDs.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Node identifier bytes.
+    /// - `usize` - Number of virtual-node points (`seeds 1..=vcount`).
+    /// - `u32` - Physical node index stored alongside each hash.
+    /// - `&mut Vec<(u64, u32)>` - Destination pair buffer with at least `vcount` spare capacity.
+    /// - `&mut [u32; 1024]` - 10-bit MSB radix histogram incremented per emitted hash.
+    pub(crate) fn append_vnode_hashes(
+        bytes: &[u8],
+        vcount: usize,
+        node_u32: u32,
+        out: &mut Vec<(u64, u32)>,
+        counts: &mut [u32; 1024],
+    ) {
+        let len: usize = bytes.len();
+        if len <= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let (a, b): (u64, u64) = if len >= 8 {
+                unsafe { (read_u64_le(ptr), read_u64_le(ptr.add(len - 8))) }
+            } else if len >= 4 {
+                unsafe { (read_u32_le(ptr), read_u32_le(ptr.add(len - 4))) }
+            } else if len > 0 {
+                let v: u64 = ((bytes[0] as u64) << 16)
+                    | ((bytes[len >> 1] as u64) << 8)
+                    | (bytes[len - 1] as u64);
+                (v, 0)
+            } else {
+                (0, 0)
+            };
+            let a_x: u64 = a ^ WYHASH_S1;
+            let b_base: u64 = b ^ WYHASH_S0 ^ WYHASH_S2;
+            let len_x: u64 = WYHASH_S0 ^ (len as u64);
+            unsafe {
+                let mut dst: *mut (u64, u32) = out.as_mut_ptr().add(out.len());
+                let mut v: usize = 0;
+                while v + 4 <= vcount {
+                    let s0: u64 = (v as u64).wrapping_add(1);
+                    let s1: u64 = (v as u64).wrapping_add(2);
+                    let s2: u64 = (v as u64).wrapping_add(3);
+                    let s3: u64 = (v as u64).wrapping_add(4);
+                    let h0: u64 = wymix(len_x, wymix(a_x, b_base ^ s0));
+                    let h1: u64 = wymix(len_x, wymix(a_x, b_base ^ s1));
+                    let h2: u64 = wymix(len_x, wymix(a_x, b_base ^ s2));
+                    let h3: u64 = wymix(len_x, wymix(a_x, b_base ^ s3));
+                    dst.write((h0, node_u32));
+                    dst.add(1).write((h1, node_u32));
+                    dst.add(2).write((h2, node_u32));
+                    dst.add(3).write((h3, node_u32));
+                    *counts.get_unchecked_mut((h0 >> 54) as usize) += 1;
+                    *counts.get_unchecked_mut((h1 >> 54) as usize) += 1;
+                    *counts.get_unchecked_mut((h2 >> 54) as usize) += 1;
+                    *counts.get_unchecked_mut((h3 >> 54) as usize) += 1;
+                    dst = dst.add(4);
+                    v += 4;
+                }
+                while v < vcount {
+                    let s: u64 = (v as u64).wrapping_add(1);
+                    let h: u64 = wymix(len_x, wymix(a_x, b_base ^ s));
+                    dst.write((h, node_u32));
+                    *counts.get_unchecked_mut((h >> 54) as usize) += 1;
+                    dst = dst.add(1);
+                    v += 1;
+                }
+                out.set_len(out.len() + vcount);
+            }
+            return;
+        }
+        if len <= 32 {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_feature = "aes", target_os = "macos"))]
+            {
+                unsafe {
+                    append_aes_17_32_seeded_aarch64(bytes, vcount, node_u32, out, counts);
+                }
+                return;
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "aes"))]
+            {
+                unsafe {
+                    append_aes_17_32_seeded_x86(bytes, vcount, node_u32, out, counts);
+                }
+                return;
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+            {
+                #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+                if has_x86_aes() {
+                    unsafe {
+                        append_aes_17_32_seeded_x86(bytes, vcount, node_u32, out, counts);
+                    }
+                    return;
+                }
+                for v in 0..vcount {
+                    let point: u64 = hash_aes_17_32(bytes, (v as u64).wrapping_add(1));
+                    out.push((point, node_u32));
+                    unsafe {
+                        *counts.get_unchecked_mut((point >> 54) as usize) += 1;
+                    }
+                }
+                return;
+            }
+        }
+        for v in 0..vcount {
+            let point: u64 = Self::hash_bytes_seeded(bytes, (v as u64).wrapping_add(1));
+            out.push((point, node_u32));
+            unsafe {
+                *counts.get_unchecked_mut((point >> 54) as usize) += 1;
+            }
+        }
+    }
+
     /// Computes a fast 64-bit hash of a byte slice with zero seed.
     ///
     /// # Arguments

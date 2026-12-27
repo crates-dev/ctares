@@ -46,5 +46,6 @@ use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
+    mem::MaybeUninit,
     slice,
 };

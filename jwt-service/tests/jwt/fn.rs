@@ -4308,3 +4308,52 @@ fn test_round76_shared_101_b64_prefix_quad_coverage() {
     assert_eq!(out.len(), 4);
     assert!(out.iter().all(Result::is_ok));
 }
+
+#[test]
+fn test_round78_encode_extra_claims_all_value_kinds_coverage() {
+    let cfg: JwtConfig = JwtConfig::with_settings(
+        "secret_key_for_round78".to_string(),
+        3_600,
+        "iss\"escaped\\test".to_string(),
+    );
+    let svc: JwtService = JwtService::from(cfg);
+    let mut extra: HashMap<String, Value> = HashMap::new();
+    let _: Option<Value> = extra.insert("nil".to_string(), Value::Null);
+    let _: Option<Value> = extra.insert("flag_t".to_string(), json!(true));
+    let _: Option<Value> = extra.insert("flag_f".to_string(), json!(false));
+    let _: Option<Value> = extra.insert("u_small".to_string(), json!(7u64));
+    let _: Option<Value> = extra.insert("u_tens".to_string(), json!(42u64));
+    let _: Option<Value> = extra.insert("u_big".to_string(), json!(12_345u64));
+    let _: Option<Value> = extra.insert("neg".to_string(), json!(-99i64));
+    let _: Option<Value> = extra.insert("flt".to_string(), json!(3.5f64));
+    let _: Option<Value> = extra.insert("plain".to_string(), json!("ok"));
+    let _: Option<Value> = extra.insert("esc\"key".to_string(), json!("val\"quote\\slash"));
+    let _: Option<Value> = extra.insert("arr".to_string(), json!([1, "two"]));
+    let _: Option<Value> = extra.insert("obj".to_string(), json!({"nested": true}));
+    let tok: JwtToken = svc
+        .generate_token_with_extra_claims("sub\"escaped\\user", extra)
+        .unwrap();
+    let decoded: ExtraJwtClaims = svc
+        .validate_token_with_extra_claims(tok.get_token())
+        .unwrap();
+    assert_eq!(decoded.get_sub(), "sub\"escaped\\user");
+    assert_eq!(decoded.get_iss(), "iss\"escaped\\test");
+    assert_eq!(decoded.get_extra().get("nil"), Some(&Value::Null));
+    assert_eq!(decoded.get_extra().get("flag_t"), Some(&json!(true)));
+    assert_eq!(decoded.get_extra().get("flag_f"), Some(&json!(false)));
+    assert_eq!(decoded.get_extra().get("u_small"), Some(&json!(7u64)));
+    assert_eq!(decoded.get_extra().get("u_tens"), Some(&json!(42u64)));
+    assert_eq!(decoded.get_extra().get("u_big"), Some(&json!(12_345u64)));
+    assert_eq!(decoded.get_extra().get("neg"), Some(&json!(-99i64)));
+    assert_eq!(decoded.get_extra().get("flt"), Some(&json!(3.5f64)));
+    assert_eq!(decoded.get_extra().get("plain"), Some(&json!("ok")));
+    assert_eq!(
+        decoded.get_extra().get("esc\"key"),
+        Some(&json!("val\"quote\\slash"))
+    );
+    assert_eq!(decoded.get_extra().get("arr"), Some(&json!([1, "two"])));
+    assert_eq!(
+        decoded.get_extra().get("obj"),
+        Some(&json!({"nested": true}))
+    );
+}

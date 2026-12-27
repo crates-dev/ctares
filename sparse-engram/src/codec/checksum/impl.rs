@@ -29,9 +29,10 @@ impl Crc32 {
     /// # Returns
     ///
     /// - `u32` - Updated CRC32 state.
-    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
-    #[inline(always)]
-    fn update(mut crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "crc", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "crc"), target_feature(enable = "crc"))]
+    unsafe fn update_hw(mut crc: u32, data: &[u8]) -> u32 {
         let (chunks, remainder): (&[[u8; SLICE_COUNT]], &[u8]) = data.as_chunks::<SLICE_COUNT>();
         for chunk in chunks {
             let word: u64 = u64::from_le_bytes(*chunk);
@@ -41,6 +42,22 @@ impl Crc32 {
             crc = unsafe { __crc32b(crc, byte) };
         }
         crc
+    }
+
+    /// Feeds a byte slice into a running unfinalized CRC32 state using ARMv8 hardware CRC32 dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Running CRC32 state.
+    /// - `&[u8]` - Input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Updated CRC32 state.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "crc", target_os = "macos"))]
+    fn update(crc: u32, data: &[u8]) -> u32 {
+        unsafe { Self::update_hw(crc, data) }
     }
 
     /// Feeds a byte slice into a running unfinalized CRC32 state.
@@ -54,7 +71,7 @@ impl Crc32 {
     ///
     /// - `u32` - Updated CRC32 state.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
-    #[inline(always)]
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     fn update(mut crc: u32, data: &[u8]) -> u32 {
         let (chunks, remainder): (&[[u8; SLICE_COUNT]], &[u8]) = data.as_chunks::<SLICE_COUNT>();
         for chunk in chunks {
