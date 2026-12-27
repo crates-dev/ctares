@@ -528,7 +528,28 @@ impl<'a> Charset<'a> {
         };
         cache.raw.clear();
         cache.raw.extend_from_slice(bytes);
-        cache.c0 = bytes[0];
+        let c0: u8 = bytes[0];
+        cache.c0 = c0;
+        let mut all_contiguous: bool = true;
+        let mut s_idx: usize = 0;
+        while s_idx < CHARSET_LEN {
+            if bytes[s_idx] != c0.wrapping_add(s_idx as u8) {
+                all_contiguous = false;
+                break;
+            }
+            s_idx += 1;
+        }
+        cache.all_contiguous = all_contiguous;
+        cache.c2_contiguous = bytes[1] == c0.wrapping_add(1)
+            && bytes[2] == c0.wrapping_add(2)
+            && bytes[3] == c0.wrapping_add(3);
+        let mut b: usize = 0;
+        while b < DECODE_LUT_LEN {
+            let b2: u8 = bytes[b >> 6];
+            let b3: u8 = bytes[b & (SIX_BIT_MASK as usize)];
+            cache.encode_lut[b] = u32::from_ne_bytes([c0, c0, b2, b3]);
+            b += 1;
+        }
         cache.decode_lut = lut;
         #[cfg(target_arch = "aarch64")]
         {

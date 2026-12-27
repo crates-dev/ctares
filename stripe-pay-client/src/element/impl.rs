@@ -470,7 +470,9 @@ impl ElementConfig {
             return Ok(());
         }
         let total: usize = fixed_len + secret.len() + locale.len();
-        buf.reserve(total);
+        if buf.capacity() < total {
+            buf.reserve(total);
+        }
         let dst: *mut u8 = buf.as_mut_ptr();
         let mut offset: usize = 0;
         // SAFETY: `buf` has capacity `>= total` and all slices are valid UTF-8.
@@ -526,7 +528,13 @@ impl ElementConfig {
     ///   `MissingClientSecret` when the configuration is unusable.
     #[inline(always)]
     pub fn build_options(&self) -> Result<String, ElementError> {
-        let mut out: String = String::new();
+        let secret_len: usize = self.get_client_secret().len();
+        let locale_len: usize = self.effective_locale().len();
+        let mut out: String = if secret_len > 0 {
+            String::with_capacity(OPTIONS_FIXED_LEN + secret_len + locale_len)
+        } else {
+            String::new()
+        };
         self.build_options_into(&mut out)?;
         Ok(out)
     }
@@ -562,7 +570,13 @@ impl ElementConfig {
     /// - `Result<String, ElementError>` - Strict JSON payload, or `MissingClientSecret` when unusable.
     #[inline(always)]
     pub fn build_options_json(&self) -> Result<String, ElementError> {
-        let mut out: String = String::new();
+        let secret_len: usize = self.get_client_secret().len();
+        let locale_len: usize = self.effective_locale().len();
+        let mut out: String = if secret_len > 0 {
+            String::with_capacity(JSON_OPTIONS_FIXED_LEN + secret_len + locale_len)
+        } else {
+            String::new()
+        };
         self.build_options_json_into(&mut out)?;
         Ok(out)
     }

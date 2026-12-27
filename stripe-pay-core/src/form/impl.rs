@@ -1717,7 +1717,9 @@ impl FormParams {
             + cust_max;
         // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
         let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
-        buf.reserve(max_total);
+        if buf.capacity() < max_total {
+            buf.reserve(max_total);
+        }
         let base: *mut u8 = buf.as_mut_ptr();
         let mut pos: usize = 0;
         // SAFETY: `buf.capacity() >= max_total` bounds all writes within `buf`.
@@ -1762,11 +1764,32 @@ impl FormParams {
         let mut amt_buf: [u8; 20] = [0u8; 20];
         let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);
         let cur_bytes: &[u8] = amount.currency_code().as_bytes();
-        let cust_ref: Option<&str> = customer.as_deref();
-        let cust_max: usize = match cust_ref {
-            Some(cust) => FORM_AMP_CUSTOMER_EQ.len() + cust.len() * 3,
-            None => 0,
+        let Some(cust) = customer.as_deref() else {
+            let total: usize = FORM_AMOUNT_EQ.len()
+                + amt_bytes.len()
+                + FORM_AMP_CURRENCY_EQ.len()
+                + cur_bytes.len();
+            let mut out: Vec<u8> = Vec::with_capacity(total);
+            let base: *mut u8 = out.as_mut_ptr();
+            let mut pos: usize = 0;
+            // SAFETY: `out` has exact capacity `total` and all written bytes are pure ASCII.
+            unsafe {
+                copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
+                pos += FORM_AMOUNT_EQ.len();
+                copy_nonoverlapping(amt_bytes.as_ptr(), base.add(pos), amt_bytes.len());
+                pos += amt_bytes.len();
+                copy_nonoverlapping(
+                    FORM_AMP_CURRENCY_EQ.as_ptr(),
+                    base.add(pos),
+                    FORM_AMP_CURRENCY_EQ.len(),
+                );
+                pos += FORM_AMP_CURRENCY_EQ.len();
+                copy_nonoverlapping(cur_bytes.as_ptr(), base.add(pos), cur_bytes.len());
+                out.set_len(total);
+                return String::from_utf8_unchecked(out);
+            }
         };
+        let cust_max: usize = FORM_AMP_CUSTOMER_EQ.len() + cust.len() * 3;
         let max_total: usize = FORM_AMOUNT_EQ.len()
             + amt_bytes.len()
             + FORM_AMP_CURRENCY_EQ.len()
@@ -1791,15 +1814,13 @@ impl FormParams {
                 pos += FORM_AMP_CURRENCY_EQ.len();
                 copy_nonoverlapping(cur_bytes.as_ptr(), base.add(pos), cur_bytes.len());
                 pos += cur_bytes.len();
-                if let Some(cust) = cust_ref {
-                    copy_nonoverlapping(
-                        FORM_AMP_CUSTOMER_EQ.as_ptr(),
-                        base.add(pos),
-                        FORM_AMP_CUSTOMER_EQ.len(),
-                    );
-                    pos += FORM_AMP_CUSTOMER_EQ.len();
-                    pos += FormField::percent_encode_raw(cust.as_bytes(), base.add(pos));
-                }
+                copy_nonoverlapping(
+                    FORM_AMP_CUSTOMER_EQ.as_ptr(),
+                    base.add(pos),
+                    FORM_AMP_CUSTOMER_EQ.len(),
+                );
+                pos += FORM_AMP_CUSTOMER_EQ.len();
+                pos += FormField::percent_encode_raw(cust.as_bytes(), base.add(pos));
                 let mut out: Vec<u8> = Vec::with_capacity(pos);
                 copy_nonoverlapping(base, out.as_mut_ptr(), pos);
                 out.set_len(pos);
@@ -1807,7 +1828,7 @@ impl FormParams {
             }
         }
         let mut out: String = String::new();
-        Self::encode_create_payment_intent_into(amount, cust_ref, &mut out);
+        Self::encode_create_payment_intent_into(amount, Some(cust), &mut out);
         out
     }
 
@@ -1846,7 +1867,9 @@ impl FormParams {
             + reason_bytes.len();
         // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
         let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
-        buf.reserve(max_total);
+        if buf.capacity() < max_total {
+            buf.reserve(max_total);
+        }
         let base: *mut u8 = buf.as_mut_ptr();
         let mut pos: usize = 0;
         // SAFETY: `buf.capacity() >= max_total` bounds all writes within `buf`.
@@ -1974,7 +1997,9 @@ impl FormParams {
             + max_url_len;
         // SAFETY: Only valid ASCII percent-encoded bytes are written into `buf`.
         let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
-        buf.reserve(max_total);
+        if buf.capacity() < max_total {
+            buf.reserve(max_total);
+        }
         let base: *mut u8 = buf.as_mut_ptr();
         let mut pos: usize = 0;
         // SAFETY: `buf.capacity() >= max_total` bounds all writes within `buf`.

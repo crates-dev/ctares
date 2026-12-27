@@ -409,25 +409,41 @@ impl Sha256 {
                 // SAFETY: `bytes.len() == 64`, `out` has capacity `>= 32`, and NEON is baseline on aarch64.
                 unsafe {
                     let src: *const u8 = bytes.as_ptr();
-                    let tbl_ptr: *const u8 = HEX_NEON_DECODE_64.as_ptr();
-                    let tbl: uint8x16x4_t = uint8x16x4_t(
-                        vld1q_u8(tbl_ptr),
-                        vld1q_u8(tbl_ptr.add(16)),
-                        vld1q_u8(tbl_ptr.add(32)),
-                        vld1q_u8(tbl_ptr.add(48)),
-                    );
                     let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-                    let v_bad: uint8x16_t = vdupq_n_u8(0x80);
+                    let v_9: uint8x16_t = vdupq_n_u8(9);
+                    let v_20: uint8x16_t = vdupq_n_u8(0x20);
+                    let v_a: uint8x16_t = vdupq_n_u8(b'a');
+                    let v_5: uint8x16_t = vdupq_n_u8(5);
+                    let v_10: uint8x16_t = vdupq_n_u8(10);
                     let p0: uint8x16x2_t = vld2q_u8(src);
                     let p1: uint8x16x2_t = vld2q_u8(src.add(32));
-                    let h0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.0, v_zero));
-                    let l0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.1, v_zero));
-                    let h1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.0, v_zero));
-                    let l1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.1, v_zero));
-                    let err: uint8x16_t = vorrq_u8(vorrq_u8(h0, l0), vorrq_u8(h1, l1));
-                    if vmaxvq_u8(err) >= 0x80 {
+                    let dh0: uint8x16_t = vsubq_u8(p0.0, v_zero);
+                    let dl0: uint8x16_t = vsubq_u8(p0.1, v_zero);
+                    let dh1: uint8x16_t = vsubq_u8(p1.0, v_zero);
+                    let dl1: uint8x16_t = vsubq_u8(p1.1, v_zero);
+                    let idh0: uint8x16_t = vcleq_u8(dh0, v_9);
+                    let idl0: uint8x16_t = vcleq_u8(dl0, v_9);
+                    let idh1: uint8x16_t = vcleq_u8(dh1, v_9);
+                    let idl1: uint8x16_t = vcleq_u8(dl1, v_9);
+                    let ah0: uint8x16_t = vsubq_u8(vorrq_u8(p0.0, v_20), v_a);
+                    let al0: uint8x16_t = vsubq_u8(vorrq_u8(p0.1, v_20), v_a);
+                    let ah1: uint8x16_t = vsubq_u8(vorrq_u8(p1.0, v_20), v_a);
+                    let al1: uint8x16_t = vsubq_u8(vorrq_u8(p1.1, v_20), v_a);
+                    let v0: uint8x16_t = vandq_u8(
+                        vorrq_u8(idh0, vcleq_u8(ah0, v_5)),
+                        vorrq_u8(idl0, vcleq_u8(al0, v_5)),
+                    );
+                    let v1: uint8x16_t = vandq_u8(
+                        vorrq_u8(idh1, vcleq_u8(ah1, v_5)),
+                        vorrq_u8(idl1, vcleq_u8(al1, v_5)),
+                    );
+                    if vminvq_u8(vandq_u8(v0, v1)) == 0 {
                         return false;
                     }
+                    let h0: uint8x16_t = vbslq_u8(idh0, dh0, vaddq_u8(ah0, v_10));
+                    let l0: uint8x16_t = vbslq_u8(idl0, dl0, vaddq_u8(al0, v_10));
+                    let h1: uint8x16_t = vbslq_u8(idh1, dh1, vaddq_u8(ah1, v_10));
+                    let l1: uint8x16_t = vbslq_u8(idl1, dl1, vaddq_u8(al1, v_10));
                     vst1q_u8(dst, vsliq_n_u8(l0, h0, 4));
                     vst1q_u8(dst.add(16), vsliq_n_u8(l1, h1, 4));
                     out.set_len(SHA256_DIGEST_LEN);
@@ -439,24 +455,41 @@ impl Sha256 {
                 let mut off: usize = 0;
                 // SAFETY: `out` has capacity `out_len` and NEON is baseline on aarch64.
                 unsafe {
-                    let tbl_ptr: *const u8 = HEX_NEON_DECODE_64.as_ptr();
-                    let tbl: uint8x16x4_t = uint8x16x4_t(
-                        vld1q_u8(tbl_ptr),
-                        vld1q_u8(tbl_ptr.add(16)),
-                        vld1q_u8(tbl_ptr.add(32)),
-                        vld1q_u8(tbl_ptr.add(48)),
-                    );
                     let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-                    let v_bad: uint8x16_t = vdupq_n_u8(0x80);
-                    let mut err: uint8x16_t = vdupq_n_u8(0);
+                    let v_9: uint8x16_t = vdupq_n_u8(9);
+                    let v_20: uint8x16_t = vdupq_n_u8(0x20);
+                    let v_a: uint8x16_t = vdupq_n_u8(b'a');
+                    let v_5: uint8x16_t = vdupq_n_u8(5);
+                    let v_10: uint8x16_t = vdupq_n_u8(10);
+                    let mut all_valid: uint8x16_t = vdupq_n_u8(0xFF);
                     while off + 64 <= len {
                         let p0: uint8x16x2_t = vld2q_u8(src.add(off));
                         let p1: uint8x16x2_t = vld2q_u8(src.add(off + 32));
-                        let h0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.0, v_zero));
-                        let l0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.1, v_zero));
-                        let h1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.0, v_zero));
-                        let l1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.1, v_zero));
-                        err = vorrq_u8(err, vorrq_u8(vorrq_u8(h0, l0), vorrq_u8(h1, l1)));
+                        let dh0: uint8x16_t = vsubq_u8(p0.0, v_zero);
+                        let dl0: uint8x16_t = vsubq_u8(p0.1, v_zero);
+                        let dh1: uint8x16_t = vsubq_u8(p1.0, v_zero);
+                        let dl1: uint8x16_t = vsubq_u8(p1.1, v_zero);
+                        let idh0: uint8x16_t = vcleq_u8(dh0, v_9);
+                        let idl0: uint8x16_t = vcleq_u8(dl0, v_9);
+                        let idh1: uint8x16_t = vcleq_u8(dh1, v_9);
+                        let idl1: uint8x16_t = vcleq_u8(dl1, v_9);
+                        let ah0: uint8x16_t = vsubq_u8(vorrq_u8(p0.0, v_20), v_a);
+                        let al0: uint8x16_t = vsubq_u8(vorrq_u8(p0.1, v_20), v_a);
+                        let ah1: uint8x16_t = vsubq_u8(vorrq_u8(p1.0, v_20), v_a);
+                        let al1: uint8x16_t = vsubq_u8(vorrq_u8(p1.1, v_20), v_a);
+                        let v0: uint8x16_t = vandq_u8(
+                            vorrq_u8(idh0, vcleq_u8(ah0, v_5)),
+                            vorrq_u8(idl0, vcleq_u8(al0, v_5)),
+                        );
+                        let v1: uint8x16_t = vandq_u8(
+                            vorrq_u8(idh1, vcleq_u8(ah1, v_5)),
+                            vorrq_u8(idl1, vcleq_u8(al1, v_5)),
+                        );
+                        all_valid = vandq_u8(all_valid, vandq_u8(v0, v1));
+                        let h0: uint8x16_t = vbslq_u8(idh0, dh0, vaddq_u8(ah0, v_10));
+                        let l0: uint8x16_t = vbslq_u8(idl0, dl0, vaddq_u8(al0, v_10));
+                        let h1: uint8x16_t = vbslq_u8(idh1, dh1, vaddq_u8(ah1, v_10));
+                        let l1: uint8x16_t = vbslq_u8(idl1, dl1, vaddq_u8(al1, v_10));
                         vst1q_u8(dst, vsliq_n_u8(l0, h0, 4));
                         vst1q_u8(dst.add(16), vsliq_n_u8(l1, h1, 4));
                         off += 64;
@@ -464,14 +497,26 @@ impl Sha256 {
                     }
                     if off + 32 <= len {
                         let pairs: uint8x16x2_t = vld2q_u8(src.add(off));
-                        let h: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(pairs.0, v_zero));
-                        let l: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(pairs.1, v_zero));
-                        err = vorrq_u8(err, vorrq_u8(h, l));
+                        let dh: uint8x16_t = vsubq_u8(pairs.0, v_zero);
+                        let dl: uint8x16_t = vsubq_u8(pairs.1, v_zero);
+                        let idh: uint8x16_t = vcleq_u8(dh, v_9);
+                        let idl: uint8x16_t = vcleq_u8(dl, v_9);
+                        let ah: uint8x16_t = vsubq_u8(vorrq_u8(pairs.0, v_20), v_a);
+                        let al: uint8x16_t = vsubq_u8(vorrq_u8(pairs.1, v_20), v_a);
+                        all_valid = vandq_u8(
+                            all_valid,
+                            vandq_u8(
+                                vorrq_u8(idh, vcleq_u8(ah, v_5)),
+                                vorrq_u8(idl, vcleq_u8(al, v_5)),
+                            ),
+                        );
+                        let h: uint8x16_t = vbslq_u8(idh, dh, vaddq_u8(ah, v_10));
+                        let l: uint8x16_t = vbslq_u8(idl, dl, vaddq_u8(al, v_10));
                         vst1q_u8(dst, vsliq_n_u8(l, h, 4));
                         off += 32;
                         dst = dst.add(16);
                     }
-                    if vmaxvq_u8(err) >= 0x80 {
+                    if vminvq_u8(all_valid) == 0 {
                         return false;
                     }
                 }

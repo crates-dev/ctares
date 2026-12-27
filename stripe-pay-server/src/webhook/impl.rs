@@ -230,37 +230,6 @@ impl WebhookEvent {
         pos
     }
 
-    /// Computes the 64-byte lowercase hex HMAC-SHA256 digest of `"{timestamp}.{payload}"`.
-    ///
-    /// # Arguments
-    ///
-    /// - `i64` - Signed timestamp in seconds.
-    /// - `&str` - Exact request body bytes.
-    /// - `&str` - Webhook signing secret.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<[u8; DIGEST_HEX_CHARS], WebhookError>` - Lowercase ASCII hex digest bytes.
-    #[inline]
-    fn compute_signature_hex_buf(
-        timestamp: i64,
-        payload: &str,
-        secret: &str,
-    ) -> Result<[u8; DIGEST_HEX_CHARS], WebhookError> {
-        if secret.is_empty() {
-            return Err(WebhookError::EmptySecret);
-        }
-        let hex: [u8; DIGEST_HEX_CHARS] =
-            WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
-                // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
-                let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
-                let (inner, outer, ts_prefix): (&[u32; 8], &[u32; 8], &[u8]) =
-                    cache.get_or_prepare(secret.as_bytes(), timestamp);
-                hmac_sha256_two_parts_hex(inner, outer, ts_prefix, payload.as_bytes())
-            });
-        Ok(hex)
-    }
-
     /// Sign the payload the way Stripe does.
     ///
     /// Stripe signs the timestamp and the payload joined by a dot,
@@ -277,14 +246,19 @@ impl WebhookEvent {
     ///   have sent, or an error when the secret is empty.
     #[inline]
     pub fn compute_signature(&self, secret: &str) -> Result<String, WebhookError> {
-        let hex_buf: [u8; DIGEST_HEX_CHARS] =
-            Self::compute_signature_hex_buf(self.get_timestamp(), self.get_payload(), secret)?;
-        let mut out: Vec<u8> = Vec::with_capacity(DIGEST_HEX_CHARS);
-        unsafe {
-            copy_nonoverlapping(hex_buf.as_ptr(), out.as_mut_ptr(), DIGEST_HEX_CHARS);
-            out.set_len(DIGEST_HEX_CHARS);
-            Ok(String::from_utf8_unchecked(out))
+        if secret.is_empty() {
+            return Err(WebhookError::EmptySecret);
         }
+        let timestamp: i64 = self.get_timestamp();
+        let payload: &str = self.get_payload();
+        let sig: String = WEBHOOK_HMAC_CACHE.with(|cell: &UnsafeCell<WebhookHmacCache>| {
+            // SAFETY: `WEBHOOK_HMAC_CACHE` is thread-local and never re-entrantly borrowed.
+            let cache: &mut WebhookHmacCache = unsafe { &mut *cell.get() };
+            let (inner, outer, ts_prefix): (&[u32; 8], &[u32; 8], &[u8]) =
+                cache.get_or_prepare(secret.as_bytes(), timestamp);
+            hmac_sha256_two_parts_hex_string(inner, outer, ts_prefix, payload.as_bytes())
+        });
+        Ok(sig)
     }
 
     /// Evaluates whether `timestamp` lies within `tolerance` seconds of `now`.
@@ -412,12 +386,11 @@ impl WebhookEvent {
         let bytes: &[u8] = header.as_bytes();
         let len: usize = bytes.len();
         if (len == 80 || (len > 80 && suffix_has_no_t_or_v1(bytes)))
-            && ((bytes[0] == TIMESTAMP_KEY_BYTE)
-                & (bytes[1] == KEY_VALUE_SEPARATOR_BYTE)
-                & (bytes[12] == TIMESTAMP_SEPARATOR_BYTE)
-                & (bytes[13] == SCHEME_KEY_V_BYTE)
-                & (bytes[14] == SCHEME_KEY_ONE_BYTE)
-                & (bytes[15] == KEY_VALUE_SEPARATOR_BYTE))
+            && unsafe {
+                let p: *const u8 = bytes.as_ptr();
+                (read_unaligned(p.cast::<u16>()) == u16::from_ne_bytes(*b"t="))
+                    & (read_unaligned(p.add(12).cast::<u32>()) == u32::from_ne_bytes(*b",v1="))
+            }
             && unsafe { has_no_comma_64(bytes.as_ptr().add(16)) }
         {
             // SAFETY: `len >= 80` guarantees 8 readable bytes at `bytes.as_ptr().add(2)`.
@@ -1565,14 +1538,12 @@ impl WebhookVerifier {
         } = self;
         let mut ts_buf: [u8; TIMESTAMP_PREFIX_BUF_LEN] = [0u8; TIMESTAMP_PREFIX_BUF_LEN];
         let start: usize = WebhookEvent::format_timestamp_prefix(timestamp, &mut ts_buf);
-        let hex: [u8; DIGEST_HEX_CHARS] = hmac_sha256_two_parts_hex(
+        hmac_sha256_two_parts_hex_string(
             inner_state,
             outer_state,
             &ts_buf[start..],
             payload.as_bytes(),
-        );
-        // SAFETY: `hmac_sha256_two_parts_hex` emits only lowercase ASCII hex bytes (`0-9`, `a-f`).
-        unsafe { String::from_utf8_unchecked(hex.to_vec()) }
+        )
     }
 
     /// Verifies a raw webhook request using precomputed HMAC midstates with zero heap allocations and zero TLS lookups.

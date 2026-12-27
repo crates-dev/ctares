@@ -28,6 +28,9 @@ thread_local! {
         UnsafeCell::new(Non64AsciiCache {
             raw: Vec::new(),
             c0: 0,
+            c2_contiguous: false,
+            all_contiguous: false,
+            encode_lut: [0u32; DECODE_LUT_LEN],
             decode_lut: [INVALID_DECODE_VAL; DECODE_LUT_LEN],
             #[cfg(target_arch = "aarch64")]
             neon_tbl_lo: [0u8; 64],

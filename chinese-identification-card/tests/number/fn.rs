@@ -698,3 +698,53 @@ fn test_mask_into_neon_all_branches_r73() {
     assert!(!ChineseIdCard::mask_into("110101202311012170", &mut buf));
     assert!(buf.is_empty());
 }
+
+#[test]
+fn test_parse_and_mask_fused_neon_r87() {
+    let info_m: ChineseIdInfo = ChineseIdCard::parse("110101202311012176").unwrap();
+    assert_eq!(info_m.region_code(), 110101);
+    assert_eq!(info_m.birth_year(), 2023);
+    assert_eq!(info_m.birth_month(), 11);
+    assert_eq!(info_m.birth_day(), 1);
+    assert!(info_m.is_male());
+    let info_f: ChineseIdInfo = ChineseIdCard::parse("11010519491231002X").unwrap();
+    assert_eq!(info_f.region_code(), 110105);
+    assert_eq!(info_f.birth_year(), 1949);
+    assert_eq!(info_f.birth_month(), 12);
+    assert_eq!(info_f.birth_day(), 31);
+    assert!(!info_f.is_male());
+    let leap_chk: char = ChineseIdCard::compute_check_char("11010120000229001").unwrap();
+    let leap_id: String = format!("11010120000229001{leap_chk}");
+    let info_leap: ChineseIdInfo = ChineseIdCard::parse(&leap_id).unwrap();
+    assert_eq!(info_leap.birth_year(), 2000);
+    assert_eq!(info_leap.birth_month(), 2);
+    assert_eq!(info_leap.birth_day(), 29);
+    let non_leap_chk: char = ChineseIdCard::compute_check_char("11010119000229001").unwrap();
+    let non_leap_id: String = format!("11010119000229001{non_leap_chk}");
+    assert_eq!(ChineseIdCard::parse(&non_leap_id), None);
+    let bad_year_chk: char = ChineseIdCard::compute_check_char("11010118990101001").unwrap();
+    let bad_year_id: String = format!("11010118990101001{bad_year_chk}");
+    assert_eq!(ChineseIdCard::parse(&bad_year_id), None);
+    let bad_month_chk: char = ChineseIdCard::compute_check_char("11010120001301001").unwrap();
+    let bad_month_id: String = format!("11010120001301001{bad_month_chk}");
+    assert_eq!(ChineseIdCard::parse(&bad_month_id), None);
+    let bad_day_chk: char = ChineseIdCard::compute_check_char("11010120000100001").unwrap();
+    let bad_day_id: String = format!("11010120000100001{bad_day_chk}");
+    assert_eq!(ChineseIdCard::parse(&bad_day_id), None);
+    assert_eq!(ChineseIdCard::parse("short"), None);
+    assert_eq!(ChineseIdCard::parse("11010120231101A176"), None);
+    assert_eq!(ChineseIdCard::parse("1101012023110121X6"), None);
+    assert_eq!(ChineseIdCard::parse("110101202311012170"), None);
+    assert_eq!(
+        ChineseIdCard::mask("110101202311012176"),
+        Some(String::from("110101********2176"))
+    );
+    assert_eq!(
+        ChineseIdCard::mask("11010519491231002X"),
+        Some(String::from("110105********002X"))
+    );
+    assert_eq!(ChineseIdCard::mask("short"), None);
+    assert_eq!(ChineseIdCard::mask("11010120231101A176"), None);
+    assert_eq!(ChineseIdCard::mask("1101012023110121X6"), None);
+    assert_eq!(ChineseIdCard::mask("110101202311012170"), None);
+}

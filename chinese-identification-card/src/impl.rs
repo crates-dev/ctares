@@ -138,6 +138,7 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `u8` - Parsed two-digit decimal integer (`0..=99`).
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     #[inline(always)]
     unsafe fn parse_2_digits(ptr: *const u8) -> u8 {
         unsafe { (*ptr - ASCII_ZERO) * 10 + (*ptr.add(1) - ASCII_ZERO) }
@@ -152,6 +153,7 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `u16` - Parsed four-digit decimal integer (`0..=9999`).
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     #[inline(always)]
     unsafe fn parse_4_digits(ptr: *const u8) -> u16 {
         let mut v: u32 = u32::from_le(unsafe { read_unaligned(ptr.cast::<u32>()) });
@@ -169,6 +171,7 @@ impl ChineseIdCard {
     /// # Returns
     ///
     /// - `u32` - Parsed six-digit decimal integer (`0..=999_999`).
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     #[inline(always)]
     unsafe fn parse_6_digits(ptr: *const u8) -> u32 {
         let hi4: u32 = u32::from(unsafe { Self::parse_4_digits(ptr) });
@@ -2957,36 +2960,105 @@ impl ChineseIdCard {
     #[inline]
     pub fn parse(id_number: &str) -> Option<ChineseIdInfo> {
         let bytes: &[u8] = id_number.as_bytes();
-        if !Self::is_valid_id_bytes(bytes) {
-            return None;
-        }
-        let ptr: *const u8 = bytes.as_ptr();
-        let region_code: u32 = unsafe { Self::parse_6_digits(ptr) };
-        let birth_year: u16 = unsafe { Self::parse_4_digits(ptr.add(6)) };
-        let birth_month: u8 = unsafe { Self::parse_2_digits(ptr.add(10)) };
-        let birth_day: u8 = unsafe { Self::parse_2_digits(ptr.add(12)) };
-        if !(MIN_BIRTH_YEAR..=MAX_BIRTH_YEAR).contains(&birth_year)
-            || !(1..=12).contains(&birth_month)
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            return None;
+            if bytes.len() != ID_CARD_LEN {
+                return None;
+            }
+            let ptr: *const u8 = bytes.as_ptr();
+            let (region_code, birth_year, birth_month, birth_day, is_male): (
+                u32,
+                u16,
+                u8,
+                u8,
+                bool,
+            ) = unsafe {
+                let raw: uint8x16_t = vld1q_u8(ptr);
+                let tail16: u16 = read_unaligned(ptr.add(16).cast::<u16>());
+                let d16: u8 = (tail16 as u8).wrapping_sub(ASCII_ZERO);
+                let chk: u8 = (tail16 >> 8) as u8;
+                let digits: uint8x16_t = vsubq_u8(raw, vdupq_n_u8(ASCII_ZERO));
+                let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
+                let max_d: u8 = vmaxvq_u8(digits);
+                let sum16: u32 = u32::from(vaddlvq_u8(vmulq_u8(digits, weights)));
+                if max_d.max(d16) > 9 {
+                    return None;
+                }
+                let sum: u32 = sum16 + (u32::from(d16) << 1);
+                let q: u32 = (sum * 2979) >> 15;
+                let rem: usize = (sum - q * 11) as usize;
+                if *CHECK_CODES.get_unchecked(rem) != chk {
+                    return None;
+                }
+                let lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(digits));
+                let hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(digits));
+                let p_lo: u64 =
+                    ((lo & 0x00FF_00FF_00FF_00FF) * 10) + ((lo >> 8) & 0x00FF_00FF_00FF_00FF);
+                let p_hi: u64 =
+                    ((hi & 0x00FF_00FF_00FF_00FF) * 10) + ((hi >> 8) & 0x00FF_00FF_00FF_00FF);
+                let reg: u32 = (((p_lo & 0xFFFF) * 10_000)
+                    + (((p_lo >> 16) & 0xFFFF) * 100)
+                    + ((p_lo >> 32) & 0xFFFF)) as u32;
+                let year: u16 = ((p_lo >> 48) * 100 + (p_hi & 0xFFFF)) as u16;
+                let month: u8 = ((p_hi >> 16) & 0xFF) as u8;
+                let day: u8 = ((p_hi >> 32) & 0xFF) as u8;
+                (reg, year, month, day, (d16 & 1) == 1)
+            };
+            if !(MIN_BIRTH_YEAR..=MAX_BIRTH_YEAR).contains(&birth_year)
+                || !(1..=12).contains(&birth_month)
+            {
+                return None;
+            }
+            let is_leap: bool = (birth_year & 3) == 0 && birth_year != 1900 && birth_year != 2100;
+            let max_day: u8 = if birth_month == 2 && is_leap {
+                29
+            } else {
+                unsafe { *DAYS_IN_MONTH.get_unchecked((birth_month - 1) as usize) }
+            };
+            if birth_day == 0 || birth_day > max_day {
+                return None;
+            }
+            Some(ChineseIdInfo::new_packed(
+                region_code,
+                birth_year,
+                birth_month,
+                birth_day,
+                is_male,
+            ))
         }
-        let is_leap: bool = (birth_year & 3) == 0 && birth_year != 1900 && birth_year != 2100;
-        let max_day: u8 = if birth_month == 2 && is_leap {
-            29
-        } else {
-            unsafe { *DAYS_IN_MONTH.get_unchecked((birth_month - 1) as usize) }
-        };
-        if birth_day == 0 || birth_day > max_day {
-            return None;
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            if !Self::is_valid_id_bytes(bytes) {
+                return None;
+            }
+            let ptr: *const u8 = bytes.as_ptr();
+            let region_code: u32 = unsafe { Self::parse_6_digits(ptr) };
+            let birth_year: u16 = unsafe { Self::parse_4_digits(ptr.add(6)) };
+            let birth_month: u8 = unsafe { Self::parse_2_digits(ptr.add(10)) };
+            let birth_day: u8 = unsafe { Self::parse_2_digits(ptr.add(12)) };
+            if !(MIN_BIRTH_YEAR..=MAX_BIRTH_YEAR).contains(&birth_year)
+                || !(1..=12).contains(&birth_month)
+            {
+                return None;
+            }
+            let is_leap: bool = (birth_year & 3) == 0 && birth_year != 1900 && birth_year != 2100;
+            let max_day: u8 = if birth_month == 2 && is_leap {
+                29
+            } else {
+                unsafe { *DAYS_IN_MONTH.get_unchecked((birth_month - 1) as usize) }
+            };
+            if birth_day == 0 || birth_day > max_day {
+                return None;
+            }
+            let is_male: bool = ((unsafe { *ptr.add(16) } - ASCII_ZERO) & 1) == 1;
+            Some(ChineseIdInfo::new_packed(
+                region_code,
+                birth_year,
+                birth_month,
+                birth_day,
+                is_male,
+            ))
         }
-        let is_male: bool = ((unsafe { *ptr.add(16) } - ASCII_ZERO) & 1) == 1;
-        Some(ChineseIdInfo::new_packed(
-            region_code,
-            birth_year,
-            birth_month,
-            birth_day,
-            is_male,
-        ))
     }
 
     /// Validates checksums and calendar dates for a batch of candidate ID strings into reusable `out`.
@@ -3634,7 +3706,7 @@ impl ChineseIdCard {
             let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
             // SAFETY: `out` has capacity `>= ID_CARD_LEN` (18) and `bytes` has validated ASCII length 18.
             unsafe {
-                copy_nonoverlapping(src, dst, MASK_START);
+                write_unaligned(dst.cast::<u64>(), read_unaligned(src.cast::<u64>()));
                 write_unaligned(dst.add(MASK_START).cast::<u64>(), stars);
                 write_unaligned(
                     dst.add(MASK_END).cast::<u32>(),
@@ -3658,23 +3730,60 @@ impl ChineseIdCard {
     #[inline]
     pub fn mask(id_number: &str) -> Option<String> {
         let bytes: &[u8] = id_number.as_bytes();
-        if !Self::is_valid_id_bytes(bytes) {
-            return None;
+        #[cfg(target_arch = "aarch64")]
+        {
+            if bytes.len() != ID_CARD_LEN {
+                return None;
+            }
+            let src: *const u8 = bytes.as_ptr();
+            unsafe {
+                let raw: uint8x16_t = vld1q_u8(src);
+                let tail16: u16 = read_unaligned(src.add(16).cast::<u16>());
+                let d16: u8 = (tail16 as u8).wrapping_sub(ASCII_ZERO);
+                let chk: u8 = (tail16 >> 8) as u8;
+                let digits: uint8x16_t = vsubq_u8(raw, vdupq_n_u8(ASCII_ZERO));
+                let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
+                let max_d: u8 = vmaxvq_u8(digits);
+                let sum16: u32 = u32::from(vaddlvq_u8(vmulq_u8(digits, weights)));
+                if max_d.max(d16) > 9 {
+                    return None;
+                }
+                let sum: u32 = sum16 + (u32::from(d16) << 1);
+                let q: u32 = (sum * 2979) >> 15;
+                let rem: usize = (sum - q * 11) as usize;
+                if *CHECK_CODES.get_unchecked(rem) != chk {
+                    return None;
+                }
+                let mask_v: uint8x16_t = vld1q_u8(MASK_NEON_SELECT.as_ptr());
+                let masked: uint8x16_t = vbslq_u8(mask_v, vdupq_n_u8(MASK_BYTE), raw);
+                let mut out: Vec<u8> = Vec::with_capacity(ID_CARD_LEN);
+                let dst: *mut u8 = out.as_mut_ptr();
+                vst1q_u8(dst, masked);
+                write_unaligned(dst.add(16).cast::<u16>(), tail16);
+                out.set_len(ID_CARD_LEN);
+                Some(String::from_utf8_unchecked(out))
+            }
         }
-        let mut out: Vec<u8> = Vec::with_capacity(ID_CARD_LEN);
-        let src: *const u8 = bytes.as_ptr();
-        let dst: *mut u8 = out.as_mut_ptr();
-        let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
-        // SAFETY: `out` has capacity `ID_CARD_LEN` (18) and `bytes` has validated ASCII length 18.
-        unsafe {
-            copy_nonoverlapping(src, dst, MASK_START);
-            write_unaligned(dst.add(MASK_START).cast::<u64>(), stars);
-            write_unaligned(
-                dst.add(MASK_END).cast::<u32>(),
-                read_unaligned(src.add(MASK_END).cast::<u32>()),
-            );
-            out.set_len(ID_CARD_LEN);
-            Some(String::from_utf8_unchecked(out))
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if !Self::is_valid_id_bytes(bytes) {
+                return None;
+            }
+            let mut out: Vec<u8> = Vec::with_capacity(ID_CARD_LEN);
+            let src: *const u8 = bytes.as_ptr();
+            let dst: *mut u8 = out.as_mut_ptr();
+            let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
+            // SAFETY: `out` has capacity `ID_CARD_LEN` (18) and `bytes` has validated ASCII length 18.
+            unsafe {
+                write_unaligned(dst.cast::<u64>(), read_unaligned(src.cast::<u64>()));
+                write_unaligned(dst.add(MASK_START).cast::<u64>(), stars);
+                write_unaligned(
+                    dst.add(MASK_END).cast::<u32>(),
+                    read_unaligned(src.add(MASK_END).cast::<u32>()),
+                );
+                out.set_len(ID_CARD_LEN);
+                Some(String::from_utf8_unchecked(out))
+            }
         }
     }
 
@@ -3690,7 +3799,7 @@ impl ChineseIdCard {
         let out: *mut u8 = dst.cast::<u8>();
         let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
         unsafe {
-            copy_nonoverlapping(src, out, MASK_START);
+            write_unaligned(out.cast::<u64>(), read_unaligned(src.cast::<u64>()));
             write_unaligned(out.add(MASK_START).cast::<u64>(), stars);
             write_unaligned(
                 out.add(MASK_END).cast::<u32>(),

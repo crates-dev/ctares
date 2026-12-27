@@ -72,3 +72,29 @@ fn webhook_error_is_not_a_core_stripe_error() {
     let code: String = reason.message().to_string();
     assert!(!code.is_empty());
 }
+
+#[test]
+fn test_webhook_direct_hex_string_and_header_prefix_r87() {
+    let secret: &str = "whsec_wave26_direct_hex_secret";
+    let payload: &str = r#"{"id":"evt_w26","type":"payment_intent.succeeded"}"#;
+    let ts: i64 = 1_700_000_500;
+    let verifier: WebhookVerifier = WebhookVerifier::new(secret).unwrap();
+    let expected: String = verifier.compute_signature(ts, payload);
+    let event: WebhookEvent = WebhookEvent::new(String::from(payload), ts, expected.clone());
+    assert_eq!(event.compute_signature(secret).unwrap(), expected);
+    assert_eq!(event.compute_signature(""), Err(WebhookError::EmptySecret));
+    let header: String = format!("t={ts},v1={expected}");
+    let parsed: WebhookEvent = WebhookEvent::parse_signature_header(&header, payload).unwrap();
+    assert_eq!(parsed.get_timestamp(), ts);
+    assert_eq!(parsed.get_signature(), &expected);
+    let bad_prefix: String = format!("x={ts},v1={expected}");
+    assert_eq!(
+        WebhookEvent::parse_signature_header(&bad_prefix, payload),
+        Err(WebhookError::MissingSignature)
+    );
+    let bad_scheme: String = format!("t={ts},v2={expected}");
+    assert_eq!(
+        WebhookEvent::parse_signature_header(&bad_scheme, payload),
+        Err(WebhookError::MissingSignature)
+    );
+}

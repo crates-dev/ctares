@@ -1524,21 +1524,17 @@ unsafe fn hmac_sha256_two_parts_regs_aarch64(
     }
 }
 
-/// Encodes finalized NEON `(abcd, efgh)` words into 64 lowercase ASCII hex bytes using NEON.
+/// Encodes finalized NEON `(abcd, efgh)` words directly into 64 lowercase ASCII hex bytes at `dst`.
 ///
 /// # Arguments
 ///
 /// - `uint32x4_t` - Final `[a, b, c, d]` state vector.
 /// - `uint32x4_t` - Final `[e, f, g, h]` state vector.
-///
-/// # Returns
-///
-/// - `[u8; DIGEST_HEX_CHARS]` - 64 lowercase hexadecimal ASCII bytes.
+/// - `*mut u8` - Destination pointer with at least 64 writable bytes.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
-unsafe fn encode_hex_regs_aarch64(abcd: uint32x4_t, efgh: uint32x4_t) -> [u8; DIGEST_HEX_CHARS] {
-    let mut out: [u8; DIGEST_HEX_CHARS] = [0u8; DIGEST_HEX_CHARS];
-    // SAFETY: `out` has 64 writable bytes and NEON is baseline on aarch64.
+unsafe fn encode_hex_regs_into_aarch64(abcd: uint32x4_t, efgh: uint32x4_t, dst: *mut u8) {
+    // SAFETY: Caller guarantees 64 writable bytes at `dst` and NEON is baseline on aarch64.
     unsafe {
         let lut: uint8x16_t = vld1q_u8(HEX_LOWER_LUT.as_ptr());
         let mask_0f: uint8x16_t = vdupq_n_u8(0x0f);
@@ -1548,13 +1544,66 @@ unsafe fn encode_hex_regs_aarch64(abcd: uint32x4_t, efgh: uint32x4_t) -> [u8; DI
         let lo0: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(b0, mask_0f));
         let hi1: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8(b1, 4));
         let lo1: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(b1, mask_0f));
-        let dst: *mut u8 = out.as_mut_ptr();
-        vst1q_u8(dst, vzip1q_u8(hi0, lo0));
-        vst1q_u8(dst.add(16), vzip2q_u8(hi0, lo0));
-        vst1q_u8(dst.add(32), vzip1q_u8(hi1, lo1));
-        vst1q_u8(dst.add(48), vzip2q_u8(hi1, lo1));
+        vst2q_u8(dst, uint8x16x2_t(hi0, lo0));
+        vst2q_u8(dst.add(32), uint8x16x2_t(hi1, lo1));
     }
-    out
+}
+
+/// Computes HMAC-SHA256 over `part1 || part2` and writes its 64 lowercase hex bytes directly into a new `String`.
+///
+/// Avoids stack zero-initialization and secondary `Vec` copy on `aarch64` via direct `vst2q_u8` into `Vec::with_capacity(64)`.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner HMAC midstate.
+/// - `&[u32; 8]` - Precomputed outer HMAC midstate.
+/// - `&[u8]` - First message slice (`"{timestamp}."`).
+/// - `&[u8]` - Second message slice (webhook payload).
+///
+/// # Returns
+///
+/// - `String` - 64-character lowercase hexadecimal HMAC-SHA256 digest.
+#[inline]
+pub(crate) fn hmac_sha256_two_parts_hex_string(
+    inner: &[u32; 8],
+    outer: &[u32; 8],
+    part1: &[u8],
+    part2: &[u8],
+) -> String {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    {
+        let mut out: Vec<u8> = Vec::with_capacity(DIGEST_HEX_CHARS);
+        unsafe {
+            let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+                hmac_sha256_two_parts_regs_aarch64(inner, outer, part1, part2);
+            encode_hex_regs_into_aarch64(abcd, efgh, out.as_mut_ptr());
+            out.set_len(DIGEST_HEX_CHARS);
+            String::from_utf8_unchecked(out)
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(not(debug_assertions))]
+        if has_aarch64_sha2() {
+            let mut out: Vec<u8> = Vec::with_capacity(DIGEST_HEX_CHARS);
+            unsafe {
+                let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+                    hmac_sha256_two_parts_regs_aarch64(inner, outer, part1, part2);
+                encode_hex_regs_into_aarch64(abcd, efgh, out.as_mut_ptr());
+                out.set_len(DIGEST_HEX_CHARS);
+                return String::from_utf8_unchecked(out);
+            }
+        }
+        let digest: [u8; DIGEST_RAW_BYTES] =
+            hmac_sha256_two_parts_portable(*inner, *outer, part1, part2);
+        let hex: [u8; DIGEST_HEX_CHARS] = encode_hex_32(&digest);
+        unsafe { String::from_utf8_unchecked(hex.to_vec()) }
+    }
 }
 
 /// Loads one 64-byte big-endian block into 4 NEON `u32x4` message schedule vectors.
@@ -1815,157 +1864,157 @@ unsafe fn sha256_block_quad_distinct_regs_aarch64(
         while rg < 48 {
             let k0: uint32x4_t = vld1q_u32(k_ptr.add(rg));
             let s0: uint32x4_t = vaddq_u32(m00, k0);
-            let t0: uint32x4_t = a0;
-            a0 = vsha256hq_u32(a0, e0, s0);
-            e0 = vsha256h2q_u32(e0, t0, s0);
-            m00 = vsha256su1q_u32(vsha256su0q_u32(m00, m01), m02, m03);
             let s1: uint32x4_t = vaddq_u32(m10, k0);
+            let t0: uint32x4_t = a0;
             let t1: uint32x4_t = a1;
+            a0 = vsha256hq_u32(a0, e0, s0);
             a1 = vsha256hq_u32(a1, e1, s1);
+            e0 = vsha256h2q_u32(e0, t0, s0);
             e1 = vsha256h2q_u32(e1, t1, s1);
-            m10 = vsha256su1q_u32(vsha256su0q_u32(m10, m11), m12, m13);
             let s2: uint32x4_t = vaddq_u32(m20, k0);
-            let t2: uint32x4_t = a2;
-            a2 = vsha256hq_u32(a2, e2, s2);
-            e2 = vsha256h2q_u32(e2, t2, s2);
-            m20 = vsha256su1q_u32(vsha256su0q_u32(m20, m21), m22, m23);
             let s3: uint32x4_t = vaddq_u32(m30, k0);
+            let t2: uint32x4_t = a2;
             let t3: uint32x4_t = a3;
+            a2 = vsha256hq_u32(a2, e2, s2);
             a3 = vsha256hq_u32(a3, e3, s3);
+            e2 = vsha256h2q_u32(e2, t2, s2);
             e3 = vsha256h2q_u32(e3, t3, s3);
+            m00 = vsha256su1q_u32(vsha256su0q_u32(m00, m01), m02, m03);
+            m10 = vsha256su1q_u32(vsha256su0q_u32(m10, m11), m12, m13);
+            m20 = vsha256su1q_u32(vsha256su0q_u32(m20, m21), m22, m23);
             m30 = vsha256su1q_u32(vsha256su0q_u32(m30, m31), m32, m33);
             let k1: uint32x4_t = vld1q_u32(k_ptr.add(rg + 4));
             let s0: uint32x4_t = vaddq_u32(m01, k1);
-            let t0: uint32x4_t = a0;
-            a0 = vsha256hq_u32(a0, e0, s0);
-            e0 = vsha256h2q_u32(e0, t0, s0);
-            m01 = vsha256su1q_u32(vsha256su0q_u32(m01, m02), m03, m00);
             let s1: uint32x4_t = vaddq_u32(m11, k1);
+            let t0: uint32x4_t = a0;
             let t1: uint32x4_t = a1;
+            a0 = vsha256hq_u32(a0, e0, s0);
             a1 = vsha256hq_u32(a1, e1, s1);
+            e0 = vsha256h2q_u32(e0, t0, s0);
             e1 = vsha256h2q_u32(e1, t1, s1);
-            m11 = vsha256su1q_u32(vsha256su0q_u32(m11, m12), m13, m10);
             let s2: uint32x4_t = vaddq_u32(m21, k1);
-            let t2: uint32x4_t = a2;
-            a2 = vsha256hq_u32(a2, e2, s2);
-            e2 = vsha256h2q_u32(e2, t2, s2);
-            m21 = vsha256su1q_u32(vsha256su0q_u32(m21, m22), m23, m20);
             let s3: uint32x4_t = vaddq_u32(m31, k1);
+            let t2: uint32x4_t = a2;
             let t3: uint32x4_t = a3;
+            a2 = vsha256hq_u32(a2, e2, s2);
             a3 = vsha256hq_u32(a3, e3, s3);
+            e2 = vsha256h2q_u32(e2, t2, s2);
             e3 = vsha256h2q_u32(e3, t3, s3);
+            m01 = vsha256su1q_u32(vsha256su0q_u32(m01, m02), m03, m00);
+            m11 = vsha256su1q_u32(vsha256su0q_u32(m11, m12), m13, m10);
+            m21 = vsha256su1q_u32(vsha256su0q_u32(m21, m22), m23, m20);
             m31 = vsha256su1q_u32(vsha256su0q_u32(m31, m32), m33, m30);
             let k2: uint32x4_t = vld1q_u32(k_ptr.add(rg + 8));
             let s0: uint32x4_t = vaddq_u32(m02, k2);
-            let t0: uint32x4_t = a0;
-            a0 = vsha256hq_u32(a0, e0, s0);
-            e0 = vsha256h2q_u32(e0, t0, s0);
-            m02 = vsha256su1q_u32(vsha256su0q_u32(m02, m03), m00, m01);
             let s1: uint32x4_t = vaddq_u32(m12, k2);
+            let t0: uint32x4_t = a0;
             let t1: uint32x4_t = a1;
+            a0 = vsha256hq_u32(a0, e0, s0);
             a1 = vsha256hq_u32(a1, e1, s1);
+            e0 = vsha256h2q_u32(e0, t0, s0);
             e1 = vsha256h2q_u32(e1, t1, s1);
-            m12 = vsha256su1q_u32(vsha256su0q_u32(m12, m13), m10, m11);
             let s2: uint32x4_t = vaddq_u32(m22, k2);
-            let t2: uint32x4_t = a2;
-            a2 = vsha256hq_u32(a2, e2, s2);
-            e2 = vsha256h2q_u32(e2, t2, s2);
-            m22 = vsha256su1q_u32(vsha256su0q_u32(m22, m23), m20, m21);
             let s3: uint32x4_t = vaddq_u32(m32, k2);
+            let t2: uint32x4_t = a2;
             let t3: uint32x4_t = a3;
+            a2 = vsha256hq_u32(a2, e2, s2);
             a3 = vsha256hq_u32(a3, e3, s3);
+            e2 = vsha256h2q_u32(e2, t2, s2);
             e3 = vsha256h2q_u32(e3, t3, s3);
+            m02 = vsha256su1q_u32(vsha256su0q_u32(m02, m03), m00, m01);
+            m12 = vsha256su1q_u32(vsha256su0q_u32(m12, m13), m10, m11);
+            m22 = vsha256su1q_u32(vsha256su0q_u32(m22, m23), m20, m21);
             m32 = vsha256su1q_u32(vsha256su0q_u32(m32, m33), m30, m31);
             let k3: uint32x4_t = vld1q_u32(k_ptr.add(rg + 12));
             let s0: uint32x4_t = vaddq_u32(m03, k3);
-            let t0: uint32x4_t = a0;
-            a0 = vsha256hq_u32(a0, e0, s0);
-            e0 = vsha256h2q_u32(e0, t0, s0);
-            m03 = vsha256su1q_u32(vsha256su0q_u32(m03, m00), m01, m02);
             let s1: uint32x4_t = vaddq_u32(m13, k3);
+            let t0: uint32x4_t = a0;
             let t1: uint32x4_t = a1;
+            a0 = vsha256hq_u32(a0, e0, s0);
             a1 = vsha256hq_u32(a1, e1, s1);
+            e0 = vsha256h2q_u32(e0, t0, s0);
             e1 = vsha256h2q_u32(e1, t1, s1);
-            m13 = vsha256su1q_u32(vsha256su0q_u32(m13, m10), m11, m12);
             let s2: uint32x4_t = vaddq_u32(m23, k3);
-            let t2: uint32x4_t = a2;
-            a2 = vsha256hq_u32(a2, e2, s2);
-            e2 = vsha256h2q_u32(e2, t2, s2);
-            m23 = vsha256su1q_u32(vsha256su0q_u32(m23, m20), m21, m22);
             let s3: uint32x4_t = vaddq_u32(m33, k3);
+            let t2: uint32x4_t = a2;
             let t3: uint32x4_t = a3;
+            a2 = vsha256hq_u32(a2, e2, s2);
             a3 = vsha256hq_u32(a3, e3, s3);
+            e2 = vsha256h2q_u32(e2, t2, s2);
             e3 = vsha256h2q_u32(e3, t3, s3);
+            m03 = vsha256su1q_u32(vsha256su0q_u32(m03, m00), m01, m02);
+            m13 = vsha256su1q_u32(vsha256su0q_u32(m13, m10), m11, m12);
+            m23 = vsha256su1q_u32(vsha256su0q_u32(m23, m20), m21, m22);
             m33 = vsha256su1q_u32(vsha256su0q_u32(m33, m30), m31, m32);
             rg += 16;
         }
         let k12: uint32x4_t = vld1q_u32(k_ptr.add(48));
         let s0: uint32x4_t = vaddq_u32(m00, k12);
-        let t0: uint32x4_t = a0;
-        a0 = vsha256hq_u32(a0, e0, s0);
-        e0 = vsha256h2q_u32(e0, t0, s0);
         let s1: uint32x4_t = vaddq_u32(m10, k12);
+        let t0: uint32x4_t = a0;
         let t1: uint32x4_t = a1;
+        a0 = vsha256hq_u32(a0, e0, s0);
         a1 = vsha256hq_u32(a1, e1, s1);
+        e0 = vsha256h2q_u32(e0, t0, s0);
         e1 = vsha256h2q_u32(e1, t1, s1);
         let s2: uint32x4_t = vaddq_u32(m20, k12);
-        let t2: uint32x4_t = a2;
-        a2 = vsha256hq_u32(a2, e2, s2);
-        e2 = vsha256h2q_u32(e2, t2, s2);
         let s3: uint32x4_t = vaddq_u32(m30, k12);
+        let t2: uint32x4_t = a2;
         let t3: uint32x4_t = a3;
+        a2 = vsha256hq_u32(a2, e2, s2);
         a3 = vsha256hq_u32(a3, e3, s3);
+        e2 = vsha256h2q_u32(e2, t2, s2);
         e3 = vsha256h2q_u32(e3, t3, s3);
         let k13: uint32x4_t = vld1q_u32(k_ptr.add(52));
         let s0: uint32x4_t = vaddq_u32(m01, k13);
-        let t0: uint32x4_t = a0;
-        a0 = vsha256hq_u32(a0, e0, s0);
-        e0 = vsha256h2q_u32(e0, t0, s0);
         let s1: uint32x4_t = vaddq_u32(m11, k13);
+        let t0: uint32x4_t = a0;
         let t1: uint32x4_t = a1;
+        a0 = vsha256hq_u32(a0, e0, s0);
         a1 = vsha256hq_u32(a1, e1, s1);
+        e0 = vsha256h2q_u32(e0, t0, s0);
         e1 = vsha256h2q_u32(e1, t1, s1);
         let s2: uint32x4_t = vaddq_u32(m21, k13);
-        let t2: uint32x4_t = a2;
-        a2 = vsha256hq_u32(a2, e2, s2);
-        e2 = vsha256h2q_u32(e2, t2, s2);
         let s3: uint32x4_t = vaddq_u32(m31, k13);
+        let t2: uint32x4_t = a2;
         let t3: uint32x4_t = a3;
+        a2 = vsha256hq_u32(a2, e2, s2);
         a3 = vsha256hq_u32(a3, e3, s3);
+        e2 = vsha256h2q_u32(e2, t2, s2);
         e3 = vsha256h2q_u32(e3, t3, s3);
         let k14: uint32x4_t = vld1q_u32(k_ptr.add(56));
         let s0: uint32x4_t = vaddq_u32(m02, k14);
-        let t0: uint32x4_t = a0;
-        a0 = vsha256hq_u32(a0, e0, s0);
-        e0 = vsha256h2q_u32(e0, t0, s0);
         let s1: uint32x4_t = vaddq_u32(m12, k14);
+        let t0: uint32x4_t = a0;
         let t1: uint32x4_t = a1;
+        a0 = vsha256hq_u32(a0, e0, s0);
         a1 = vsha256hq_u32(a1, e1, s1);
+        e0 = vsha256h2q_u32(e0, t0, s0);
         e1 = vsha256h2q_u32(e1, t1, s1);
         let s2: uint32x4_t = vaddq_u32(m22, k14);
-        let t2: uint32x4_t = a2;
-        a2 = vsha256hq_u32(a2, e2, s2);
-        e2 = vsha256h2q_u32(e2, t2, s2);
         let s3: uint32x4_t = vaddq_u32(m32, k14);
+        let t2: uint32x4_t = a2;
         let t3: uint32x4_t = a3;
+        a2 = vsha256hq_u32(a2, e2, s2);
         a3 = vsha256hq_u32(a3, e3, s3);
+        e2 = vsha256h2q_u32(e2, t2, s2);
         e3 = vsha256h2q_u32(e3, t3, s3);
         let k15: uint32x4_t = vld1q_u32(k_ptr.add(60));
         let s0: uint32x4_t = vaddq_u32(m03, k15);
-        let t0: uint32x4_t = a0;
-        a0 = vsha256hq_u32(a0, e0, s0);
-        e0 = vsha256h2q_u32(e0, t0, s0);
         let s1: uint32x4_t = vaddq_u32(m13, k15);
+        let t0: uint32x4_t = a0;
         let t1: uint32x4_t = a1;
+        a0 = vsha256hq_u32(a0, e0, s0);
         a1 = vsha256hq_u32(a1, e1, s1);
+        e0 = vsha256h2q_u32(e0, t0, s0);
         e1 = vsha256h2q_u32(e1, t1, s1);
         let s2: uint32x4_t = vaddq_u32(m23, k15);
-        let t2: uint32x4_t = a2;
-        a2 = vsha256hq_u32(a2, e2, s2);
-        e2 = vsha256h2q_u32(e2, t2, s2);
         let s3: uint32x4_t = vaddq_u32(m33, k15);
+        let t2: uint32x4_t = a2;
         let t3: uint32x4_t = a3;
+        a2 = vsha256hq_u32(a2, e2, s2);
         a3 = vsha256hq_u32(a3, e3, s3);
+        e2 = vsha256h2q_u32(e2, t2, s2);
         e3 = vsha256h2q_u32(e3, t3, s3);
         states[0] = (vaddq_u32(states[0].0, a0), vaddq_u32(states[0].1, e0));
         states[1] = (vaddq_u32(states[1].0, a1), vaddq_u32(states[1].1, e1));
@@ -2969,10 +3018,12 @@ unsafe fn verify_regs_hex_diff_aarch64(
         let hi1: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8(b1, 4));
         let lo1: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(b1, mask_0f));
         let ptr: *const u8 = sig_bytes.as_ptr();
-        let d0: uint8x16_t = veorq_u8(vzip1q_u8(hi0, lo0), vld1q_u8(ptr));
-        let d1: uint8x16_t = veorq_u8(vzip2q_u8(hi0, lo0), vld1q_u8(ptr.add(16)));
-        let d2: uint8x16_t = veorq_u8(vzip1q_u8(hi1, lo1), vld1q_u8(ptr.add(32)));
-        let d3: uint8x16_t = veorq_u8(vzip2q_u8(hi1, lo1), vld1q_u8(ptr.add(48)));
+        let s0: uint8x16x2_t = vld2q_u8(ptr);
+        let s1: uint8x16x2_t = vld2q_u8(ptr.add(32));
+        let d0: uint8x16_t = veorq_u8(hi0, s0.0);
+        let d1: uint8x16_t = veorq_u8(lo0, s0.1);
+        let d2: uint8x16_t = veorq_u8(hi1, s1.0);
+        let d3: uint8x16_t = veorq_u8(lo1, s1.1);
         vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))
     }
 }
@@ -3107,56 +3158,6 @@ fn encode_hex_32(digest: &[u8; DIGEST_RAW_BYTES]) -> [u8; DIGEST_HEX_CHARS] {
         i += 1;
     }
     out
-}
-
-/// Computes the 64-byte lowercase hex HMAC-SHA256 of `part1 || part2` from cached midstates.
-///
-/// # Arguments
-///
-/// - `&[u32; 8]` - Precomputed inner pad midstate.
-/// - `&[u32; 8]` - Precomputed outer pad midstate.
-/// - `&[u8]` - First message slice (`"{timestamp}."`).
-/// - `&[u8]` - Second message slice (webhook payload).
-///
-/// # Returns
-///
-/// - `[u8; DIGEST_HEX_CHARS]` - Lowercase ASCII hexadecimal digest bytes.
-#[inline]
-pub(crate) fn hmac_sha256_two_parts_hex(
-    inner: &[u32; 8],
-    outer: &[u32; 8],
-    part1: &[u8],
-    part2: &[u8],
-) -> [u8; DIGEST_HEX_CHARS] {
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(target_endian = "little")]
-    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
-    {
-        // SAFETY: ARMv8 `sha2` is guaranteed on this target.
-        unsafe {
-            let (abcd, efgh): (uint32x4_t, uint32x4_t) =
-                hmac_sha256_two_parts_regs_aarch64(inner, outer, part1, part2);
-            encode_hex_regs_aarch64(abcd, efgh)
-        }
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-    {
-        #[cfg(target_arch = "aarch64")]
-        #[cfg(target_endian = "little")]
-        #[cfg(not(debug_assertions))]
-        if has_aarch64_sha2() {
-            // SAFETY: Runtime check confirmed ARMv8 `sha2` support.
-            return unsafe {
-                let (abcd, efgh): (uint32x4_t, uint32x4_t) =
-                    hmac_sha256_two_parts_regs_aarch64(inner, outer, part1, part2);
-                encode_hex_regs_aarch64(abcd, efgh)
-            };
-        }
-        let digest: [u8; DIGEST_RAW_BYTES] =
-            hmac_sha256_two_parts_portable(*inner, *outer, part1, part2);
-        encode_hex_32(&digest)
-    }
 }
 
 /// Verifies one canonical `(ts_digits_ptr, payload, sig_hex)` webhook via zero-stack pure-NEON ARMv8 SHA-2.

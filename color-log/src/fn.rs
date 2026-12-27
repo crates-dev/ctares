@@ -1100,6 +1100,104 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
     let ptr: *const u8 = input_bytes.as_ptr();
     let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
     if total_in < 64 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if total_in >= 16 {
+            unsafe {
+                let nl: uint8x16_t = vdupq_n_u8(BR_BYTE);
+                let has_nl: bool = if total_in >= 48 {
+                    let v0: uint8x16_t = vld1q_u8(ptr);
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(16));
+                    let v2: uint8x16_t = vld1q_u8(ptr.add(32));
+                    let v3: uint8x16_t = vld1q_u8(ptr.add(total_in - 16));
+                    let eq: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v0, nl), vceqq_u8(v1, nl)),
+                        vorrq_u8(vceqq_u8(v2, nl), vceqq_u8(v3, nl)),
+                    );
+                    if vmaxvq_u8(eq) == 0 && *ptr.add(total_in - 1) != CR_BYTE {
+                        let total_len: usize = total_in + 21;
+                        if out.capacity() < total_len {
+                            out.reserve_exact(total_len);
+                        }
+                        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+                        let ts_v: uint8x16_t = vld1q_u8(ts_bytes.as_ptr());
+                        let ts_hi_v: uint8x16_t =
+                            vreinterpretq_u8_u32(vsetq_lane_u32::<3>(ts_hi, vdupq_n_u32(0)));
+                        let dst: *mut u8 = out.as_mut_ptr();
+                        let a1: uint8x16_t = vld1q_u8(ptr.add(12));
+                        let a2: uint8x16_t = vld1q_u8(ptr.add(28));
+                        vst1q_u8(dst, ts_v);
+                        vst1q_u8(dst.add(16), vextq_u8::<12>(ts_hi_v, v0));
+                        vst1q_u8(dst.add(32), a1);
+                        vst1q_u8(dst.add(48), a2);
+                        if total_in >= 60 {
+                            let a3: uint8x16_t = vld1q_u8(ptr.add(44));
+                            vst1q_u8(dst.add(64), a3);
+                        }
+                        vst1q_u8(dst.add(total_in + 5), vextq_u8::<1>(v3, nl));
+                        out.set_len(total_len);
+                        return;
+                    }
+                    true
+                } else if total_in >= 32 {
+                    let v0: uint8x16_t = vld1q_u8(ptr);
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(16));
+                    let v2: uint8x16_t = vld1q_u8(ptr.add(total_in - 16));
+                    let eq: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v0, nl), vceqq_u8(v1, nl)),
+                        vceqq_u8(v2, nl),
+                    );
+                    if vmaxvq_u8(eq) == 0 && *ptr.add(total_in - 1) != CR_BYTE {
+                        let total_len: usize = total_in + 21;
+                        if out.capacity() < total_len {
+                            out.reserve_exact(total_len);
+                        }
+                        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+                        let ts_v: uint8x16_t = vld1q_u8(ts_bytes.as_ptr());
+                        let ts_hi_v: uint8x16_t =
+                            vreinterpretq_u8_u32(vsetq_lane_u32::<3>(ts_hi, vdupq_n_u32(0)));
+                        let dst: *mut u8 = out.as_mut_ptr();
+                        let a1: uint8x16_t = vld1q_u8(ptr.add(12));
+                        vst1q_u8(dst, ts_v);
+                        vst1q_u8(dst.add(16), vextq_u8::<12>(ts_hi_v, v0));
+                        vst1q_u8(dst.add(32), a1);
+                        if total_in >= 44 {
+                            let a2: uint8x16_t = vld1q_u8(ptr.add(28));
+                            vst1q_u8(dst.add(48), a2);
+                        }
+                        vst1q_u8(dst.add(total_in + 5), vextq_u8::<1>(v2, nl));
+                        out.set_len(total_len);
+                        return;
+                    }
+                    true
+                } else {
+                    let v0: uint8x16_t = vld1q_u8(ptr);
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(total_in - 16));
+                    let eq: uint8x16_t = vorrq_u8(vceqq_u8(v0, nl), vceqq_u8(v1, nl));
+                    if vmaxvq_u8(eq) == 0 && *ptr.add(total_in - 1) != CR_BYTE {
+                        let total_len: usize = total_in + 21;
+                        if out.capacity() < total_len {
+                            out.reserve_exact(total_len);
+                        }
+                        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+                        let ts_v: uint8x16_t = vld1q_u8(ts_bytes.as_ptr());
+                        let ts_hi_v: uint8x16_t =
+                            vreinterpretq_u8_u32(vsetq_lane_u32::<3>(ts_hi, vdupq_n_u32(0)));
+                        let dst: *mut u8 = out.as_mut_ptr();
+                        vst1q_u8(dst, ts_v);
+                        vst1q_u8(dst.add(16), vextq_u8::<12>(ts_hi_v, v0));
+                        if total_in >= 28 {
+                            let a1: uint8x16_t = vld1q_u8(ptr.add(12));
+                            vst1q_u8(dst.add(32), a1);
+                        }
+                        vst1q_u8(dst.add(total_in + 5), vextq_u8::<1>(v1, nl));
+                        out.set_len(total_len);
+                        return;
+                    }
+                    true
+                };
+                let _: bool = has_nl;
+            }
+        }
         let first_nl: usize = find_newline_simd(input_bytes, 0);
         if first_nl == total_in {
             let total_len: usize = 20 + total_in + 1;
@@ -1275,7 +1373,26 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
             scan += 1;
         }
         if pos < total_in {
-            dst = unsafe { write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, total_in)) };
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                dst = unsafe {
+                    write_presplit_line_neon(
+                        dst,
+                        ts_v,
+                        ts_hi_v,
+                        ts_hi,
+                        nl,
+                        ptr.add(pos),
+                        total_in - pos,
+                    )
+                };
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                dst = unsafe {
+                    write_timestamped_line_unchecked(dst, ts_parts, (ptr, pos, total_in))
+                };
+            }
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1328,14 +1445,15 @@ pub(crate) fn common_log_str(input: &str) -> String {
     out
 }
 
-/// Writes one pre-split line using NEON hoisted timestamp vector and fused newline `vextq_u8` stores.
+/// Emits one pre-split log line with hoisted NEON timestamp registers and fused `vextq_u8` stores.
 ///
 /// # Arguments
 ///
-/// - `*mut u8` - Destination write cursor with capacity for at least `21 + raw_len` bytes.
+/// - `*mut u8` - Destination write cursor with at least `raw_len + 21` writable bytes.
 /// - `uint8x16_t` - Hoisted low 16 bytes of the cached timestamp prefix.
+/// - `uint8x16_t` - Hoisted high 4 bytes of the cached timestamp prefix positioned at lanes `12..16`.
 /// - `u32` - High 4 bytes of the cached timestamp prefix.
-/// - `uint8x16_t` - Hoisted broadcast `'\n'` vector for fused tail stores.
+/// - `uint8x16_t` - Hoisted broadcast `'\n'` vector.
 /// - `*const u8` - Source pointer to line start.
 /// - `usize` - Line byte length.
 ///
@@ -1347,69 +1465,52 @@ pub(crate) fn common_log_str(input: &str) -> String {
 unsafe fn write_presplit_line_neon(
     dst: *mut u8,
     ts_v: uint8x16_t,
+    ts_hi_v: uint8x16_t,
     ts_hi: u32,
     v_nl: uint8x16_t,
     src: *const u8,
     raw_len: usize,
 ) -> *mut u8 {
     unsafe {
-        if raw_len.wrapping_sub(32) <= 31 && *src.add(raw_len - 1) != CR_BYTE {
-            let v0: uint8x16_t = vld1q_u8(src);
-            let v1: uint8x16_t = vld1q_u8(src.add(16));
-            let v2: uint8x16_t = vld1q_u8(src.add(raw_len - 32));
-            let v3: uint8x16_t = vld1q_u8(src.add(raw_len - 16));
-            let q_tail0: uint8x16_t = vextq_u8::<1>(v2, v3);
-            let q_tail1: uint8x16_t = vextq_u8::<1>(v3, v_nl);
-            vst1q_u8(dst, ts_v);
-            dst.add(16).cast::<u32>().write_unaligned(ts_hi);
-            let body: *mut u8 = dst.add(20);
-            vst1q_u8(body, v0);
-            vst1q_u8(body.add(16), v1);
-            vst1q_u8(body.add(raw_len - 31), q_tail0);
-            vst1q_u8(body.add(raw_len - 15), q_tail1);
-            return body.add(raw_len + 1);
-        }
         let mut line_len: usize = raw_len;
         if line_len > 0 && *src.add(line_len - 1) == CR_BYTE {
             line_len -= 1;
         }
+        if line_len >= 16 {
+            if line_len <= 27 {
+                write_line_16_27_fused_neon(dst, ts_v, ts_hi_v, v_nl, src, line_len);
+            } else if line_len <= 43 {
+                write_line_32_43_fused_neon(dst, ts_v, ts_hi_v, v_nl, src, line_len);
+            } else if line_len <= 59 {
+                write_line_44_59_fused_neon(dst, ts_v, ts_hi_v, v_nl, src, line_len);
+            } else if line_len <= 75 {
+                write_line_60_75_fused_neon(dst, ts_v, ts_hi_v, v_nl, src, line_len);
+            } else if line_len <= 91 {
+                write_line_76_91_fused_neon(dst, ts_v, ts_hi_v, v_nl, src, line_len);
+            } else {
+                write_line_wide_fused_neon(dst, ts_v, ts_hi_v, v_nl, src, line_len);
+            }
+            return dst.add(line_len + 21);
+        }
         vst1q_u8(dst, ts_v);
         dst.add(16).cast::<u32>().write_unaligned(ts_hi);
         let body: *mut u8 = dst.add(20);
-        if line_len <= 64 {
-            if line_len >= 32 {
-                let v0: uint8x16_t = vld1q_u8(src);
-                let v1: uint8x16_t = vld1q_u8(src.add(16));
-                let v2: uint8x16_t = vld1q_u8(src.add(line_len - 32));
-                let v3: uint8x16_t = vld1q_u8(src.add(line_len - 16));
-                vst1q_u8(body, v0);
-                vst1q_u8(body.add(16), v1);
-                vst1q_u8(body.add(line_len - 32), v2);
-                vst1q_u8(body.add(line_len - 16), v3);
-            } else if line_len >= 16 {
-                let v0: uint8x16_t = vld1q_u8(src);
-                let v1: uint8x16_t = vld1q_u8(src.add(line_len - 16));
-                vst1q_u8(body, v0);
-                vst1q_u8(body.add(line_len - 16), v1);
-            } else if line_len >= 8 {
-                body.cast::<u64>()
-                    .write_unaligned(src.cast::<u64>().read_unaligned());
-                body.add(line_len - 8)
-                    .cast::<u64>()
-                    .write_unaligned(src.add(line_len - 8).cast::<u64>().read_unaligned());
-            } else if line_len >= 4 {
-                body.cast::<u32>()
-                    .write_unaligned(src.cast::<u32>().read_unaligned());
-                body.add(line_len - 4)
-                    .cast::<u32>()
-                    .write_unaligned(src.add(line_len - 4).cast::<u32>().read_unaligned());
-            } else if line_len > 0 {
-                *body = *src;
-                *body.add(line_len >> 1) = *src.add(line_len >> 1);
-                *body.add(line_len - 1) = *src.add(line_len - 1);
-            }
-        } else {
-            copy_nonoverlapping(src, body, line_len);
+        if line_len >= 8 {
+            body.cast::<u64>()
+                .write_unaligned(src.cast::<u64>().read_unaligned());
+            body.add(line_len - 8)
+                .cast::<u64>()
+                .write_unaligned(src.add(line_len - 8).cast::<u64>().read_unaligned());
+        } else if line_len >= 4 {
+            body.cast::<u32>()
+                .write_unaligned(src.cast::<u32>().read_unaligned());
+            body.add(line_len - 4)
+                .cast::<u32>()
+                .write_unaligned(src.add(line_len - 4).cast::<u32>().read_unaligned());
+        } else if line_len > 0 {
+            *body = *src;
+            *body.add(line_len >> 1) = *src.add(line_len >> 1);
+            *body.add(line_len - 1) = *src.add(line_len - 1);
         }
         *body.add(line_len) = BR_BYTE;
         body.add(line_len + 1)
@@ -1740,76 +1841,14 @@ pub(crate) fn common_log_lines_into_slice(lines: &[&str], out_str: &mut String) 
             let l1: usize = line1.len();
             let p0: *const u8 = line0.as_ptr();
             let p1: *const u8 = line1.as_ptr();
-            if (l0.wrapping_sub(28) <= 15) & (l1.wrapping_sub(28) <= 15)
-                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
-                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
-            {
-                unsafe {
-                    let dst1: *mut u8 = dst.add(l0 + 21);
-                    write_line_32_43_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
-                    write_line_32_43_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
-                    dst = dst1.add(l1 + 21);
-                }
-            } else if (l0.wrapping_sub(16) <= 11) & (l1.wrapping_sub(16) <= 11)
-                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
-                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
-            {
-                unsafe {
-                    let dst1: *mut u8 = dst.add(l0 + 21);
-                    write_line_16_27_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
-                    write_line_16_27_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
-                    dst = dst1.add(l1 + 21);
-                }
-            } else if (l0.wrapping_sub(44) <= 15) & (l1.wrapping_sub(44) <= 15)
-                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
-                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
-            {
-                unsafe {
-                    let dst1: *mut u8 = dst.add(l0 + 21);
-                    write_line_44_59_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
-                    write_line_44_59_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
-                    dst = dst1.add(l1 + 21);
-                }
-            } else if (l0.wrapping_sub(60) <= 15) & (l1.wrapping_sub(60) <= 15)
-                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
-                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
-            {
-                unsafe {
-                    let dst1: *mut u8 = dst.add(l0 + 21);
-                    write_line_60_75_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
-                    write_line_60_75_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
-                    dst = dst1.add(l1 + 21);
-                }
-            } else if (l0.wrapping_sub(76) <= 15) & (l1.wrapping_sub(76) <= 15)
-                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
-                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
-            {
-                unsafe {
-                    let dst1: *mut u8 = dst.add(l0 + 21);
-                    write_line_76_91_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
-                    write_line_76_91_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
-                    dst = dst1.add(l1 + 21);
-                }
-            } else if (l0 >= 92) & (l1 >= 92)
-                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
-                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
-            {
-                unsafe {
-                    let dst1: *mut u8 = dst.add(l0 + 21);
-                    write_line_wide_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
-                    write_line_wide_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
-                    dst = dst1.add(l1 + 21);
-                }
-            } else {
-                dst = unsafe { write_presplit_line_neon(dst, ts_v, ts_hi, v_nl, p0, l0) };
-                dst = unsafe { write_presplit_line_neon(dst, ts_v, ts_hi, v_nl, p1, l1) };
-            }
+            dst = unsafe { write_presplit_line_neon(dst, ts_v, ts_hi_v, ts_hi, v_nl, p0, l0) };
+            dst = unsafe { write_presplit_line_neon(dst, ts_v, ts_hi_v, ts_hi, v_nl, p1, l1) };
             j += 2;
         }
         if j < count {
             let line: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
             dst = unsafe {
-                write_presplit_line_neon(dst, ts_v, ts_hi, v_nl, line.as_ptr(), line.len())
+                write_presplit_line_neon(dst, ts_v, ts_hi_v, ts_hi, v_nl, line.as_ptr(), line.len())
             };
         }
     }
@@ -1846,6 +1885,136 @@ pub(crate) fn common_log_lines_fixed_width_into_slice(lines: &[&str], out_str: &
         return;
     }
     let width: usize = unsafe { lines.get_unchecked(0) }.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if width.wrapping_sub(8) <= 7 {
+        let stride: usize = width + 21;
+        let total_out: usize = count * stride;
+        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+        if out.capacity() < total_out {
+            out.reserve(total_out);
+        }
+        let (ts_lo, ts_hi): (u128, u32) = cached_timestamp_parts();
+        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+        let ts_v: uint8x16_t = unsafe { vld1q_u8(ts_bytes.as_ptr()) };
+        let base_dst: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 = base_dst;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let ts_hi_64: u64 = u64::from(ts_hi);
+        let nl_hi_64: u64 = u64::from(BR_BYTE) << 56;
+        let tail_src: usize = width - 8;
+        let tail_nl_dst: usize = width + 13;
+        let need_mid: bool = width > 11;
+        let mut j: usize = 0;
+        while j + 4 <= count {
+            let s0: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            let s1: &[u8] = unsafe { lines.get_unchecked(j + 1) }.as_bytes();
+            let s2: &[u8] = unsafe { lines.get_unchecked(j + 2) }.as_bytes();
+            let s3: &[u8] = unsafe { lines.get_unchecked(j + 3) }.as_bytes();
+            let p0: *const u8 = s0.as_ptr();
+            let p1: *const u8 = s1.as_ptr();
+            let p2: *const u8 = s2.as_ptr();
+            let p3: *const u8 = s3.as_ptr();
+            let same_w: bool = (s0.len() == width)
+                & (s1.len() == width)
+                & (s2.len() == width)
+                & (s3.len() == width);
+            if !same_w
+                || unsafe { *p0.add(width - 1) } == CR_BYTE
+                || unsafe { *p1.add(width - 1) } == CR_BYTE
+                || unsafe { *p2.add(width - 1) } == CR_BYTE
+                || unsafe { *p3.add(width - 1) } == CR_BYTE
+            {
+                common_log_lines_into_slice(lines, out_str);
+                return;
+            }
+            unsafe {
+                let d0: *mut u8 = dst;
+                let d1: *mut u8 = dst.add(stride);
+                let d2: *mut u8 = dst.add(stride2);
+                let d3: *mut u8 = dst.add(stride3);
+                let a0: u64 = p0.cast::<u64>().read_unaligned();
+                let a1: u64 = p0.add(tail_src).cast::<u64>().read_unaligned();
+                let b0: u64 = p1.cast::<u64>().read_unaligned();
+                let b1: u64 = p1.add(tail_src).cast::<u64>().read_unaligned();
+                vst1q_u8(d0, ts_v);
+                d0.add(16)
+                    .cast::<u64>()
+                    .write_unaligned(ts_hi_64 | (a0 << 32));
+                if need_mid {
+                    d0.add(20).cast::<u64>().write_unaligned(a0);
+                }
+                d0.add(tail_nl_dst)
+                    .cast::<u64>()
+                    .write_unaligned((a1 >> 8) | nl_hi_64);
+                vst1q_u8(d1, ts_v);
+                d1.add(16)
+                    .cast::<u64>()
+                    .write_unaligned(ts_hi_64 | (b0 << 32));
+                if need_mid {
+                    d1.add(20).cast::<u64>().write_unaligned(b0);
+                }
+                d1.add(tail_nl_dst)
+                    .cast::<u64>()
+                    .write_unaligned((b1 >> 8) | nl_hi_64);
+                let c0: u64 = p2.cast::<u64>().read_unaligned();
+                let c1: u64 = p2.add(tail_src).cast::<u64>().read_unaligned();
+                let e0: u64 = p3.cast::<u64>().read_unaligned();
+                let e1: u64 = p3.add(tail_src).cast::<u64>().read_unaligned();
+                vst1q_u8(d2, ts_v);
+                d2.add(16)
+                    .cast::<u64>()
+                    .write_unaligned(ts_hi_64 | (c0 << 32));
+                if need_mid {
+                    d2.add(20).cast::<u64>().write_unaligned(c0);
+                }
+                d2.add(tail_nl_dst)
+                    .cast::<u64>()
+                    .write_unaligned((c1 >> 8) | nl_hi_64);
+                vst1q_u8(d3, ts_v);
+                d3.add(16)
+                    .cast::<u64>()
+                    .write_unaligned(ts_hi_64 | (e0 << 32));
+                if need_mid {
+                    d3.add(20).cast::<u64>().write_unaligned(e0);
+                }
+                d3.add(tail_nl_dst)
+                    .cast::<u64>()
+                    .write_unaligned((e1 >> 8) | nl_hi_64);
+                dst = dst.add(stride4);
+            }
+            j += 4;
+        }
+        while j < count {
+            let s: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            if s.len() != width || unsafe { *s.as_ptr().add(width - 1) } == CR_BYTE {
+                common_log_lines_into_slice(lines, out_str);
+                return;
+            }
+            unsafe {
+                let p: *const u8 = s.as_ptr();
+                let a0: u64 = p.cast::<u64>().read_unaligned();
+                let a1: u64 = p.add(tail_src).cast::<u64>().read_unaligned();
+                vst1q_u8(dst, ts_v);
+                dst.add(16)
+                    .cast::<u64>()
+                    .write_unaligned(ts_hi_64 | (a0 << 32));
+                if need_mid {
+                    dst.add(20).cast::<u64>().write_unaligned(a0);
+                }
+                dst.add(tail_nl_dst)
+                    .cast::<u64>()
+                    .write_unaligned((a1 >> 8) | nl_hi_64);
+                dst = dst.add(stride);
+            }
+            j += 1;
+        }
+        unsafe {
+            out.set_len(total_out);
+        }
+        return;
+    }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if width.wrapping_sub(16) <= 11 {
         let stride: usize = width + 21;
