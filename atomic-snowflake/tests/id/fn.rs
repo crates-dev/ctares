@@ -1492,3 +1492,40 @@ fn test_wave26_base62_lengths_and_uuidv7_hyphen_coverage() {
         assert_eq!(UuidV7::parse(bad_uuid), Err(IdError::InvalidUuidFormat));
     }
 }
+
+#[test]
+fn test_wave27_snowflake_uuidv7_batch_lease_and_overflow_coverage() {
+    let sf: SnowflakeGenerator = SnowflakeGenerator::with_epoch(3, 1_000).unwrap();
+    let sf_other: SnowflakeGenerator = SnowflakeGenerator::with_epoch(4, 1_000).unwrap();
+    let mut sf_buf: Vec<SnowflakeId> = Vec::new();
+    sf.next_batch_at_into(8_146, 2_000, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 8_146);
+    sf.next_batch_at_into(100, 2_001, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 100);
+    sf_other.next_batch_at_into(16, 2_500, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 16);
+    sf.next_batch_at_into(16, 3_000, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 16);
+    sf.next_batch_at_into(16, 3_001, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 16);
+    let sf_near_max: SnowflakeGenerator = SnowflakeGenerator::with_epoch(5, 0).unwrap();
+    let max_ts_41: u64 = (1u64 << 41) - 1;
+    sf_near_max.next_batch_at_into(8, max_ts_41 - 10, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 8);
+    let sf_ov: SnowflakeGenerator = SnowflakeGenerator::with_epoch(6, u64::MAX - 5).unwrap();
+    sf_ov.next_batch_at_into(4_096, u64::MAX, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 4_096);
+    sf_ov.next_batch_at_into(16, u64::MAX, &mut sf_buf);
+    assert_eq!(sf_buf.len(), 16);
+
+    let uv: UuidV7Generator = UuidV7Generator::with_seed(123);
+    let mut uv_buf: Vec<UuidV7> = Vec::new();
+    uv.next_batch_at_into(8_146, 5_000, &mut uv_buf);
+    assert_eq!(uv_buf.len(), 8_146);
+    uv.next_batch_at_into(100, 5_001, &mut uv_buf);
+    assert_eq!(uv_buf.len(), 100);
+    let uv_near_max: UuidV7Generator = UuidV7Generator::with_seed(456);
+    let max_ts_48: u64 = (1u64 << 48) - 1;
+    uv_near_max.next_batch_at_into(8, max_ts_48 - 10, &mut uv_buf);
+    assert_eq!(uv_buf.len(), 8);
+}

@@ -102,10 +102,8 @@ impl SmallKey {
                     let tail_b: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
                     head_eq & (tail_a == tail_b)
                 }
-                #[cfg(not(any(
-                    all(target_arch = "aarch64", target_endian = "little"),
-                    target_arch = "x86_64"
-                )))]
+                #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                #[cfg(not(target_arch = "x86_64"))]
                 unsafe {
                     let a0: u64 = a.cast::<u64>().read_unaligned();
                     let b0: u64 = b.cast::<u64>().read_unaligned();
@@ -352,18 +350,22 @@ where
             ..
         } = self;
         let cap_val: usize = *cap as usize;
-        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
-            &inline_ctrl[..cap_val]
+        let ctrl_ptr: *const u8 = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            inline_ctrl.as_ptr()
         } else {
-            ctrl
+            ctrl.as_ptr()
         };
-        let mut idx: usize = 0;
-        while idx < cap_val {
-            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
+        let mut group: usize = 0;
+        while group < cap_val {
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+            while occ != 0 {
+                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
                 out.push(slot.key.as_str().to_owned());
+                occ &= occ - 1;
             }
-            idx += 1;
+            group += CTRL_GROUP_WIDTH;
         }
     }
 
@@ -411,20 +413,24 @@ where
             ..
         } = self;
         let cap_val: usize = *cap as usize;
-        let ctrl_slice: &[u8] = if cap_val <= SHARD_INLINE_CTRL_CAP {
-            &inline_ctrl[..cap_val]
+        let ctrl_ptr: *const u8 = if cap_val <= SHARD_INLINE_CTRL_CAP {
+            inline_ctrl.as_ptr()
         } else {
-            ctrl
+            ctrl.as_ptr()
         };
-        let mut idx: usize = 0;
-        while idx < cap_val {
-            if ctrl_slice[idx] >= SLOT_OCCUPIED_BIT {
+        let mut group: usize = 0;
+        while group < cap_val {
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+            while occ != 0 {
+                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 let slot: &BroadcastSlot<T> = unsafe { slots.get_unchecked(idx).assume_init_ref() };
-                if slot.value.receiver_count() == 0 {
+                if !slot.value.has_receivers() {
                     return true;
                 }
+                occ &= occ - 1;
             }
-            idx += 1;
+            group += CTRL_GROUP_WIDTH;
         }
         false
     }
@@ -479,6 +485,21 @@ where
         Self::neon_movemask_16(unsafe { vceqzq_u8(group) })
     }
 
+    /// Returns a 16-lane bitmask marking every occupied (`>= SLOT_OCCUPIED_BIT`) lane in `group` on ARM64 NEON.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Match bitmask with bit `4*i` set for each occupied lane `i`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn match_occupied_group(group: uint8x16_t) -> u64 {
+        Self::neon_movemask_16(unsafe { vcltzq_s8(vreinterpretq_s8_u8(group)) })
+    }
+
     /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on ARM64 NEON.
     ///
     /// # Arguments
@@ -524,6 +545,21 @@ where
     #[inline(always)]
     fn match_empty_group(group: __m128i) -> u32 {
         unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(group, _mm_setzero_si128())) as u32 }
+    }
+
+    /// Returns a 16-lane bitmask marking every occupied (`>= SLOT_OCCUPIED_BIT`) lane in `group` on x86_64 SSE2.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Match bitmask with bit `i` set for each occupied lane `i`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn match_occupied_group(group: __m128i) -> u32 {
+        unsafe { _mm_movemask_epi8(group) as u32 }
     }
 
     /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on x86_64 SSE2.
@@ -575,6 +611,22 @@ where
     #[inline(always)]
     fn match_empty_group(group: (u64, u64)) -> u128 {
         ((swar_match_zero(group.1) as u128) << 64) | (swar_match_zero(group.0) as u128)
+    }
+
+    /// Returns a 16-lane bitmask marking every occupied (`>= SLOT_OCCUPIED_BIT`) lane in `group` on portable targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - Match bitmask with bit `8*i + 7` set for each occupied lane `i`.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn match_occupied_group(group: (u64, u64)) -> u128 {
+        (((group.1 & SWAR_HI_BYTES) as u128) << 64) | ((group.0 & SWAR_HI_BYTES) as u128)
     }
 
     /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on portable targets.
@@ -1019,33 +1071,31 @@ where
         while group < cap_val {
             let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl.as_ptr(), group) };
             let group_has_empty: bool = Self::match_empty_group(group_vec) != 0;
-            let mut lane: usize = 0;
-            while lane < CTRL_GROUP_WIDTH {
-                let idx: usize = group + lane;
-                if ctrl[idx] >= SLOT_OCCUPIED_BIT {
-                    let is_empty: bool = unsafe {
-                        slots
-                            .get_unchecked(idx)
-                            .assume_init_ref()
-                            .value
-                            .receiver_count()
-                            == 0
-                    };
-                    if is_empty {
-                        if group_has_empty {
-                            ctrl[idx] = SLOT_EMPTY;
-                        } else {
-                            ctrl[idx] = SLOT_TOMBSTONE;
-                            *tombstones += 1;
-                        }
-                        unsafe {
-                            slots.get_unchecked_mut(idx).assume_init_drop();
-                        }
-                        *len -= 1;
-                        removed += 1;
+            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+            while occ != 0 {
+                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                let is_empty: bool = unsafe {
+                    slots
+                        .get_unchecked(idx)
+                        .assume_init_ref()
+                        .value
+                        .receiver_count()
+                        == 0
+                };
+                if is_empty {
+                    if group_has_empty {
+                        ctrl[idx] = SLOT_EMPTY;
+                    } else {
+                        ctrl[idx] = SLOT_TOMBSTONE;
+                        *tombstones += 1;
                     }
+                    unsafe {
+                        slots.get_unchecked_mut(idx).assume_init_drop();
+                    }
+                    *len -= 1;
+                    removed += 1;
                 }
-                lane += 1;
+                occ &= occ - 1;
             }
             group += CTRL_GROUP_WIDTH;
         }
@@ -1542,7 +1592,7 @@ where
         while idx < n {
             let slot: &BroadcastSlot<T> =
                 unsafe { inline_slots.get_unchecked(idx).assume_init_ref() };
-            if slot.value.receiver_count() == 0 {
+            if !slot.value.has_receivers() {
                 return true;
             }
             idx += 1;
@@ -4001,6 +4051,36 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
+        if shard.count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        {
+            let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+            guard.get_by_hash(hash, key_ref)?;
+        }
+        Self::unsubscribe_cold(map, shard, hash, key_ref)
+    }
+
+    /// Cold write-lock removal path for `unsubscribe` after a read-side existence hit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastMapStorage<T>` - Owning sharded map storage.
+    /// - `&BroadcastShard<T>` - Target shard partition.
+    /// - `u64` - Precomputed 64-bit hash of `key_ref`.
+    /// - `&str` - Key string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Broadcast<T>>` - The removed broadcast channel if still present.
+    #[cold]
+    #[inline(never)]
+    fn unsubscribe_cold(
+        map: &BroadcastMapStorage<T>,
+        shard: &BroadcastShard<T>,
+        hash: u64,
+        key_ref: &str,
+    ) -> Option<Broadcast<T>> {
         let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
         let removed: Option<Broadcast<T>> = guard.remove_by_hash(hash, key_ref);
         if removed.is_some() {

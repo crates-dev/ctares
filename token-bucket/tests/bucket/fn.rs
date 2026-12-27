@@ -484,3 +484,64 @@ fn test_wave26_token_bucket_same_step_batch_coverage() {
     cell.check_batch_at_ns_into(&cfg, &near_max_ts, &mut out);
     assert_eq!(out.len(), 2);
 }
+
+#[test]
+fn test_wave27_token_bucket_same_step_deny_max_step_and_cas_contention() {
+    let cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(2, 1, 1_000).unwrap();
+    let mut cell: TokenBucketCell = TokenBucketCell::full(&cfg);
+    assert!(cell.check_n_at_ns_mut(&cfg, 100, 2).is_allowed());
+    let denied: RateLimitDecision = cell.check_n_at_ns_mut(&cfg, 150, 1);
+    assert!(!denied.is_allowed());
+    assert_eq!(denied.get_remaining(), 0);
+    let max_cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(2, 1, 1_000_000_000).unwrap();
+    let mut max_cell: TokenBucketCell = TokenBucketCell::full(&max_cfg);
+    assert!(
+        max_cell
+            .check_n_at_ns_mut(&max_cfg, u64::MAX, 1)
+            .is_allowed()
+    );
+    assert!(
+        max_cell
+            .check_n_at_ns_mut(&max_cfg, u64::MAX, 1)
+            .is_allowed()
+    );
+    let max_lim: KeyedRateLimiter<String> =
+        KeyedRateLimiter::new(RateLimitPolicy::TokenBucket(max_cfg), 64).unwrap();
+    assert!(max_lim.check_at_ns("max-key", u64::MAX).is_allowed());
+    assert!(max_lim.check_at_ns("max-key", u64::MAX).is_allowed());
+    assert!(!max_lim.check_at_ns("max-key", u64::MAX).is_allowed());
+    assert!(max_lim.check_at_ns("deny-key", 100).is_allowed());
+    assert!(max_lim.check_at_ns("deny-key", 110).is_allowed());
+    assert!(!max_lim.check_at_ns("deny-key", 120).is_allowed());
+
+    let stress_lim: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(8, 1, 1_000_000).unwrap()),
+            64,
+        )
+        .unwrap(),
+    );
+    assert!(stress_lim.check_at_ns("hot", 0).is_allowed());
+    let bar: Arc<Barrier> = Arc::new(Barrier::new(4));
+    let mut handles: Vec<JoinHandle<usize>> = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let lim_ref: Arc<KeyedRateLimiter<String>> = Arc::clone(&stress_lim);
+        let bar_ref: Arc<Barrier> = Arc::clone(&bar);
+        handles.push(thread::spawn(move || {
+            bar_ref.wait();
+            let mut ok_count: usize = 0;
+            for step in 0..32_768u64 {
+                let ts: u64 = (step >> 2) * 1_000_000 + 100;
+                if lim_ref.check_at_ns("hot", ts).is_allowed() {
+                    ok_count += 1;
+                }
+            }
+            ok_count
+        }));
+    }
+    let mut total_ok: usize = 0;
+    for h in handles {
+        total_ok += h.join().unwrap();
+    }
+    assert!(total_ok > 0);
+}

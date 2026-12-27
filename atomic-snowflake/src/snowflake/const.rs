@@ -118,7 +118,8 @@ pub(crate) const NEON_DIV_100_MAGIC: i16 = 5_243;
 pub(crate) const NEON_DIV_10_MAGIC: i16 = 3_277;
 
 /// Precomputed packed `(len_u8 << 32) | ascii_digits_u32` table for leading `1..=4` digits (`0..=1844`).
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
 pub(crate) const TOP_DEC_LUT: [u64; 1845] = {
     let mut table: [u64; 1845] = [0u64; 1845];
     let mut i: usize = 0;

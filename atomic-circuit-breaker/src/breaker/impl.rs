@@ -1483,20 +1483,6 @@ impl CircuitBreaker {
         }
     }
 
-    /// Reads the current saturating consecutive failure streak for closed generation `generation`.
-    ///
-    /// # Arguments
-    ///
-    /// - `u32` - Active closed generation.
-    ///
-    /// # Returns
-    ///
-    /// - `u16` - Current consecutive failure count in `0..=u16::MAX`.
-    #[inline(always)]
-    fn load_closed_consecutive(&self, generation: u32) -> u16 {
-        self.get_window().load_closed_consecutive(generation)
-    }
-
     /// Cold fallback for [`CircuitBreaker::snapshot`] when outside the closed epoch-0 window.
     ///
     /// # Returns
@@ -1583,14 +1569,14 @@ impl CircuitBreaker {
                     retry_after_ns: 0,
                 };
             }
-            let (window_successes, window_failures): (u64, u64) =
-                window.sum_at_epoch(generation, cur_epoch);
+            let (window_successes, window_failures, consecutive_failures): (u64, u64, u16) =
+                window.sum_at_epoch_with_consec(generation, cur_epoch);
             return CircuitSnapshot {
                 state: CircuitState::Closed,
                 generation,
                 window_successes,
                 window_failures,
-                consecutive_failures: self.load_closed_consecutive(generation),
+                consecutive_failures,
                 half_open_dispatched: 0,
                 half_open_succeeded: 0,
                 retry_after_ns: 0,
@@ -1804,26 +1790,21 @@ impl CircuitBreaker {
         }
         if tag == STATE_CLOSED {
             let window: &SlidingWindow = self.get_window();
+            let thresholds: (u64, u64) = (
+                self.get_fast_no_trip_lane_threshold(),
+                self.get_fast_no_trip_limit(),
+            );
             let (epoch, outcome): (u64, Option<(u16, Option<u64>)>) =
                 if now_ns < window.get_bucket_ns() {
                     (
                         0,
-                        window.record_failure_epoch0(
-                            generation,
-                            now_ns,
-                            self.get_fast_no_trip_lane_threshold(),
-                        ),
+                        window.record_failure_epoch0(generation, now_ns, thresholds),
                     )
                 } else {
                     let ep: u64 = window.get_fast_div().div(now_ns);
                     (
                         ep,
-                        window.record_failure_at_epoch(
-                            generation,
-                            ep,
-                            now_ns,
-                            self.get_fast_no_trip_lane_threshold(),
-                        ),
+                        window.record_failure_at_epoch(generation, ep, now_ns, thresholds),
                     )
                 };
             let Some((new_consec, fast_failures)) = outcome else {

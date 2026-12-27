@@ -182,11 +182,12 @@ pub(crate) const EAF_MONTH_BIAS: u32 = 197_913;
 /// Shifted day-of-year threshold (`>= 306`) identifying January and February without waiting for `raw_month`.
 pub(crate) const EAF_JAN_FEB_DOY_THRESHOLD: u32 = 306;
 
-/// Days between `1968-03-01` and `1970-01-01` anchoring the century-free 1970..2100 civil date fast path.
-pub(crate) const EPOCH_1968_OFFSET: u32 = 671;
+/// Folded Q32.32 per-day year-of-century slope (`4 * EAF_YEAR_OF_CENTURY_MUL`) for `1970..=2100-02-28`.
+pub(crate) const FAST_1968_STEP_Q32: u64 = EAF_YEAR_OF_CENTURY_MUL * 4;
 
-/// Base year for the century-free 4-year-cycle civil date fast path (`1968-03-01`..=`2100-02-28`).
-pub(crate) const FAST_1968_BASE_YEAR: u32 = 1_968;
+/// Folded Q32.32 epoch bias encoding `1968 << 32` plus `EAF_YEAR_OF_CENTURY_MUL * (4 * 671 + 3)`.
+pub(crate) const FAST_1968_BIAS_Q32: u64 =
+    (1_968u64 << 32) + EAF_YEAR_OF_CENTURY_MUL * (4 * 671 + 3);
 
 /// Inclusive upper bound (`2100-02-28`) where every 4-year cycle from `1968-03-01` has exactly 1,461 days.
 pub(crate) const FAST_2100_MAX_DAYS: u64 = 47_540;

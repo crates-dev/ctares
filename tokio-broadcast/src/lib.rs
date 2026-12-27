@@ -11,14 +11,18 @@ mod broadcast_map;
 
 pub use {broadcast::*, broadcast_map::*};
 
-pub(crate) use broadcast_map::{
-    current_thread_token, ensure_membarrier_registered, issue_asymmetric_writer_barrier,
-};
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) use broadcast_map::issue_asymmetric_writer_barrier;
+#[cfg(target_os = "windows")]
+pub(crate) use broadcast_map::issue_asymmetric_writer_barrier;
+pub(crate) use broadcast_map::{current_thread_token, ensure_membarrier_registered};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint16x8_t, vandq_u16, vceqq_u8, vceqzq_u8, vdupq_n_u8, vdupq_n_u16, vget_lane_u64,
-    vld1q_u8, vminvq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    uint8x16_t, uint16x8_t, vandq_u16, vceqq_u8, vceqzq_u8, vcltzq_s8, vdupq_n_u8, vdupq_n_u16,
+    vget_lane_u64, vld1q_u8, vminvq_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8,
+    vreinterpretq_u16_u8, vshrn_n_u16,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
