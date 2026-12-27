@@ -1016,6 +1016,449 @@ impl<N> MaglevHash<N> {
         }
     }
 
+    /// Executes direct-table uniform-stride `8..=16`-byte flat-buffer Maglev lookups with 4-way pipelined WyHash.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to the first key byte in the contiguous buffer.
+    /// - `[usize; 2]` - `[stride, len]` where `stride in 8..=16` and `len >= 8`.
+    /// - `u64` - Maglev lookup table size `M`.
+    /// - `*const T` - Compact lookup table pointer.
+    /// - `*const N` - Backend node slice pointer.
+    /// - `*mut Option<&N>` - Destination buffer pointer with capacity `>= len`.
+    /// - `&F` - Index decoder converting table element `T` to `usize`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of leading keys resolved into `dst`.
+    #[inline(never)]
+    unsafe fn run_flat_batch_table_uniform_wyhash_8_16<T, F>(
+        base_kp: *const u8,
+        stride_len: [usize; 2],
+        m_u64: u64,
+        tbl_ptr: *const T,
+        val_ptr: *const N,
+        dst: *mut Option<&N>,
+        decode: &F,
+    ) -> usize
+    where
+        T: Copy,
+        F: Fn(T) -> usize,
+    {
+        let stride: usize = stride_len[0];
+        let len: usize = stride_len[1];
+        let tail_off: usize = stride - 8;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let len_x: u64 = WYHASH_S0 ^ (stride as u64);
+        let b_mask: u64 = WYHASH_S0 ^ WYHASH_S2;
+        unsafe {
+            let p0: *const u8 = base_kp;
+            let p1: *const u8 = base_kp.add(stride);
+            let p2: *const u8 = base_kp.add(stride2);
+            let p3: *const u8 = base_kp.add(stride3);
+            let h0: u64 = wymix(
+                len_x,
+                wymix(
+                    read_u64_le(p0) ^ WYHASH_S1,
+                    read_u64_le(p0.add(tail_off)) ^ b_mask,
+                ),
+            );
+            let h1: u64 = wymix(
+                len_x,
+                wymix(
+                    read_u64_le(p1) ^ WYHASH_S1,
+                    read_u64_le(p1.add(tail_off)) ^ b_mask,
+                ),
+            );
+            let h2: u64 = wymix(
+                len_x,
+                wymix(
+                    read_u64_le(p2) ^ WYHASH_S1,
+                    read_u64_le(p2.add(tail_off)) ^ b_mask,
+                ),
+            );
+            let h3: u64 = wymix(
+                len_x,
+                wymix(
+                    read_u64_le(p3) ^ WYHASH_S1,
+                    read_u64_le(p3.add(tail_off)) ^ b_mask,
+                ),
+            );
+            let mut ps0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let mut ps1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let mut ps2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let mut ps3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+            let mut cur_p: *const u8 = base_kp.add(stride4);
+            let mut i: usize = 0;
+            while i + 8 <= len {
+                let n0: usize = decode(*tbl_ptr.add(ps0));
+                let n1: usize = decode(*tbl_ptr.add(ps1));
+                let n2: usize = decode(*tbl_ptr.add(ps2));
+                let n3: usize = decode(*tbl_ptr.add(ps3));
+                dst.add(i).write(Some(&*val_ptr.add(n0)));
+                dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
+                dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
+                dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
+                let q0: *const u8 = cur_p;
+                let q1: *const u8 = cur_p.add(stride);
+                let q2: *const u8 = cur_p.add(stride2);
+                let q3: *const u8 = cur_p.add(stride3);
+                cur_p = cur_p.add(stride4);
+                let nh0: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(q0) ^ WYHASH_S1,
+                        read_u64_le(q0.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh1: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(q1) ^ WYHASH_S1,
+                        read_u64_le(q1.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh2: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(q2) ^ WYHASH_S1,
+                        read_u64_le(q2.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh3: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(q3) ^ WYHASH_S1,
+                        read_u64_le(q3.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                ps0 = (((nh0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                ps1 = (((nh1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                ps2 = (((nh2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                ps3 = (((nh3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                i += 4;
+            }
+            let n0: usize = decode(*tbl_ptr.add(ps0));
+            let n1: usize = decode(*tbl_ptr.add(ps1));
+            let n2: usize = decode(*tbl_ptr.add(ps2));
+            let n3: usize = decode(*tbl_ptr.add(ps3));
+            dst.add(i).write(Some(&*val_ptr.add(n0)));
+            dst.add(i + 1).write(Some(&*val_ptr.add(n1)));
+            dst.add(i + 2).write(Some(&*val_ptr.add(n2)));
+            dst.add(i + 3).write(Some(&*val_ptr.add(n3)));
+            i + 4
+        }
+    }
+
+    /// Executes large-table prefetched uniform-stride `8..=16`-byte flat-buffer Maglev lookups with 4-way WyHash.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to the first key byte in the contiguous buffer.
+    /// - `[usize; 2]` - `[stride, len]` where `stride in 8..=16` and `len >= MAGLEV_BATCH_PREFETCH`.
+    /// - `u64` - Maglev lookup table size `M`.
+    /// - `*const T` - Compact lookup table pointer.
+    /// - `*const N` - Backend node slice pointer.
+    /// - `*mut Option<&N>` - Destination buffer pointer with capacity `>= len`.
+    /// - `&F` - Index decoder converting table element `T` to `usize`.
+    #[inline(never)]
+    unsafe fn run_flat_batch_table_prefetch_wyhash_8_16<T, F>(
+        base_kp: *const u8,
+        stride_len: [usize; 2],
+        m_u64: u64,
+        tbl_ptr: *const T,
+        val_ptr: *const N,
+        dst: *mut Option<&N>,
+        decode: &F,
+    ) where
+        T: Copy,
+        F: Fn(T) -> usize,
+    {
+        let stride: usize = stride_len[0];
+        let len: usize = stride_len[1];
+        let tail_off: usize = stride - 8;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let len_x: u64 = WYHASH_S0 ^ (stride as u64);
+        let b_mask: u64 = WYHASH_S0 ^ WYHASH_S2;
+        let mut ring: [usize; MAGLEV_BATCH_PREFETCH] = [0usize; MAGLEV_BATCH_PREFETCH];
+        let mut cur_p: *const u8 = base_kp;
+        unsafe {
+            let mut init: usize = 0;
+            while init < MAGLEV_BATCH_PREFETCH {
+                let p0: *const u8 = cur_p;
+                let p1: *const u8 = cur_p.add(stride);
+                let p2: *const u8 = cur_p.add(stride2);
+                let p3: *const u8 = cur_p.add(stride3);
+                cur_p = cur_p.add(stride4);
+                let h0: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p0) ^ WYHASH_S1,
+                        read_u64_le(p0.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let h1: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p1) ^ WYHASH_S1,
+                        read_u64_le(p1.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let h2: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p2) ^ WYHASH_S1,
+                        read_u64_le(p2.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let h3: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p3) ^ WYHASH_S1,
+                        read_u64_le(p3.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let s0: usize = (((h0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s1: usize = (((h1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s2: usize = (((h2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let s3: usize = (((h3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                ring[init] = s0;
+                ring[init + 1] = s1;
+                ring[init + 2] = s2;
+                ring[init + 3] = s3;
+                Self::prefetch_slot(tbl_ptr.add(s0));
+                Self::prefetch_slot(tbl_ptr.add(s1));
+                Self::prefetch_slot(tbl_ptr.add(s2));
+                Self::prefetch_slot(tbl_ptr.add(s3));
+                init += 4;
+            }
+            let main_end: usize = len - MAGLEV_BATCH_PREFETCH;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+                let slot0: usize = ring[r];
+                let slot1: usize = ring[r + 1];
+                let slot2: usize = ring[r + 2];
+                let slot3: usize = ring[r + 3];
+                let p0: *const u8 = cur_p;
+                let p1: *const u8 = cur_p.add(stride);
+                let p2: *const u8 = cur_p.add(stride2);
+                let p3: *const u8 = cur_p.add(stride3);
+                cur_p = cur_p.add(stride4);
+                let nh0: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p0) ^ WYHASH_S1,
+                        read_u64_le(p0.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh1: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p1) ^ WYHASH_S1,
+                        read_u64_le(p1.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh2: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p2) ^ WYHASH_S1,
+                        read_u64_le(p2.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh3: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p3) ^ WYHASH_S1,
+                        read_u64_le(p3.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let ns0: usize = (((nh0 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let ns1: usize = (((nh1 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let ns2: usize = (((nh2 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                let ns3: usize = (((nh3 as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                ring[r] = ns0;
+                ring[r + 1] = ns1;
+                ring[r + 2] = ns2;
+                ring[r + 3] = ns3;
+                Self::prefetch_slot(tbl_ptr.add(ns0));
+                Self::prefetch_slot(tbl_ptr.add(ns1));
+                Self::prefetch_slot(tbl_ptr.add(ns2));
+                Self::prefetch_slot(tbl_ptr.add(ns3));
+                dst.add(i)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot0)))));
+                dst.add(i + 1)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot1)))));
+                dst.add(i + 2)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot2)))));
+                dst.add(i + 3)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot3)))));
+                i += 4;
+            }
+            while i < main_end {
+                let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+                let slot: usize = ring[r];
+                let nh: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(cur_p) ^ WYHASH_S1,
+                        read_u64_le(cur_p.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                cur_p = cur_p.add(stride);
+                let ns: usize = (((nh as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                ring[r] = ns;
+                Self::prefetch_slot(tbl_ptr.add(ns));
+                dst.add(i)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot)))));
+                i += 1;
+            }
+            while i < len {
+                let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+                let slot: usize = ring[r];
+                dst.add(i)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot)))));
+                i += 1;
+            }
+        }
+    }
+
+    /// Executes large-table prefetched uniform-stride `17..=32`-byte flat-buffer Maglev lookups with 4-way ARMv8 `aes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to the first key byte in the contiguous buffer.
+    /// - `[usize; 2]` - `[stride, len]` where `stride in 17..=32` and `len >= MAGLEV_BATCH_PREFETCH`.
+    /// - `u32` - Maglev lookup table size `M`.
+    /// - `*const T` - Compact lookup table pointer.
+    /// - `*const N` - Backend node slice pointer.
+    /// - `*mut Option<&N>` - Destination buffer pointer with capacity `>= len`.
+    /// - `&F` - Index decoder converting table element `T` to `usize`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn run_flat_batch_table_prefetch_aes_aarch64<T, F>(
+        base_kp: *const u8,
+        stride_len: [usize; 2],
+        m_u32: u32,
+        tbl_ptr: *const T,
+        val_ptr: *const N,
+        dst: *mut Option<&N>,
+        decode: &F,
+    ) where
+        T: Copy,
+        F: Fn(T) -> usize,
+    {
+        let stride: usize = stride_len[0];
+        let len: usize = stride_len[1];
+        let tail_off: usize = stride - 16;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let m_u64: u64 = u64::from(m_u32);
+        let mut ring: [usize; MAGLEV_BATCH_PREFETCH] = [0usize; MAGLEV_BATCH_PREFETCH];
+        let mut cur_p: *const u8 = base_kp;
+        unsafe {
+            let key0: uint64x2_t = vld1q_u64(AES_HASH_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_HASH_KEY1.as_ptr());
+            let rk0: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(
+                key0,
+                vsetq_lane_u64(0, vdupq_n_u64(stride as u64), 1),
+            ));
+            let m_v2: uint32x4_t = vdupq_n_u32(m_u32);
+            let mut init: usize = 0;
+            while init < MAGLEV_BATCH_PREFETCH {
+                let p0: *const u8 = cur_p;
+                cur_p = cur_p.add(stride4);
+                let (s_lo, s_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [p0, p0.add(stride), p0.add(stride2), p0.add(stride3)],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
+                let s0: usize = (s_lo & 0xFFFF_FFFF) as usize;
+                let s1: usize = (s_lo >> 32) as usize;
+                let s2: usize = (s_hi & 0xFFFF_FFFF) as usize;
+                let s3: usize = (s_hi >> 32) as usize;
+                ring[init] = s0;
+                ring[init + 1] = s1;
+                ring[init + 2] = s2;
+                ring[init + 3] = s3;
+                Self::prefetch_slot(tbl_ptr.add(s0));
+                Self::prefetch_slot(tbl_ptr.add(s1));
+                Self::prefetch_slot(tbl_ptr.add(s2));
+                Self::prefetch_slot(tbl_ptr.add(s3));
+                init += 4;
+            }
+            let main_end: usize = len - MAGLEV_BATCH_PREFETCH;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+                let slot0: usize = ring[r];
+                let slot1: usize = ring[r + 1];
+                let slot2: usize = ring[r + 2];
+                let slot3: usize = ring[r + 3];
+                let p0: *const u8 = cur_p;
+                cur_p = cur_p.add(stride4);
+                let (ns_lo, ns_hi): (u64, u64) = Self::hash_4_slots_aes_aarch64(
+                    [p0, p0.add(stride), p0.add(stride2), p0.add(stride3)],
+                    tail_off,
+                    rk0,
+                    key1,
+                    m_v2,
+                );
+                let ns0: usize = (ns_lo & 0xFFFF_FFFF) as usize;
+                let ns1: usize = (ns_lo >> 32) as usize;
+                let ns2: usize = (ns_hi & 0xFFFF_FFFF) as usize;
+                let ns3: usize = (ns_hi >> 32) as usize;
+                ring[r] = ns0;
+                ring[r + 1] = ns1;
+                ring[r + 2] = ns2;
+                ring[r + 3] = ns3;
+                Self::prefetch_slot(tbl_ptr.add(ns0));
+                Self::prefetch_slot(tbl_ptr.add(ns1));
+                Self::prefetch_slot(tbl_ptr.add(ns2));
+                Self::prefetch_slot(tbl_ptr.add(ns3));
+                dst.add(i)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot0)))));
+                dst.add(i + 1)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot1)))));
+                dst.add(i + 2)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot2)))));
+                dst.add(i + 3)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot3)))));
+                i += 4;
+            }
+            while i < main_end {
+                let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+                let slot: usize = ring[r];
+                let a: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(cur_p), rk0));
+                let b: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(cur_p.add(tail_off)), key1));
+                cur_p = cur_p.add(stride);
+                let nh: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a, b))), 0);
+                let ns: usize = (((nh as u32 as u64).wrapping_mul(m_u64)) >> 32) as usize;
+                ring[r] = ns;
+                Self::prefetch_slot(tbl_ptr.add(ns));
+                dst.add(i)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot)))));
+                i += 1;
+            }
+            while i < len {
+                let r: usize = i & (MAGLEV_BATCH_PREFETCH - 1);
+                let slot: usize = ring[r];
+                dst.add(i)
+                    .write(Some(&*val_ptr.add(decode(*tbl_ptr.add(slot)))));
+                i += 1;
+            }
+        }
+    }
+
     /// Executes batched Maglev lookups over a contiguous CSR flat buffer `(data, offsets)` for a typed compact table `table`.
     ///
     /// # Arguments
@@ -1049,6 +1492,22 @@ impl<N> MaglevHash<N> {
         if size_of_val(table) <= MAGLEV_DIRECT_MAX_BYTES {
             let mut i: usize = 0;
             if let Some((first_start, stride)) = uniform_info
+                && len >= 8
+                && (8..=16).contains(&stride)
+            {
+                let base_kp: *const u8 = unsafe { data_ptr.add(first_start) };
+                i = unsafe {
+                    Self::run_flat_batch_table_uniform_wyhash_8_16(
+                        base_kp,
+                        [stride, len],
+                        m_u64,
+                        tbl_ptr,
+                        val_ptr,
+                        dst,
+                        &decode,
+                    )
+                };
+            } else if let Some((first_start, stride)) = uniform_info
                 && len >= 16
                 && (17..=32).contains(&stride)
             {
@@ -1199,6 +1658,40 @@ impl<N> MaglevHash<N> {
                 out.set_len(len);
             }
             return;
+        }
+        if let Some((first_start, stride)) = uniform_info {
+            if (8..=16).contains(&stride) {
+                unsafe {
+                    Self::run_flat_batch_table_prefetch_wyhash_8_16(
+                        data_ptr.add(first_start),
+                        [stride, len],
+                        m_u64,
+                        tbl_ptr,
+                        val_ptr,
+                        dst,
+                        &decode,
+                    );
+                    out.set_len(len);
+                }
+                return;
+            }
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_feature = "aes", target_os = "macos"))]
+            if (17..=32).contains(&stride) {
+                unsafe {
+                    Self::run_flat_batch_table_prefetch_aes_aarch64(
+                        data_ptr.add(first_start),
+                        [stride, len],
+                        table_size as u32,
+                        tbl_ptr,
+                        val_ptr,
+                        dst,
+                        &decode,
+                    );
+                    out.set_len(len);
+                }
+                return;
+            }
         }
         let mut ring: [usize; MAGLEV_BATCH_PREFETCH] = [0usize; MAGLEV_BATCH_PREFETCH];
         let mut init: usize = 0;

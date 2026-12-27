@@ -1,6 +1,18 @@
 /// Approximate per-entry overhead in bytes for `BTreeMap` storage accounting.
 pub(crate) const BTREE_ENTRY_OVERHEAD: usize = 24;
 
+/// Maximum episode identifier indexed in the dense `episode_meta` side-table.
+pub(crate) const EPISODE_META_MAX_ID: usize = 262_144;
+
+/// Bit mask extracting the 16-bit pattern active-bit count from a packed `episode_meta` word.
+pub(crate) const EPISODE_PAT_LEN_MASK: u32 = 0xFFFF;
+
+/// Bit flag in `episode_meta` indicating that the episode stores a non-empty context SDR.
+pub(crate) const EPISODE_HAS_CTX_FLAG: u32 = 1u32 << 16;
+
+/// Bit flag in `episode_meta` marking an occupied live episode slot (supports empty patterns safely).
+pub(crate) const EPISODE_LIVE_FLAG: u32 = 1u32 << 17;
+
 /// Maximum lazy-heap size multiplier relative to live episodes before compaction.
 pub(crate) const HEAP_COMPACT_FACTOR: usize = 4;
 

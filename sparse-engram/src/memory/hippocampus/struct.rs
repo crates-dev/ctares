@@ -21,6 +21,10 @@ pub struct Hippocampus {
     #[get(pub(crate))]
     #[get_mut(pub(crate))]
     pub(crate) episodes: BTreeMap<u32, Episode>,
+    /// Compact dense per-episode metadata (`live | has_ctx | pattern_len`) avoiding `BTreeMap` lookups on recall.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    pub(crate) episode_meta: Vec<u32>,
     /// Derived inverted posting-list index over episode `pattern` SDRs.
     #[get(pub(crate))]
     #[get_mut(pub(crate))]

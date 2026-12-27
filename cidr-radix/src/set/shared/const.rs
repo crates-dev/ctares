@@ -184,6 +184,12 @@ pub(crate) const TBM_DIR_L32_TAG: u64 = TBM_DIR_EXT_FLAG | TBM_DIR_LEAF_FLAG;
 /// Flag on a `TBM_DIR_L32_TAG` entry selecting a flat 65536-entry `/32` table (`1`) vs a compressed single-`/24` jump (`0`).
 pub(crate) const TBM_DIR_L32_FLAT_FLAG: u64 = 1u64 << 60;
 
+/// Combined tag matching a flat 65536-entry `/32` or `/48` directory entry (`TBM_DIR_L32_TAG | TBM_DIR_L32_FLAT_FLAG`).
+pub(crate) const TBM_DIR_L32_FLAT_TAG: u64 = TBM_DIR_L32_TAG | TBM_DIR_L32_FLAT_FLAG;
+
+/// Bitmask isolating the 3-bit directory tag plus `TBM_DIR_L32_FLAT_FLAG` (`bits 63..60`).
+pub(crate) const TBM_DIR_L32_FLAT_MASK: u64 = TBM_DIR_TAG_MASK | TBM_DIR_L32_FLAT_FLAG;
+
 /// Flag on a 64-bit IPv6 `TBM_DIR_LEAF_TAG` entry indicating a single full-128-bit route stored in [`TbmLeaf`].
 pub(crate) const TBM_V6_LEAF_FULL128_FLAG: u64 = 1u64 << 60;
 
@@ -318,6 +324,9 @@ pub(crate) const TBM_V4_L2_MIN_CHILDREN: u32 = 2;
 
 /// Minimum nibble children at depth 16 or depth 24 required to promote a dense IPv6 bucket into a 256-entry direct sub-table.
 pub(crate) const TBM_V6_L2_MIN_CHILDREN: u32 = 2;
+
+/// Minimum nibble children at depth 32 required to promote a dense multi-`/40` IPv6 `/32` block into a flat 65536-entry `/48` direct table.
+pub(crate) const TBM_V6_L48_FLAT_MIN_CHILDREN: u32 = 4;
 
 /// Bit position of the highest valid bit in a 16-bit internal Tree-Bitmap word.
 pub(crate) const TBM_BITMAP_TOP_BIT: u32 = 15;

@@ -85,6 +85,18 @@ pub(crate) const TOML_INLINE_TABLE_OPEN: &str = "{ ";
 /// Taplo inline table closing delimiter with space (` }`).
 pub(crate) const TOML_INLINE_TABLE_CLOSE: &str = " }";
 
+/// Taplo 4-space indentation prefix for multi-line array elements.
+pub(crate) const TOML_INDENT_4: &str = "    ";
+
+/// Taplo multi-line array opening suffix (` = [\n`).
+pub(crate) const TOML_MULTILINE_ARRAY_OPEN: &str = " = [\n";
+
+/// Taplo multi-line array element trailing comma and newline (`,\n`).
+pub(crate) const TOML_MULTILINE_ITEM_END: &str = ",\n";
+
+/// Taplo multi-line array closing bracket and newline (`]\n`).
+pub(crate) const TOML_MULTILINE_ARRAY_CLOSE: &str = "]\n";
+
 /// 256-byte lookup table marking valid unquoted TOML bare key bytes (`A-Za-z0-9_-`).
 pub(crate) const TOML_BARE_KEY_LUT: [u8; 256] = {
     let mut lut: [u8; 256] = [0; 256];

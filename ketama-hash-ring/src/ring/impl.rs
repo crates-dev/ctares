@@ -3445,6 +3445,193 @@ impl<N> ConsistentHashRing<N> {
         k
     }
 
+    /// Fuses 4-way portable WyHash hashing, 32-ahead `radix_inline` prefetching, and direct resolution for uniform-stride `8..=16`-byte flat buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Non-empty ring with populated `radix_inline`.
+    /// - `*const u8` - Pointer to the first key byte in the contiguous buffer.
+    /// - `usize` - Uniform key byte stride (`8..=16`).
+    /// - `usize` - Number of keys to resolve.
+    /// - `*mut Option<&'a N>` - Destination pointer with capacity `>= len`.
+    #[inline(never)]
+    unsafe fn resolve_inline_flat_wyhash_8_16<'a>(
+        &'a self,
+        mut cur_p: *const u8,
+        stride: usize,
+        len: usize,
+        dst: *mut Option<&'a N>,
+    ) {
+        let Self {
+            values,
+            ring_packed32,
+            radix_inline,
+            radix_shift,
+            ..
+        } = self;
+        let inl_ptr: *const u32 = radix_inline.as_ptr();
+        let p32_ptr: *const u32 = ring_packed32.as_ptr();
+        let val_ptr: *const N = values.as_ptr();
+        let rshift: u32 = *radix_shift;
+        let k6_shift: u32 = rshift - INLINE32_KEY_BITS;
+        let k20_shift: u32 = rshift - PACKED32_KEY_BITS;
+        let tail_off: usize = stride - 8;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let len_x: u64 = WYHASH_S0 ^ (stride as u64);
+        let b_mask: u64 = WYHASH_S0 ^ WYHASH_S2;
+        let pf_dist: usize = RING_BATCH_BUCKET_PREFETCH;
+        let mut ring_h: [u64; RING_BATCH_BUCKET_PREFETCH] = [0u64; RING_BATCH_BUCKET_PREFETCH];
+        unsafe {
+            let warm_target: usize = len.min(pf_dist);
+            let mut hashed: usize = 0;
+            while hashed + 4 <= warm_target {
+                let p0: *const u8 = cur_p;
+                let p1: *const u8 = cur_p.add(stride);
+                let p2: *const u8 = cur_p.add(stride2);
+                let p3: *const u8 = cur_p.add(stride3);
+                cur_p = cur_p.add(stride4);
+                let h0: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p0) ^ WYHASH_S1,
+                        read_u64_le(p0.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let h1: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p1) ^ WYHASH_S1,
+                        read_u64_le(p1.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let h2: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p2) ^ WYHASH_S1,
+                        read_u64_le(p2.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let h3: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p3) ^ WYHASH_S1,
+                        read_u64_le(p3.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                Self::prefetch_l1(inl_ptr.add((h0 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h1 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h2 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((h3 >> rshift) as usize));
+                *ring_h.get_unchecked_mut(hashed) = h0;
+                *ring_h.get_unchecked_mut(hashed + 1) = h1;
+                *ring_h.get_unchecked_mut(hashed + 2) = h2;
+                *ring_h.get_unchecked_mut(hashed + 3) = h3;
+                hashed += 4;
+            }
+            let mut i: usize = 0;
+            let main_end: usize = len.saturating_sub(pf_dist);
+            while i + 4 <= main_end {
+                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                let qh0: u64 = *ring_h.get_unchecked(slot);
+                let qh1: u64 = *ring_h.get_unchecked(slot + 1);
+                let qh2: u64 = *ring_h.get_unchecked(slot + 2);
+                let qh3: u64 = *ring_h.get_unchecked(slot + 3);
+                let p0: *const u8 = cur_p;
+                let p1: *const u8 = cur_p.add(stride);
+                let p2: *const u8 = cur_p.add(stride2);
+                let p3: *const u8 = cur_p.add(stride3);
+                cur_p = cur_p.add(stride4);
+                let nh0: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p0) ^ WYHASH_S1,
+                        read_u64_le(p0.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh1: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p1) ^ WYHASH_S1,
+                        read_u64_le(p1.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh2: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p2) ^ WYHASH_S1,
+                        read_u64_le(p2.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                let nh3: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(p3) ^ WYHASH_S1,
+                        read_u64_le(p3.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                Self::prefetch_l1(inl_ptr.add((nh0 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((nh1 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((nh2 >> rshift) as usize));
+                Self::prefetch_l1(inl_ptr.add((nh3 >> rshift) as usize));
+                *ring_h.get_unchecked_mut(slot) = nh0;
+                *ring_h.get_unchecked_mut(slot + 1) = nh1;
+                *ring_h.get_unchecked_mut(slot + 2) = nh2;
+                *ring_h.get_unchecked_mut(slot + 3) = nh3;
+                let e0: u32 = *inl_ptr.add((qh0 >> rshift) as usize);
+                let e1: u32 = *inl_ptr.add((qh1 >> rshift) as usize);
+                let e2: u32 = *inl_ptr.add((qh2 >> rshift) as usize);
+                let e3: u32 = *inl_ptr.add((qh3 >> rshift) as usize);
+                self.write_quad_inline(
+                    [qh0, qh1, qh2, qh3],
+                    [e0, e1, e2, e3],
+                    (k6_shift, k20_shift),
+                    p32_ptr,
+                    val_ptr,
+                    dst.add(i),
+                );
+                i += 4;
+                hashed += 4;
+            }
+            while i + 4 <= hashed {
+                let slot: usize = i & (RING_BATCH_BUCKET_PREFETCH - 1);
+                let qh0: u64 = *ring_h.get_unchecked(slot);
+                let qh1: u64 = *ring_h.get_unchecked(slot + 1);
+                let qh2: u64 = *ring_h.get_unchecked(slot + 2);
+                let qh3: u64 = *ring_h.get_unchecked(slot + 3);
+                let e0: u32 = *inl_ptr.add((qh0 >> rshift) as usize);
+                let e1: u32 = *inl_ptr.add((qh1 >> rshift) as usize);
+                let e2: u32 = *inl_ptr.add((qh2 >> rshift) as usize);
+                let e3: u32 = *inl_ptr.add((qh3 >> rshift) as usize);
+                self.write_quad_inline(
+                    [qh0, qh1, qh2, qh3],
+                    [e0, e1, e2, e3],
+                    (k6_shift, k20_shift),
+                    p32_ptr,
+                    val_ptr,
+                    dst.add(i),
+                );
+                i += 4;
+            }
+            while i < len {
+                let qh: u64 = wymix(
+                    len_x,
+                    wymix(
+                        read_u64_le(cur_p) ^ WYHASH_S1,
+                        read_u64_le(cur_p.add(tail_off)) ^ b_mask,
+                    ),
+                );
+                cur_p = cur_p.add(stride);
+                let e: u32 = *inl_ptr.add((qh >> rshift) as usize);
+                dst.add(i).write(Some(
+                    self.resolve_inline_entry(qh, e, k6_shift, k20_shift, p32_ptr, val_ptr),
+                ));
+                i += 1;
+            }
+        }
+    }
+
     /// Resolves primary physical nodes for a contiguous flat-buffer batch of keys into reusable `out` without scattered `&[u8]` pointer chasing.
     ///
     /// # Arguments
@@ -3483,6 +3670,21 @@ impl<N> ConsistentHashRing<N> {
         let rshift: u32 = *radix_shift;
         let data_ptr: *const u8 = data.as_ptr();
         let off_ptr: *const u32 = offsets.as_ptr();
+        if has_inline
+            && let Some((first_start, stride)) = uniform_info
+            && (8..=16).contains(&stride)
+        {
+            unsafe {
+                self.resolve_inline_flat_wyhash_8_16(
+                    data_ptr.add(first_start),
+                    stride,
+                    len,
+                    out.as_mut_ptr(),
+                );
+                out.set_len(len);
+            }
+            return;
+        }
         #[cfg(target_arch = "aarch64")]
         #[cfg(any(target_feature = "aes", target_os = "macos"))]
         if has_inline

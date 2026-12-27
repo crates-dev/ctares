@@ -622,6 +622,163 @@ fn is_canonical_toml_kv_line(line: &[u8], key_end: usize) -> bool {
     validate_toml_canonical_value(line, &mut pos, true) && pos == len
 }
 
+/// Parses and formats (or validates in-place) a multi-line TOML primitive array starting at `open_next_start`.
+///
+/// Matches Taplo 0.7.0 `array_auto_collapse = true`, `array_trailing_comma = true`, and 4-space indentation
+/// bit-for-bit, advancing `clean_run_end` without allocating when the multi-line array is already canonical.
+///
+/// # Arguments
+///
+/// - `&str` - Full TOML source text.
+/// - `&[u8]` - Raw source bytes.
+/// - `(usize, usize, usize, bool)` - `(trim_start, key_end, open_next_start, open_is_canonical)`.
+/// - `&mut String` - Output buffer allocated lazily on first rewrite.
+/// - `&mut usize` - Start byte of the current canonical clean run.
+/// - `&mut usize` - End byte of the current canonical clean run.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Next byte offset after the closing `]` line, or `None` to fall back to `tidy`.
+fn handle_toml_multiline_array(
+    input: &str,
+    bytes: &[u8],
+    header: (usize, usize, usize, bool),
+    out: &mut String,
+    clean_run_start: &mut usize,
+    clean_run_end: &mut usize,
+) -> Option<usize> {
+    let (trim_start, key_end, open_next_start, open_is_canonical): (usize, usize, usize, bool) =
+        header;
+    let total_len: usize = bytes.len();
+    let mut cursor: usize = open_next_start;
+    let mut all_canonical: bool = open_is_canonical;
+    let mut stack_items: [(usize, usize); 64] = [(0, 0); 64];
+    let mut stack_len: usize = 0;
+    let mut overflow_items: Vec<(usize, usize)> = Vec::new();
+    let mut total_item_bytes: usize = 0;
+    let mut missing_prev_comma: bool = false;
+    while cursor < total_len {
+        let item_line_end: usize = find_byte_simd(bytes, cursor, TOML_BYTE_LF);
+        let item_has_lf: bool = item_line_end < total_len;
+        let item_next: usize = if item_has_lf {
+            item_line_end + 1
+        } else {
+            total_len
+        };
+        let mut s: usize = cursor;
+        while s < item_line_end && bytes[s] == TOML_BYTE_SPACE {
+            s += 1;
+        }
+        let mut e: usize = item_line_end;
+        while e > s && bytes[e - 1] == TOML_BYTE_SPACE {
+            e -= 1;
+        }
+        if s == e {
+            return None;
+        }
+        if e - s == 1 && bytes[s] == TOML_BYTE_RBRACKET {
+            let item_count: usize = if overflow_items.is_empty() {
+                stack_len
+            } else {
+                overflow_items.len()
+            };
+            if item_count == 0 {
+                return None;
+            }
+            let close_canonical: bool = item_has_lf && s == cursor && e == item_line_end;
+            let collapsed_len: usize = key_end + 5 + total_item_bytes + 2 * (item_count - 1);
+            if collapsed_len > VSCODE_TOML_COLUMN_WIDTH {
+                if all_canonical && close_canonical {
+                    *clean_run_end = item_next;
+                    return Some(item_next);
+                }
+                if out.is_empty() {
+                    out.reserve(total_len + 32);
+                }
+                if *clean_run_end > *clean_run_start {
+                    out.push_str(&input[*clean_run_start..*clean_run_end]);
+                }
+                out.push_str(&input[trim_start..trim_start + key_end]);
+                out.push_str(TOML_MULTILINE_ARRAY_OPEN);
+                let slice: &[(usize, usize)] = if overflow_items.is_empty() {
+                    &stack_items[..stack_len]
+                } else {
+                    overflow_items.as_slice()
+                };
+                for &(is, ie) in slice {
+                    out.push_str(TOML_INDENT_4);
+                    out.push_str(&input[is..ie]);
+                    out.push_str(TOML_MULTILINE_ITEM_END);
+                }
+                out.push_str(TOML_MULTILINE_ARRAY_CLOSE);
+            } else {
+                if out.is_empty() {
+                    out.reserve(total_len + 32);
+                }
+                if *clean_run_end > *clean_run_start {
+                    out.push_str(&input[*clean_run_start..*clean_run_end]);
+                }
+                out.push_str(&input[trim_start..trim_start + key_end]);
+                out.push_str(TOML_EQ_SEP);
+                out.push('[');
+                for (idx, &(is, ie)) in stack_items[..stack_len].iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(TOML_COMMA_SEP);
+                    }
+                    out.push_str(&input[is..ie]);
+                }
+                out.push(']');
+                out.push(TEXT_LF);
+            }
+            *clean_run_start = item_next;
+            *clean_run_end = item_next;
+            return Some(item_next);
+        }
+        if missing_prev_comma {
+            return None;
+        }
+        let sub: &[u8] = &bytes[s..e];
+        let mut p: usize = 0;
+        if !validate_toml_fast_primitive(sub, &mut p) {
+            return None;
+        }
+        let val_len: usize = p;
+        if val_len + TOML_INDENT_4.len() + 1 > VSCODE_TOML_COLUMN_WIDTH {
+            return None;
+        }
+        let prim_end_abs: usize = s + val_len;
+        let has_comma_tight: bool = p + 1 == sub.len() && sub[p] == TOML_BYTE_COMMA;
+        if has_comma_tight {
+            if !(s - cursor == TOML_INDENT_4.len() && e == item_line_end) {
+                all_canonical = false;
+            }
+        } else {
+            all_canonical = false;
+            skip_toml_spaces(sub, &mut p);
+            if p == sub.len() {
+                missing_prev_comma = true;
+            } else if sub[p] == TOML_BYTE_COMMA && p + 1 == sub.len() {
+                missing_prev_comma = false;
+            } else {
+                return None;
+            }
+        }
+        if overflow_items.is_empty() && stack_len < stack_items.len() {
+            stack_items[stack_len] = (s, prim_end_abs);
+            stack_len += 1;
+        } else {
+            if overflow_items.is_empty() {
+                overflow_items.reserve(stack_len + 16);
+                overflow_items.extend_from_slice(&stack_items[..stack_len]);
+            }
+            overflow_items.push((s, prim_end_abs));
+        }
+        total_item_bytes += val_len;
+        cursor = item_next;
+    }
+    None
+}
+
 /// Attempts zero-CST Taplo 0.7.0 formatting for clean ASCII TOML, returning `Cow::Borrowed` with zero allocation when already canonical.
 ///
 /// # Arguments
@@ -756,6 +913,28 @@ pub(crate) fn try_format_toml_fast_cow<'a>(input: &'a str) -> Option<Cow<'a, str
             line_start = next_start;
             continue;
         }
+        let key_end: usize = pos;
+        skip_toml_spaces(line_bytes, &mut pos);
+        if pos >= line_bytes.len() || line_bytes[pos] != TOML_BYTE_EQ {
+            return None;
+        }
+        pos += 1;
+        skip_toml_spaces(line_bytes, &mut pos);
+        if pos + 1 == line_bytes.len() && line_bytes[pos] == TOML_BYTE_LBRACKET {
+            let open_canonical: bool = is_untrimmed_with_lf
+                && key_end + 4 == line_bytes.len()
+                && line_bytes[key_end] == TOML_BYTE_SPACE
+                && line_bytes[key_end + 1] == TOML_BYTE_EQ;
+            line_start = handle_toml_multiline_array(
+                input,
+                bytes,
+                (trim_start, key_end, next_start, open_canonical),
+                &mut out,
+                &mut clean_run_start,
+                &mut clean_run_end,
+            )?;
+            continue;
+        }
         if out.is_empty() {
             out.reserve(total_len + 32);
         }
@@ -763,13 +942,7 @@ pub(crate) fn try_format_toml_fast_cow<'a>(input: &'a str) -> Option<Cow<'a, str
             out.push_str(&input[clean_run_start..clean_run_end]);
         }
         let out_line_start: usize = out.len();
-        out.push_str(&line_str[..pos]);
-        skip_toml_spaces(line_bytes, &mut pos);
-        if pos >= line_bytes.len() || line_bytes[pos] != TOML_BYTE_EQ {
-            return None;
-        }
-        pos += 1;
-        skip_toml_spaces(line_bytes, &mut pos);
+        out.push_str(&line_str[..key_end]);
         out.push_str(TOML_EQ_SEP);
         if !write_toml_fast_value(line_str, line_bytes, &mut pos, true, &mut out) {
             return None;
