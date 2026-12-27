@@ -1089,3 +1089,35 @@ fn test_split_by_bytes_unaligned_prealloc_and_chars_ascii_small_r75() {
     Utf8Chunker::split_by_chars_into(&mixed_260_ascii, 270, &mut fresh);
     assert_eq!(fresh.concat(), mixed_260_ascii);
 }
+
+#[test]
+fn test_split_chars_periodic_utf8_all_widths_and_phases_r80() {
+    let mut out: Vec<&str> = Vec::new();
+    let samples: [String; 8] = [
+        format!("é{}", "a".repeat(192)),
+        "é".repeat(128),
+        format!("a{}", "é".repeat(128)),
+        "汉".repeat(128),
+        "😀".repeat(96),
+        format!("a{}", "😀".repeat(96)),
+        format!("aa{}", "😀".repeat(96)),
+        format!("aaa{}", "😀".repeat(96)),
+    ];
+    for sample in &samples {
+        for &max_chars in &[2usize, 3, 5, 8, 25, 40] {
+            Utf8Chunker::split_by_chars_into(sample, max_chars, &mut out);
+            assert_eq!(out.concat(), *sample);
+            let mut total_chars: usize = 0;
+            for (idx, chunk) in out.iter().enumerate() {
+                let c: usize = chunk.chars().count();
+                if idx + 1 < out.len() {
+                    assert_eq!(c, max_chars);
+                } else {
+                    assert!(c >= 1 && c <= max_chars);
+                }
+                total_chars += c;
+            }
+            assert_eq!(total_chars, sample.chars().count());
+        }
+    }
+}

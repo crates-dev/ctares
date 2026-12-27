@@ -535,16 +535,33 @@ impl<'a> EnvView<'a> {
 
     /// Materializes all entries into an owned `BTreeMap<String, String>`.
     ///
+    /// Deduplicates via the lazy index when duplicate keys were observed so overwritten entries
+    /// do not allocate throwaway strings or perform redundant tree insertions.
+    ///
     /// # Returns
     ///
     /// - `BTreeMap<String, String>` - Ordered map of all parsed key-value pairs.
     pub fn to_btree_map(&self) -> BTreeMap<String, String> {
         let Self {
-            source, entries, ..
+            source,
+            entries,
+            possible_dups,
+            ..
         } = self;
+        let slice: &[EnvEntry] = if *possible_dups {
+            let idx: &LazyIndex = self.get_or_init_index();
+            match &idx.dedup_entries {
+                Some(dedup) => dedup.as_slice(),
+                None => entries.as_slice(),
+            }
+        } else {
+            entries.as_slice()
+        };
         let mut map: BTreeMap<String, String> = BTreeMap::new();
-        for entry in entries.as_slice() {
-            let k: String = source[entry.key_start as usize..entry.key_end as usize].to_owned();
+        for entry in slice {
+            let k: String =
+                unsafe { source.get_unchecked(entry.key_start as usize..entry.key_end as usize) }
+                    .to_owned();
             let v: String = self
                 .slice_value(entry.val_start as usize, entry.val_end as usize)
                 .to_owned();

@@ -127,3 +127,33 @@ fn test_nested_json_block_skip_and_empty_mask_r75() {
         (None, None)
     );
 }
+
+#[test]
+fn test_form_params_prefix_sort_and_slow_stack_sort_r80() {
+    let small: FormParams = FormParams::new()
+        .with("metadata[beta]".to_owned(), "2".to_owned())
+        .with("metadata[alpha]".to_owned(), "1".to_owned())
+        .with("b".to_owned(), "vb".to_owned())
+        .with("a".to_owned(), "va".to_owned());
+    let mut out: String = String::new();
+    small.encode_into(&mut out);
+    assert_eq!(out, "a=va&b=vb&metadata%5Balpha%5D=1&metadata%5Bbeta%5D=2");
+    assert_eq!(small.encode(), out);
+    let long_val: String = "v".repeat(120);
+    let wide_unsorted: FormParams = FormParams::new()
+        .with("metadata[zeta]".to_owned(), long_val.clone())
+        .with("metadata[alpha]".to_owned(), long_val.clone())
+        .with("currency".to_owned(), "usd".to_owned())
+        .with("amount".to_owned(), "1000".to_owned());
+    wide_unsorted.encode_into(&mut out);
+    assert_eq!(wide_unsorted.encode(), out);
+    let mut many: FormParams = FormParams::new();
+    let mut i: usize = 20;
+    while i > 0 {
+        i -= 1;
+        many.set(format!("field_{i:02}"), format!("val_{i:02}"));
+    }
+    many.encode_into(&mut out);
+    assert_eq!(many.encode(), out);
+    assert!(out.starts_with("field_00=val_00&field_01=val_01"));
+}

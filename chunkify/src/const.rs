@@ -91,6 +91,51 @@ pub(crate) const SELECT_BYTE_BIT_LUT: [[u8; 8]; 256] = {
 /// Signed threshold (`-64`) separating UTF-8 leading bytes (`>= -64`) from continuation bytes (`< -64`).
 pub(crate) const UTF8_LEAD_MIN_I8: i8 = -64;
 
+/// 64-byte lead-byte bitmask for uniform 2-byte UTF-8 aligned at phase 0 (`0, 2, ..., 62`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_2B_P0: u64 = 0x5555_5555_5555_5555;
+
+/// 64-byte lead-byte bitmask for uniform 2-byte UTF-8 aligned at phase 1 (`1, 3, ..., 63`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_2B_P1: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+
+/// 64-byte lead-byte bitmask for uniform 3-byte UTF-8 aligned at phase 0 (`0, 3, ..., 63`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_3B_P0: u64 = 0x9249_2492_4924_9249;
+
+/// 64-byte lead-byte bitmask for uniform 3-byte UTF-8 aligned at phase 1 (`1, 4, ..., 61`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_3B_P1: u64 = 0x2492_4924_9249_2492;
+
+/// 64-byte lead-byte bitmask for uniform 3-byte UTF-8 aligned at phase 2 (`2, 5, ..., 62`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_3B_P2: u64 = 0x4924_9249_2492_4924;
+
+/// 64-byte lead-byte bitmask for uniform 4-byte UTF-8 aligned at phase 0 (`0, 4, ..., 60`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_4B_P0: u64 = 0x1111_1111_1111_1111;
+
+/// 64-byte lead-byte bitmask for uniform 4-byte UTF-8 aligned at phase 1 (`1, 5, ..., 61`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_4B_P1: u64 = 0x2222_2222_2222_2222;
+
+/// 64-byte lead-byte bitmask for uniform 4-byte UTF-8 aligned at phase 2 (`2, 6, ..., 62`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_4B_P2: u64 = 0x4444_4444_4444_4444;
+
+/// 64-byte lead-byte bitmask for uniform 4-byte UTF-8 aligned at phase 3 (`3, 7, ..., 63`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const UTF8_MASK_4B_P3: u64 = 0x8888_8888_8888_8888;
+
 /// Maximum 64-byte unrolled iterations accumulated per `u8` NEON lane before horizontal reduction.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const UTF8_NEON_ACC_BATCH: usize = 255 * 64;

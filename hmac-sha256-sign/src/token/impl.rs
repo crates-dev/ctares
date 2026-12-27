@@ -107,9 +107,8 @@ impl SignedTokenCodec {
             copy_nonoverlapping(exp_bytes.as_ptr(), base_ptr.add(payload_len + 1), exp_len);
             let signed_len: usize = payload_len + 1 + exp_len;
             let signed_slice: &[u8] = slice::from_raw_parts(base_ptr.cast_const(), signed_len);
-            let tag: [u8; SHA256_DIGEST_LEN] = key.sign(signed_slice);
             *base_ptr.add(signed_len) = TOKEN_DOT_BYTE;
-            base64url_encode_32_raw(&tag, base_ptr.add(signed_len + 1));
+            key.sign_base64url_raw_64(signed_slice, base_ptr.add(signed_len + 1));
             out.set_len(signed_len + 1 + 43);
         }
     }
@@ -130,9 +129,10 @@ impl SignedTokenCodec {
         let exp_bytes: &[u8] = Self::format_u64_stack(expires_at_secs, &mut exp_buf);
         let payload_b64_len: usize = base64url_encoded_len(payload.len());
         let total_len: usize = payload_b64_len + 1 + exp_bytes.len() + 1 + 43;
+        let need_cap: usize = total_len + 21;
         let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
-        if out.capacity() < total_len {
-            out.reserve_exact(total_len);
+        if out.capacity() < need_cap {
+            out.reserve_exact(need_cap);
         }
         self.write_signed_token(payload, exp_bytes, out);
     }
@@ -153,7 +153,7 @@ impl SignedTokenCodec {
         let exp_bytes: &[u8] = Self::format_u64_stack(expires_at_secs, &mut exp_buf);
         let payload_b64_len: usize = base64url_encoded_len(payload.len());
         let total_len: usize = payload_b64_len + 1 + exp_bytes.len() + 1 + 43;
-        let mut out: Vec<u8> = Vec::with_capacity(total_len);
+        let mut out: Vec<u8> = Vec::with_capacity(total_len + 21);
         self.write_signed_token(payload, exp_bytes, &mut out);
         // SAFETY: Base64url alphabet, ASCII decimal digits, and `.` are all valid UTF-8.
         unsafe { String::from_utf8_unchecked(out) }
@@ -206,16 +206,21 @@ impl SignedTokenCodec {
         let signed_bytes: &[u8] = unsafe { bytes.get_unchecked(..dot2) };
         let sig_b64: &[u8] = unsafe { bytes.get_unchecked(dot2 + 1..) };
         let sig_bytes: [u8; SHA256_DIGEST_LEN] = base64url_decode_32(sig_b64)?;
-        let mut dot1: usize = dot2;
-        loop {
-            if dot1 == 0 {
-                return None;
-            }
-            dot1 -= 1;
-            if unsafe { *signed_bytes.get_unchecked(dot1) } == TOKEN_DOT_BYTE {
-                break;
-            }
-        }
+        let dot1: usize =
+            if dot2 >= 11 && unsafe { *signed_bytes.get_unchecked(dot2 - 11) } == TOKEN_DOT_BYTE {
+                dot2 - 11
+            } else {
+                let mut p: usize = dot2;
+                loop {
+                    if p == 0 {
+                        return None;
+                    }
+                    p -= 1;
+                    if unsafe { *signed_bytes.get_unchecked(p) } == TOKEN_DOT_BYTE {
+                        break p;
+                    }
+                }
+            };
         let exp_bytes: &[u8] = unsafe { signed_bytes.get_unchecked(dot1 + 1..) };
         let authenticated: bool = HmacSha256Key::verify_any_keys(keys, signed_bytes, &sig_bytes);
         if !authenticated {

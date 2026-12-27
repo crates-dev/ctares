@@ -1188,6 +1188,81 @@ impl FormParams {
         Ok(self)
     }
 
+    /// Packs the first up to 8 bytes of `key` into a big-endian `u64` prefix for single-instruction comparison.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Field key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Big-endian prefix word padded with trailing zeros.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn key_prefix_u64_be(key: &[u8]) -> u64 {
+        let len: usize = key.len();
+        if len >= 8 {
+            return u64::from_be(unsafe { read_unaligned(key.as_ptr().cast::<u64>()) });
+        }
+        let mut buf: [u8; 8] = [0u8; 8];
+        unsafe {
+            copy_nonoverlapping(key.as_ptr(), buf.as_mut_ptr(), len);
+        }
+        u64::from_be_bytes(buf)
+    }
+
+    /// Computes sorted field index order in `order[..fields.len()]` using pre-extracted big-endian `u64` key prefixes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[FormField]` - Unsorted slice of at most `STACK_SORT_LIMIT` fields.
+    /// - `&mut [u8; STACK_SORT_LIMIT]` - Output buffer receiving sorted field indices.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn sort_field_order_stack(fields: &[FormField], order: &mut [u8; STACK_SORT_LIMIT]) {
+        let count: usize = fields.len();
+        let mut entries: [(u64, u8); STACK_SORT_LIMIT] = [(0u64, 0u8); STACK_SORT_LIMIT];
+        let mut k: usize = 0;
+        while k < count {
+            entries[k] = (
+                Self::key_prefix_u64_be(unsafe { fields.get_unchecked(k) }.get_key().as_bytes()),
+                k as u8,
+            );
+            k += 1;
+        }
+        let mut i: usize = 1;
+        while i < count {
+            let cur: (u64, u8) = entries[i];
+            let cur_key: &[u8] = unsafe { fields.get_unchecked(cur.1 as usize) }
+                .get_key()
+                .as_bytes();
+            let mut j: usize = i;
+            while j > 0 {
+                let prev: (u64, u8) = entries[j - 1];
+                let gt: bool = if prev.0 != cur.0 {
+                    prev.0 > cur.0
+                } else {
+                    unsafe { fields.get_unchecked(prev.1 as usize) }
+                        .get_key()
+                        .as_bytes()
+                        > cur_key
+                };
+                if !gt {
+                    break;
+                }
+                entries[j] = prev;
+                j -= 1;
+            }
+            entries[j] = cur;
+            i += 1;
+        }
+        let mut out_i: usize = 0;
+        while out_i < count {
+            order[out_i] = entries[out_i].1;
+            out_i += 1;
+        }
+    }
+
     /// Encodes one `key=value` pair directly at `dst` and returns bytes written.
     ///
     /// # Arguments
@@ -1258,6 +1333,37 @@ impl FormParams {
                         pos += 1;
                     }
                     let f: &FormField = fields.get_unchecked(idx);
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    {
+                        let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                            f.get_key().as_bytes(),
+                            base.add(pos),
+                            neon_consts,
+                        );
+                        *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                        let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                            f.get_value().as_bytes(),
+                            base.add(pos + k_len + 1),
+                            neon_consts,
+                        );
+                        pos += k_len + 1 + v_len;
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                    {
+                        pos += Self::write_encoded_field_raw(f, base.add(pos));
+                    }
+                    idx += 1;
+                }
+            } else if count <= STACK_SORT_LIMIT {
+                let mut order: [u8; STACK_SORT_LIMIT] = [0u8; STACK_SORT_LIMIT];
+                Self::sort_field_order_stack(fields, &mut order);
+                let mut idx: usize = 0;
+                while idx < count {
+                    if idx > 0 {
+                        *base.add(pos) = FORM_PAIR_BYTE;
+                        pos += 1;
+                    }
+                    let f: &FormField = fields.get_unchecked(order[idx] as usize);
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     {
                         let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
@@ -1400,25 +1506,7 @@ impl FormParams {
                     }
                 } else {
                     let mut order: [u8; STACK_SORT_LIMIT] = [0u8; STACK_SORT_LIMIT];
-                    let mut k: usize = 0;
-                    while k < count {
-                        order[k] = k as u8;
-                        k += 1;
-                    }
-                    let mut i: usize = 1;
-                    while i < count {
-                        let current: u8 = order[i];
-                        let current_key: &[u8] = fields[current as usize].get_key().as_bytes();
-                        let mut j: usize = i;
-                        while j > 0
-                            && fields[order[j - 1] as usize].get_key().as_bytes() > current_key
-                        {
-                            order[j] = order[j - 1];
-                            j -= 1;
-                        }
-                        order[j] = current;
-                        i += 1;
-                    }
+                    Self::sort_field_order_stack(fields, &mut order);
                     let mut out_idx: usize = 0;
                     while out_idx < count {
                         if out_idx > 0 {
@@ -1557,25 +1645,7 @@ impl FormParams {
                     }
                 } else {
                     let mut order: [u8; STACK_SORT_LIMIT] = [0u8; STACK_SORT_LIMIT];
-                    let mut k: usize = 0;
-                    while k < count {
-                        order[k] = k as u8;
-                        k += 1;
-                    }
-                    let mut i: usize = 1;
-                    while i < count {
-                        let current: u8 = order[i];
-                        let current_key: &[u8] = fields[current as usize].get_key().as_bytes();
-                        let mut j: usize = i;
-                        while j > 0
-                            && fields[order[j - 1] as usize].get_key().as_bytes() > current_key
-                        {
-                            order[j] = order[j - 1];
-                            j -= 1;
-                        }
-                        order[j] = current;
-                        i += 1;
-                    }
+                    Self::sort_field_order_stack(fields, &mut order);
                     let mut out_idx: usize = 0;
                     while out_idx < count {
                         if out_idx > 0 {

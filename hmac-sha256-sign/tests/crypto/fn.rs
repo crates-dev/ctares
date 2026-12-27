@@ -1053,3 +1053,39 @@ fn test_hetero_batch_scheduler_and_sign_parts_r69() {
     key.verify_batch_into(&h_verify, &mut vok);
     assert_eq!(vok, vec![true, false, false, true, true, true]);
 }
+
+#[test]
+fn test_fused_hmac_hex_b64_and_token_dot1_edges_r80() {
+    let key: HmacSha256Key = HmacSha256Key::new(b"wave-23-fused-hmac-secret-key");
+    let msg: &[u8] = b"payload-for-fused-register-resident-encoding";
+    let expected_tag: [u8; SHA256_DIGEST_LEN] = key.sign(msg);
+    let mut hex_fresh: String = String::new();
+    key.sign_hex_into(msg, &mut hex_fresh);
+    assert_eq!(hex_fresh, Sha256::hex_encode(&expected_tag));
+    key.sign_hex_into(b"second", &mut hex_fresh);
+    assert_eq!(hex_fresh, Sha256::hex_encode(&key.sign(b"second")));
+    let mut b64_fresh: String = String::new();
+    key.sign_base64url_into(msg, &mut b64_fresh);
+    assert_eq!(b64_fresh, Base64Url::encode(&expected_tag));
+    key.sign_base64url_into(b"second", &mut b64_fresh);
+    assert_eq!(b64_fresh, Base64Url::encode(&key.sign(b"second")));
+    let codec: SignedTokenCodec = SignedTokenCodec::new(b"wave-23-token-secret-key");
+    let mut tok_buf: String = String::new();
+    codec.sign_into(msg, 1_750_000_000, &mut tok_buf);
+    assert_eq!(codec.verify(&tok_buf, 1_700_000_000), Some(msg.to_vec()));
+    codec.sign_into(b"short", 1_750_000_000, &mut tok_buf);
+    assert_eq!(
+        codec.verify(&tok_buf, 1_700_000_000),
+        Some(b"short".to_vec())
+    );
+    let short_exp_tok: String = codec.sign(msg, 12345);
+    assert_eq!(codec.verify(&short_exp_tok, 100), Some(msg.to_vec()));
+    let long_exp_tok: String = codec.sign(msg, 10_000_000_000);
+    assert_eq!(
+        codec.verify(&long_exp_tok, 1_700_000_000),
+        Some(msg.to_vec())
+    );
+    let fake_sig: String = Base64Url::encode(&[0u8; 32]);
+    let no_dot1: String = format!("nodotpayload.{fake_sig}");
+    assert_eq!(codec.verify(&no_dot1, 0), None);
+}

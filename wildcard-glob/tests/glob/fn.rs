@@ -2255,3 +2255,118 @@ fn test_match_batch_cs_fast_all_structural_variants_r75() {
     ci_empty_brace.match_batch_into(&["", "a", "b"], &mut out);
     assert_eq!(out, vec![true, true, false]);
 }
+
+#[test]
+fn test_multi_branch_brace_batch_and_flat_expansion_r80() {
+    let mut out: Vec<bool> = Vec::new();
+    let too_many_alts: String = format!("*.{{{}}}", vec!["a"; 257].join(","));
+    assert_eq!(
+        GlobPattern::compile(&too_many_alts).unwrap_err(),
+        GlobError::ExpansionLimitExceeded
+    );
+    assert!(GlobPattern::compile("{\\a,b}").unwrap().is_match("a"));
+    assert!(GlobPattern::compile("{[a-z],9}").unwrap().is_match("m"));
+    assert!(GlobPattern::compile("{a,b}[0-9]").unwrap().is_match("a5"));
+    assert!(GlobPattern::compile("{a,b}\\x").unwrap().is_match("ax"));
+    assert!(GlobPattern::compile("{a,b}}").is_err());
+
+    let pats_cs: [&str; 12] = [
+        "*.{rs,toml,md}",
+        "src/*.{rs,toml}",
+        "**/*.{rs,toml,md,json}",
+        "src/**/*.{ts,tsx,js,jsx}",
+        "**.{rs,toml}",
+        "src/**.{ts,tsx}",
+        "*.{c,h}",
+        "src/*.{c,h}",
+        "src/{*.rs,a/*.rs}",
+        "*.{123456789,rs}",
+        "{exact_one,exact_two}",
+        "*.{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}",
+    ];
+    let cands: [&str; 22] = [
+        "",
+        "a",
+        "a.c",
+        "a.rs",
+        "a.md",
+        "src/a.c",
+        "src/a.rs",
+        "src/a.ts",
+        "src/a/b.ts",
+        "src/lib.toml",
+        "src/sub/deep.tsx",
+        "src/sub/deep.rs",
+        "src/sub/deep.md",
+        "src/sub/deep.json",
+        "other/sub/deep.tsx",
+        "other/sub/deep.rs",
+        "SRC/SUB/DEEP.TSX",
+        "SRC/A.C",
+        "SRC/A.RS",
+        "OTHER/FILE.MD",
+        "src/long_miss_no_match.xyz",
+        "src/sub/éÜñ_file.RS",
+    ];
+    for pat in pats_cs {
+        let gp: GlobPattern = GlobPattern::compile(pat).unwrap();
+        gp.match_batch_into(&cands, &mut out);
+        let expected: Vec<bool> = cands.iter().map(|c: &&str| gp.is_match(c)).collect();
+        assert_eq!(out, expected);
+
+        let gp_ci: GlobPattern = GlobPattern::compile_case_insensitive(pat).unwrap();
+        gp_ci.match_batch_into(&cands, &mut out);
+        let expected_ci: Vec<bool> = cands.iter().map(|c: &&str| gp_ci.is_match(c)).collect();
+        assert_eq!(out, expected_ci);
+    }
+    let mix_second: GlobPattern = GlobPattern::compile("{*.rs,exact_lit}").unwrap();
+    mix_second.match_batch_into(&["foo.rs", "exact_lit", "miss"], &mut out);
+    assert_eq!(out, vec![true, true, false]);
+    let prefix_mismatch_brace: GlobPattern = GlobPattern::compile("{src/*.rs,lib/*.rs}").unwrap();
+    prefix_mismatch_brace.match_batch_into(&["src/a.rs", "lib/a.rs", "bin/a.rs"], &mut out);
+    assert_eq!(out, vec![true, true, false]);
+    let short_and_len_check: GlobPattern = GlobPattern::compile("src/**/*{.rs,.abcdefg}").unwrap();
+    short_and_len_check.match_batch_into(
+        &[
+            "src/a.rs",
+            "src/x/.abcdefg",
+            "src/short",
+            "src/.abcdefg",
+            "src/x/a.rs",
+        ],
+        &mut out,
+    );
+    assert_eq!(out, vec![false, true, false, false, true]);
+    let long_suf_fallback: GlobPattern = GlobPattern::compile("src/**/*.{rs,abcdefgh}").unwrap();
+    long_suf_fallback.match_batch_into(
+        &["src/.abcdefgh", "src/x/.abcdefgh", "src/x/a.rs"],
+        &mut out,
+    );
+    assert_eq!(out, vec![false, true, true]);
+    let empty_suf_branch: GlobPattern = GlobPattern::compile("*.{rs,}").unwrap();
+    empty_suf_branch.match_batch_into(&["a.rs", "a.", "a", "a/b"], &mut out);
+    assert_eq!(out, vec![true, true, false, false]);
+    let mode_mismatch: GlobPattern = GlobPattern::compile("{*.rs,**/*.toml}").unwrap();
+    mode_mismatch.match_batch_into(&["a.rs", "x/a.toml", "x/a.rs"], &mut out);
+    assert_eq!(out, vec![true, true, false]);
+    let zero_suf_branch: GlobPattern = GlobPattern::compile("**/*{.rs,}").unwrap();
+    zero_suf_branch.match_batch_into(&["x/a.rs", "x/file", "flat"], &mut out);
+    assert_eq!(out, vec![true, true, false]);
+    let one_byte_suf_long: GlobPattern = GlobPattern::compile("*{a,rs}").unwrap();
+    one_byte_suf_long.match_batch_into(&["abcdefgha", "abcdefghrs", "abcdefghz", "x/a"], &mut out);
+    assert_eq!(out, vec![true, true, false, false]);
+    let ci_sym_prefix: GlobPattern =
+        GlobPattern::compile_case_insensitive("_a/**/*.{rs,md}").unwrap();
+    ci_sym_prefix.match_batch_into(
+        &["_A/x/f.RS", "_b/x/f.RS", "Za/x/f.RS", "_a/x.rs"],
+        &mut out,
+    );
+    assert_eq!(out, vec![true, false, false, false]);
+    let ci_short_prefix: GlobPattern =
+        GlobPattern::compile_case_insensitive("ab/*.{rs,c}").unwrap();
+    ci_short_prefix.match_batch_into(&["AB/x.C", "AC/x.C", "AB/x.Z", "AB/a/b.C"], &mut out);
+    assert_eq!(out, vec![true, false, false, false]);
+    let cs_short_prefix: GlobPattern = GlobPattern::compile("ab/*.{rs,c}").unwrap();
+    cs_short_prefix.match_batch_into(&["ab/x.c", "ac/x.c", "ab/x.z", "ab/a/b.c"], &mut out);
+    assert_eq!(out, vec![true, false, false, false]);
+}

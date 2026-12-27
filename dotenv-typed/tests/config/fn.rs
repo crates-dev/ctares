@@ -1507,3 +1507,28 @@ fn test_dotenv_quoted_block_fast_paths_r73() {
     assert_eq!(cfg_idx.get("SQ_SPACE"), Some("hello # world"));
     assert_eq!(cfg_idx.get("SP_VAL"), Some(""));
 }
+
+#[test]
+fn test_env_view_to_btree_map_dedup_and_bloom_fp_r80() {
+    let dup_doc: &str = "A=1\nB=2\nA=3\nC=4\nB=5\n";
+    let dup_view: EnvView<'_> = EnvView::parse(dup_doc).unwrap();
+    let dup_map: BTreeMap<String, String> = dup_view.to_btree_map();
+    assert_eq!(dup_map.len(), 3);
+    assert_eq!(dup_map.get("A").map(String::as_str), Some("3"));
+    assert_eq!(dup_map.get("B").map(String::as_str), Some("5"));
+    assert_eq!(dup_map.get("C").map(String::as_str), Some("4"));
+    let mut bloom_doc: String = String::with_capacity(24_000);
+    bloom_doc.push_str("zzzzzzzz=0\n");
+    let mut idx: usize = 0;
+    while idx < 1_000 {
+        bloom_doc.push_str(&format!("Z_BLOOM_FP_{idx:04}=v{idx}\n"));
+        idx += 1;
+    }
+    let bloom_view: EnvView<'_> = EnvView::parse(&bloom_doc).unwrap();
+    let bloom_map: BTreeMap<String, String> = bloom_view.to_btree_map();
+    assert_eq!(bloom_map.len(), 1_001);
+    assert_eq!(
+        bloom_map.get("Z_BLOOM_FP_0999").map(String::as_str),
+        Some("v999")
+    );
+}

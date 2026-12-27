@@ -736,8 +736,61 @@ impl HmacSha256Key {
     /// - `&mut String` - Reusable destination buffer cleared before writing.
     #[inline]
     pub fn sign_hex_into(&self, message: &[u8], out: &mut String) {
-        let tag: [u8; SHA256_DIGEST_LEN] = self.sign(message);
-        Sha256::hex_encode_into(&tag, out);
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let Self {
+                inner_state,
+                outer_state,
+            } = self;
+            out.clear();
+            let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+            if buf.capacity() < SHA256_DIGEST_LEN * 2 {
+                buf.reserve_exact(SHA256_DIGEST_LEN * 2);
+            }
+            unsafe {
+                hmac_sha256_sign_hex_aarch64(inner_state, outer_state, message, buf.as_mut_ptr());
+                buf.set_len(SHA256_DIGEST_LEN * 2);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            let tag: [u8; SHA256_DIGEST_LEN] = self.sign(message);
+            Sha256::hex_encode_into(&tag, out);
+        }
+    }
+
+    /// Writes the 43-char unpadded Base64URL HMAC-SHA256 tag of `message` directly into `dst` (requires `>= 64` writable bytes).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Message bytes.
+    /// - `*mut u8` - Destination pointer with at least 64 writable bytes.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) unsafe fn sign_base64url_raw_64(&self, message: &[u8], dst: *mut u8) {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let Self {
+                inner_state,
+                outer_state,
+            } = self;
+            unsafe {
+                hmac_sha256_sign_b64_aarch64(inner_state, outer_state, message, dst);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            let tag: [u8; SHA256_DIGEST_LEN] = self.sign(message);
+            unsafe {
+                base64url_encode_32_raw(&tag, dst);
+            }
+        }
     }
 
     /// Creates an [`HmacSha256Key`] directly from precomputed inner and outer SHA-256 midstates.
@@ -769,8 +822,14 @@ impl HmacSha256Key {
     #[inline]
     pub fn sign_base64url_into(&self, message: &[u8], out: &mut String) {
         out.clear();
-        let tag: [u8; SHA256_DIGEST_LEN] = self.sign(message);
-        Base64Url::encode_into(&tag, out);
+        let buf: &mut Vec<u8> = unsafe { out.as_mut_vec() };
+        if buf.capacity() < SHA256_BLOCK_LEN {
+            buf.reserve_exact(SHA256_BLOCK_LEN);
+        }
+        unsafe {
+            self.sign_base64url_raw_64(message, buf.as_mut_ptr());
+            buf.set_len(43);
+        }
     }
 
     /// Verifies `expected_tag` against `message` in constant time.

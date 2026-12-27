@@ -510,6 +510,107 @@ pub(crate) unsafe fn hmac_sha256_sign_aarch64(
     }
 }
 
+/// Computes an HMAC-SHA256 tag and encodes its 64 lowercase hex bytes directly from NEON registers into `dst`.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&[u8]` - Message payload bytes.
+/// - `*mut u8` - Destination pointer with at least 64 writable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+pub(crate) unsafe fn hmac_sha256_sign_hex_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+    dst: *mut u8,
+) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and at least 64 writable bytes at `dst`.
+    unsafe {
+        let k_ptr: *const u32 = SHA256_K.as_ptr();
+        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+        let (done_abcd, done_efgh): (uint32x4_t, uint32x4_t) =
+            sha256_absorb_final_aarch64(in_abcd, in_efgh, SHA256_BLOCK_LEN as u64, message, k_ptr);
+        let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
+        let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
+        let (fa, fe): (uint32x4_t, uint32x4_t) =
+            hmac_finish_outer_state_aarch64(out_abcd, out_efgh, done_abcd, done_efgh, k_ptr);
+        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(fa));
+        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(fe));
+        let tbl: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+        let mask_lo: uint8x16_t = vdupq_n_u8(0x0f);
+        let hi0: uint8x16_t = vqtbl1q_u8(tbl, vshrq_n_u8::<4>(b0));
+        let lo0: uint8x16_t = vqtbl1q_u8(tbl, vandq_u8(b0, mask_lo));
+        let hi1: uint8x16_t = vqtbl1q_u8(tbl, vshrq_n_u8::<4>(b1));
+        let lo1: uint8x16_t = vqtbl1q_u8(tbl, vandq_u8(b1, mask_lo));
+        vst2q_u8(dst, uint8x16x2_t(hi0, lo0));
+        vst2q_u8(dst.add(32), uint8x16x2_t(hi1, lo1));
+    }
+}
+
+/// Computes an HMAC-SHA256 tag and encodes its 43 unpadded Base64URL bytes directly from NEON registers into `dst`.
+///
+/// Writes 64 bytes (`43` valid Base64URL chars followed by `21` slack bytes) in a single `vst4q_u8` store.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `&[u8]` - Message payload bytes.
+/// - `*mut u8` - Destination pointer with at least 64 writable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+pub(crate) unsafe fn hmac_sha256_sign_b64_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+    dst: *mut u8,
+) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and at least 64 writable bytes at `dst`.
+    unsafe {
+        let k_ptr: *const u32 = SHA256_K.as_ptr();
+        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+        let (done_abcd, done_efgh): (uint32x4_t, uint32x4_t) =
+            sha256_absorb_final_aarch64(in_abcd, in_efgh, SHA256_BLOCK_LEN as u64, message, k_ptr);
+        let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
+        let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
+        let (fa, fe): (uint32x4_t, uint32x4_t) =
+            hmac_finish_outer_state_aarch64(out_abcd, out_efgh, done_abcd, done_efgh, k_ptr);
+        let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(fa));
+        let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(fe));
+        let pair: uint8x16x2_t = uint8x16x2_t(b0, b1);
+        let c0: uint8x16_t = vqtbl2q_u8(pair, vld1q_u8(B64URL_32_IDX_C0.as_ptr()));
+        let c1: uint8x16_t = vqtbl2q_u8(pair, vld1q_u8(B64URL_32_IDX_C1.as_ptr()));
+        let c2: uint8x16_t = vqtbl2q_u8(pair, vld1q_u8(B64URL_32_IDX_C2.as_ptr()));
+        let mask_3f: uint8x16_t = vdupq_n_u8(0x3f);
+        let i0: uint8x16_t = vshrq_n_u8::<2>(c0);
+        let i1: uint8x16_t = vandq_u8(vsliq_n_u8::<4>(vshrq_n_u8::<4>(c1), c0), mask_3f);
+        let i2: uint8x16_t = vandq_u8(vsliq_n_u8::<2>(vshrq_n_u8::<6>(c2), c1), mask_3f);
+        let i3: uint8x16_t = vandq_u8(c2, mask_3f);
+        let tbl_ptr: *const u8 = B64URL_ENCODE.as_ptr();
+        let tbl: uint8x16x4_t = uint8x16x4_t(
+            vld1q_u8(tbl_ptr),
+            vld1q_u8(tbl_ptr.add(16)),
+            vld1q_u8(tbl_ptr.add(32)),
+            vld1q_u8(tbl_ptr.add(48)),
+        );
+        vst4q_u8(
+            dst,
+            uint8x16x4_t(
+                vqtbl4q_u8(tbl, i0),
+                vqtbl4q_u8(tbl, i1),
+                vqtbl4q_u8(tbl, i2),
+                vqtbl4q_u8(tbl, i3),
+            ),
+        );
+    }
+}
+
 /// Computes an HMAC-SHA256 tag and compares it against `expected_tag` directly in NEON registers.
 ///
 /// # Arguments

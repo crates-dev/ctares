@@ -1434,20 +1434,62 @@ impl Utf8Chunker {
                     continue;
                 }
                 let raw_mask: u64 = Self::utf8_lead_mask_64(ptr.add(blk));
-                if raw_mask == u64::MAX {
-                    let start_in_blk: usize = usize::from(first_block);
-                    first_block = false;
-                    let blk_end: usize = blk + 64;
-                    let mut next_end: usize = blk + start_in_blk + (rem_chars - 1);
-                    while next_end < blk_end {
-                        dst.add(written)
-                            .write(input.get_unchecked(chunk_start..next_end));
-                        written += 1;
-                        chunk_start = next_end;
-                        next_end += max_chars;
+                let periodic: Option<(usize, usize, usize)> = match raw_mask {
+                    u64::MAX => Some((1, 0, 64)),
+                    UTF8_MASK_2B_P0 => Some((2, 0, 32)),
+                    UTF8_MASK_2B_P1 => Some((2, 1, 32)),
+                    UTF8_MASK_3B_P0 => Some((3, 0, 22)),
+                    UTF8_MASK_3B_P1 => Some((3, 1, 21)),
+                    UTF8_MASK_3B_P2 => Some((3, 2, 21)),
+                    UTF8_MASK_4B_P0 => Some((4, 0, 16)),
+                    UTF8_MASK_4B_P1 => Some((4, 1, 16)),
+                    UTF8_MASK_4B_P2 => Some((4, 2, 16)),
+                    UTF8_MASK_4B_P3 => Some((4, 3, 16)),
+                    _ => None,
+                };
+                if let Some((step, mut first_off, mut avail)) = periodic {
+                    if first_block {
+                        first_block = false;
+                        first_off += step;
+                        avail -= 1;
                     }
-                    rem_chars = next_end - blk_end + 1;
-                    blk = blk_end;
+                    if avail < rem_chars {
+                        rem_chars -= avail;
+                        blk += 64;
+                        continue;
+                    }
+                    let stride: usize = max_chars * step;
+                    let mut off: usize = blk + first_off + (rem_chars - 1) * step;
+                    let mut rem_a: usize = avail - rem_chars;
+                    dst.add(written)
+                        .write(input.get_unchecked(chunk_start..off));
+                    written += 1;
+                    chunk_start = off;
+                    let max4: usize = max_chars.saturating_mul(4);
+                    while rem_a >= max4 {
+                        let o1: usize = off + stride;
+                        let o2: usize = o1 + stride;
+                        let o3: usize = o2 + stride;
+                        let o4: usize = o3 + stride;
+                        dst.add(written).write(input.get_unchecked(chunk_start..o1));
+                        dst.add(written + 1).write(input.get_unchecked(o1..o2));
+                        dst.add(written + 2).write(input.get_unchecked(o2..o3));
+                        dst.add(written + 3).write(input.get_unchecked(o3..o4));
+                        written += 4;
+                        off = o4;
+                        chunk_start = o4;
+                        rem_a -= max4;
+                    }
+                    while rem_a >= max_chars {
+                        off += stride;
+                        dst.add(written)
+                            .write(input.get_unchecked(chunk_start..off));
+                        written += 1;
+                        chunk_start = off;
+                        rem_a -= max_chars;
+                    }
+                    rem_chars = max_chars - rem_a;
+                    blk += 64;
                     continue;
                 }
                 let mut mask: u64 = if first_block {

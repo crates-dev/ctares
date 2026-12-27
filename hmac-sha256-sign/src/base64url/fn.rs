@@ -205,6 +205,8 @@ pub(crate) unsafe fn neon_b64url_decode_tbx8(
 ///
 /// - `&[u8; SHA256_DIGEST_LEN]` - 32-byte raw digest.
 /// - `*mut u8` - Destination pointer with at least 43 writable bytes.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn base64url_encode_32_raw(digest: &[u8; SHA256_DIGEST_LEN], dst: *mut u8) {

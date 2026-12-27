@@ -1465,3 +1465,26 @@ fn test_cron_periodic_general_simd_calendar_and_hourly_r75() {
         }
     }
 }
+
+#[test]
+fn test_cron_name_list_fast_and_general_stepped_ranges_r80() {
+    let named: CronSchedule = CronSchedule::parse("0 9 * JAN,APR,JUL,OCT MON,WED,FRI").unwrap();
+    assert!(named.matches_unix_secs(UtcDateTime::days_from_civil(2026, 1, 5) * 86_400 + 9 * 3600));
+    assert!(!named.matches_unix_secs(UtcDateTime::days_from_civil(2026, 2, 2) * 86_400 + 9 * 3600));
+    assert!(CronSchedule::parse("0 9 * * MON,XYZ,FRI").is_err());
+    let mixed_name: CronSchedule = CronSchedule::parse("0 9 * * MON,WED-FRI").unwrap();
+    assert!(
+        mixed_name.matches_unix_secs(UtcDateTime::days_from_civil(2026, 1, 8) * 86_400 + 9 * 3600)
+    );
+    let stepped: CronSchedule = CronSchedule::parse("5-55/5 9-17/2 1-31/2 1-12/3 1-5/2").unwrap();
+    assert!(
+        stepped
+            .matches_unix_secs(UtcDateTime::days_from_civil(2026, 1, 5) * 86_400 + 9 * 3600 + 300)
+    );
+    let large_step: CronSchedule = CronSchedule::parse("5-55/65 * * * *").unwrap();
+    assert!(large_step.matches_unix_secs(300));
+    assert!(!large_step.matches_unix_secs(600));
+    let sun7_step: CronSchedule = CronSchedule::parse("0 0 * * 1-7/2").unwrap();
+    assert!(sun7_step.matches_unix_secs(UtcDateTime::days_from_civil(2026, 1, 4) * 86_400));
+    assert!(!sun7_step.matches_unix_secs(UtcDateTime::days_from_civil(2026, 1, 6) * 86_400));
+}

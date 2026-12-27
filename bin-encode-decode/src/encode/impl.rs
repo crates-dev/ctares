@@ -1084,13 +1084,80 @@ impl Encode {
             }
             let table_ptr: *const u8 = table.as_ptr();
             let c0: u8 = unsafe { *table_ptr };
-            let out_chunks: *mut [u8; 4] = out.as_mut_ptr().cast::<[u8; 4]>();
-            for (idx, &byte) in input.iter().enumerate() {
-                let b2: u8 = unsafe { *table_ptr.add((byte >> 6) as usize) };
-                let b3: u8 = unsafe { *table_ptr.add((byte & SIX_BIT_MASK) as usize) };
+            let in_len: usize = input.len();
+            let in_ptr: *const u8 = input.as_ptr();
+            let out_ptr: *mut u8 = out.as_mut_ptr();
+            let mut idx: usize = 0;
+            #[cfg(target_arch = "aarch64")]
+            if in_len >= 16 {
                 unsafe {
-                    *out_chunks.add(idx) = [c0, c0, b2, b3];
+                    let tbl: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(table_ptr),
+                        vld1q_u8(table_ptr.add(16)),
+                        vld1q_u8(table_ptr.add(32)),
+                        vld1q_u8(table_ptr.add(48)),
+                    );
+                    let vc0: uint8x16_t = vdupq_n_u8(c0);
+                    let vmask: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+                    while idx + 16 <= in_len {
+                        let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                        let b2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw));
+                        let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, vmask));
+                        vst4q_u8(out_ptr.add(idx * 4), uint8x16x4_t(vc0, vc0, b2, b3));
+                        idx += 16;
+                    }
                 }
+            }
+            let out_u32: *mut u32 = out_ptr.cast::<u32>();
+            while idx + 4 <= in_len {
+                unsafe {
+                    let x0: u8 = *in_ptr.add(idx);
+                    let x1: u8 = *in_ptr.add(idx + 1);
+                    let x2: u8 = *in_ptr.add(idx + 2);
+                    let x3: u8 = *in_ptr.add(idx + 3);
+                    let w0: u32 = u32::from_ne_bytes([
+                        c0,
+                        c0,
+                        *table_ptr.add((x0 >> 6) as usize),
+                        *table_ptr.add((x0 & SIX_BIT_MASK) as usize),
+                    ]);
+                    let w1: u32 = u32::from_ne_bytes([
+                        c0,
+                        c0,
+                        *table_ptr.add((x1 >> 6) as usize),
+                        *table_ptr.add((x1 & SIX_BIT_MASK) as usize),
+                    ]);
+                    let w2: u32 = u32::from_ne_bytes([
+                        c0,
+                        c0,
+                        *table_ptr.add((x2 >> 6) as usize),
+                        *table_ptr.add((x2 & SIX_BIT_MASK) as usize),
+                    ]);
+                    let w3: u32 = u32::from_ne_bytes([
+                        c0,
+                        c0,
+                        *table_ptr.add((x3 >> 6) as usize),
+                        *table_ptr.add((x3 & SIX_BIT_MASK) as usize),
+                    ]);
+                    out_u32.add(idx).write_unaligned(w0);
+                    out_u32.add(idx + 1).write_unaligned(w1);
+                    out_u32.add(idx + 2).write_unaligned(w2);
+                    out_u32.add(idx + 3).write_unaligned(w3);
+                }
+                idx += 4;
+            }
+            while idx < in_len {
+                unsafe {
+                    let byte: u8 = *in_ptr.add(idx);
+                    let w: u32 = u32::from_ne_bytes([
+                        c0,
+                        c0,
+                        *table_ptr.add((byte >> 6) as usize),
+                        *table_ptr.add((byte & SIX_BIT_MASK) as usize),
+                    ]);
+                    out_u32.add(idx).write_unaligned(w);
+                }
+                idx += 1;
             }
             unsafe {
                 out.set_len(out_len);
@@ -1177,26 +1244,43 @@ impl Encode {
                                 let d1: *mut u8 = d0.add(stride);
                                 let d2: *mut u8 = d1.add(stride);
                                 let d3: *mut u8 = d2.add(stride);
-                                copy_nonoverlapping(
-                                    enc_lut.get_unchecked(*in_ptr.add(i) as usize).as_ptr(),
-                                    d0,
-                                    16,
-                                );
-                                copy_nonoverlapping(
-                                    enc_lut.get_unchecked(*in_ptr.add(i + 1) as usize).as_ptr(),
-                                    d1,
-                                    16,
-                                );
-                                copy_nonoverlapping(
-                                    enc_lut.get_unchecked(*in_ptr.add(i + 2) as usize).as_ptr(),
-                                    d2,
-                                    16,
-                                );
-                                copy_nonoverlapping(
-                                    enc_lut.get_unchecked(*in_ptr.add(i + 3) as usize).as_ptr(),
-                                    d3,
-                                    16,
-                                );
+                                let s0: *const u8 =
+                                    enc_lut.get_unchecked(*in_ptr.add(i) as usize).as_ptr();
+                                let s1: *const u8 =
+                                    enc_lut.get_unchecked(*in_ptr.add(i + 1) as usize).as_ptr();
+                                let s2: *const u8 =
+                                    enc_lut.get_unchecked(*in_ptr.add(i + 2) as usize).as_ptr();
+                                let s3: *const u8 =
+                                    enc_lut.get_unchecked(*in_ptr.add(i + 3) as usize).as_ptr();
+                                #[cfg(target_arch = "aarch64")]
+                                {
+                                    let v0: uint8x16_t = vld1q_u8(s0);
+                                    let v1: uint8x16_t = vld1q_u8(s1);
+                                    let v2: uint8x16_t = vld1q_u8(s2);
+                                    let v3: uint8x16_t = vld1q_u8(s3);
+                                    vst1q_u8(d0, v0);
+                                    vst1q_u8(d1, v1);
+                                    vst1q_u8(d2, v2);
+                                    vst1q_u8(d3, v3);
+                                }
+                                #[cfg(target_arch = "x86_64")]
+                                {
+                                    let v0: __m128i = _mm_loadu_si128(s0.cast::<__m128i>());
+                                    let v1: __m128i = _mm_loadu_si128(s1.cast::<__m128i>());
+                                    let v2: __m128i = _mm_loadu_si128(s2.cast::<__m128i>());
+                                    let v3: __m128i = _mm_loadu_si128(s3.cast::<__m128i>());
+                                    _mm_storeu_si128(d0.cast::<__m128i>(), v0);
+                                    _mm_storeu_si128(d1.cast::<__m128i>(), v1);
+                                    _mm_storeu_si128(d2.cast::<__m128i>(), v2);
+                                    _mm_storeu_si128(d3.cast::<__m128i>(), v3);
+                                }
+                                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                                {
+                                    copy_nonoverlapping(s0, d0, 16);
+                                    copy_nonoverlapping(s1, d1, 16);
+                                    copy_nonoverlapping(s2, d2, 16);
+                                    copy_nonoverlapping(s3, d3, 16);
+                                }
                             }
                             out_len += stride * 4;
                             i += 4;
@@ -1223,30 +1307,48 @@ impl Encode {
                             let b1: usize = *in_ptr.add(i + 1) as usize;
                             let b2: usize = *in_ptr.add(i + 2) as usize;
                             let b3: usize = *in_ptr.add(i + 3) as usize;
-                            copy_nonoverlapping(
-                                enc_lut.get_unchecked(b0).as_ptr(),
-                                dst.add(out_len),
-                                16,
-                            );
-                            out_len += *lens.get_unchecked(b0) as usize;
-                            copy_nonoverlapping(
-                                enc_lut.get_unchecked(b1).as_ptr(),
-                                dst.add(out_len),
-                                16,
-                            );
-                            out_len += *lens.get_unchecked(b1) as usize;
-                            copy_nonoverlapping(
-                                enc_lut.get_unchecked(b2).as_ptr(),
-                                dst.add(out_len),
-                                16,
-                            );
-                            out_len += *lens.get_unchecked(b2) as usize;
-                            copy_nonoverlapping(
-                                enc_lut.get_unchecked(b3).as_ptr(),
-                                dst.add(out_len),
-                                16,
-                            );
-                            out_len += *lens.get_unchecked(b3) as usize;
+                            let l0: usize = *lens.get_unchecked(b0) as usize;
+                            let l1: usize = *lens.get_unchecked(b1) as usize;
+                            let l2: usize = *lens.get_unchecked(b2) as usize;
+                            let l3: usize = *lens.get_unchecked(b3) as usize;
+                            let o0: usize = out_len;
+                            let o1: usize = o0 + l0;
+                            let o2: usize = o1 + l1;
+                            let o3: usize = o2 + l2;
+                            out_len = o3 + l3;
+                            let s0: *const u8 = enc_lut.get_unchecked(b0).as_ptr();
+                            let s1: *const u8 = enc_lut.get_unchecked(b1).as_ptr();
+                            let s2: *const u8 = enc_lut.get_unchecked(b2).as_ptr();
+                            let s3: *const u8 = enc_lut.get_unchecked(b3).as_ptr();
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                let v0: uint8x16_t = vld1q_u8(s0);
+                                let v1: uint8x16_t = vld1q_u8(s1);
+                                let v2: uint8x16_t = vld1q_u8(s2);
+                                let v3: uint8x16_t = vld1q_u8(s3);
+                                vst1q_u8(dst.add(o0), v0);
+                                vst1q_u8(dst.add(o1), v1);
+                                vst1q_u8(dst.add(o2), v2);
+                                vst1q_u8(dst.add(o3), v3);
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                let v0: __m128i = _mm_loadu_si128(s0.cast::<__m128i>());
+                                let v1: __m128i = _mm_loadu_si128(s1.cast::<__m128i>());
+                                let v2: __m128i = _mm_loadu_si128(s2.cast::<__m128i>());
+                                let v3: __m128i = _mm_loadu_si128(s3.cast::<__m128i>());
+                                _mm_storeu_si128(dst.add(o0).cast::<__m128i>(), v0);
+                                _mm_storeu_si128(dst.add(o1).cast::<__m128i>(), v1);
+                                _mm_storeu_si128(dst.add(o2).cast::<__m128i>(), v2);
+                                _mm_storeu_si128(dst.add(o3).cast::<__m128i>(), v3);
+                            }
+                            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                            {
+                                copy_nonoverlapping(s0, dst.add(o0), 16);
+                                copy_nonoverlapping(s1, dst.add(o1), 16);
+                                copy_nonoverlapping(s2, dst.add(o2), 16);
+                                copy_nonoverlapping(s3, dst.add(o3), 16);
+                            }
                         }
                         i += 4;
                     }
