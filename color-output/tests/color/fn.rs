@@ -468,3 +468,22 @@ fn test_use_prefix_lut_exhaustive_all_162_pairs() {
     ColorOutputList::write_batch_ansi_into(&batch, &mut batch_buf);
     assert_eq!(batch_buf, expected_batch);
 }
+
+#[test]
+fn test_copy_text_fast_65_to_600b_styled_outputs_r81() {
+    let mut out: String = String::new();
+    for &len in &[65usize, 80, 128, 144, 160, 256, 512, 600] {
+        let payload: String = "a".repeat(len);
+        let mut builder: ColorOutputBuilder<'_> = ColorOutputBuilder::new();
+        let seg: ColorOutput<'_> = *builder
+            .text(&payload)
+            .color(ColorType::Use(Color::Green))
+            .bg_color(ColorType::Use(Color::Default))
+            .bold(true)
+            .endl(true)
+            .get_output();
+        seg.write_ansi_into(&mut out);
+        assert_eq!(out, format!("\x1b[1;;32m{}\x1b[0m\n", payload));
+        assert_eq!(seg.to_ansi_string(), out);
+    }
+}

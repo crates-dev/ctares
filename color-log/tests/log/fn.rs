@@ -938,3 +938,72 @@ fn test_common_log_into_64_to_91b_fast_and_fallbacks_r73() {
     FileLogger::common_log_into(&over91, &mut out);
     assert_eq!(out.lines().count(), 2);
 }
+
+#[test]
+fn test_common_log_wide_lines_92_to_192b_pairs_and_fixed_r81() {
+    let mut out: String = String::new();
+    for &width in &[92usize, 112, 123, 128, 143, 192] {
+        let base: String = "x".repeat(width);
+        let even_lines: Vec<&str> = vec![base.as_str(); 8];
+        FileLogger::common_log_lines_fixed_width_into(&even_lines, &mut out);
+        assert_eq!(out.lines().count(), 8);
+        for line in out.lines() {
+            assert_eq!(&line[20..], base.as_str());
+        }
+        let odd_lines: Vec<&str> = vec![base.as_str(); 5];
+        let mut fresh: String = String::new();
+        FileLogger::common_log_lines_fixed_width_into(&odd_lines, &mut fresh);
+        assert_eq!(fresh.lines().count(), 5);
+        for line in fresh.lines() {
+            assert_eq!(&line[20..], base.as_str());
+        }
+        let cr_line: String = format!("{}\r", "y".repeat(width - 1));
+        let short_line: String = "z".repeat(width - 10);
+        let pair_p0_cr: Vec<&str> = vec![
+            base.as_str(),
+            base.as_str(),
+            cr_line.as_str(),
+            base.as_str(),
+        ];
+        FileLogger::common_log_lines_fixed_width_into(&pair_p0_cr, &mut out);
+        assert_eq!(out.lines().count(), 4);
+        let pair_p1_cr: Vec<&str> = vec![
+            base.as_str(),
+            base.as_str(),
+            base.as_str(),
+            cr_line.as_str(),
+        ];
+        FileLogger::common_log_lines_fixed_width_into(&pair_p1_cr, &mut out);
+        assert_eq!(out.lines().count(), 4);
+        let pair_s0_short: Vec<&str> = vec![
+            base.as_str(),
+            base.as_str(),
+            short_line.as_str(),
+            base.as_str(),
+        ];
+        FileLogger::common_log_lines_fixed_width_into(&pair_s0_short, &mut out);
+        assert_eq!(out.lines().count(), 4);
+        let pair_s1_short: Vec<&str> = vec![
+            base.as_str(),
+            base.as_str(),
+            base.as_str(),
+            short_line.as_str(),
+        ];
+        FileLogger::common_log_lines_fixed_width_into(&pair_s1_short, &mut out);
+        assert_eq!(out.lines().count(), 4);
+        let tail_cr: Vec<&str> = vec![base.as_str(), base.as_str(), cr_line.as_str()];
+        FileLogger::common_log_lines_fixed_width_into(&tail_cr, &mut out);
+        assert_eq!(out.lines().count(), 3);
+        let tail_short: Vec<&str> = vec![base.as_str(), base.as_str(), short_line.as_str()];
+        FileLogger::common_log_lines_fixed_width_into(&tail_short, &mut out);
+        assert_eq!(out.lines().count(), 3);
+        FileLogger::common_log_lines_into(&even_lines, &mut out);
+        assert_eq!(out.lines().count(), 8);
+        FileLogger::common_log_lines_into(&pair_p0_cr, &mut out);
+        assert_eq!(out.lines().count(), 4);
+        FileLogger::common_log_lines_into(&pair_p1_cr, &mut out);
+        assert_eq!(out.lines().count(), 4);
+        FileLogger::common_log_lines_into(&pair_s0_short, &mut out);
+        assert_eq!(out.lines().count(), 4);
+    }
+}

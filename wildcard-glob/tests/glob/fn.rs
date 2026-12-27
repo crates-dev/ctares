@@ -2370,3 +2370,138 @@ fn test_multi_branch_brace_batch_and_flat_expansion_r80() {
     cs_short_prefix.match_batch_into(&["ab/x.c", "ac/x.c", "ab/x.z", "ab/a/b.c"], &mut out);
     assert_eq!(out, vec![true, false, false, false]);
 }
+
+#[test]
+fn test_glob_batch_contains_dstar_wild_anchors_and_set80_r81() {
+    let mut out: Vec<bool> = Vec::new();
+    let contains_pat: GlobPattern = GlobPattern::compile("**/services/auth/**").unwrap();
+    let contains_cands: [&str; 6] = [
+        "short",
+        "crates/app/services/auth/token.rs",
+        "crates/app/services/billing/invoice.rs",
+        "x/services/auth/a/b/c.rs",
+        "services/auth/",
+        "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/services/auth/end.rs",
+    ];
+    contains_pat.match_batch_into(&contains_cands, &mut out);
+    let contains_exp: Vec<bool> = contains_cands
+        .iter()
+        .map(|s: &&str| contains_pat.is_match(s))
+        .collect();
+    assert_eq!(out, contains_exp);
+    let long_needle_pat: GlobPattern =
+        GlobPattern::compile("**/very_long_segment_needle_0123456789/**").unwrap();
+    let long_cands: [&str; 4] = [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/very_long_segment_needle_0123456789/z",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/very_long_segment_wrong_0123456789/z",
+        "short",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/very_long_segment_needle_0123456789/ok",
+    ];
+    long_needle_pat.match_batch_into(&long_cands, &mut out);
+    let long_exp: Vec<bool> = long_cands
+        .iter()
+        .map(|s: &&str| long_needle_pat.is_match(s))
+        .collect();
+    assert_eq!(out, long_exp);
+    let dstar_suf: GlobPattern = GlobPattern::compile("**/auth/**/*.rs").unwrap();
+    let dstar_empty: GlobPattern = GlobPattern::compile("**/auth/**/*").unwrap();
+    let dstar_cands: [&str; 9] = [
+        "a",
+        "crates/auth/file.ts",
+        "crates/auth/file.xs",
+        "crates/other/sub/file.rs",
+        "crates/auth/file.rs",
+        "crates/auth/sub/file.rs",
+        "x/auth/a/b/c.rs",
+        "x/auth/leaf",
+        "x/auth/dir/leaf",
+    ];
+    for pat in [&dstar_suf, &dstar_empty] {
+        pat.match_batch_into(&dstar_cands, &mut out);
+        let exp: Vec<bool> = dstar_cands.iter().map(|s: &&str| pat.is_match(s)).collect();
+        assert_eq!(out, exp);
+    }
+    let wa_both: GlobPattern = GlobPattern::compile("crates/**/auth/**/mod.rs").unwrap();
+    let wa_pre: GlobPattern = GlobPattern::compile("crates/*/auth/*").unwrap();
+    let wa_suf: GlobPattern = GlobPattern::compile("*/*/auth/*.rs").unwrap();
+    let wa_none: GlobPattern = GlobPattern::compile("*/*auth*/*").unwrap();
+    let wa_cands: [&str; 12] = [
+        "x",
+        "other/svc/auth/v1/mod.rs",
+        "cxxxx/svc/auth/v1/mod.rs",
+        "crates/svc/auth/v1/mod.ts",
+        "crates/svc/auth/v1/mod.xs",
+        "crates/svc/other/v1/mod.rs",
+        "crates/svc/auth/v1/mod.rs",
+        "crates/svc/auth/mod.rs",
+        "crates/svc/auth/mod.ts",
+        "a/b/auth/c.rs",
+        "a/myauthx/b",
+        "crates/svc/auth/sub/x.rs",
+    ];
+    for pat in [&wa_both, &wa_pre, &wa_suf, &wa_none] {
+        pat.match_batch_into(&wa_cands, &mut out);
+        let exp: Vec<bool> = wa_cands.iter().map(|s: &&str| pat.is_match(s)).collect();
+        assert_eq!(out, exp);
+    }
+    let mut pats_80: Vec<String> = Vec::new();
+    for k in 0usize..80 {
+        pats_80.push(format!("**/mod_{k}/**/*.spec.ts"));
+    }
+    let set_80: GlobSet = GlobSet::compile(&pats_80).unwrap();
+    let set_cands: [&str; 14] = [
+        "no/match/here.txt",
+        "still/no/match.txt",
+        "another/miss.txt",
+        "fourth/miss.txt",
+        "a/mod_0/sub/x.spec.ts",
+        "miss/lane1.txt",
+        "a/mod_75/sub/y.spec.ts",
+        "miss/lane3.txt",
+        "miss/lane0.txt",
+        "a/mod_1/sub/w.spec.ts",
+        "miss/lane2.txt",
+        "a/mod_76/sub/v.spec.ts",
+        "tail/miss.txt",
+        "a/mod_79/sub/z.spec.ts",
+    ];
+    set_80.matches_batch_into(&set_cands, &mut out);
+    let set_exp: Vec<bool> = set_cands
+        .iter()
+        .map(|s: &&str| set_80.is_match(s))
+        .collect();
+    assert_eq!(out, set_exp);
+    let mut pats_4170: Vec<String> = Vec::with_capacity(4_170);
+    for k in 0usize..4_170 {
+        pats_4170.push(format!("**/m{k}/**/*.ts"));
+    }
+    let set_4170: GlobSet = GlobSet::compile(&pats_4170).unwrap();
+    set_4170.matches_batch_into(&["no/hit.txt", "a/m4169/x/y.ts"], &mut out);
+    assert_eq!(out, vec![false, true]);
+    let mut pats_80_dir1: Vec<String> = pats_80.clone();
+    pats_80_dir1.push("src/**/*.rs".to_owned());
+    let set_80_dir1: GlobSet = GlobSet::compile(&pats_80_dir1).unwrap();
+    set_80_dir1.matches_batch_into(&set_cands, &mut out);
+    let set_dir1_exp: Vec<bool> = set_cands
+        .iter()
+        .map(|s: &&str| set_80_dir1.is_match(s))
+        .collect();
+    assert_eq!(out, set_dir1_exp);
+    let mut pats_80_dir2: Vec<String> = pats_80.clone();
+    pats_80_dir2.push("src/app/**/*.rs".to_owned());
+    let set_80_dir2: GlobSet = GlobSet::compile(&pats_80_dir2).unwrap();
+    set_80_dir2.matches_batch_into(&set_cands, &mut out);
+    let set_dir2_exp: Vec<bool> = set_cands
+        .iter()
+        .map(|s: &&str| set_80_dir2.is_match(s))
+        .collect();
+    assert_eq!(out, set_dir2_exp);
+    pats_80.push("exact_file.toml".to_owned());
+    let set_80_exact: GlobSet = GlobSet::compile(&pats_80).unwrap();
+    set_80_exact.matches_batch_into(&set_cands, &mut out);
+    let set_exact_exp: Vec<bool> = set_cands
+        .iter()
+        .map(|s: &&str| set_80_exact.is_match(s))
+        .collect();
+    assert_eq!(out, set_exact_exp);
+}

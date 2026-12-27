@@ -609,6 +609,108 @@ impl GlobPattern {
                 }
                 true
             }
+            CompiledBranch::Contains(sub) => {
+                let needle: &[u8] = sub.as_bytes();
+                let nlen: usize = needle.len();
+                let mut i: usize = 0;
+                while i < len {
+                    let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                    let hit: bool = b.len() >= nlen && find_bytes(b, needle).is_some();
+                    unsafe {
+                        *dst.add(i) = hit;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { mid, suffix } => {
+                let mb: &[u8] = mid.as_bytes();
+                let sb: &[u8] = suffix.as_bytes();
+                let m_len: usize = mb.len();
+                let s_len: usize = sb.len();
+                let min_l: usize = m_len + s_len + 1;
+                let mut i: usize = 0;
+                if s_len == 0 {
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let hit: bool = b.len() >= min_l
+                            && match find_bytes(b, mb) {
+                                Some(pos) => {
+                                    contains_slash(unsafe { b.get_unchecked(pos + m_len..) })
+                                }
+                                None => false,
+                            };
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let sl: u8 = unsafe { *sb.get_unchecked(s_len - 1) };
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let blen: usize = b.len();
+                        let hit: bool = blen >= min_l
+                            && unsafe { *b.get_unchecked(blen - 1) } == sl
+                            && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb)
+                            && match find_bytes(unsafe { b.get_unchecked(..blen - s_len) }, mb) {
+                                Some(pos) => contains_slash(unsafe {
+                                    b.get_unchecked(pos + m_len..blen - s_len)
+                                }),
+                                None => false,
+                            };
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                }
+                true
+            }
+            CompiledBranch::WildAnchors {
+                prefix,
+                suffix,
+                min_len,
+                steps,
+                tail_dstar,
+                tail_split_idx,
+            } => {
+                let pb: &[u8] = prefix.as_bytes();
+                let sb: &[u8] = suffix.as_bytes();
+                let p_len: usize = pb.len();
+                let s_len: usize = sb.len();
+                let min_l: usize = *min_len;
+                let p0: u8 = if p_len > 0 {
+                    unsafe { *pb.get_unchecked(0) }
+                } else {
+                    0
+                };
+                let sl: u8 = if s_len > 0 {
+                    unsafe { *sb.get_unchecked(s_len - 1) }
+                } else {
+                    0
+                };
+                let mut i: usize = 0;
+                while i < len {
+                    let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                    let blen: usize = b.len();
+                    let hit: bool = blen >= min_l
+                        && (p_len == 0
+                            || (unsafe { *b.get_unchecked(0) } == p0
+                                && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)))
+                        && (s_len == 0
+                            || (unsafe { *b.get_unchecked(blen - 1) } == sl
+                                && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb)))
+                        && match_wild_anchors(steps, *tail_dstar, *tail_split_idx, unsafe {
+                            b.get_unchecked(p_len..blen - s_len)
+                        });
+                    unsafe {
+                        *dst.add(i) = hit;
+                    }
+                    i += 1;
+                }
+                true
+            }
             _ => false,
         }
     }

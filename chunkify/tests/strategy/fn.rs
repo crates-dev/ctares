@@ -1121,3 +1121,42 @@ fn test_split_chars_periodic_utf8_all_widths_and_phases_r80() {
         }
     }
 }
+
+#[test]
+fn test_split_chars_c1_hoisted_prefix_and_ascii_bytes_le8_r81() {
+    let mut out: Vec<&str> = Vec::new();
+    let mixed: String = "aé汉😀bΩж🚀cd".repeat(20);
+    for &max_chars in &[1usize, 2, 5, 12, 33, 70] {
+        Utf8Chunker::split_by_chars_into(&mixed, max_chars, &mut out);
+        assert_eq!(out.concat(), mixed);
+        let expected_chunks: usize = mixed.chars().count().div_ceil(max_chars);
+        assert_eq!(out.len(), expected_chunks);
+    }
+    let emoji_only: String = "😀".repeat(40);
+    Utf8Chunker::split_by_chars_into(&emoji_only, 1, &mut out);
+    assert_eq!(out.len(), 40);
+    assert_eq!(out.concat(), emoji_only);
+    let pad_emoji: String = format!("{}a", "😀".repeat(16));
+    Utf8Chunker::split_by_chars_into(&pad_emoji, 1, &mut out);
+    assert_eq!(out.len(), 17);
+    assert_eq!(out.concat(), pad_emoji);
+    let ascii_131: String = "0123456789abcdef".repeat(8) + "xyz";
+    let ascii_128: String = "0123456789abcdef".repeat(8);
+    let ascii_40: String = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    for sample in [
+        ascii_131.as_str(),
+        ascii_128.as_str(),
+        ascii_40.as_str(),
+        mixed.as_str(),
+    ] {
+        for &max_bytes in &[1usize, 3, 8, 16] {
+            Utf8Chunker::split_by_bytes_into(sample, max_bytes, &mut out);
+            assert_eq!(out.concat(), sample);
+            for chunk in &out {
+                if chunk.chars().count() > 1 {
+                    assert!(chunk.len() <= max_bytes);
+                }
+            }
+        }
+    }
+}
