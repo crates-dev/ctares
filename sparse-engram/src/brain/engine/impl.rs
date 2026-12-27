@@ -1413,12 +1413,20 @@ impl EngramBrain {
         if trimmed.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        let wildcards: usize = parts
-            .iter()
-            .filter(|&&tok: &&&str| tok == QUERY_WILDCARD)
-            .count();
-        if parts.len() == 3 && wildcards == 1 {
+        let mut parts: [&str; 4] = [""; 4];
+        let mut part_count: usize = 0;
+        let mut wildcards: usize = 0;
+        for tok in trimmed.split_whitespace() {
+            if part_count == 4 {
+                break;
+            }
+            parts[part_count] = tok;
+            part_count += 1;
+            if tok == QUERY_WILDCARD {
+                wildcards += 1;
+            }
+        }
+        if part_count == 3 && wildcards == 1 {
             let s_opt: Option<&str> = if parts[0] == QUERY_WILDCARD {
                 None
             } else {

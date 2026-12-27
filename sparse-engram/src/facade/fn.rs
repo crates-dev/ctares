@@ -19,6 +19,41 @@ pub(crate) fn compute_overlap_score_bps(overlap: u32, query_active_bits: usize) 
     scaled as u16
 }
 
+/// Normalizes a symbol string by trimming, lowercasing, and collapsing internal whitespace, borrowing when already canonical.
+///
+/// # Arguments
+///
+/// - `&'a str` - Raw symbol slice.
+///
+/// # Returns
+///
+/// - `Cow<'a, str>` - Borrowed slice when already normalized ASCII, or newly allocated canonical lowercase text.
+pub(crate) fn normalize_symbol_cow<'a>(raw: &'a str) -> Cow<'a, str> {
+    let trimmed: &'a str = raw.trim();
+    let bytes: &[u8] = trimmed.as_bytes();
+    let mut prev_space: bool = false;
+    let mut canonical: bool = true;
+    for &b in bytes {
+        if b == b' ' {
+            if prev_space {
+                canonical = false;
+                break;
+            }
+            prev_space = true;
+        } else if b.is_ascii_uppercase() || b.is_ascii_whitespace() || !b.is_ascii() {
+            canonical = false;
+            break;
+        } else {
+            prev_space = false;
+        }
+    }
+    if canonical {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(normalize_symbol_text(trimmed))
+    }
+}
+
 /// Normalizes a symbol string by trimming, lowercasing, and collapsing internal whitespace.
 ///
 /// # Arguments

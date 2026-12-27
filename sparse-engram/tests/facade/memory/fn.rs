@@ -439,3 +439,31 @@ fn grounded_memory_recall_category_batch_and_forget_category() {
     assert_eq!(mem.forget_category("ops"), 0);
     assert!(mem.forget_category("infra") >= 1);
 }
+
+#[test]
+fn memory_round76_normalize_symbol_cow_and_unicode_negation_coverage() {
+    let mut mem: GroundedMemory = GroundedMemory::new();
+    let _: Option<String> = mem.observe_entry("k1", "ops", "alpha beta port = 5432");
+    let _: Option<String> = mem.observe_entry("k2", "ops", "  srv-1  v1.2  host = node-a");
+    let _: Option<String> = mem.observe_entry("k3", "ops", "caf\u{00e9} 'not' ok");
+    let _: Option<String> = mem.observe_entry("k4", "ops", "caf\u{00e9} x_y active");
+    let _: Option<String> = mem.observe_entry("k5", "ops", "caf\u{00e9} 'not'");
+    let _: Option<String> = mem.observe_entry("k6", "ops", "caf\u{00e9} '''");
+    let _: Option<String> = mem.check_claim_conflict("alpha  beta", "is", "9999");
+    let _: Option<String> = mem.check_claim_conflict("alpha\tbeta", "is", "8888");
+    let _: Option<String> = mem.check_claim_conflict("Alpha", "is", "7777");
+    let _: Option<String> = mem.check_claim_conflict("caf\u{00e9}", "is", "6666");
+    let _: String = mem
+        .ask_grounded("  srv-1  v1.2  host?")
+        .get_answer()
+        .to_owned();
+    let _: String = mem
+        .ask_grounded("caf\u{00e9} 'not' ok")
+        .get_answer()
+        .to_owned();
+    let _: String = mem.ask_grounded("caf\u{00e9} x_y").get_answer().to_owned();
+    let _: String = mem
+        .ask_grounded("caf\u{00e9} 'not'")
+        .get_answer()
+        .to_owned();
+}

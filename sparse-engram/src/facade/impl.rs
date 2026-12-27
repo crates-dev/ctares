@@ -1258,11 +1258,21 @@ impl GroundedMemory {
         relation: &str,
         object: &str,
     ) -> Option<String> {
-        let s_norm: String = normalize_symbol_text(subject);
-        let r_norm: String = normalize_symbol_text(relation);
-        let o_norm: String = normalize_symbol_text(object);
+        let s_norm: Cow<'_, str> = normalize_symbol_cow(subject);
+        let r_norm: Cow<'_, str> = normalize_symbol_cow(relation);
+        let o_norm: Cow<'_, str> = normalize_symbol_cow(object);
         let any_empty: bool = s_norm.is_empty() | r_norm.is_empty() | o_norm.is_empty();
         if any_empty {
+            return None;
+        }
+        let lexicon: &Lexicon = self.get_brain().get_lexicon();
+        if lexicon
+            .lookup_with_mode(&s_norm, EncodingMode::Symbol)
+            .is_none()
+            || lexicon
+                .lookup_with_mode(&r_norm, EncodingMode::Symbol)
+                .is_none()
+        {
             return None;
         }
         let strict: GroundedQuery = GroundedQuery::strict();
@@ -1278,7 +1288,7 @@ impl GroundedMemory {
         let existing_verdict: GroundVerdict =
             strict.answer_relation(self.get_brain(), Some(&s_norm), Some(&r_norm), None);
         if let Some(existing_obj) = existing_verdict.get_answer() {
-            if normalize_symbol_text(existing_obj) != o_norm {
+            if normalize_symbol_cow(existing_obj) != o_norm {
                 return Some(format!(
                     "conflict on {s_norm} {r_norm}: existing '{existing_obj}' vs proposed '{o_norm}'"
                 ));
@@ -1293,7 +1303,7 @@ impl GroundedMemory {
                 .get_alternatives()
                 .iter()
                 .map(|citation: &Citation| citation.get_text().clone())
-                .filter(|candidate: &String| normalize_symbol_text(candidate) != o_norm)
+                .filter(|candidate: &String| normalize_symbol_cow(candidate) != o_norm)
                 .collect();
             let joined: String = rivals.join(FACADE_CONFLICT_JOIN_SEP);
             return Some(format!(
@@ -1976,37 +1986,49 @@ impl AliasRouter {
         self.get_mut_router().remove(id)
     }
 
-    /// Expands `query` by appending matching alias expansions without duplicating identical expansions.
+    /// Appends the alias-expanded form of `query` into `out` while reusing `matched` scratch storage.
     ///
     /// # Arguments
     ///
     /// - `&str` - Raw user query or item descriptor.
-    ///
-    /// # Returns
-    ///
-    /// - `String` - Trimmed original query augmented with matched alias expansions.
-    #[must_use]
-    pub fn expand_query(&self, query: &str) -> String {
+    /// - `&mut Vec<usize>` - Reusable matched alias index buffer.
+    /// - `&mut String` - Destination flat string buffer.
+    fn expand_query_into(&self, query: &str, matched: &mut Vec<usize>, out: &mut String) {
         let trimmed: &str = query.trim();
         if trimmed.is_empty() {
-            return String::new();
+            return;
         }
-        if self.get_aliases().is_empty() {
-            return trimmed.to_string();
+        let aliases: &[(String, String)] = self.get_aliases();
+        if aliases.is_empty() {
+            out.push_str(trimmed);
+            return;
         }
+        let mut stack_lower: [u8; 256] = [0u8; 256];
         let needs_lower: bool = trimmed
             .bytes()
             .any(|b: u8| b.is_ascii_uppercase() || !b.is_ascii());
-        let lower: Cow<'_, str> = if needs_lower {
-            Cow::Owned(trimmed.to_lowercase())
+        let owned_lower: String;
+        let lower: &str = if !needs_lower {
+            trimmed
+        } else if trimmed.is_ascii() && trimmed.len() <= stack_lower.len() {
+            let bytes: &[u8] = trimmed.as_bytes();
+            let mut idx: usize = 0;
+            while idx < bytes.len() {
+                stack_lower[idx] = bytes[idx].to_ascii_lowercase();
+                idx += 1;
+            }
+            // SAFETY: Every byte in `stack_lower[..bytes.len()]` is valid ASCII.
+            unsafe { from_utf8_unchecked(&stack_lower[..bytes.len()]) }
         } else {
-            Cow::Borrowed(trimmed)
+            owned_lower = trimmed.to_lowercase();
+            owned_lower.as_str()
         };
         let mut first_match: Option<usize> = None;
-        let mut matched: Vec<usize> = Vec::new();
+        matched.clear();
         if !self.get_token_aliases().is_empty() {
+            let token_aliases: &HashMap<String, Vec<usize>> = self.get_token_aliases();
             for token in lower.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
-                if let Some(indices) = self.get_token_aliases().get(token) {
+                if let Some(indices) = token_aliases.get(token) {
                     for &idx in indices {
                         if let Some(prev) = first_match {
                             if matched.is_empty() {
@@ -2023,7 +2045,6 @@ impl AliasRouter {
                 }
             }
         }
-        let aliases: &[(String, String)] = self.get_aliases();
         for &idx in self.get_phrase_aliases() {
             if lower.contains(aliases[idx].0.as_str()) {
                 if let Some(prev) = first_match {
@@ -2036,31 +2057,43 @@ impl AliasRouter {
                 }
             }
         }
+        out.push_str(trimmed);
         let Some(single_idx) = first_match else {
-            return trimmed.to_string();
+            return;
         };
         if matched.is_empty() {
-            let expansion: &str = aliases[single_idx].1.as_str();
-            let mut expanded: String = String::with_capacity(trimmed.len() + 1 + expansion.len());
-            expanded.push_str(trimmed);
-            expanded.push(' ');
-            expanded.push_str(expansion);
-            return expanded;
+            out.push(' ');
+            out.push_str(aliases[single_idx].1.as_str());
+            return;
         }
         matched.sort_unstable();
         matched.dedup();
-        let mut expanded: String = String::with_capacity(trimmed.len().saturating_add(32));
-        expanded.push_str(trimmed);
         let mut seen: Vec<&str> = Vec::with_capacity(matched.len());
-        for idx in matched {
+        for &idx in matched.iter() {
             let expansion: &str = aliases[idx].1.as_str();
             if !seen.contains(&expansion) {
                 seen.push(expansion);
-                expanded.push(' ');
-                expanded.push_str(expansion);
+                out.push(' ');
+                out.push_str(expansion);
             }
         }
-        expanded
+    }
+
+    /// Expands `query` by appending matching alias expansions without duplicating identical expansions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw user query or item descriptor.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Trimmed original query augmented with matched alias expansions.
+    #[must_use]
+    pub fn expand_query(&self, query: &str) -> String {
+        let mut out: String = String::with_capacity(query.len().saturating_add(32));
+        let mut matched: Vec<usize> = Vec::new();
+        self.expand_query_into(query, &mut matched, &mut out);
+        out
     }
 
     /// Matches a query against registered entries after applying alias expansion.
@@ -2096,11 +2129,18 @@ impl AliasRouter {
         queries: &[&str],
         top_k: usize,
     ) -> (Vec<Vec<SparseSearchHit>>, ComputeBackend) {
-        let expanded: Vec<String> = queries
+        let mut flat: String = String::with_capacity(queries.len().saturating_mul(64));
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(queries.len());
+        let mut matched: Vec<usize> = Vec::new();
+        for &query in queries {
+            let start: usize = flat.len();
+            self.expand_query_into(query, &mut matched, &mut flat);
+            ranges.push((start, flat.len()));
+        }
+        let refs: Vec<&str> = ranges
             .iter()
-            .map(|query: &&str| self.expand_query(query))
+            .map(|&(start, end): &(usize, usize)| &flat[start..end])
             .collect();
-        let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
         self.get_router()
             .query_batch(&refs, FACADE_MIN_OVERLAP_FLOOR, top_k)
     }

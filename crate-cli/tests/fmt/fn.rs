@@ -2820,3 +2820,76 @@ fn test_round64_toml_and_yaml_comment_fast_path_parity_and_bench() {
         "[bench crate-cli] toml_commented={toml_us:.2}us (tidy={tidy_toml_us:.2}us) yaml_commented={yaml_us:.2}us (tidy={tidy_yaml_us:.2}us)"
     );
 }
+
+#[test]
+fn test_round76_toml_canonical_validator_and_yaml_clean_run_coverage() {
+    let long_toml_hdr: String = format!("[{}]\n", "t".repeat(82));
+    let toml_cases: [&str; 34] = [
+        "# header\n[pkg]\nname = \"demo\"\nzero = 0\nneg = -42\npos = 123\nok = true\nno = false\nempty = []\narr = [\"a\", \"b\"]\nnums = [1, 2]\ntbl = { a = 1, b = \"x\", c = [1, 2] }\n\n",
+        "[pkg]\na = 1\n  \nb = 2\n\n\n\nc = 3\n",
+        "a=1\n  \nb = 2\n",
+        "a = 1\n   ",
+        "  # indented comment\n  [pkg]  \na = 1",
+        "a = 1\n# trailing comment no lf",
+        "a = 1\n[trailing_header_no_lf]",
+        long_toml_hdr.as_str(),
+        "a = \"\"\"multi\"\"\"\n",
+        "a = \"unterminated\n",
+        "a = true1\nb = tx\nc = false1\nd = fx\n",
+        "a = -\nb = -0\nc = 01\nd = 0_1\ne = -x\n",
+        "a = 1a\nb = 1_0\nc = 1.5\nd = 1-2\ne = 1:2\nf = 1+2\n",
+        "a = @\n",
+        "a = [1,2]\n",
+        "a = [1,\n",
+        "a = [1\n",
+        "a = [1 x]\n",
+        "a = [bad]\n",
+        "a = {a = 1}\n",
+        "a = { a = 1}\n",
+        "a = { a=1 }\n",
+        "a = { a =1 }\n",
+        "a = { abc\n",
+        "a = { a = 1,b = 2 }\n",
+        "a = { a = 1, }\n",
+        "a = { a = 1\n",
+        "a = { a = { b = 1 } }\n",
+        "a = { a = bad }\n",
+        "a = { = 1 }\nb = { a = 1 x }\n",
+        "a = 1 extra\n",
+        "key=123\n",
+        "key  = 1\n",
+        "key =123\nd = 1\n\n\n",
+    ];
+    for sample in toml_cases {
+        let formatted: String = TomlFormatter::format_toml(sample);
+        let idempotent: String = TomlFormatter::format_toml(&formatted);
+        assert_eq!(formatted, idempotent);
+    }
+    let long_val: String = "x".repeat(84);
+    let long_key: String = format!("{}:", "k".repeat(82));
+    let long_quoted: String = format!("q: \"{}\"\n", "v".repeat(82));
+    let long_plain: String = format!("p: {long_val}\n");
+    let yaml_cases: [&str; 16] = [
+        "a: 1\n  \nb: 2\n",
+        "q: \"a\"\n  \nb: 2\n",
+        "a: 1\n   ",
+        "a: 1\n# trailing comment",
+        "q: \"a\"\n# trailing comment",
+        "a: 1\nb: plain_no_lf",
+        "q: \"a\"\nb: plain_no_lf",
+        "a:1\n",
+        "a:  1\n",
+        "parent:",
+        "a: 1\nq: \"hello\"\nb: 2\n",
+        "q: \"a\\\"b\"\n",
+        long_key.as_str(),
+        long_quoted.as_str(),
+        long_plain.as_str(),
+        "a: 1\n\n",
+    ];
+    for sample in yaml_cases {
+        let formatted: String = YamlFormatter::format_yaml(sample);
+        let idempotent: String = YamlFormatter::format_yaml(&formatted);
+        assert_eq!(formatted, idempotent);
+    }
+}

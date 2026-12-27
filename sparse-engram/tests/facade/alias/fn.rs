@@ -197,3 +197,16 @@ fn alias_router_persistence_roundtrip_and_corruption_rejection() {
     assert!(both_phrase.contains("p1"));
     assert!(both_phrase.contains("p2"));
 }
+
+#[test]
+fn alias_round76_long_ascii_query_fallback_coverage() {
+    let mut router: AliasRouter = AliasRouter::new();
+    router.add_alias("k8s", "kubernetes");
+    router.register("doc.k8s", "kubernetes cluster rollout", "ops");
+    let long_upper: String = format!("K8S {}", "A".repeat(270));
+    let unicode_upper: String = "CAF\u{00c9} K8S".to_string();
+    let queries: [&str; 2] = [long_upper.as_str(), unicode_upper.as_str()];
+    let (hits, _): (Vec<Vec<SparseSearchHit>>, ComputeBackend) = router.match_batch(&queries, 2);
+    assert_eq!(hits.len(), 2);
+    assert!(!hits[0].is_empty());
+}

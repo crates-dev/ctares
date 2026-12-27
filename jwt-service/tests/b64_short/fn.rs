@@ -110,7 +110,7 @@ fn b64url_decode_raw_simd_exhaustive_alphabet_and_rejects() {
     let flat_extra: &[u8] =
         b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":10,\"iat\":5,\"aud\":\"a\",\"s\":\"v\",\"n\":7,\"t\":true,\"f\":false,\"z\":null}";
     let parsed_flat: (&str, &str, usize, usize, bool, HashMap<String, Value>) =
-        parse_extra_claims_fast(flat_extra).unwrap();
+        parse_extra_claims_fast::<false>(flat_extra).unwrap();
     assert_eq!(parsed_flat.0, "u");
     assert_eq!(parsed_flat.1, "i");
     assert_eq!(parsed_flat.2, 10);
@@ -142,7 +142,7 @@ fn b64url_decode_raw_simd_exhaustive_alphabet_and_rejects() {
         b"{\"sub\":\"a\",\"iss\":\"i\",\"iat\":1}",
     ];
     for case in invalid_extras {
-        assert!(parse_extra_claims_fast(case).is_none());
+        assert!(parse_extra_claims_fast::<false>(case).is_none());
     }
     let mut big_extra: HashMap<String, Value> = HashMap::new();
     let _: Option<Value> = big_extra.insert("pad".to_string(), Value::String("x".repeat(320)));

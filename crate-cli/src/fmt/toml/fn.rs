@@ -411,6 +411,229 @@ pub(crate) fn has_toml_slow_byte_simd(bytes: &[u8]) -> bool {
     false
 }
 
+/// Validates a single-line TOML primitive value in-place without writing output.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed single TOML line bytes.
+/// - `&mut usize` - Current byte cursor, advanced past the primitive on success.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `line[*pos..]` starts with a valid canonical primitive.
+#[inline]
+fn validate_toml_fast_primitive(line: &[u8], pos: &mut usize) -> bool {
+    let len: usize = line.len();
+    let start: usize = *pos;
+    if start >= len {
+        return false;
+    }
+    match line[start] {
+        TOML_BYTE_DQUOTE => {
+            if start + 2 < len
+                && line[start + 1] == TOML_BYTE_DQUOTE
+                && line[start + 2] == TOML_BYTE_DQUOTE
+            {
+                return false;
+            }
+            let mut i: usize = start + 1;
+            while i < len && line[i] != TOML_BYTE_DQUOTE {
+                i += 1;
+            }
+            if i >= len {
+                return false;
+            }
+            *pos = i + 1;
+            true
+        }
+        TOML_BYTE_LOWER_T => {
+            if line[start..].starts_with(TOML_BYTES_TRUE) {
+                let end: usize = start + TOML_BYTES_TRUE.len();
+                if end < len && is_toml_bare_key_byte(line[end]) {
+                    return false;
+                }
+                *pos = end;
+                return true;
+            }
+            false
+        }
+        TOML_BYTE_LOWER_F => {
+            if line[start..].starts_with(TOML_BYTES_FALSE) {
+                let end: usize = start + TOML_BYTES_FALSE.len();
+                if end < len && is_toml_bare_key_byte(line[end]) {
+                    return false;
+                }
+                *pos = end;
+                return true;
+            }
+            false
+        }
+        TOML_BYTE_DASH | TOML_BYTE_ZERO..=TOML_BYTE_NINE => {
+            let mut i: usize = start;
+            let negative: bool = line[i] == TOML_BYTE_DASH;
+            if negative {
+                i += 1;
+                if i >= len {
+                    return false;
+                }
+            }
+            if line[i] == TOML_BYTE_ZERO {
+                if negative {
+                    return false;
+                }
+                i += 1;
+                if i < len && (line[i].is_ascii_alphanumeric() || line[i] == TOML_BYTE_UNDER) {
+                    return false;
+                }
+            } else if (TOML_BYTE_ZERO + 1..=TOML_BYTE_NINE).contains(&line[i]) {
+                i += 1;
+                while i < len && line[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < len && (line[i].is_ascii_alphabetic() || line[i] == TOML_BYTE_UNDER) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            if i < len
+                && (line[i] == TOML_BYTE_DOT
+                    || line[i] == TOML_BYTE_DASH
+                    || line[i] == TOML_BYTE_COLON
+                    || line[i] == TOML_BYTE_PLUS)
+            {
+                return false;
+            }
+            *pos = i;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Validates an already-canonical single-line TOML primitive array (`[]` or `[v1, v2]`) in-place.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed single TOML line bytes.
+/// - `&mut usize` - Current byte cursor positioned at `[`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the array is already formatted identically to Taplo 0.7.0.
+#[inline]
+fn validate_toml_canonical_array(line: &[u8], pos: &mut usize) -> bool {
+    let len: usize = line.len();
+    *pos += 1;
+    if *pos < len && line[*pos] == TOML_BYTE_RBRACKET {
+        *pos += 1;
+        return true;
+    }
+    loop {
+        if !validate_toml_fast_primitive(line, pos) {
+            return false;
+        }
+        if *pos >= len {
+            return false;
+        }
+        if line[*pos] == TOML_BYTE_COMMA {
+            if *pos + 2 >= len || line[*pos + 1] != TOML_BYTE_SPACE {
+                return false;
+            }
+            *pos += 2;
+            continue;
+        }
+        if line[*pos] == TOML_BYTE_RBRACKET {
+            *pos += 1;
+            return true;
+        }
+        return false;
+    }
+}
+
+/// Validates an already-canonical single-line TOML value (primitive, compact array, or inline table) in-place.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed single TOML line bytes.
+/// - `&mut usize` - Current byte cursor.
+/// - `bool` - Whether inline tables are allowed at this nesting level.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the value is already canonically formatted.
+#[inline]
+fn validate_toml_canonical_value(line: &[u8], pos: &mut usize, allow_inline_table: bool) -> bool {
+    let len: usize = line.len();
+    match line[*pos] {
+        TOML_BYTE_LBRACKET => validate_toml_canonical_array(line, pos),
+        TOML_BYTE_LBRACE if allow_inline_table => {
+            if *pos + 2 >= len || line[*pos + 1] != TOML_BYTE_SPACE {
+                return false;
+            }
+            *pos += 2;
+            loop {
+                let key_start: usize = *pos;
+                while *pos < len && is_toml_bare_key_byte(line[*pos]) {
+                    *pos += 1;
+                }
+                if *pos == key_start
+                    || *pos + 3 >= len
+                    || line[*pos] != TOML_BYTE_SPACE
+                    || line[*pos + 1] != TOML_BYTE_EQ
+                    || line[*pos + 2] != TOML_BYTE_SPACE
+                {
+                    return false;
+                }
+                *pos += 3;
+                if !validate_toml_canonical_value(line, pos, false) {
+                    return false;
+                }
+                if *pos >= len {
+                    return false;
+                }
+                if line[*pos] == TOML_BYTE_COMMA {
+                    if *pos + 2 >= len || line[*pos + 1] != TOML_BYTE_SPACE {
+                        return false;
+                    }
+                    *pos += 2;
+                    continue;
+                }
+                if line[*pos] == TOML_BYTE_SPACE && line[*pos + 1] == TOML_BYTE_RBRACE {
+                    *pos += 2;
+                    return true;
+                }
+                return false;
+            }
+        }
+        _ => validate_toml_fast_primitive(line, pos),
+    }
+}
+
+/// Returns `true` when a trimmed TOML key-value line is already formatted identically to Taplo 0.7.0.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed non-empty TOML line bytes.
+/// - `usize` - End byte offset of the already-validated bare/dotted key.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the entire line needs zero rewriting.
+#[inline]
+fn is_canonical_toml_kv_line(line: &[u8], key_end: usize) -> bool {
+    let len: usize = line.len();
+    if key_end + 3 >= len
+        || line[key_end] != TOML_BYTE_SPACE
+        || line[key_end + 1] != TOML_BYTE_EQ
+        || line[key_end + 2] != TOML_BYTE_SPACE
+    {
+        return false;
+    }
+    let mut pos: usize = key_end + 3;
+    validate_toml_canonical_value(line, &mut pos, true) && pos == len
+}
+
 /// Attempts zero-CST Taplo 0.7.0 formatting for clean ASCII TOML (including full-line `#` comments) with single-line values fitting within 80 columns.
 ///
 /// # Arguments
@@ -427,15 +650,14 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
     }
     let mut out: String = String::with_capacity(bytes.len() + 32);
     let mut pending_blanks: usize = 0;
+    let mut clean_run_start: usize = 0;
+    let mut clean_run_end: usize = 0;
     let mut line_start: usize = 0;
     let total_len: usize = bytes.len();
     while line_start < total_len {
         let line_end: usize = find_byte_simd(bytes, line_start, TOML_BYTE_LF);
-        let next_start: usize = if line_end < total_len {
-            line_end + 1
-        } else {
-            total_len
-        };
+        let has_lf: bool = line_end < total_len;
+        let next_start: usize = if has_lf { line_end + 1 } else { total_len };
         let mut clean_end: usize = line_end;
         let raw_end: usize = clean_end;
         let mut trim_start: usize = line_start;
@@ -445,68 +667,130 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
         while clean_end > trim_start && bytes[clean_end - 1] == TOML_BYTE_SPACE {
             clean_end -= 1;
         }
-        line_start = next_start;
         if trim_start == clean_end {
-            if out.is_empty() {
+            if out.is_empty() && clean_run_start == clean_run_end {
                 return None;
             }
-            pending_blanks += 1;
-            continue;
-        }
-        if pending_blanks > 0 {
-            let emit_blanks: usize = pending_blanks.min(VSCODE_TOML_ALLOWED_BLANK_LINES);
-            for _ in 0..emit_blanks {
-                out.push(TEXT_LF);
+            if has_lf
+                && trim_start == line_start
+                && pending_blanks < VSCODE_TOML_ALLOWED_BLANK_LINES
+            {
+                clean_run_end = next_start;
+            } else {
+                if clean_run_end > clean_run_start {
+                    out.push_str(&input[clean_run_start..clean_run_end]);
+                }
+                clean_run_start = next_start;
+                clean_run_end = next_start;
+                if pending_blanks < VSCODE_TOML_ALLOWED_BLANK_LINES {
+                    out.push(TEXT_LF);
+                }
             }
+            pending_blanks += 1;
+            line_start = next_start;
+            continue;
         }
         pending_blanks = 0;
         let line_bytes: &[u8] = &bytes[trim_start..clean_end];
         let line_str: &str = &input[trim_start..clean_end];
-        let out_line_start: usize = out.len();
+        let is_untrimmed_with_lf: bool = has_lf && trim_start == line_start && clean_end == raw_end;
         if line_bytes[0] == TOML_BYTE_HASH {
-            out.push_str(&input[trim_start..raw_end]);
-        } else if line_bytes[0] == TOML_BYTE_LBRACKET {
-            if !is_simple_toml_table_header(line_bytes) {
+            if raw_end - trim_start > VSCODE_TOML_COLUMN_WIDTH {
                 return None;
+            }
+            if has_lf && trim_start == line_start {
+                clean_run_end = next_start;
+                line_start = next_start;
+                continue;
+            }
+            if clean_run_end > clean_run_start {
+                out.push_str(&input[clean_run_start..clean_run_end]);
+            }
+            out.push_str(&input[trim_start..raw_end]);
+            out.push(TEXT_LF);
+            clean_run_start = next_start;
+            clean_run_end = next_start;
+            line_start = next_start;
+            continue;
+        }
+        if line_bytes[0] == TOML_BYTE_LBRACKET {
+            if line_bytes.len() > VSCODE_TOML_COLUMN_WIDTH
+                || !is_simple_toml_table_header(line_bytes)
+            {
+                return None;
+            }
+            if is_untrimmed_with_lf {
+                clean_run_end = next_start;
+                line_start = next_start;
+                continue;
+            }
+            if clean_run_end > clean_run_start {
+                out.push_str(&input[clean_run_start..clean_run_end]);
             }
             out.push_str(line_str);
-        } else {
-            let mut pos: usize = 0;
-            let mut prev_dot: bool = true;
-            while pos < line_bytes.len() {
-                let b: u8 = line_bytes[pos];
-                if is_toml_bare_key_byte(b) {
-                    prev_dot = false;
-                    pos += 1;
-                } else if b == TOML_BYTE_DOT && !prev_dot {
-                    prev_dot = true;
-                    pos += 1;
-                } else {
-                    break;
-                }
+            out.push(TEXT_LF);
+            clean_run_start = next_start;
+            clean_run_end = next_start;
+            line_start = next_start;
+            continue;
+        }
+        let mut pos: usize = 0;
+        let mut prev_dot: bool = true;
+        while pos < line_bytes.len() {
+            let b: u8 = line_bytes[pos];
+            if is_toml_bare_key_byte(b) {
+                prev_dot = false;
+                pos += 1;
+            } else if b == TOML_BYTE_DOT && !prev_dot {
+                prev_dot = true;
+                pos += 1;
+            } else {
+                break;
             }
-            if pos == 0 || prev_dot {
-                return None;
-            }
-            out.push_str(&line_str[..pos]);
-            skip_toml_spaces(line_bytes, &mut pos);
-            if pos >= line_bytes.len() || line_bytes[pos] != TOML_BYTE_EQ {
-                return None;
-            }
-            pos += 1;
-            skip_toml_spaces(line_bytes, &mut pos);
-            out.push_str(TOML_EQ_SEP);
-            if !write_toml_fast_value(line_str, line_bytes, &mut pos, true, &mut out) {
-                return None;
-            }
-            if pos != line_bytes.len() {
-                return None;
-            }
+        }
+        if pos == 0 || prev_dot {
+            return None;
+        }
+        if is_untrimmed_with_lf
+            && line_bytes.len() <= VSCODE_TOML_COLUMN_WIDTH
+            && is_canonical_toml_kv_line(line_bytes, pos)
+        {
+            clean_run_end = next_start;
+            line_start = next_start;
+            continue;
+        }
+        if clean_run_end > clean_run_start {
+            out.push_str(&input[clean_run_start..clean_run_end]);
+        }
+        let out_line_start: usize = out.len();
+        out.push_str(&line_str[..pos]);
+        skip_toml_spaces(line_bytes, &mut pos);
+        if pos >= line_bytes.len() || line_bytes[pos] != TOML_BYTE_EQ {
+            return None;
+        }
+        pos += 1;
+        skip_toml_spaces(line_bytes, &mut pos);
+        out.push_str(TOML_EQ_SEP);
+        if !write_toml_fast_value(line_str, line_bytes, &mut pos, true, &mut out) {
+            return None;
+        }
+        if pos != line_bytes.len() {
+            return None;
         }
         if out.len() - out_line_start > VSCODE_TOML_COLUMN_WIDTH {
             return None;
         }
         out.push(TEXT_LF);
+        clean_run_start = next_start;
+        clean_run_end = next_start;
+        line_start = next_start;
+    }
+    if clean_run_end > clean_run_start {
+        out.push_str(&input[clean_run_start..clean_run_end]);
+    }
+    let trim_trailing_blanks: usize = pending_blanks.min(VSCODE_TOML_ALLOWED_BLANK_LINES);
+    if trim_trailing_blanks > 0 {
+        out.truncate(out.len() - trim_trailing_blanks);
     }
     Some(out)
 }

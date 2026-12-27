@@ -294,37 +294,44 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
     let mut scope_len: usize = 1;
     let mut pending_parent: Option<(usize, usize)> = None;
     let mut prev_blank: bool = false;
+    let mut clean_run_start: usize = 0;
+    let mut clean_run_end: usize = 0;
     let mut line_start: usize = 0;
     let total_len: usize = bytes.len();
     while line_start < total_len {
         let line_end: usize = find_byte_simd(bytes, line_start, YAML_BYTE_LF);
-        let next_start: usize = if line_end < total_len {
-            line_end + 1
-        } else {
-            total_len
-        };
+        let has_lf: bool = line_end < total_len;
+        let next_start: usize = if has_lf { line_end + 1 } else { total_len };
         let line: &str = &input[line_start..line_end];
         let line_bytes: &[u8] = &bytes[line_start..line_end];
-        line_start = next_start;
         let mut raw_indent: usize = 0;
         while raw_indent < line_bytes.len() && line_bytes[raw_indent] == YAML_BYTE_SPACE {
             raw_indent += 1;
         }
         if raw_indent == line_bytes.len() {
-            let invalid_blank: bool = out.is_empty() || prev_blank;
+            let invalid_blank: bool =
+                (out.is_empty() && clean_run_start == clean_run_end) || prev_blank;
             if invalid_blank || pending_parent.is_some() {
                 return None;
             }
+            if has_lf && raw_indent == 0 {
+                clean_run_end = next_start;
+            } else {
+                if clean_run_end > clean_run_start {
+                    out.push_str(&input[clean_run_start..clean_run_end]);
+                }
+                clean_run_start = next_start;
+                clean_run_end = next_start;
+                out.push(TEXT_LF);
+            }
             prev_blank = true;
+            line_start = next_start;
             continue;
         }
         if line_bytes[line_bytes.len() - 1] == YAML_BYTE_SPACE || (raw_indent & 1) != 0 {
             return None;
         }
-        if prev_blank {
-            out.push(TEXT_LF);
-            prev_blank = false;
-        }
+        prev_blank = false;
         let rest: &str = &line[raw_indent..];
         let rest_bytes: &[u8] = &line_bytes[raw_indent..];
         if rest_bytes[0] == YAML_BYTE_HASH {
@@ -332,9 +339,19 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
             if pending_parent.is_some() || raw_indent != top.0 || raw_indent != top.1 {
                 return None;
             }
-            push_spaces(&mut out, top.1);
-            out.push_str(rest);
+            if has_lf {
+                clean_run_end = next_start;
+                line_start = next_start;
+                continue;
+            }
+            if clean_run_end > clean_run_start {
+                out.push_str(&input[clean_run_start..clean_run_end]);
+            }
+            out.push_str(line);
             out.push(TEXT_LF);
+            clean_run_start = next_start;
+            clean_run_end = next_start;
+            line_start = next_start;
             continue;
         }
         let is_seq_item: bool = rest_bytes.len() >= 2
@@ -371,6 +388,83 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
             }
             top.1
         };
+        if !is_seq_item && raw_indent == out_indent {
+            let first_b: u8 = rest_bytes[0];
+            if first_b.is_ascii_alphabetic() || first_b == YAML_BYTE_UNDER {
+                let mut kpos: usize = 1;
+                while kpos < rest_bytes.len() && YAML_KEY_LUT[rest_bytes[kpos] as usize] != 0 {
+                    kpos += 1;
+                }
+                if kpos < rest_bytes.len() && rest_bytes[kpos] == YAML_BYTE_COLON {
+                    if kpos + 1 == rest_bytes.len() {
+                        if !has_lf || line_bytes.len() > PRETTIER_PRINT_WIDTH {
+                            return None;
+                        }
+                        clean_run_end = next_start;
+                        pending_parent = Some((raw_indent, out_indent));
+                        line_start = next_start;
+                        continue;
+                    }
+                    if rest_bytes[kpos + 1] == YAML_BYTE_SPACE
+                        && rest_bytes[kpos + 2] != YAML_BYTE_SPACE
+                    {
+                        let val_start: usize = kpos + 2;
+                        let val_bytes: &[u8] = &rest_bytes[val_start..];
+                        if val_bytes[0] == YAML_BYTE_DQUOTE
+                            && val_bytes.len() >= 2
+                            && val_bytes[val_bytes.len() - 1] == YAML_BYTE_DQUOTE
+                        {
+                            let inner: &[u8] = &val_bytes[1..(val_bytes.len() - 1)];
+                            if inner.iter().all(|&b: &u8| b != YAML_BYTE_DQUOTE) {
+                                if line_bytes.len() > PRETTIER_PRINT_WIDTH {
+                                    return None;
+                                }
+                                if clean_run_end > clean_run_start {
+                                    out.push_str(&input[clean_run_start..clean_run_end]);
+                                }
+                                let out_line_start: usize = out.len();
+                                let q0: usize = out_line_start + raw_indent + val_start;
+                                let q1: usize = out_line_start + line_bytes.len() - 1;
+                                out.push_str(line);
+                                out.push(TEXT_LF);
+                                // SAFETY: Replacing ASCII `"` with ASCII `'` preserves UTF-8 validity.
+                                let buf: &mut [u8] = unsafe { out.as_bytes_mut() };
+                                buf[q0] = YAML_BYTE_SQUOTE;
+                                buf[q1] = YAML_BYTE_SQUOTE;
+                                clean_run_start = next_start;
+                                clean_run_end = next_start;
+                                line_start = next_start;
+                                continue;
+                            }
+                            return None;
+                        }
+                        if val_bytes[0] != YAML_BYTE_LBRACKET {
+                            if !is_fast_yaml_plain_scalar(val_bytes)
+                                || line_bytes.len() > PRETTIER_PRINT_WIDTH
+                            {
+                                return None;
+                            }
+                            if has_lf {
+                                clean_run_end = next_start;
+                            } else {
+                                if clean_run_end > clean_run_start {
+                                    out.push_str(&input[clean_run_start..clean_run_end]);
+                                }
+                                out.push_str(line);
+                                out.push(TEXT_LF);
+                                clean_run_start = next_start;
+                                clean_run_end = next_start;
+                            }
+                            line_start = next_start;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if clean_run_end > clean_run_start {
+            out.push_str(&input[clean_run_start..clean_run_end]);
+        }
         let out_line_start: usize = out.len();
         push_spaces(&mut out, out_indent);
         let entry_str: &str = if is_seq_item {
@@ -442,9 +536,18 @@ pub(crate) fn try_format_yaml_fast(input: &str) -> Option<String> {
             return None;
         }
         out.push(TEXT_LF);
+        clean_run_start = next_start;
+        clean_run_end = next_start;
+        line_start = next_start;
     }
     if pending_parent.is_some() {
         return None;
+    }
+    if clean_run_end > clean_run_start {
+        out.push_str(&input[clean_run_start..clean_run_end]);
+    }
+    if prev_blank {
+        let _: Option<char> = out.pop();
     }
     Some(out)
 }

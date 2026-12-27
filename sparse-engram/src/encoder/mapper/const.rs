@@ -122,6 +122,12 @@ pub(crate) const SCALAR_KEY_BYTES: usize = 18;
 /// Stack byte buffer capacity for zero-allocation ASCII character n-gram hashing.
 pub(crate) const ASCII_NGRAM_STACK_CAP: usize = 64;
 
+/// Fixed 32-slot block size eligible for compact 64-byte `[u16; 32]` voting and SIMD tree-max argmax.
+pub(crate) const VOTE_U16_BLOCK_SIZE_32: u16 = 32;
+
+/// Maximum feature count per list guaranteeing `u16` vote accumulation fits signed `i16` (`5000 * 6 < 32767`).
+pub(crate) const VOTE_U16_SAFE_MAX_FEATURES_32: usize = 5_000;
+
 /// Fixed 64-slot block size eligible for compact 128-byte `[u16; 64]` voting and NEON tree-max argmax.
 pub(crate) const VOTE_U16_BLOCK_SIZE: u16 = 64;
 

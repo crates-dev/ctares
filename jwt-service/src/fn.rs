@@ -11787,7 +11787,9 @@ fn scan_fast_extra_val<'a>(bytes: &'a [u8], idx: usize) -> Option<(FastExtraVal<
 ///
 /// - `Option<FastExtraClaims<'a>>` - `(sub, iss, exp, iat, saw_aud, extra)`.
 #[inline]
-pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraClaims<'a>> {
+pub(crate) fn parse_extra_claims_fast<'a, const PLAIN_ASCII: bool>(
+    bytes: &'a [u8],
+) -> Option<FastExtraClaims<'a>> {
     let len: usize = bytes.len();
     if len < 2 || bytes[0] != JSON_OPEN_BRACE || bytes[len - 1] != JSON_CLOSE_BRACE {
         return None;
@@ -11808,7 +11810,8 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
         return None;
     }
     if bytes.starts_with(JSON_ISS_FIRST_PREFIX)
-        && let Some((i_val, iss_end)) = scan_plain_json_str(bytes, JSON_ISS_FIRST_PREFIX.len())
+        && let Some((i_val, iss_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, JSON_ISS_FIRST_PREFIX.len())
         && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
         && let Some((exp_u64, exp_end)) =
             scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
@@ -11817,7 +11820,7 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
             scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())
         && bytes[iat_end..].starts_with(JSON_SUB_LAST_PREFIX)
         && let Some((s_val, sub_end)) =
-            scan_plain_json_str(bytes, iat_end + JSON_SUB_LAST_PREFIX.len())
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, iat_end + JSON_SUB_LAST_PREFIX.len())
     {
         sub = Some(s_val);
         iss = Some(i_val);
@@ -11834,9 +11837,11 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
         }
         idx = sub_end + 2;
     } else if bytes.starts_with(JSON_SUB_PREFIX)
-        && let Some((s_val, sub_end)) = scan_plain_json_str(bytes, JSON_SUB_PREFIX.len())
+        && let Some((s_val, sub_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, JSON_SUB_PREFIX.len())
         && bytes[sub_end..].starts_with(JSON_ISS_PREFIX)
-        && let Some((i_val, iss_end)) = scan_plain_json_str(bytes, sub_end + JSON_ISS_PREFIX.len())
+        && let Some((i_val, iss_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, sub_end + JSON_ISS_PREFIX.len())
         && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
         && let Some((exp_u64, exp_end)) =
             scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
@@ -11863,7 +11868,8 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
         if bytes[idx] != JSON_QUOTE {
             return None;
         }
-        let (key_str, key_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+        let (key_str, key_end): (&'a str, usize) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, idx + 1)?;
         idx = key_end + 1;
         if bytes[idx] != JSON_COLON {
             return None;
@@ -11873,14 +11879,14 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
             if sub.is_some() || bytes[idx] != JSON_QUOTE {
                 return None;
             }
-            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            let (s, s_end): (&'a str, usize) = scan_json_str_mode::<PLAIN_ASCII>(bytes, idx + 1)?;
             sub = Some(s);
             idx = s_end + 1;
         } else if key_str == CLAIM_ISS {
             if iss.is_some() || bytes[idx] != JSON_QUOTE {
                 return None;
             }
-            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            let (s, s_end): (&'a str, usize) = scan_json_str_mode::<PLAIN_ASCII>(bytes, idx + 1)?;
             iss = Some(s);
             idx = s_end + 1;
         } else if key_str == CLAIM_EXP {
@@ -11904,7 +11910,12 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
                 saw_aud = true;
             }
             let (parsed_val, next_idx): (FastExtraVal<'a>, usize) =
-                scan_fast_extra_val(bytes, idx)?;
+                if PLAIN_ASCII && bytes[idx] == JSON_QUOTE {
+                    let (s, s_end): (&'a str, usize) = scan_ascii_quote_swar(bytes, idx + 1)?;
+                    (FastExtraVal::Str(s), s_end + 1)
+                } else {
+                    scan_fast_extra_val(bytes, idx)?
+                };
             idx = next_idx;
             if let Some(ref mut map) = overflow {
                 let _: Option<Value> = map.insert(

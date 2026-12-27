@@ -36,6 +36,12 @@ use std::arch::aarch64::{
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::asm;
 #[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_cmpeq_epi16, _mm_extract_epi16, _mm_loadu_si128, _mm_max_epi16, _mm_movemask_epi8,
+    _mm_packs_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_shuffle_epi32, _mm_shufflelo_epi16,
+    _mm_storeu_si128,
+};
+#[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
 use std::arch::x86_64::{
     __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256,
@@ -71,7 +77,7 @@ use std::{
     mem::{size_of, take},
     num::ParseIntError,
     path::Path,
-    str::{self, FromStr, from_utf8},
+    str::{self, FromStr, from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},

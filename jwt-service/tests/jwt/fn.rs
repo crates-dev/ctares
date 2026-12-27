@@ -4266,3 +4266,45 @@ fn test_round71_iss_first_schema_and_b64_prefix_coverage() {
             .is_err()
     );
 }
+
+#[test]
+fn test_round76_shared_101_b64_prefix_quad_coverage() {
+    let svc: JwtService = create_test_jwt_service();
+    let secret: &[u8] = b"test_secret_key";
+    let now: usize = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as usize;
+    let exp: usize = now + 3_600;
+    let short_prefix: &str = "shared_prefix_0123456789_0123456789_";
+    let mut diff_at_97: Vec<String> = Vec::with_capacity(4);
+    for idx in 0..4_usize {
+        let payload: String = format!(
+            r#"{{"sub":"{short_prefix}{idx}_tail","iss":"test_issuer","exp":{exp},"iat":{now},"role":"ops"}}"#
+        );
+        diff_at_97.push(sign_raw_hs256_payload(&payload, secret));
+    }
+    let long_prefix: &str = "shared_prefix_0123456789_0123456789_012345";
+    let mut shared_101_diff_103: Vec<String> = Vec::with_capacity(4);
+    for idx in 0..4_usize {
+        let payload: String = format!(
+            r#"{{"sub":"{long_prefix}{idx}_tail","iss":"test_issuer","exp":{exp},"iat":{now},"role":"ops"}}"#
+        );
+        shared_101_diff_103.push(sign_raw_hs256_payload(&payload, secret));
+    }
+    let mut out: Vec<Result<String, JwtValidationError>> = Vec::new();
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &diff_at_97,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned(),
+    );
+    assert_eq!(out.len(), 4);
+    assert!(out.iter().all(Result::is_ok));
+    svc.validate_tokens_extra_borrowed_batch_into(
+        &shared_101_diff_103,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.get_sub().to_owned(),
+    );
+    assert_eq!(out.len(), 4);
+    assert!(out.iter().all(Result::is_ok));
+}

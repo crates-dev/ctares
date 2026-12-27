@@ -95,7 +95,7 @@ impl HyperLogLog {
         let _: *const u8 = ptr;
     }
 
-    /// Inserts a batch of elements with 8-ahead software register cache-line prefetching.
+    /// Inserts a batch of elements with 4-way parallel hashing and 8-ahead software register cache-line prefetching.
     ///
     /// # Arguments
     ///
@@ -119,29 +119,85 @@ impl HyperLogLog {
         let mut ring: [(usize, u8); HLL_BATCH_PREFETCH] = [(0, 0); HLL_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < HLL_BATCH_PREFETCH {
-            let h: u64 = hash_one(unsafe { items.get_unchecked(init) });
-            let idx: usize = (h >> shift) as usize;
-            let rank: u8 = (((h << p) | sentinel).leading_zeros() + 1) as u8;
-            ring[init] = (idx, rank);
-            unsafe {
-                Self::prefetch_reg_write(base.add(idx));
+            let hs: [u64; 4] = unsafe {
+                hash_one_4(
+                    items.get_unchecked(init),
+                    items.get_unchecked(init + 1),
+                    items.get_unchecked(init + 2),
+                    items.get_unchecked(init + 3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let h: u64 = hs[lane];
+                let idx: usize = (h >> shift) as usize;
+                let rank: u8 = (((h << p) | sentinel).leading_zeros() + 1) as u8;
+                ring[init + lane] = (idx, rank);
+                unsafe {
+                    Self::prefetch_reg_write(base.add(idx));
+                }
+                lane += 1;
             }
-            init += 1;
+            init += 4;
         }
+        let main_end: usize = len - HLL_BATCH_PREFETCH;
         let mut i: usize = 0;
-        while i < len {
-            let slot: usize = i & (HLL_BATCH_PREFETCH - 1);
-            let (idx, rank): (usize, u8) = ring[slot];
+        while i + 4 <= main_end {
+            let s0: usize = i & (HLL_BATCH_PREFETCH - 1);
+            let r0: (usize, u8) = ring[s0];
+            let r1: (usize, u8) = ring[s0 + 1];
+            let r2: (usize, u8) = ring[s0 + 2];
+            let r3: (usize, u8) = ring[s0 + 3];
             let next: usize = i + HLL_BATCH_PREFETCH;
-            if next < len {
-                let nh: u64 = hash_one(unsafe { items.get_unchecked(next) });
+            let hs: [u64; 4] = unsafe {
+                hash_one_4(
+                    items.get_unchecked(next),
+                    items.get_unchecked(next + 1),
+                    items.get_unchecked(next + 2),
+                    items.get_unchecked(next + 3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let nh: u64 = hs[lane];
                 let nidx: usize = (nh >> shift) as usize;
                 let nrank: u8 = (((nh << p) | sentinel).leading_zeros() + 1) as u8;
-                ring[slot] = (nidx, nrank);
+                ring[s0 + lane] = (nidx, nrank);
                 unsafe {
                     Self::prefetch_reg_write(base.add(nidx));
                 }
+                lane += 1;
             }
+            for (idx, rank) in [r0, r1, r2, r3] {
+                unsafe {
+                    let dst: *mut u8 = base.add(idx);
+                    if rank > *dst {
+                        *dst = rank;
+                    }
+                }
+            }
+            i += 4;
+        }
+        while i < main_end {
+            let slot: usize = i & (HLL_BATCH_PREFETCH - 1);
+            let (idx, rank): (usize, u8) = ring[slot];
+            let next: usize = i + HLL_BATCH_PREFETCH;
+            let nh: u64 = hash_one(unsafe { items.get_unchecked(next) });
+            let nidx: usize = (nh >> shift) as usize;
+            let nrank: u8 = (((nh << p) | sentinel).leading_zeros() + 1) as u8;
+            ring[slot] = (nidx, nrank);
+            unsafe {
+                Self::prefetch_reg_write(base.add(nidx));
+                let dst: *mut u8 = base.add(idx);
+                if rank > *dst {
+                    *dst = rank;
+                }
+            }
+            i += 1;
+        }
+        while i < len {
+            let slot: usize = i & (HLL_BATCH_PREFETCH - 1);
+            let (idx, rank): (usize, u8) = ring[slot];
             unsafe {
                 let dst: *mut u8 = base.add(idx);
                 if rank > *dst {
