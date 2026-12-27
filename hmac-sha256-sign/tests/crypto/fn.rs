@@ -895,3 +895,28 @@ fn test_hkdf_expand_bounds_and_totp_window_lanes_r61() {
         2
     ));
 }
+
+#[test]
+fn test_hkdf_zero_salt_midstate_and_fused_derive_r66() {
+    let zeros: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+    let long_ikm: Vec<u8> = (0u8..120u8).collect();
+    for ikm in [&b""[..], &b"short-ikm"[..], &long_ikm[..]] {
+        assert_eq!(
+            HkdfSha256::extract(&[], ikm),
+            HkdfSha256::extract(&zeros, ikm)
+        );
+    }
+    let long_info: Vec<u8> = (0u8..96u8).collect();
+    for salt in [&b""[..], &b"explicit-salt-value"[..]] {
+        for info in [&b""[..], &b"short-info"[..], &long_info[..]] {
+            for out_len in [16usize, 32, 48, 64, 96] {
+                let mut via_derive: Vec<u8> = vec![0u8; out_len];
+                let mut via_split: Vec<u8> = vec![0u8; out_len];
+                assert!(HkdfSha256::derive(salt, &long_ikm, info, &mut via_derive));
+                let prk: [u8; SHA256_DIGEST_LEN] = HkdfSha256::extract(salt, &long_ikm);
+                assert!(HkdfSha256::expand(&prk, info, &mut via_split));
+                assert_eq!(via_derive, via_split);
+            }
+        }
+    }
+}

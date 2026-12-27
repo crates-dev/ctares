@@ -927,3 +927,56 @@ fn test_utf8_split_by_chars_simd_ascii_cooldown_and_advance_r61() {
     assert_eq!(out.len(), 3);
     assert_eq!(out.concat(), utf8_long);
 }
+
+#[test]
+fn test_utf8_split_by_chars_stream64_and_bytes_growth_r66() {
+    let mut out: Vec<&str> = Vec::new();
+    let ascii_200: String = "0123456789abcdef".repeat(13);
+    for &step in &[1usize, 4, 8, 12, 15, 64, 70] {
+        Utf8Chunker::split_by_chars_into(&ascii_200, step, &mut out);
+        assert_eq!(out.concat(), ascii_200);
+        for (i, ch) in out.iter().enumerate() {
+            let cnt: usize = ch.chars().count();
+            if i + 1 < out.len() {
+                assert_eq!(cnt, step);
+            } else {
+                assert!(cnt > 0 && cnt <= step);
+            }
+        }
+    }
+    let cjk_200: String = "算法性能核心系统测试分析数据".repeat(20);
+    for &step in &[1usize, 5, 12, 32, 80] {
+        Utf8Chunker::split_by_chars_into(&cjk_200, step, &mut out);
+        assert_eq!(out.concat(), cjk_200);
+        for (i, ch) in out.iter().enumerate() {
+            let cnt: usize = ch.chars().count();
+            if i + 1 < out.len() {
+                assert_eq!(cnt, step);
+            } else {
+                assert!(cnt > 0 && cnt <= step);
+            }
+        }
+    }
+    let mixed_boundary: String = format!(
+        "{}{}{}{}",
+        "a".repeat(64),
+        "中".repeat(30),
+        "b".repeat(80),
+        "🚀".repeat(20)
+    );
+    for &step in &[7usize, 10, 16, 25] {
+        Utf8Chunker::split_by_chars_into(&mixed_boundary, step, &mut out);
+        assert_eq!(out.concat(), mixed_boundary);
+    }
+    let short_str: &str = "a中b文c";
+    Utf8Chunker::split_by_chars_into(short_str, 2, &mut out);
+    assert_eq!(out, vec!["a中", "b文", "c"]);
+    let growth_utf8_then_ascii: String = format!("{}{}", "中".repeat(80), "a".repeat(160));
+    let mut fresh_out: Vec<&str> = Vec::new();
+    Utf8Chunker::split_by_bytes_into(&growth_utf8_then_ascii, 5, &mut fresh_out);
+    assert_eq!(fresh_out.concat(), growth_utf8_then_ascii);
+    let growth_utf8_only: String = format!("{}{}", "中".repeat(200), "a".repeat(4));
+    let mut fresh_out2: Vec<&str> = Vec::new();
+    Utf8Chunker::split_by_bytes_into(&growth_utf8_only, 5, &mut fresh_out2);
+    assert_eq!(fresh_out2.concat(), growth_utf8_only);
+}

@@ -718,6 +718,24 @@ impl HmacSha256Key {
         Sha256::hex_encode_into(&tag, out);
     }
 
+    /// Creates an [`HmacSha256Key`] directly from precomputed inner and outer SHA-256 midstates.
+    ///
+    /// # Arguments
+    ///
+    /// - `[u32; 8]` - Precomputed inner SHA-256 midstate.
+    /// - `[u32; 8]` - Precomputed outer SHA-256 midstate.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Precomputed HMAC-SHA256 key.
+    #[inline(always)]
+    pub(crate) const fn from_midstates(inner_state: [u32; 8], outer_state: [u32; 8]) -> Self {
+        Self {
+            inner_state,
+            outer_state,
+        }
+    }
+
     /// Computes the HMAC-SHA256 tag of `message` and writes its 43-char unpadded Base64URL encoding into `out`.
     ///
     /// Clears `out` and reuses its heap capacity for zero-allocation formatting.

@@ -125,28 +125,47 @@ pub(crate) unsafe fn hmac_finish_outer_regs_aarch64(
     }
 }
 
-/// Expands `prk` and `info` directly into `out` via register-resident ARMv8 SHA-2 HKDF-Expand.
-///
-/// Hoists inner/outer HMAC midstates and outer padding vectors once in NEON registers, keeping
-/// `T(i-1)` register-resident across blocks without stack zeroing or byte-swap round-trips.
+/// Expands register-resident PRK words `(prk_a, prk_e)` and `info` directly into `out` via ARMv8 SHA-2.
 ///
 /// # Arguments
 ///
-/// - `&[u8; SHA256_DIGEST_LEN]` - Pseudorandom key (PRK).
+/// - `uint32x4_t` - Big-endian PRK words `[0..4]`.
+/// - `uint32x4_t` - Big-endian PRK words `[4..8]`.
 /// - `&[u8]` - Application context `info` bytes.
 /// - `&mut [u8]` - Non-empty destination output buffer (`<= 255 * 32` bytes).
+/// - `*const u32` - Pointer to `SHA256_K`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
-#[inline]
-pub(crate) unsafe fn hmac_hkdf_expand_aarch64(
-    prk: &[u8; SHA256_DIGEST_LEN],
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"), inline)]
+unsafe fn hmac_hkdf_expand_regs_aarch64(
+    prk_a: uint32x4_t,
+    prk_e: uint32x4_t,
     info: &[u8],
     out: &mut [u8],
+    k_ptr: *const u32,
 ) {
     unsafe {
-        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let iv_abcd: uint32x4_t = vld1q_u32(SHA256_INIT_STATE.as_ptr());
+        let iv_efgh: uint32x4_t = vld1q_u32(SHA256_INIT_STATE.as_ptr().add(4));
+        let ipad_word: uint32x4_t = vdupq_n_u32(u32::from_ne_bytes([HMAC_IPAD_BYTE; 4]));
+        let opad_word: uint32x4_t = vdupq_n_u32(u32::from_ne_bytes([HMAC_OPAD_BYTE; 4]));
         let ((in_a, in_e), (out_a, out_e)): ((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t)) =
-            hmac_key_regs_aarch64(prk, k_ptr);
+            sha256_block_dual_regs_aarch64(
+                (iv_abcd, iv_efgh),
+                [
+                    veorq_u32(prk_a, ipad_word),
+                    veorq_u32(prk_e, ipad_word),
+                    ipad_word,
+                    ipad_word,
+                ],
+                [
+                    veorq_u32(prk_a, opad_word),
+                    veorq_u32(prk_e, opad_word),
+                    opad_word,
+                    opad_word,
+                ],
+                k_ptr,
+            );
         let zero: uint32x4_t = vdupq_n_u32(0);
         let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
         let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
@@ -278,6 +297,80 @@ pub(crate) unsafe fn hmac_hkdf_expand_aarch64(
             }
             counter = counter.wrapping_add(1);
         }
+    }
+}
+
+/// Expands `prk` and `info` directly into `out` via register-resident ARMv8 SHA-2 HKDF-Expand.
+///
+/// Hoists inner/outer HMAC midstates and outer padding vectors once in NEON registers, keeping
+/// `T(i-1)` register-resident across blocks without stack zeroing or byte-swap round-trips.
+///
+/// # Arguments
+///
+/// - `&[u8; SHA256_DIGEST_LEN]` - Pseudorandom key (PRK).
+/// - `&[u8]` - Application context `info` bytes.
+/// - `&mut [u8]` - Non-empty destination output buffer (`<= 255 * 32` bytes).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline]
+pub(crate) unsafe fn hmac_hkdf_expand_aarch64(
+    prk: &[u8; SHA256_DIGEST_LEN],
+    info: &[u8],
+    out: &mut [u8],
+) {
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let ptr: *const u8 = prk.as_ptr();
+        let prk_a: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let prk_e: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        hmac_hkdf_expand_regs_aarch64(prk_a, prk_e, info, out, k_ptr);
+    }
+}
+
+/// Fuses RFC 5869 HKDF-Extract and HKDF-Expand in ARMv8 SHA-2 registers without PRK stack round-trips.
+///
+/// Uses precomputed compile-time zero-salt midstates when `salt` is empty, eliminating two SHA-256 block compressions.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Optional salt bytes (empty uses RFC 5869 §2.2 all-zero salt midstates).
+/// - `&[u8]` - Input keying material (IKM).
+/// - `&[u8]` - Application context `info` bytes.
+/// - `&mut [u8]` - Non-empty destination output buffer (`<= 255 * 32` bytes).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline]
+pub(crate) unsafe fn hmac_hkdf_derive_aarch64(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+    out: &mut [u8],
+) {
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let ((in_a, in_e), (out_a, out_e)): ((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t)) =
+            if salt.is_empty() {
+                (
+                    (
+                        vld1q_u32(HKDF_ZERO_SALT_INNER_STATE.as_ptr()),
+                        vld1q_u32(HKDF_ZERO_SALT_INNER_STATE.as_ptr().add(4)),
+                    ),
+                    (
+                        vld1q_u32(HKDF_ZERO_SALT_OUTER_STATE.as_ptr()),
+                        vld1q_u32(HKDF_ZERO_SALT_OUTER_STATE.as_ptr().add(4)),
+                    ),
+                )
+            } else {
+                hmac_key_regs_aarch64(salt, k_ptr)
+            };
+        let (done_a, done_e): (uint32x4_t, uint32x4_t) =
+            sha256_absorb_final_aarch64(in_a, in_e, SHA256_BLOCK_LEN as u64, ikm, k_ptr);
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let (prk_a, prk_e): (uint32x4_t, uint32x4_t) =
+            sha256_block_regs_aarch64(out_a, out_e, done_a, done_e, pad2, pad3, k_ptr);
+        hmac_hkdf_expand_regs_aarch64(prk_a, prk_e, info, out, k_ptr);
     }
 }
 

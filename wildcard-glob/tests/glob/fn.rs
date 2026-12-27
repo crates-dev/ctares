@@ -1753,3 +1753,189 @@ fn test_glob_simple_fast_compiler_and_brace_fallback_r63() {
     assert!(set.is_match("config.json"));
     assert!(!set.is_match("unrelated.bin"));
 }
+
+#[test]
+fn test_glob_ci_swar_long_paths_and_stack_compile_r66() {
+    let long_pat: String = format!("SRC/{}*.RS", "SUBDIR/".repeat(40));
+    assert!(long_pat.len() > 256);
+    let long_ci: GlobPattern = GlobPattern::compile_case_insensitive(&long_pat).unwrap();
+    let long_hit: String = format!("src/{}file.rs", "subdir/".repeat(40));
+    assert!(long_ci.is_match(&long_hit));
+    assert!(!long_ci.is_match("src/short.rs"));
+    let pad: String = "Nested_Segment_0123456789/".repeat(12);
+    let pad_flat: String = "Flat_Segment_0123456789_".repeat(12);
+    let long_cases: [(&str, String, String); 13] = [
+        (
+            &format!("EXACT_PREFIX_{pad_flat}END"),
+            format!("exact_prefix_{pad_flat}end"),
+            format!("exact_prefix_{pad_flat}enx"),
+        ),
+        (
+            "SRC/**",
+            format!("src/{pad}item.rs"),
+            format!("srcX/{pad}item.rs"),
+        ),
+        (
+            "**.RS",
+            format!("a/{pad}item.rs"),
+            format!("a/{pad}item.ts"),
+        ),
+        (
+            "PRE_*",
+            format!("pre_{pad_flat}ok"),
+            format!("pre_{pad}slash"),
+        ),
+        (
+            "*_SUF",
+            format!("{pad_flat}item_suf"),
+            format!("{pad}item_suf"),
+        ),
+        (
+            "PRE_*_SUF",
+            format!("pre_{pad_flat}mid_suf"),
+            format!("pre_{pad}mid_suf"),
+        ),
+        (
+            "PRE_**_SUF",
+            format!("pre_{pad}mid_suf"),
+            format!("pre_{pad}mid_sux"),
+        ),
+        (
+            "**/*.RS",
+            format!("{pad}file.rs"),
+            format!("{pad_flat}file.rs"),
+        ),
+        (
+            "SRC/**/*.RS",
+            format!("SRC/{pad}File.RS"),
+            format!("SRC/{pad_flat}.RS"),
+        ),
+        (
+            "PREFIX_0123456789_LONG/**/*.EXTENSION_LONG_NAME",
+            format!("prefix_0123456789_long/{pad}x.extension_long_name"),
+            format!("prefix_0123456789_lonx/{pad}x.extension_long_name"),
+        ),
+        (
+            "PRE_8LEN/**/*.SUF_8LEN",
+            format!("pre_8len/{pad}x.suf_8len"),
+            format!("pre_8le@/{pad}x.suf_8len"),
+        ),
+        (
+            "AB/**/*.CD",
+            format!("ab/{pad}x.cd"),
+            format!("a@/{pad}x.cd"),
+        ),
+        ("A/**/*.Z", format!("a/{pad}x.z"), format!("a/{pad}x.@")),
+    ];
+    for (pat, hit, miss) in &long_cases {
+        let compiled: GlobPattern = GlobPattern::compile_case_insensitive(pat).unwrap();
+        assert!(compiled.is_match(hit));
+        assert!(!compiled.is_match(miss));
+        let mut batch_out: Vec<bool> = Vec::new();
+        compiled.match_batch_into(&[hit.as_str(), miss.as_str()], &mut batch_out);
+        assert_eq!(batch_out, vec![true, false]);
+    }
+    let long_prefix_20: GlobPattern =
+        GlobPattern::compile_case_insensitive("ABCDEFGHIJKLMNOPQRST/**/*.RS").unwrap();
+    let p20_hit: String = format!("abcdefghijklmnopqrst/{pad}a.rs");
+    let p20_miss_head: String = format!("aXcdefghijklmnopqrst/{pad}a.rs");
+    let p20_miss_tail: String = format!("abcdefghijklmnopqrsx/{pad}a.rs");
+    assert!(long_prefix_20.is_match(&p20_hit));
+    assert!(!long_prefix_20.is_match(&p20_miss_head));
+    assert!(!long_prefix_20.is_match(&p20_miss_tail));
+    let upper_single_char: GlobPattern = GlobPattern::compile_case_insensitive("a**").unwrap();
+    assert!(upper_single_char.is_match(&format!("A/{pad}x.Z")));
+    let exact_long_pat: String = format!("EXACT_PREFIX_{pad_flat}END");
+    let exact_long_ci: GlobPattern =
+        GlobPattern::compile_case_insensitive(&exact_long_pat).unwrap();
+    assert!(!exact_long_ci.is_match(&format!("exact_prefix_{pad_flat}endd")));
+    let interior_miss_cases: [(&str, String); 6] = [
+        ("PRE_*", format!("pXe_{pad_flat}ok")),
+        ("*_SUF", format!("{pad_flat}item_sXf")),
+        ("PRE_*_SUF", format!("pre_{pad_flat}mid_sXf")),
+        ("PRE_**_SUF", format!("pXe_{pad}mid_suf")),
+        ("**/*.RS", format!("{pad}file.Xs")),
+        ("SRC/**/*.RS", format!("SRC/{pad}File.Xs")),
+    ];
+    for (pat, miss) in &interior_miss_cases {
+        let compiled: GlobPattern = GlobPattern::compile_case_insensitive(pat).unwrap();
+        assert!(!compiled.is_match(miss));
+    }
+    let long_lit_280: String = "L".repeat(280);
+    let long_lit_140: String = "L".repeat(140);
+    let mut short_cand_set: GlobSet = GlobSet::new();
+    for pat in [
+        format!("{long_lit_280}**"),
+        format!("**{long_lit_280}"),
+        format!("{long_lit_280}*"),
+        format!("*{long_lit_280}"),
+        format!("{long_lit_140}*{long_lit_140}"),
+        format!("{long_lit_140}**{long_lit_140}"),
+        format!("**/*{long_lit_280}"),
+        format!("{long_lit_140}/**/*{long_lit_140}"),
+    ] {
+        short_cand_set.add_pattern(GlobPattern::compile_case_insensitive(&pat).unwrap());
+    }
+    let cand_260: String = "l".repeat(260);
+    assert!(!short_cand_set.is_match(&cand_260));
+    let cand_260_dir: String = format!("{}/{}", "l".repeat(140), "l".repeat(119));
+    assert!(!short_cand_set.is_match(&cand_260_dir));
+    let exact_swar_cases: [(&str, String, String, String); 4] = [
+        (
+            "a1234567/**/*.rs",
+            format!("a1234567/{pad}x.rs"),
+            format!("A1234567/{pad}x.rs"),
+            format!("a123456`/{pad}x.rs"),
+        ),
+        (
+            "a123/**/*.rs",
+            format!("a123/{pad}x.rs"),
+            format!("A123/{pad}x.rs"),
+            format!("a12@/{pad}x.rs"),
+        ),
+        (
+            "a1/**/*.rs",
+            format!("a1/{pad}x.rs"),
+            format!("A1/{pad}x.rs"),
+            format!("a@/{pad}x.rs"),
+        ),
+        (
+            "9/**/*.rs",
+            format!("9/{pad}x.rs"),
+            format!("9/{pad}x.RS"),
+            format!("8/{pad}x.rs"),
+        ),
+    ];
+    for (pat, same, upper, bad) in &exact_swar_cases {
+        let compiled: GlobPattern = GlobPattern::compile_case_insensitive(pat).unwrap();
+        assert!(compiled.is_match(same));
+        assert!(compiled.is_match(upper));
+        assert!(!compiled.is_match(bad));
+    }
+    let sym_8: GlobPattern = GlobPattern::compile_case_insensitive("a123456`/**/*.rs").unwrap();
+    assert!(!sym_8.is_match(&format!("a123456@/{pad}x.rs")));
+    let sym_4: GlobPattern = GlobPattern::compile_case_insensitive("a12`/**/*.rs").unwrap();
+    assert!(!sym_4.is_match(&format!("a12@/{pad}x.rs")));
+    let sym_2: GlobPattern = GlobPattern::compile_case_insensitive("a`/**/*.rs").unwrap();
+    assert!(!sym_2.is_match(&format!("a@/{pad}x.rs")));
+    let sym_1: GlobPattern = GlobPattern::compile_case_insensitive("`/**/*.rs").unwrap();
+    assert!(sym_1.is_match(&format!("`/{pad}x.rs")));
+    assert!(!sym_1.is_match(&format!("@/{pad}x.rs")));
+    let contains_ci: GlobPattern = GlobPattern::compile_case_insensitive("**NEEDLE**").unwrap();
+    let long_needle: String = format!("{pad}needle{pad}");
+    assert!(contains_ci.is_match(&long_needle));
+    let mut batch_out: Vec<bool> = Vec::new();
+    contains_ci.match_batch_into(&[long_needle.as_str(), "nope"], &mut batch_out);
+    assert_eq!(batch_out, vec![true, false]);
+    let brace_ci: GlobPattern = GlobPattern::compile_case_insensitive("{SRC,LIB}/**/*.RS").unwrap();
+    let long_brace_hit: String = format!("LIB/{pad}mod.rs");
+    assert!(brace_ci.is_match(&long_brace_hit));
+    brace_ci.match_batch_into(&[long_brace_hit.as_str(), "DOCS/a.md"], &mut batch_out);
+    assert_eq!(batch_out, vec![true, false]);
+    let mut set: GlobSet = GlobSet::new();
+    set.add_pattern(GlobPattern::compile_case_insensitive("SRC/**/*.RS").unwrap());
+    set.add_pattern(GlobPattern::compile_case_insensitive("**NEEDLE**").unwrap());
+    assert!(set.is_match(&format!("SRC/{pad}main.rs")));
+    assert!(set.is_match(&long_needle));
+    assert!(!set.is_match(&format!("DOCS/{pad}plain.txt")));
+}

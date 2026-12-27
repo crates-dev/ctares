@@ -32,6 +32,7 @@ thread_local! {
             utf8_bufs: [[0u8; 4]; CHARSET_LEN],
             utf8_lens: [0u8; CHARSET_LEN],
             max_bytes_per_in: 0,
+            uniform_char_len: 0,
             decode_table: [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS],
         })
     };

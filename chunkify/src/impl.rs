@@ -1243,6 +1243,159 @@ impl Utf8Chunker {
         len
     }
 
+    /// Computes a 64-bit bitmask marking every UTF-8 leading byte (`(b as i8) > -65`) in `ptr[0..64]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 64 readable bytes of valid UTF-8.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Bitmask with bit `k` set iff byte `k` begins a Unicode scalar value.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn utf8_lead_mask_64(ptr: *const u8) -> u64 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let p: *const i8 = ptr.cast::<i8>();
+            let v_thresh: int8x16_t = vdupq_n_s8(UTF8_CONT_THRESHOLD);
+            let bm: uint8x16_t = vld1q_u8(NEON_LANE_BIT_WEIGHTS.as_ptr());
+            let m0: uint8x16_t = vandq_u8(vcgtq_s8(vld1q_s8(p), v_thresh), bm);
+            let m1: uint8x16_t = vandq_u8(vcgtq_s8(vld1q_s8(p.add(16)), v_thresh), bm);
+            let m2: uint8x16_t = vandq_u8(vcgtq_s8(vld1q_s8(p.add(32)), v_thresh), bm);
+            let m3: uint8x16_t = vandq_u8(vcgtq_s8(vld1q_s8(p.add(48)), v_thresh), bm);
+            let p0: uint8x16_t = vpaddq_u8(m0, m1);
+            let p1: uint8x16_t = vpaddq_u8(m2, m3);
+            let q0: uint8x16_t = vpaddq_u8(p0, p1);
+            let q1: uint8x16_t = vpaddq_u8(q0, q0);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(q1))
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let v_thresh: __m128i = _mm_set1_epi8(UTF8_CONT_THRESHOLD);
+            let mut mask: u64 = _mm_movemask_epi8(_mm_cmpgt_epi8(
+                _mm_loadu_si128(ptr.cast::<__m128i>()),
+                v_thresh,
+            )) as u32 as u64;
+            mask |= (_mm_movemask_epi8(_mm_cmpgt_epi8(
+                _mm_loadu_si128(ptr.add(16).cast::<__m128i>()),
+                v_thresh,
+            )) as u32 as u64)
+                << 16;
+            mask |= (_mm_movemask_epi8(_mm_cmpgt_epi8(
+                _mm_loadu_si128(ptr.add(32).cast::<__m128i>()),
+                v_thresh,
+            )) as u32 as u64)
+                << 32;
+            mask |= (_mm_movemask_epi8(_mm_cmpgt_epi8(
+                _mm_loadu_si128(ptr.add(48).cast::<__m128i>()),
+                v_thresh,
+            )) as u32 as u64)
+                << 48;
+            mask
+        }
+    }
+
+    /// Streams UTF-8 character-count chunks from `pos` onward via 64-byte SIMD lead-byte bitmasks directly into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Valid UTF-8 input slice.
+    /// - `usize` - Starting UTF-8 character boundary offset (`< input.len()`).
+    /// - `usize` - Positive maximum character count per chunk.
+    /// - `*mut &'a str` - Destination pointer with capacity `>= written + (input.len() - pos).div_ceil(max_chars)`.
+    /// - `usize` - Current initialized prefix length at `dst`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of written slices in `dst`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn split_chars_stream_64<'a>(
+        input: &'a str,
+        start_pos: usize,
+        max_chars: usize,
+        dst: *mut &'a str,
+        mut written: usize,
+    ) -> usize {
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut chunk_start: usize = start_pos;
+        let mut blk: usize = start_pos;
+        let mut rem_chars: usize = max_chars;
+        let mut first_block: bool = true;
+        unsafe {
+            while blk + 64 <= len {
+                let raw_mask: u64 = Self::utf8_lead_mask_64(ptr.add(blk));
+                if raw_mask == u64::MAX {
+                    let start_in_blk: usize = usize::from(first_block);
+                    first_block = false;
+                    let blk_end: usize = blk + 64;
+                    let mut next_end: usize = blk + start_in_blk + (rem_chars - 1);
+                    while next_end < blk_end {
+                        dst.add(written)
+                            .write(input.get_unchecked(chunk_start..next_end));
+                        written += 1;
+                        chunk_start = next_end;
+                        next_end += max_chars;
+                    }
+                    rem_chars = next_end - blk_end + 1;
+                    blk = blk_end;
+                    continue;
+                }
+                let mut mask: u64 = if first_block {
+                    first_block = false;
+                    raw_mask & !1u64
+                } else {
+                    raw_mask
+                };
+                while mask != 0 {
+                    let avail: usize = mask.count_ones() as usize;
+                    if avail < rem_chars {
+                        rem_chars -= avail;
+                        break;
+                    }
+                    let mut skip: usize = rem_chars - 1;
+                    while skip > 0 {
+                        mask &= mask - 1;
+                        skip -= 1;
+                    }
+                    let end: usize = blk + (mask.trailing_zeros() as usize);
+                    dst.add(written)
+                        .write(input.get_unchecked(chunk_start..end));
+                    written += 1;
+                    chunk_start = end;
+                    mask &= mask - 1;
+                    rem_chars = max_chars;
+                }
+                blk += 64;
+            }
+            let mut pos: usize = blk;
+            while pos < len {
+                if (*ptr.add(pos) as i8) >= UTF8_LEAD_MIN_I8 {
+                    rem_chars -= 1;
+                    if rem_chars == 0 {
+                        dst.add(written)
+                            .write(input.get_unchecked(chunk_start..pos));
+                        written += 1;
+                        chunk_start = pos;
+                        rem_chars = max_chars;
+                    }
+                }
+                pos += 1;
+            }
+            dst.add(written)
+                .write(input.get_unchecked(chunk_start..len));
+            written += 1;
+        }
+        written
+    }
+
     /// Splits `input` into UTF-8 safe slices each at most `max_bytes` bytes (or one multi-byte char if wider), writing into `out`.
     ///
     /// # Arguments
@@ -1258,32 +1411,42 @@ impl Utf8Chunker {
         if len == 0 || max_bytes == 0 {
             return;
         }
-        out.reserve(len.div_ceil(max_bytes));
+        let est: usize = len.div_ceil(max_bytes);
+        out.reserve(est);
         let mut pos: usize = 0;
         let stride4: usize = max_bytes.saturating_mul(4);
         if max_bytes >= 4 && stride4 < len {
             let ptr: *const u8 = bytes.as_ptr();
             let step2: usize = max_bytes * 2;
             let step3: usize = max_bytes * 3;
+            let mut dst: *mut &'a str = out.as_mut_ptr();
+            let mut written: usize = 0;
+            let mut cap: usize = out.capacity();
             while pos + stride4 < len {
                 let b1: u8 = unsafe { *ptr.add(pos + max_bytes) };
                 let b2: u8 = unsafe { *ptr.add(pos + step2) };
                 let b3: u8 = unsafe { *ptr.add(pos + step3) };
                 let b4: u8 = unsafe { *ptr.add(pos + stride4) };
                 if ((b1 | b2) | (b3 | b4)) < 0x80 {
-                    out.reserve(4);
-                    let cur_len: usize = out.len();
-                    let dst: *mut &'a str = unsafe { out.as_mut_ptr().add(cur_len) };
-                    unsafe {
-                        dst.write(input.get_unchecked(pos..pos + max_bytes));
-                        dst.add(1)
-                            .write(input.get_unchecked(pos + max_bytes..pos + step2));
-                        dst.add(2)
-                            .write(input.get_unchecked(pos + step2..pos + step3));
-                        dst.add(3)
-                            .write(input.get_unchecked(pos + step3..pos + stride4));
-                        out.set_len(cur_len + 4);
+                    if written + 4 > cap {
+                        unsafe {
+                            out.set_len(written);
+                        }
+                        out.reserve(written.max(4));
+                        dst = out.as_mut_ptr();
+                        cap = out.capacity();
                     }
+                    unsafe {
+                        dst.add(written)
+                            .write(input.get_unchecked(pos..pos + max_bytes));
+                        dst.add(written + 1)
+                            .write(input.get_unchecked(pos + max_bytes..pos + step2));
+                        dst.add(written + 2)
+                            .write(input.get_unchecked(pos + step2..pos + step3));
+                        dst.add(written + 3)
+                            .write(input.get_unchecked(pos + step3..pos + stride4));
+                    }
+                    written += 4;
                     pos += stride4;
                     continue;
                 }
@@ -1291,8 +1454,22 @@ impl Utf8Chunker {
                 while (unsafe { *ptr.add(end) } as i8) < UTF8_LEAD_MIN_I8 {
                     end -= 1;
                 }
-                out.push(unsafe { input.get_unchecked(pos..end) });
+                if written == cap {
+                    unsafe {
+                        out.set_len(written);
+                    }
+                    out.reserve(written.max(4));
+                    dst = out.as_mut_ptr();
+                    cap = out.capacity();
+                }
+                unsafe {
+                    dst.add(written).write(input.get_unchecked(pos..end));
+                }
+                written += 1;
                 pos = end;
+            }
+            unsafe {
+                out.set_len(written);
             }
         }
         while pos < len {
@@ -1348,49 +1525,55 @@ impl Utf8Chunker {
         if len == 0 || max_chars == 0 {
             return;
         }
-        if out.capacity() < len.div_ceil(max_chars) {
-            out.reserve((len / max_chars).max(1));
+        let max_chunks: usize = len.div_ceil(max_chars);
+        if out.capacity() < max_chunks {
+            out.reserve(max_chunks);
         }
+        let dst: *mut &'a str = out.as_mut_ptr();
+        let mut written: usize = 0;
         let mut pos: usize = 0;
         let stride4: usize = max_chars.saturating_mul(4);
         if max_chars >= 16 && stride4 <= len {
             let step2: usize = max_chars * 2;
             let step3: usize = max_chars * 3;
-            let mut cooldown: u8 = 0;
             while pos + stride4 <= len {
-                if cooldown == 0
-                    && Self::is_all_ascii_simd(unsafe { bytes.get_unchecked(pos..pos + stride4) })
-                {
-                    out.reserve(4);
-                    let cur_len: usize = out.len();
-                    let dst: *mut &'a str = unsafe { out.as_mut_ptr().add(cur_len) };
+                if Self::is_all_ascii_simd(unsafe { bytes.get_unchecked(pos..pos + stride4) }) {
                     unsafe {
-                        dst.write(input.get_unchecked(pos..pos + max_chars));
-                        dst.add(1)
+                        dst.add(written)
+                            .write(input.get_unchecked(pos..pos + max_chars));
+                        dst.add(written + 1)
                             .write(input.get_unchecked(pos + max_chars..pos + step2));
-                        dst.add(2)
+                        dst.add(written + 2)
                             .write(input.get_unchecked(pos + step2..pos + step3));
-                        dst.add(3)
+                        dst.add(written + 3)
                             .write(input.get_unchecked(pos + step3..pos + stride4));
-                        out.set_len(cur_len + 4);
                     }
+                    written += 4;
                     pos += stride4;
                     continue;
                 }
-                if cooldown == 0 {
-                    cooldown = 32;
-                } else {
-                    cooldown -= 1;
-                }
-                let end: usize = Self::advance_chars(bytes, pos, max_chars);
-                out.push(unsafe { input.get_unchecked(pos..end) });
-                pos = end;
+                break;
             }
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(target_endian = "little")]
+        if len - pos >= 64 {
+            written = unsafe { Self::split_chars_stream_64(input, pos, max_chars, dst, written) };
+            unsafe {
+                out.set_len(written);
+            }
+            return;
         }
         while pos < len {
             let end: usize = Self::advance_chars(bytes, pos, max_chars);
-            out.push(unsafe { input.get_unchecked(pos..end) });
+            unsafe {
+                dst.add(written).write(input.get_unchecked(pos..end));
+            }
+            written += 1;
             pos = end;
+        }
+        unsafe {
+            out.set_len(written);
         }
     }
 

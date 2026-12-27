@@ -898,34 +898,8 @@ impl Encode {
             |cell: &UnsafeCell<UnicodeCharsetCache>| -> Result<(), EncodeError> {
                 let cache: &mut UnicodeCharsetCache = unsafe { &mut *cell.get() };
                 if cache.raw.as_slice() != table {
-                    let UnicodeTables {
-                        encode: uni_table,
-                        decode: decode_table,
-                    } = Charset::build_unicode_tables(charset).ok_or(EncodeError::CharsetError)?;
-                    let mut idx: usize = 0;
-                    while idx < CHARSET_LEN {
-                        let encoded: &str = uni_table[idx].encode_utf8(&mut cache.utf8_bufs[idx]);
-                        cache.utf8_lens[idx] = encoded.len() as u8;
-                        idx += 1;
-                    }
-                    let c0_len: usize = cache.utf8_lens[0] as usize;
-                    let c0_pair_len: usize = c0_len * 2;
-                    let mut p: usize = 0;
-                    while p < 4 {
-                        let l2: usize = cache.utf8_lens[p] as usize;
-                        let c0_bytes: [u8; 4] = cache.utf8_bufs[0];
-                        let p_bytes: [u8; 4] = cache.utf8_bufs[p];
-                        cache.prefixes[p][..c0_len].copy_from_slice(&c0_bytes[..c0_len]);
-                        cache.prefixes[p][c0_len..c0_pair_len].copy_from_slice(&c0_bytes[..c0_len]);
-                        cache.prefixes[p][c0_pair_len..c0_pair_len + l2]
-                            .copy_from_slice(&p_bytes[..l2]);
-                        cache.prefix_lens[p] = c0_pair_len + l2;
-                        p += 1;
-                    }
-                    cache.max_bytes_per_in = c0_pair_len + 8;
-                    cache.decode_table = decode_table;
-                    cache.raw.clear();
-                    cache.raw.extend_from_slice(table);
+                    Charset::populate_unicode_cache(cache, charset, table)
+                        .ok_or(EncodeError::CharsetError)?;
                 }
                 let need: usize = input.len() * cache.max_bytes_per_in + 16;
                 let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
@@ -934,16 +908,110 @@ impl Encode {
                 }
                 let dst: *mut u8 = out.as_mut_ptr();
                 let mut out_len: usize = 0;
-                for &byte in input {
-                    let i2: usize = (byte >> 6) as usize;
-                    let i3: usize = (byte & SIX_BIT_MASK) as usize;
-                    let pl: usize = cache.prefix_lens[i2];
-                    let l3: usize = cache.utf8_lens[i3] as usize;
-                    unsafe {
-                        copy_nonoverlapping(cache.prefixes[i2].as_ptr(), dst.add(out_len), 16);
-                        out_len += pl;
-                        copy_nonoverlapping(cache.utf8_bufs[i3].as_ptr(), dst.add(out_len), 4);
-                        out_len += l3;
+                let in_len: usize = input.len();
+                let in_ptr: *const u8 = input.as_ptr();
+                let ulen: usize = cache.uniform_char_len as usize;
+                if ulen != 0 {
+                    let pl: usize = ulen * 3;
+                    let stride: usize = ulen * 4;
+                    let mut i: usize = 0;
+                    while i + 4 <= in_len {
+                        unsafe {
+                            let b0: u8 = *in_ptr.add(i);
+                            let b1: u8 = *in_ptr.add(i + 1);
+                            let b2: u8 = *in_ptr.add(i + 2);
+                            let b3: u8 = *in_ptr.add(i + 3);
+                            let d0: *mut u8 = dst.add(out_len);
+                            let d1: *mut u8 = d0.add(stride);
+                            let d2: *mut u8 = d1.add(stride);
+                            let d3: *mut u8 = d2.add(stride);
+                            copy_nonoverlapping(
+                                cache.prefixes.get_unchecked((b0 >> 6) as usize).as_ptr(),
+                                d0,
+                                16,
+                            );
+                            copy_nonoverlapping(
+                                cache
+                                    .utf8_bufs
+                                    .get_unchecked((b0 & SIX_BIT_MASK) as usize)
+                                    .as_ptr(),
+                                d0.add(pl),
+                                4,
+                            );
+                            copy_nonoverlapping(
+                                cache.prefixes.get_unchecked((b1 >> 6) as usize).as_ptr(),
+                                d1,
+                                16,
+                            );
+                            copy_nonoverlapping(
+                                cache
+                                    .utf8_bufs
+                                    .get_unchecked((b1 & SIX_BIT_MASK) as usize)
+                                    .as_ptr(),
+                                d1.add(pl),
+                                4,
+                            );
+                            copy_nonoverlapping(
+                                cache.prefixes.get_unchecked((b2 >> 6) as usize).as_ptr(),
+                                d2,
+                                16,
+                            );
+                            copy_nonoverlapping(
+                                cache
+                                    .utf8_bufs
+                                    .get_unchecked((b2 & SIX_BIT_MASK) as usize)
+                                    .as_ptr(),
+                                d2.add(pl),
+                                4,
+                            );
+                            copy_nonoverlapping(
+                                cache.prefixes.get_unchecked((b3 >> 6) as usize).as_ptr(),
+                                d3,
+                                16,
+                            );
+                            copy_nonoverlapping(
+                                cache
+                                    .utf8_bufs
+                                    .get_unchecked((b3 & SIX_BIT_MASK) as usize)
+                                    .as_ptr(),
+                                d3.add(pl),
+                                4,
+                            );
+                        }
+                        out_len += stride * 4;
+                        i += 4;
+                    }
+                    while i < in_len {
+                        let byte: u8 = unsafe { *in_ptr.add(i) };
+                        let i2: usize = (byte >> 6) as usize;
+                        let i3: usize = (byte & SIX_BIT_MASK) as usize;
+                        unsafe {
+                            copy_nonoverlapping(
+                                cache.prefixes.get_unchecked(i2).as_ptr(),
+                                dst.add(out_len),
+                                16,
+                            );
+                            copy_nonoverlapping(
+                                cache.utf8_bufs.get_unchecked(i3).as_ptr(),
+                                dst.add(out_len + pl),
+                                4,
+                            );
+                        }
+                        out_len += stride;
+                        i += 1;
+                    }
+                } else {
+                    for &byte in input {
+                        let i2: usize = (byte >> 6) as usize;
+                        let i3: usize = (byte & SIX_BIT_MASK) as usize;
+                        let pl: usize = cache.prefix_lens[i2];
+                        let l3: usize = cache.utf8_lens[i3] as usize;
+                        unsafe {
+                            copy_nonoverlapping(cache.prefixes[i2].as_ptr(), dst.add(out_len), 16);
+                            out_len += pl;
+                            copy_nonoverlapping(cache.utf8_bufs[i3].as_ptr(), dst.add(out_len), 4);
+                            out_len += l3;
+                        }
                     }
                 }
                 unsafe {

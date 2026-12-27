@@ -1144,3 +1144,76 @@ fn test_cron_simd33_64_named_ranges_dd_dd_and_numeric_lists_r63() {
         assert!(CronSchedule::parse(bad_expr).is_err());
     }
 }
+
+#[test]
+fn test_cron_calendar_hourly_simd_streaming_r66() {
+    let mut out_fwd: Vec<i64> = Vec::new();
+    let mut out_bwd: Vec<i64> = Vec::new();
+    let cases: [(&str, i64, i64, usize); 8] = [
+        (
+            "*/5 * 1-15 * *",
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 2 * 3600 + 12 * 60,
+            UtcDateTime::days_from_civil(2024, 1, 15) * 86_400 + 22 * 3600 + 48 * 60,
+            600,
+        ),
+        (
+            "*/5 * 1-15 * *",
+            UtcDateTime::days_from_civil(2024, 1, 10) * 86_400 + 2 * 3600 + 12 * 60,
+            UtcDateTime::days_from_civil(2024, 1, 10) * 86_400 + 23 * 3600 + 55 * 60,
+            20,
+        ),
+        (
+            "*/15 * * 1-15 * *",
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 3600,
+            UtcDateTime::days_from_civil(2024, 1, 15) * 86_400 + 3600,
+            20,
+        ),
+        (
+            "*/5 * 30 2,4 *",
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400,
+            UtcDateTime::days_from_civil(2025, 12, 31) * 86_400,
+            600,
+        ),
+        (
+            "*/5 * 15 1,12 MON",
+            UtcDateTime::days_from_civil(2024, 1, 15) * 86_400 + 23 * 3600 + 50 * 60,
+            UtcDateTime::days_from_civil(2025, 1, 2) * 86_400,
+            600,
+        ),
+        (
+            "0,30 */2 * 1 1,12 *",
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 23 * 3600 + 55 * 60,
+            UtcDateTime::days_from_civil(2025, 1, 1) * 86_400 + 20 * 60,
+            40,
+        ),
+        (
+            "*/2 * 1 * *",
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 10 * 60,
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 50 * 60,
+            16,
+        ),
+        (
+            "*/5 * 1 * *",
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 58 * 60,
+            UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 2 * 3600 + 2 * 60,
+            24,
+        ),
+    ];
+    for (expr, fwd_start, bwd_start, count) in cases {
+        let sched: CronSchedule = CronSchedule::parse(expr).unwrap();
+        sched.next_n_after_into(fwd_start, count, &mut out_fwd);
+        assert_eq!(out_fwd.len(), count);
+        let mut fcur: i64 = fwd_start;
+        for &ts in &out_fwd {
+            assert_eq!(ts, sched.next_after(fcur).unwrap());
+            fcur = ts;
+        }
+        sched.prev_n_before_into(bwd_start, count, &mut out_bwd);
+        assert_eq!(out_bwd.len(), count);
+        let mut bcur: i64 = bwd_start;
+        for &ts in &out_bwd {
+            assert_eq!(ts, sched.prev_before(bcur).unwrap());
+            bcur = ts;
+        }
+    }
+}

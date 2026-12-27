@@ -308,6 +308,61 @@ impl<'a> Charset<'a> {
         }
     }
 
+    /// Populates `cache` from a validated non-ASCII charset, computing uniform UTF-8 width metadata.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut UnicodeCharsetCache` - Thread-local Unicode cache slot to populate.
+    /// - `&str` - Candidate Unicode character set string.
+    /// - `&[u8]` - Raw UTF-8 byte view of `charset`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<()>` - `Some(())` when `charset` contains 64 unique Unicode characters, `None` otherwise.
+    pub(crate) fn populate_unicode_cache(
+        cache: &mut UnicodeCharsetCache,
+        charset: &str,
+        raw_bytes: &[u8],
+    ) -> Option<()> {
+        let UnicodeTables {
+            encode: uni_table,
+            decode: decode_table,
+        } = Self::build_unicode_tables(charset)?;
+        let mut first_len: u8 = 0;
+        let mut uniform: bool = true;
+        let mut idx: usize = 0;
+        while idx < CHARSET_LEN {
+            let encoded: &str = uni_table[idx].encode_utf8(&mut cache.utf8_bufs[idx]);
+            let elen: u8 = encoded.len() as u8;
+            cache.utf8_lens[idx] = elen;
+            if idx == 0 {
+                first_len = elen;
+            } else if elen != first_len {
+                uniform = false;
+            }
+            idx += 1;
+        }
+        let c0_len: usize = cache.utf8_lens[0] as usize;
+        let c0_pair_len: usize = c0_len * 2;
+        let mut p: usize = 0;
+        while p < 4 {
+            let l2: usize = cache.utf8_lens[p] as usize;
+            let c0_bytes: [u8; 4] = cache.utf8_bufs[0];
+            let p_bytes: [u8; 4] = cache.utf8_bufs[p];
+            cache.prefixes[p][..c0_len].copy_from_slice(&c0_bytes[..c0_len]);
+            cache.prefixes[p][c0_len..c0_pair_len].copy_from_slice(&c0_bytes[..c0_len]);
+            cache.prefixes[p][c0_pair_len..c0_pair_len + l2].copy_from_slice(&p_bytes[..l2]);
+            cache.prefix_lens[p] = c0_pair_len + l2;
+            p += 1;
+        }
+        cache.max_bytes_per_in = c0_pair_len + 8;
+        cache.uniform_char_len = if uniform { first_len } else { 0 };
+        cache.decode_table = decode_table;
+        cache.raw.clear();
+        cache.raw.extend_from_slice(raw_bytes);
+        Some(())
+    }
+
     /// Sets the character set for encoding/decoding operations.
     ///
     /// # Arguments
