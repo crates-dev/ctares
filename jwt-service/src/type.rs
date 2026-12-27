@@ -29,8 +29,14 @@ pub(crate) type NeonB64EncodeLuts = (
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) type Sha256W0Pre = (uint32x4_t, uint32x4_t, uint32x4_t);
 
-/// Prefix descriptor tuple for uniform flat AArch64 HS256 batch encoding.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// Prefix descriptor tuple for uniform flat HS256 batch encoding.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "sha", not(debug_assertions))
+    )
+))]
 pub(crate) type FlatUniformPrefixInfo<'a> = (
     &'a [u8; BATCH_B64_PREFIX_BUF_LEN],
     &'a [u8; 2],
@@ -47,6 +53,11 @@ pub(crate) type Sha256W01Pre = (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t);
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) type Sha256W012Pre = (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t);
 
+/// Precomputed x86_64 SHA-NI round-4 prefix state `(s4_abef, s4_cdgh, w0)`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+pub(crate) type Sha256W0PreX86 = (__m128i, __m128i, __m128i);
+
 /// Precomputed x86_64 SHA-NI round-8 prefix state `(s8_abef, s8_cdgh, w1, sha256msg1(w0, w1))`.
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "sha", not(debug_assertions)))]
@@ -55,3 +66,10 @@ pub(crate) type Sha256W01PreX86 = (__m128i, __m128i, __m128i, __m128i);
 /// Dummy Base64URL decode table token on non-AArch64 targets.
 #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
 pub(crate) type NeonB64DecodeLuts = u8;
+
+/// Borrowed Base64URL decode tables, 64-byte prefix cache, and schema cache for extra-claims batch validation.
+pub(crate) type ExtraBatchB64Ctx<'a> = (
+    NeonB64DecodeLuts,
+    &'a mut ([u8; 64], [u8; 48], bool),
+    &'a mut ExtraBatchSchemaCache,
+);

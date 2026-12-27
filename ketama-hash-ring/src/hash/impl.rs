@@ -31,19 +31,7 @@ impl KetamaHasher {
                 (0, 0)
             }
         } else if len <= 32 {
-            let (p0, p1): (u64, u64) = unsafe {
-                (
-                    wymix(
-                        read_u64_le(ptr) ^ WYHASH_S1,
-                        read_u64_le(ptr.add(8)) ^ state,
-                    ),
-                    wymix(
-                        read_u64_le(ptr.add(len - 16)) ^ WYHASH_S1,
-                        read_u64_le(ptr.add(len - 8)) ^ WYHASH_S2,
-                    ),
-                )
-            };
-            return wymix(WYHASH_S0 ^ (len as u64), p0 ^ p1);
+            return hash_aes_17_32(bytes, seed);
         } else {
             let mut off: usize = 0;
             while off + 16 < len {
@@ -103,51 +91,24 @@ impl KetamaHasher {
         let l3: usize = k3.len();
         let same_len: bool = ((l0 ^ l1) | (l2 ^ l3) | (l0 ^ l2)) == 0;
         if same_len && l0.wrapping_sub(17) < 16 {
-            let p0: *const u8 = k0.as_ptr();
-            let p1: *const u8 = k1.as_ptr();
-            let p2: *const u8 = k2.as_ptr();
-            let p3: *const u8 = k3.as_ptr();
-            let off16: usize = l0 - 16;
-            let off8: usize = l0 - 8;
-            let len_seed: u64 = WYHASH_S0 ^ (l0 as u64);
-            unsafe {
-                let a0: u64 = wymix(
-                    read_u64_le(p0) ^ WYHASH_S1,
-                    read_u64_le(p0.add(8)) ^ WYHASH_S0,
-                );
-                let a1: u64 = wymix(
-                    read_u64_le(p1) ^ WYHASH_S1,
-                    read_u64_le(p1.add(8)) ^ WYHASH_S0,
-                );
-                let a2: u64 = wymix(
-                    read_u64_le(p2) ^ WYHASH_S1,
-                    read_u64_le(p2.add(8)) ^ WYHASH_S0,
-                );
-                let a3: u64 = wymix(
-                    read_u64_le(p3) ^ WYHASH_S1,
-                    read_u64_le(p3.add(8)) ^ WYHASH_S0,
-                );
-                let b0: u64 = wymix(
-                    read_u64_le(p0.add(off16)) ^ WYHASH_S1,
-                    read_u64_le(p0.add(off8)) ^ WYHASH_S2,
-                );
-                let b1: u64 = wymix(
-                    read_u64_le(p1.add(off16)) ^ WYHASH_S1,
-                    read_u64_le(p1.add(off8)) ^ WYHASH_S2,
-                );
-                let b2: u64 = wymix(
-                    read_u64_le(p2.add(off16)) ^ WYHASH_S1,
-                    read_u64_le(p2.add(off8)) ^ WYHASH_S2,
-                );
-                let b3: u64 = wymix(
-                    read_u64_le(p3.add(off16)) ^ WYHASH_S1,
-                    read_u64_le(p3.add(off8)) ^ WYHASH_S2,
-                );
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_feature = "aes", target_os = "macos"))]
+            {
+                return unsafe {
+                    hash_aes_17_32_4_same_len_aarch64(
+                        [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()],
+                        l0,
+                    )
+                };
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+            {
                 return [
-                    wymix(len_seed, a0 ^ b0),
-                    wymix(len_seed, a1 ^ b1),
-                    wymix(len_seed, a2 ^ b2),
-                    wymix(len_seed, a3 ^ b3),
+                    hash_aes_17_32(k0, 0),
+                    hash_aes_17_32(k1, 0),
+                    hash_aes_17_32(k2, 0),
+                    hash_aes_17_32(k3, 0),
                 ];
             }
         }
@@ -175,50 +136,12 @@ impl KetamaHasher {
         if (l0.wrapping_sub(17) | l1.wrapping_sub(17) | l2.wrapping_sub(17) | l3.wrapping_sub(17))
             < 16
         {
-            let p0: *const u8 = k0.as_ptr();
-            let p1: *const u8 = k1.as_ptr();
-            let p2: *const u8 = k2.as_ptr();
-            let p3: *const u8 = k3.as_ptr();
-            unsafe {
-                let a0: u64 = wymix(
-                    read_u64_le(p0) ^ WYHASH_S1,
-                    read_u64_le(p0.add(8)) ^ WYHASH_S0,
-                );
-                let a1: u64 = wymix(
-                    read_u64_le(p1) ^ WYHASH_S1,
-                    read_u64_le(p1.add(8)) ^ WYHASH_S0,
-                );
-                let a2: u64 = wymix(
-                    read_u64_le(p2) ^ WYHASH_S1,
-                    read_u64_le(p2.add(8)) ^ WYHASH_S0,
-                );
-                let a3: u64 = wymix(
-                    read_u64_le(p3) ^ WYHASH_S1,
-                    read_u64_le(p3.add(8)) ^ WYHASH_S0,
-                );
-                let b0: u64 = wymix(
-                    read_u64_le(p0.add(l0 - 16)) ^ WYHASH_S1,
-                    read_u64_le(p0.add(l0 - 8)) ^ WYHASH_S2,
-                );
-                let b1: u64 = wymix(
-                    read_u64_le(p1.add(l1 - 16)) ^ WYHASH_S1,
-                    read_u64_le(p1.add(l1 - 8)) ^ WYHASH_S2,
-                );
-                let b2: u64 = wymix(
-                    read_u64_le(p2.add(l2 - 16)) ^ WYHASH_S1,
-                    read_u64_le(p2.add(l2 - 8)) ^ WYHASH_S2,
-                );
-                let b3: u64 = wymix(
-                    read_u64_le(p3.add(l3 - 16)) ^ WYHASH_S1,
-                    read_u64_le(p3.add(l3 - 8)) ^ WYHASH_S2,
-                );
-                return [
-                    wymix(WYHASH_S0 ^ (l0 as u64), a0 ^ b0),
-                    wymix(WYHASH_S0 ^ (l1 as u64), a1 ^ b1),
-                    wymix(WYHASH_S0 ^ (l2 as u64), a2 ^ b2),
-                    wymix(WYHASH_S0 ^ (l3 as u64), a3 ^ b3),
-                ];
-            }
+            return [
+                hash_aes_17_32(k0, 0),
+                hash_aes_17_32(k1, 0),
+                hash_aes_17_32(k2, 0),
+                hash_aes_17_32(k3, 0),
+            ];
         }
         if (l0.wrapping_sub(8) <= 8)
             & (l1.wrapping_sub(8) <= 8)

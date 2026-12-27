@@ -1685,9 +1685,6 @@ impl<N> ConsistentHashRing<N> {
             let rad_ptr: *const u32 = radix_offsets.as_ptr();
             let spec_len: usize = unsafe { keys.get_unchecked(0) }.as_ref().len();
             let spec_17_32: bool = spec_len.wrapping_sub(17) < 16;
-            let off16: usize = spec_len.saturating_sub(16);
-            let off8: usize = spec_len.saturating_sub(8);
-            let len_seed: u64 = WYHASH_S0 ^ (spec_len as u64);
             let mut chunk_h: [u64; 1024] = [0u64; 1024];
             let mut base: usize = 0;
             while base < len {
@@ -1707,47 +1704,27 @@ impl<N> ConsistentHashRing<N> {
                         {
                             break;
                         }
-                        let p0: *const u8 = k0.as_ptr();
-                        let p1: *const u8 = k1.as_ptr();
-                        let p2: *const u8 = k2.as_ptr();
-                        let p3: *const u8 = k3.as_ptr();
+                        #[cfg(target_arch = "aarch64")]
+                        #[cfg(any(target_feature = "aes", target_os = "macos"))]
+                        let hs: [u64; 4] = unsafe {
+                            hash_aes_17_32_4_same_len_aarch64(
+                                [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()],
+                                spec_len,
+                            )
+                        };
+                        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+                        let hs: [u64; 4] = [
+                            hash_aes_17_32(k0, 0),
+                            hash_aes_17_32(k1, 0),
+                            hash_aes_17_32(k2, 0),
+                            hash_aes_17_32(k3, 0),
+                        ];
                         unsafe {
-                            let a0: u64 = wymix(
-                                read_u64_le(p0) ^ WYHASH_S1,
-                                read_u64_le(p0.add(8)) ^ WYHASH_S0,
-                            );
-                            let a1: u64 = wymix(
-                                read_u64_le(p1) ^ WYHASH_S1,
-                                read_u64_le(p1.add(8)) ^ WYHASH_S0,
-                            );
-                            let a2: u64 = wymix(
-                                read_u64_le(p2) ^ WYHASH_S1,
-                                read_u64_le(p2.add(8)) ^ WYHASH_S0,
-                            );
-                            let a3: u64 = wymix(
-                                read_u64_le(p3) ^ WYHASH_S1,
-                                read_u64_le(p3.add(8)) ^ WYHASH_S0,
-                            );
-                            let b0: u64 = wymix(
-                                read_u64_le(p0.add(off16)) ^ WYHASH_S1,
-                                read_u64_le(p0.add(off8)) ^ WYHASH_S2,
-                            );
-                            let b1: u64 = wymix(
-                                read_u64_le(p1.add(off16)) ^ WYHASH_S1,
-                                read_u64_le(p1.add(off8)) ^ WYHASH_S2,
-                            );
-                            let b2: u64 = wymix(
-                                read_u64_le(p2.add(off16)) ^ WYHASH_S1,
-                                read_u64_le(p2.add(off8)) ^ WYHASH_S2,
-                            );
-                            let b3: u64 = wymix(
-                                read_u64_le(p3.add(off16)) ^ WYHASH_S1,
-                                read_u64_le(p3.add(off8)) ^ WYHASH_S2,
-                            );
-                            *chunk_h.get_unchecked_mut(k) = wymix(len_seed, a0 ^ b0);
-                            *chunk_h.get_unchecked_mut(k + 1) = wymix(len_seed, a1 ^ b1);
-                            *chunk_h.get_unchecked_mut(k + 2) = wymix(len_seed, a2 ^ b2);
-                            *chunk_h.get_unchecked_mut(k + 3) = wymix(len_seed, a3 ^ b3);
+                            *chunk_h.get_unchecked_mut(k) = hs[0];
+                            *chunk_h.get_unchecked_mut(k + 1) = hs[1];
+                            *chunk_h.get_unchecked_mut(k + 2) = hs[2];
+                            *chunk_h.get_unchecked_mut(k + 3) = hs[3];
                         }
                         k += 4;
                     }
@@ -1990,6 +1967,87 @@ impl<N> ConsistentHashRing<N> {
         self.get_batch(keys)
     }
 
+    /// Hashes a uniform-stride `17..=32`-byte flat chunk into `chunk_h` using 8-way ARMv8 `aes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to the first key byte in the contiguous chunk.
+    /// - `usize` - Uniform key byte stride (`17..=32`).
+    /// - `&mut [u64]` - Destination hash slice receiving `take & !7` hashes.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of hashes written (`take & !7`).
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn hash_flat_uniform_aes_aarch64(
+        mut cur_p: *const u8,
+        stride: usize,
+        chunk_h: &mut [u64],
+    ) -> usize {
+        let take: usize = chunk_h.len();
+        let tail_off: usize = stride - 16;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let mut k: usize = 0;
+        unsafe {
+            let key0: uint64x2_t = vld1q_u64(AES_HASH_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_HASH_KEY1.as_ptr());
+            let rk0: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(
+                key0,
+                vsetq_lane_u64(0, vdupq_n_u64(stride as u64), 1),
+            ));
+            while k + 8 <= take {
+                let p0: *const u8 = cur_p;
+                let p1: *const u8 = cur_p.add(stride);
+                let p2: *const u8 = cur_p.add(stride2);
+                let p3: *const u8 = cur_p.add(stride3);
+                let q0: *const u8 = cur_p.add(stride4);
+                let q1: *const u8 = q0.add(stride);
+                let q2: *const u8 = q0.add(stride2);
+                let q3: *const u8 = q0.add(stride3);
+                cur_p = q0.add(stride4);
+                let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0), rk0));
+                let b0: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p0.add(tail_off)), key1));
+                let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1), rk0));
+                let b1: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p1.add(tail_off)), key1));
+                let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2), rk0));
+                let b2: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p2.add(tail_off)), key1));
+                let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3), rk0));
+                let b3: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(p3.add(tail_off)), key1));
+                *chunk_h.get_unchecked_mut(k) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b0))), 0);
+                *chunk_h.get_unchecked_mut(k + 1) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b1))), 0);
+                *chunk_h.get_unchecked_mut(k + 2) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2))), 0);
+                *chunk_h.get_unchecked_mut(k + 3) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3))), 0);
+                let a4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0), rk0));
+                let b4: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q0.add(tail_off)), key1));
+                let a5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1), rk0));
+                let b5: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q1.add(tail_off)), key1));
+                let a6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2), rk0));
+                let b6: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q2.add(tail_off)), key1));
+                let a7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3), rk0));
+                let b7: uint8x16_t = vaesmcq_u8(vaeseq_u8(vld1q_u8(q3.add(tail_off)), key1));
+                *chunk_h.get_unchecked_mut(k + 4) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a4, b4))), 0);
+                *chunk_h.get_unchecked_mut(k + 5) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a5, b5))), 0);
+                *chunk_h.get_unchecked_mut(k + 6) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6))), 0);
+                *chunk_h.get_unchecked_mut(k + 7) =
+                    vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7))), 0);
+                k += 8;
+            }
+        }
+        k
+    }
+
     /// Resolves primary physical nodes for a contiguous flat-buffer batch of keys into reusable `out` without scattered `&[u8]` pointer chasing.
     ///
     /// # Arguments
@@ -2033,58 +2091,35 @@ impl<N> ConsistentHashRing<N> {
             if let Some((first_start, stride)) = uniform_info
                 && (17..=32).contains(&stride)
             {
-                let off16: usize = stride - 16;
-                let off8: usize = stride - 8;
-                let len_seed: u64 = WYHASH_S0 ^ (stride as u64);
-                let stride2: usize = stride * 2;
-                let stride3: usize = stride * 3;
-                let stride4: usize = stride * 4;
-                let mut cur_p: *const u8 = unsafe { data_ptr.add(first_start + base * stride) };
-                while k + 4 <= take {
-                    unsafe {
-                        let p0: *const u8 = cur_p;
-                        let p1: *const u8 = cur_p.add(stride);
-                        let p2: *const u8 = cur_p.add(stride2);
-                        let p3: *const u8 = cur_p.add(stride3);
-                        cur_p = cur_p.add(stride4);
-                        let a0: u64 = wymix(
-                            read_u64_le(p0) ^ WYHASH_S1,
-                            read_u64_le(p0.add(8)) ^ WYHASH_S0,
-                        );
-                        let a1: u64 = wymix(
-                            read_u64_le(p1) ^ WYHASH_S1,
-                            read_u64_le(p1.add(8)) ^ WYHASH_S0,
-                        );
-                        let a2: u64 = wymix(
-                            read_u64_le(p2) ^ WYHASH_S1,
-                            read_u64_le(p2.add(8)) ^ WYHASH_S0,
-                        );
-                        let a3: u64 = wymix(
-                            read_u64_le(p3) ^ WYHASH_S1,
-                            read_u64_le(p3.add(8)) ^ WYHASH_S0,
-                        );
-                        let b0: u64 = wymix(
-                            read_u64_le(p0.add(off16)) ^ WYHASH_S1,
-                            read_u64_le(p0.add(off8)) ^ WYHASH_S2,
-                        );
-                        let b1: u64 = wymix(
-                            read_u64_le(p1.add(off16)) ^ WYHASH_S1,
-                            read_u64_le(p1.add(off8)) ^ WYHASH_S2,
-                        );
-                        let b2: u64 = wymix(
-                            read_u64_le(p2.add(off16)) ^ WYHASH_S1,
-                            read_u64_le(p2.add(off8)) ^ WYHASH_S2,
-                        );
-                        let b3: u64 = wymix(
-                            read_u64_le(p3.add(off16)) ^ WYHASH_S1,
-                            read_u64_le(p3.add(off8)) ^ WYHASH_S2,
-                        );
-                        *chunk_h.get_unchecked_mut(k) = wymix(len_seed, a0 ^ b0);
-                        *chunk_h.get_unchecked_mut(k + 1) = wymix(len_seed, a1 ^ b1);
-                        *chunk_h.get_unchecked_mut(k + 2) = wymix(len_seed, a2 ^ b2);
-                        *chunk_h.get_unchecked_mut(k + 3) = wymix(len_seed, a3 ^ b3);
+                let cur_p: *const u8 = unsafe { data_ptr.add(first_start + base * stride) };
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_feature = "aes", target_os = "macos"))]
+                {
+                    k = unsafe {
+                        Self::hash_flat_uniform_aes_aarch64(cur_p, stride, &mut chunk_h[..take])
+                    };
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+                {
+                    let stride2: usize = stride * 2;
+                    let stride3: usize = stride * 3;
+                    let stride4: usize = stride * 4;
+                    let mut p: *const u8 = cur_p;
+                    while k + 4 <= take {
+                        unsafe {
+                            *chunk_h.get_unchecked_mut(k) =
+                                hash_aes_17_32(slice::from_raw_parts(p, stride), 0);
+                            *chunk_h.get_unchecked_mut(k + 1) =
+                                hash_aes_17_32(slice::from_raw_parts(p.add(stride), stride), 0);
+                            *chunk_h.get_unchecked_mut(k + 2) =
+                                hash_aes_17_32(slice::from_raw_parts(p.add(stride2), stride), 0);
+                            *chunk_h.get_unchecked_mut(k + 3) =
+                                hash_aes_17_32(slice::from_raw_parts(p.add(stride3), stride), 0);
+                            p = p.add(stride4);
+                        }
+                        k += 4;
                     }
-                    k += 4;
                 }
             }
             while k + 4 <= take {

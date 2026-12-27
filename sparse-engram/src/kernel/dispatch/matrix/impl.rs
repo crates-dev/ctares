@@ -127,11 +127,14 @@ impl BitPlaneMatrix {
             return Vec::new();
         }
         let tiles_256: usize = wpp / SWAR_PACK_TILE_WORDS;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let tile_stride: usize = (planes * 4 + 32) * 2;
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         let tile_stride: usize = planes * SWAR_PACK_TILE_WORDS;
         let mut packed: Vec<u32> = vec![0; tiles_256 * tile_stride];
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            let half_stride: usize = planes * 4;
+            let half_stride: usize = planes * 4 + 32;
             let mut t: usize = 0;
             while t + 8 <= tiles_256 {
                 let w_off: usize = t * SWAR_PACK_TILE_WORDS;
@@ -780,7 +783,49 @@ impl BitPlaneMatrix {
             let mut second_b: usize = usize::MAX;
             let mut second_ov: u8 = 0;
             let mut peer_cnt: usize = 0;
-            for cand in 0..num_q {
+            let mut cand: usize = 0;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                let alive_ptr: *const u8 = alive.as_ptr();
+                // SAFETY: NEON is baseline on little-endian aarch64 and `cand + 16 <= num_q`.
+                unsafe {
+                    let zero16: uint8x16_t = vdupq_n_u8(0);
+                    while cand + 16 <= num_q {
+                        let ov_v: uint8x16_t = vld1q_u8(ov_ptr.add(cand));
+                        let al_v: uint8x16_t = vld1q_u8(alive_ptr.add(cand));
+                        vst1q_u8(ov_ptr.add(cand), zero16);
+                        let masked: uint8x16_t = vandq_u8(ov_v, al_v);
+                        let chunk_max: u8 = vmaxvq_u8(masked);
+                        if chunk_max > second_ov || chunk_max >= cluster_min {
+                            let mut lane_buf: [u8; 16] = [0; 16];
+                            vst1q_u8(lane_buf.as_mut_ptr(), masked);
+                            let mut lane: usize = 0;
+                            while lane < 16 {
+                                let c: u8 = lane_buf[lane];
+                                if c != 0 {
+                                    let idx_c: usize = cand + lane;
+                                    if c >= cluster_min && peer_cnt < cluster_peers.len() {
+                                        cluster_peers[peer_cnt] = idx_c;
+                                        peer_cnt += 1;
+                                    }
+                                    if c > best_ov {
+                                        second_ov = best_ov;
+                                        second_b = best_b;
+                                        best_ov = c;
+                                        best_b = idx_c;
+                                    } else if c > second_ov {
+                                        second_ov = c;
+                                        second_b = idx_c;
+                                    }
+                                }
+                                lane += 1;
+                            }
+                        }
+                        cand += 16;
+                    }
+                }
+            }
+            while cand < num_q {
                 let raw: u8 = ov_counts[cand];
                 ov_counts[cand] = 0;
                 let c: u8 = raw & alive[cand];
@@ -799,6 +844,7 @@ impl BitPlaneMatrix {
                         second_b = cand;
                     }
                 }
+                cand += 1;
             }
             if peer_cnt >= 3 {
                 low_ov_streak = 0;
@@ -839,7 +885,7 @@ impl BitPlaneMatrix {
             } else if usize::from(best_ov) >= SWAR_JACCARD_PAIR_MIN_SHARED {
                 if best_ov < 6 && num_q >= 128 {
                     low_ov_streak += 1;
-                    if low_ov_streak >= 8 {
+                    if low_ov_streak >= 4 {
                         pairs.push((slot_a, usize::MAX, 0, 0, a_start, a_end - a_start, 0, 0));
                         for rem_slot in 0..num_q {
                             if alive[rem_slot] != 0 {

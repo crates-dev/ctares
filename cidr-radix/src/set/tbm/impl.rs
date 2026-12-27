@@ -165,6 +165,7 @@ impl<V> TbmTrie<V> {
             free_nodes: Vec::new(),
             dir: Vec::new(),
             dir_v4_hot: Vec::new(),
+            dir_v6_hot: Vec::new(),
             dir_v4_hot_ext_count: 0,
             dir_l2: Vec::new(),
             free_l2: Vec::new(),
@@ -1049,6 +1050,21 @@ impl<V> TbmTrie<V> {
         *ext_count = (*ext_count + next_ext) - prev_ext;
     }
 
+    /// Encodes a flat `/32` table index as `l32_idx + 1` (`1..=65535`) for `dir_v6_hot`, or `0` on overflow.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Allocated flat `/32` table index into `dir_l32`.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - 16-bit hot tag (`l32_idx + 1`, or `0`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn encode_v6_hot_l32(l32_idx: u32) -> u16 {
+        u16::try_from(l32_idx.wrapping_add(1)).unwrap_or(0)
+    }
+
     /// Detects whether an IPv6 subtree below `start_depth` holds exactly one deeper route of any length up to `/128`.
     ///
     /// # Arguments
@@ -1552,11 +1568,14 @@ impl<V> TbmTrie<V> {
                     let Self {
                         dir,
                         dir_v4_hot,
+                        dir_v6_hot,
                         dir_v4_hot_ext_count,
                         ..
                     } = self;
                     dir[slot_prefix] = TBM_DIR_EXT_FLAG | u64::from(l2_idx);
-                    if !is_v6 {
+                    if is_v6 {
+                        dir_v6_hot[slot_prefix] = 0;
+                    } else {
                         Self::write_v4_hot_slot(
                             dir_v4_hot,
                             dir_v4_hot_ext_count,
@@ -1580,9 +1599,12 @@ impl<V> TbmTrie<V> {
                     self.free_subtable(l2_idx, true);
                     let l32_idx: u32 = self.alloc_l32();
                     {
-                        let Self { dir, .. } = self;
+                        let Self {
+                            dir, dir_v6_hot, ..
+                        } = self;
                         let flat_tag: u64 = TBM_DIR_L32_TAG | TBM_DIR_L32_FLAT_FLAG;
                         dir[slot_prefix] = flat_tag | u64::from(l32_idx);
+                        dir_v6_hot[slot_prefix] = Self::encode_v6_hot_l32(l32_idx);
                     }
                     self.fill_l32_subtable(
                         node_opt,
@@ -1624,11 +1646,14 @@ impl<V> TbmTrie<V> {
                         fresh
                     };
                     {
-                        let Self { dir, .. } = self;
+                        let Self {
+                            dir, dir_v6_hot, ..
+                        } = self;
                         dir[slot_prefix] = TBM_DIR_L32_TAG
                             | (u64::from(byte2) << TBM_DIR_L32_BYTE2_SHIFT)
                             | (u64::from(fb_best) << TBM_DIR_L32_FB_SHIFT)
                             | u64::from(l3_idx);
+                        dir_v6_hot[slot_prefix] = 0;
                     }
                     self.fill_subtable(
                         Some(node24_idx),
@@ -1644,8 +1669,11 @@ impl<V> TbmTrie<V> {
             self.reclaim_root_entry(prev, is_v6);
             if is_v6 {
                 let packed: u64 = self.pack_dir_entry(best_plus_one, node_opt, max_extra, dir_bits);
-                let Self { dir, .. } = self;
+                let Self {
+                    dir, dir_v6_hot, ..
+                } = self;
                 dir[slot_prefix] = packed;
+                dir_v6_hot[slot_prefix] = 0;
             } else {
                 let (packed, hot_tag): (u64, u16) = self.pack_v4_dir_entry(best_plus_one, node_opt);
                 let Self {
@@ -1668,11 +1696,14 @@ impl<V> TbmTrie<V> {
             let Self {
                 dir,
                 dir_v4_hot,
+                dir_v6_hot,
                 dir_v4_hot_ext_count,
                 ..
             } = self;
             dir[start..start + count].fill(fill_val);
-            if !is_v6 {
+            if is_v6 {
+                dir_v6_hot[start..start + count].fill(0);
+            } else {
                 Self::fill_v4_hot_range(
                     dir_v4_hot,
                     dir_v4_hot_ext_count,
@@ -1943,9 +1974,12 @@ impl<V> TbmTrie<V> {
                     self.free_subtable(l2_idx, true);
                     let l32_idx: u32 = self.alloc_l32();
                     {
-                        let Self { dir, .. } = self;
+                        let Self {
+                            dir, dir_v6_hot, ..
+                        } = self;
                         let flat_tag: u64 = TBM_DIR_L32_TAG | TBM_DIR_L32_FLAT_FLAG;
                         dir[slot_prefix] = flat_tag | u64::from(l32_idx);
+                        dir_v6_hot[slot_prefix] = Self::encode_v6_hot_l32(l32_idx);
                     }
                     self.fill_l32_subtable(
                         root16_node,
@@ -1989,11 +2023,16 @@ impl<V> TbmTrie<V> {
         if is_empty_nodes {
             let _: u32 = self.alloc_node();
             let Self {
-                dir, dir_v4_hot, ..
+                dir,
+                dir_v4_hot,
+                dir_v6_hot,
+                ..
             } = self;
             dir.resize(1usize << dir_bits, 0);
             if max_bits == TBM_V4_MAX_BITS {
                 dir_v4_hot.resize(1usize << dir_bits, 0);
+            } else {
+                dir_v6_hot.resize(1usize << dir_bits, 0);
             }
         }
         let mut cur: usize = 0;
@@ -2108,6 +2147,7 @@ impl<V> TbmTrie<V> {
                 free_nodes,
                 dir,
                 dir_v4_hot,
+                dir_v6_hot,
                 dir_v4_hot_ext_count,
                 dir_l2,
                 free_l2,
@@ -2185,6 +2225,7 @@ impl<V> TbmTrie<V> {
                 free_nodes.clear();
                 dir.clear();
                 dir_v4_hot.clear();
+                dir_v6_hot.clear();
                 *dir_v4_hot_ext_count = 0;
                 dir_l2.clear();
                 free_l2.clear();
@@ -2519,15 +2560,32 @@ impl<V> TbmTrie<V> {
     ///
     /// - `u32` - Winning route handle (`val_id + 1`, or `0`).
     #[inline(always)]
-    const fn eval_full128_leaf(leaf: &TbmLeaf, hi: u64, lo: u64) -> u32 {
-        let net_hi: u64 = (leaf.nets[0] as u64) | ((leaf.nets[1] as u64) << 32);
-        let net_lo: u64 = (leaf.nets[2] as u64) | ((leaf.nets[3] as u64) << 32);
-        let mask_hi: u64 = (leaf.masks[0] as u64) | ((leaf.masks[1] as u64) << 32);
-        let mask_lo: u64 = (leaf.masks[2] as u64) | ((leaf.masks[3] as u64) << 32);
-        if (((hi & mask_hi) ^ net_hi) | ((lo & mask_lo) ^ net_lo)) == 0 {
-            leaf.vals[0]
-        } else {
-            leaf.fallback
+    fn eval_full128_leaf(leaf: &TbmLeaf, hi: u64, lo: u64) -> u32 {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `TbmLeaf` is 64-byte aligned with `[u32; 4]` `nets` and `masks` holding little-endian `(hi, lo)` pairs.
+            let (net_hi, net_lo, mask_hi, mask_lo): (u64, u64, u64, u64) = unsafe {
+                let np: *const u64 = leaf.nets.as_ptr().cast::<u64>();
+                let mp: *const u64 = leaf.masks.as_ptr().cast::<u64>();
+                (*np, *np.add(1), *mp, *mp.add(1))
+            };
+            if (((hi & mask_hi) ^ net_hi) | ((lo & mask_lo) ^ net_lo)) == 0 {
+                leaf.vals[0]
+            } else {
+                leaf.fallback
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let net_hi: u64 = (leaf.nets[0] as u64) | ((leaf.nets[1] as u64) << 32);
+            let net_lo: u64 = (leaf.nets[2] as u64) | ((leaf.nets[3] as u64) << 32);
+            let mask_hi: u64 = (leaf.masks[0] as u64) | ((leaf.masks[1] as u64) << 32);
+            let mask_lo: u64 = (leaf.masks[2] as u64) | ((leaf.masks[3] as u64) << 32);
+            if (((hi & mask_hi) ^ net_hi) | ((lo & mask_lo) ^ net_lo)) == 0 {
+                leaf.vals[0]
+            } else {
+                leaf.fallback
+            }
         }
     }
 
@@ -3176,6 +3234,46 @@ impl<V> TbmTrie<V> {
         }
     }
 
+    /// Resolves one IPv4 hot-batch lane from its 16-bit hot tag or cold 64-bit `dir` entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `TbmArena` - `(nodes_ptr, pool_ptr, leaves_ptr)` arena base pointers.
+    /// - `*const u64` - Base pointer to the 64-bit `dir` table.
+    /// - `*const u64` - Base pointer to L2 `/24` sub-tables.
+    /// - `*const TbmLeafV4` - Base pointer to 32-byte IPv4 compact side-leaves.
+    /// - `u32` - Host-order IPv4 address.
+    /// - `u16` - 16-bit tag loaded from `dir_v4_hot`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Winning route handle (`val_id + 1`, or `0`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn resolve_v4_hot_lane(
+        arena: TbmArena,
+        dir_ptr: *const u64,
+        dir_l2_ptr: *const u64,
+        leaves_v4_ptr: *const TbmLeafV4,
+        cur_raw: u32,
+        cur_h: u16,
+    ) -> u32 {
+        if (cur_h & TBM_V4_HOT_EXT_FLAG) == 0 {
+            return u32::from(cur_h);
+        }
+        let cur_e: u64 = unsafe { *dir_ptr.add((cur_raw >> TBM_V4_DIR_SHIFT) as usize) };
+        if (cur_e as i64) >= 0 {
+            Self::eval_inline_leaf_v4_16(cur_e, cur_raw)
+        } else if Self::is_non_leaf_ext(cur_e) == 0 {
+            let leaf: &TbmLeafV4 =
+                unsafe { &*leaves_v4_ptr.add((cur_e & TBM_DIR_PAYLOAD_MASK) as usize) };
+            let fb: u32 = ((cur_e >> TBM_V4_LEAF_FB_SHIFT) & TBM_INLINE_VAL_MASK) as u32;
+            Self::eval_compact_leaf_v4(leaf, cur_raw as u16, fb)
+        } else {
+            Self::resolve_v4_batch_slow_handle(arena, dir_l2_ptr, cur_raw, cur_e)
+        }
+    }
+
     /// Resolves a batch of IPv4 items via the 128 KiB L1D-resident `dir_v4_hot` tag table when direct-leaf density is high.
     ///
     /// # Arguments
@@ -3187,7 +3285,7 @@ impl<V> TbmTrie<V> {
     ///
     /// # Returns
     ///
-    /// - `usize` - Number of leading items resolved in groups of four.
+    /// - `usize` - Number of leading items resolved in groups of eight and four.
     #[inline(never)]
     fn lookup_v4_batch_hot_quads<'a, T, F>(
         &'a self,
@@ -3218,6 +3316,102 @@ impl<V> TbmTrie<V> {
         let stage: usize = BATCH_PREFETCH_AHEAD;
         let steady_hot_end: usize = items.len() - stage;
         let mut i: usize = 0;
+        while i + 8 <= steady_hot_end {
+            let pf0: u32 = to_u32(unsafe { *items.get_unchecked(i + stage) });
+            let pf1: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 1) });
+            let pf2: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 2) });
+            let pf3: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 3) });
+            let pf4: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 4) });
+            let pf5: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 5) });
+            let pf6: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 6) });
+            let pf7: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 7) });
+            unsafe {
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf0 >> TBM_V4_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf1 >> TBM_V4_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf2 >> TBM_V4_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf3 >> TBM_V4_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf4 >> TBM_V4_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf5 >> TBM_V4_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf6 >> TBM_V4_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(dir_hot_ptr.add((pf7 >> TBM_V4_DIR_SHIFT) as usize));
+            }
+            let r0: u32 = to_u32(unsafe { *items.get_unchecked(i) });
+            let r1: u32 = to_u32(unsafe { *items.get_unchecked(i + 1) });
+            let r2: u32 = to_u32(unsafe { *items.get_unchecked(i + 2) });
+            let r3: u32 = to_u32(unsafe { *items.get_unchecked(i + 3) });
+            let r4: u32 = to_u32(unsafe { *items.get_unchecked(i + 4) });
+            let r5: u32 = to_u32(unsafe { *items.get_unchecked(i + 5) });
+            let r6: u32 = to_u32(unsafe { *items.get_unchecked(i + 6) });
+            let r7: u32 = to_u32(unsafe { *items.get_unchecked(i + 7) });
+            let hs: [u16; 8] = unsafe {
+                [
+                    *dir_hot_ptr.add((r0 >> TBM_V4_DIR_SHIFT) as usize),
+                    *dir_hot_ptr.add((r1 >> TBM_V4_DIR_SHIFT) as usize),
+                    *dir_hot_ptr.add((r2 >> TBM_V4_DIR_SHIFT) as usize),
+                    *dir_hot_ptr.add((r3 >> TBM_V4_DIR_SHIFT) as usize),
+                    *dir_hot_ptr.add((r4 >> TBM_V4_DIR_SHIFT) as usize),
+                    *dir_hot_ptr.add((r5 >> TBM_V4_DIR_SHIFT) as usize),
+                    *dir_hot_ptr.add((r6 >> TBM_V4_DIR_SHIFT) as usize),
+                    *dir_hot_ptr.add((r7 >> TBM_V4_DIR_SHIFT) as usize),
+                ]
+            };
+            let all_direct: bool = {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    unsafe { vmaxvq_u16(vld1q_u16(hs.as_ptr())) < TBM_V4_HOT_EXT_FLAG }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    ((((hs[0] | hs[1]) | (hs[2] | hs[3])) | ((hs[4] | hs[5]) | (hs[6] | hs[7])))
+                        & TBM_V4_HOT_EXT_FLAG)
+                        == 0
+                }
+            };
+            if all_direct {
+                unsafe {
+                    Self::write_resolved_4(
+                        values,
+                        [
+                            u32::from(hs[0]),
+                            u32::from(hs[1]),
+                            u32::from(hs[2]),
+                            u32::from(hs[3]),
+                        ],
+                        dst.add(i),
+                    );
+                    Self::write_resolved_4(
+                        values,
+                        [
+                            u32::from(hs[4]),
+                            u32::from(hs[5]),
+                            u32::from(hs[6]),
+                            u32::from(hs[7]),
+                        ],
+                        dst.add(i + 4),
+                    );
+                }
+            } else {
+                let rs: [u32; 8] = [r0, r1, r2, r3, r4, r5, r6, r7];
+                let mut ws: [u32; 8] = [0; 8];
+                let mut k: usize = 0;
+                while k < 8 {
+                    ws[k] = Self::resolve_v4_hot_lane(
+                        arena,
+                        dir_ptr,
+                        dir_l2_ptr,
+                        leaves_v4_ptr,
+                        rs[k],
+                        hs[k],
+                    );
+                    k += 1;
+                }
+                unsafe {
+                    Self::write_resolved_4(values, [ws[0], ws[1], ws[2], ws[3]], dst.add(i));
+                    Self::write_resolved_4(values, [ws[4], ws[5], ws[6], ws[7]], dst.add(i + 4));
+                }
+            }
+            i += 8;
+        }
         while i + 4 <= steady_hot_end {
             let pf0: u32 = to_u32(unsafe { *items.get_unchecked(i + stage) });
             let pf1: u32 = to_u32(unsafe { *items.get_unchecked(i + stage + 1) });
@@ -3251,24 +3445,14 @@ impl<V> TbmTrie<V> {
                 let mut k: usize = 0;
                 while k < 4 {
                     let (cur_raw, cur_h): (u32, u16) = lanes[k];
-                    ws[k] = if (cur_h & TBM_V4_HOT_EXT_FLAG) == 0 {
-                        u32::from(cur_h)
-                    } else {
-                        let cur_e: u64 =
-                            unsafe { *dir_ptr.add((cur_raw >> TBM_V4_DIR_SHIFT) as usize) };
-                        if (cur_e as i64) >= 0 {
-                            Self::eval_inline_leaf_v4_16(cur_e, cur_raw)
-                        } else if Self::is_non_leaf_ext(cur_e) == 0 {
-                            let leaf: &TbmLeafV4 = unsafe {
-                                &*leaves_v4_ptr.add((cur_e & TBM_DIR_PAYLOAD_MASK) as usize)
-                            };
-                            let fb: u32 =
-                                ((cur_e >> TBM_V4_LEAF_FB_SHIFT) & TBM_INLINE_VAL_MASK) as u32;
-                            Self::eval_compact_leaf_v4(leaf, cur_raw as u16, fb)
-                        } else {
-                            Self::resolve_v4_batch_slow_handle(arena, dir_l2_ptr, cur_raw, cur_e)
-                        }
-                    };
+                    ws[k] = Self::resolve_v4_hot_lane(
+                        arena,
+                        dir_ptr,
+                        dir_l2_ptr,
+                        leaves_v4_ptr,
+                        cur_raw,
+                        cur_h,
+                    );
                     k += 1;
                 }
                 unsafe {
@@ -3799,6 +3983,7 @@ impl<V> TbmTrie<V> {
             pool,
             values,
             dir,
+            dir_v6_hot,
             dir_l2,
             dir_l32,
             dir_l32_ext,
@@ -3812,6 +3997,7 @@ impl<V> TbmTrie<V> {
         out.reserve(len);
         let dst: *mut Option<&'a V> = out.as_mut_ptr();
         let dir_ptr: *const u64 = dir.as_ptr();
+        let dir_v6_hot_ptr: *const u16 = dir_v6_hot.as_ptr();
         let dir_l2_ptr: *const u64 = dir_l2.as_ptr();
         let dir_l32_ptr: *const u32 = dir_l32.as_ptr();
         let dir_l32_ext_ptr: *const u64 = dir_l32_ext.as_ptr();
@@ -3820,9 +4006,7 @@ impl<V> TbmTrie<V> {
         let pool_ptr: *const u32 = pool.as_ptr();
         let mut i: usize = 0;
         let ring_n: usize = TBM_INTERLEAVE_WIDTH;
-        let stage: usize = BATCH_PREFETCH_AHEAD;
-        if len >= ring_n + stage + 8 {
-            let flat_bits: u64 = TBM_DIR_L32_TAG | TBM_DIR_L32_FLAT_FLAG;
+        if len >= ring_n + 8 {
             let dummy_ext: u64 = 0;
             let has_ext: bool = !dir_l32_ext.is_empty();
             let safe_ext_ptr: *const u64 = if has_ext {
@@ -3833,81 +4017,45 @@ impl<V> TbmTrie<V> {
             let arena: TbmArena = (nodes_ptr, pool_ptr, leaves_ptr);
             let mut r_ptr: [*const u32; TBM_INTERLEAVE_WIDTH] =
                 [&TBM_L32_FALLBACK_SENTINEL as *const u32; TBM_INTERLEAVE_WIDTH];
-            let mut r_e32: [u32; BATCH_PREFETCH_AHEAD] = [0u32; BATCH_PREFETCH_AHEAD];
             let mut p0: usize = 0;
             while p0 < ring_n {
                 let hi: u64 = (to_u128(unsafe { *items.get_unchecked(p0) }) >> 64) as u64;
-                let e1: u64 = unsafe { *dir_ptr.add((hi >> TBM_V6_HI_DIR_SHIFT) as usize) };
-                r_ptr[p0] = unsafe {
-                    Self::prefetch_v6_stage1(dir_l2_ptr, dir_l32_ptr, leaves_ptr, nodes_ptr, e1, hi)
+                let slot16: usize = (hi >> TBM_V6_HI_DIR_SHIFT) as usize;
+                let h1: u16 = unsafe { *dir_v6_hot_ptr.add(slot16) };
+                r_ptr[p0] = if h1 != 0 {
+                    let ptr: *const u32 = unsafe {
+                        dir_l32_ptr.add(
+                            (((h1 - 1) as usize) << 16)
+                                | (((hi >> TBM_V6_L3_SHIFT) & 0xFFFF) as usize),
+                        )
+                    };
+                    unsafe {
+                        IpCidrSet::prefetch_l1(ptr);
+                    }
+                    ptr
+                } else {
+                    let e1: u64 = unsafe { *dir_ptr.add(slot16) };
+                    unsafe {
+                        Self::prefetch_v6_stage1(
+                            dir_l2_ptr,
+                            dir_l32_ptr,
+                            leaves_ptr,
+                            nodes_ptr,
+                            e1,
+                            hi,
+                        )
+                    }
                 };
                 p0 += 1;
             }
-            let mut p1: usize = 0;
-            while p1 < stage {
-                let e32: u32 = unsafe { *r_ptr[p1] };
-                r_e32[p1] = e32;
-                if has_ext && (e32 & TBM_L32_LEAF_TAG) == TBM_L32_EXT_TAG {
-                    unsafe {
-                        IpCidrSet::prefetch_l1(
-                            safe_ext_ptr.add((e32 & TBM_L32_PAYLOAD_MASK) as usize),
-                        );
-                    }
-                }
-                let hi: u64 = (to_u128(unsafe { *items.get_unchecked(p1 + ring_n) }) >> 64) as u64;
-                let e1: u64 = unsafe { *dir_ptr.add((hi >> TBM_V6_HI_DIR_SHIFT) as usize) };
-                r_ptr[p1] = unsafe {
-                    Self::prefetch_v6_stage1(dir_l2_ptr, dir_l32_ptr, leaves_ptr, nodes_ptr, e1, hi)
-                };
-                p1 += 1;
-            }
-            let steady_end: usize = len - ring_n - stage;
+            let steady_end: usize = len - ring_n;
             while i + 4 <= steady_end {
-                let s_e: usize = i & (BATCH_PREFETCH_AHEAD - 1);
-                let s_p: usize = (i + stage) & (TBM_INTERLEAVE_WIDTH - 1);
-                let cur_e0: u32 = r_e32[s_e];
-                let cur_e1: u32 = r_e32[s_e + 1];
-                let cur_e2: u32 = r_e32[s_e + 2];
-                let cur_e3: u32 = r_e32[s_e + 3];
-                let st1_e0: u32 = unsafe { *r_ptr[s_p] };
-                let st1_e1: u32 = unsafe { *r_ptr[s_p + 1] };
-                let st1_e2: u32 = unsafe { *r_ptr[s_p + 2] };
-                let st1_e3: u32 = unsafe { *r_ptr[s_p + 3] };
-                r_e32[s_e] = st1_e0;
-                r_e32[s_e + 1] = st1_e1;
-                r_e32[s_e + 2] = st1_e2;
-                r_e32[s_e + 3] = st1_e3;
-                if has_ext && (((st1_e0 | st1_e1) | (st1_e2 | st1_e3)) as i32) < 0 {
-                    if (st1_e0 & TBM_L32_LEAF_TAG) == TBM_L32_EXT_TAG {
-                        unsafe {
-                            IpCidrSet::prefetch_l1(
-                                safe_ext_ptr.add((st1_e0 & TBM_L32_PAYLOAD_MASK) as usize),
-                            );
-                        }
-                    }
-                    if (st1_e1 & TBM_L32_LEAF_TAG) == TBM_L32_EXT_TAG {
-                        unsafe {
-                            IpCidrSet::prefetch_l1(
-                                safe_ext_ptr.add((st1_e1 & TBM_L32_PAYLOAD_MASK) as usize),
-                            );
-                        }
-                    }
-                    if (st1_e2 & TBM_L32_LEAF_TAG) == TBM_L32_EXT_TAG {
-                        unsafe {
-                            IpCidrSet::prefetch_l1(
-                                safe_ext_ptr.add((st1_e2 & TBM_L32_PAYLOAD_MASK) as usize),
-                            );
-                        }
-                    }
-                    if (st1_e3 & TBM_L32_LEAF_TAG) == TBM_L32_EXT_TAG {
-                        unsafe {
-                            IpCidrSet::prefetch_l1(
-                                safe_ext_ptr.add((st1_e3 & TBM_L32_PAYLOAD_MASK) as usize),
-                            );
-                        }
-                    }
-                }
-                let st0_base: usize = i + ring_n + stage;
+                let s_p: usize = i & (TBM_INTERLEAVE_WIDTH - 1);
+                let cur_e0: u32 = unsafe { *r_ptr[s_p] };
+                let cur_e1: u32 = unsafe { *r_ptr[s_p + 1] };
+                let cur_e2: u32 = unsafe { *r_ptr[s_p + 2] };
+                let cur_e3: u32 = unsafe { *r_ptr[s_p + 3] };
+                let st0_base: usize = i + ring_n;
                 let n_hi0: u64 = (to_u128(unsafe { *items.get_unchecked(st0_base) }) >> 64) as u64;
                 let n_hi1: u64 =
                     (to_u128(unsafe { *items.get_unchecked(st0_base + 1) }) >> 64) as u64;
@@ -3915,32 +4063,36 @@ impl<V> TbmTrie<V> {
                     (to_u128(unsafe { *items.get_unchecked(st0_base + 2) }) >> 64) as u64;
                 let n_hi3: u64 =
                     (to_u128(unsafe { *items.get_unchecked(st0_base + 3) }) >> 64) as u64;
-                let n_e0: u64 = unsafe { *dir_ptr.add((n_hi0 >> TBM_V6_HI_DIR_SHIFT) as usize) };
-                let n_e1: u64 = unsafe { *dir_ptr.add((n_hi1 >> TBM_V6_HI_DIR_SHIFT) as usize) };
-                let n_e2: u64 = unsafe { *dir_ptr.add((n_hi2 >> TBM_V6_HI_DIR_SHIFT) as usize) };
-                let n_e3: u64 = unsafe { *dir_ptr.add((n_hi3 >> TBM_V6_HI_DIR_SHIFT) as usize) };
-                if ((n_e0 & n_e1 & n_e2 & n_e3) & flat_bits) == flat_bits {
+                let sl0: usize = (n_hi0 >> TBM_V6_HI_DIR_SHIFT) as usize;
+                let sl1: usize = (n_hi1 >> TBM_V6_HI_DIR_SHIFT) as usize;
+                let sl2: usize = (n_hi2 >> TBM_V6_HI_DIR_SHIFT) as usize;
+                let sl3: usize = (n_hi3 >> TBM_V6_HI_DIR_SHIFT) as usize;
+                let n_h0: u16 = unsafe { *dir_v6_hot_ptr.add(sl0) };
+                let n_h1: u16 = unsafe { *dir_v6_hot_ptr.add(sl1) };
+                let n_h2: u16 = unsafe { *dir_v6_hot_ptr.add(sl2) };
+                let n_h3: u16 = unsafe { *dir_v6_hot_ptr.add(sl3) };
+                if n_h0.min(n_h1).min(n_h2.min(n_h3)) != 0 {
                     let np0: *const u32 = unsafe {
                         dir_l32_ptr.add(
-                            (((n_e0 & TBM_DIR_PAYLOAD_MASK) as usize) << 16)
+                            (((n_h0 - 1) as usize) << 16)
                                 | (((n_hi0 >> TBM_V6_L3_SHIFT) & 0xFFFF) as usize),
                         )
                     };
                     let np1: *const u32 = unsafe {
                         dir_l32_ptr.add(
-                            (((n_e1 & TBM_DIR_PAYLOAD_MASK) as usize) << 16)
+                            (((n_h1 - 1) as usize) << 16)
                                 | (((n_hi1 >> TBM_V6_L3_SHIFT) & 0xFFFF) as usize),
                         )
                     };
                     let np2: *const u32 = unsafe {
                         dir_l32_ptr.add(
-                            (((n_e2 & TBM_DIR_PAYLOAD_MASK) as usize) << 16)
+                            (((n_h2 - 1) as usize) << 16)
                                 | (((n_hi2 >> TBM_V6_L3_SHIFT) & 0xFFFF) as usize),
                         )
                     };
                     let np3: *const u32 = unsafe {
                         dir_l32_ptr.add(
-                            (((n_e3 & TBM_DIR_PAYLOAD_MASK) as usize) << 16)
+                            (((n_h3 - 1) as usize) << 16)
                                 | (((n_hi3 >> TBM_V6_L3_SHIFT) & 0xFFFF) as usize),
                         )
                     };
@@ -3955,6 +4107,10 @@ impl<V> TbmTrie<V> {
                         IpCidrSet::prefetch_l1(np3);
                     }
                 } else {
+                    let n_e0: u64 = unsafe { *dir_ptr.add(sl0) };
+                    let n_e1: u64 = unsafe { *dir_ptr.add(sl1) };
+                    let n_e2: u64 = unsafe { *dir_ptr.add(sl2) };
+                    let n_e3: u64 = unsafe { *dir_ptr.add(sl3) };
                     r_ptr[s_p] = unsafe {
                         Self::prefetch_v6_stage1(
                             dir_l2_ptr,
@@ -4052,11 +4208,15 @@ impl<V> TbmTrie<V> {
     /// - `u128` - Host-order IPv6 address.
     #[inline(always)]
     pub(crate) fn prefetch_dir_v6(&self, raw: u128) {
-        let Self { dir, .. } = self;
-        if !dir.is_empty() {
+        let Self { dir_v6_hot, .. } = self;
+        if !dir_v6_hot.is_empty() {
             let hi: u64 = (raw >> 64) as u64;
             unsafe {
-                IpCidrSet::prefetch_l1(dir.as_ptr().add((hi >> TBM_V6_HI_DIR_SHIFT) as usize));
+                IpCidrSet::prefetch_l1(
+                    dir_v6_hot
+                        .as_ptr()
+                        .add((hi >> TBM_V6_HI_DIR_SHIFT) as usize),
+                );
             }
         }
     }
