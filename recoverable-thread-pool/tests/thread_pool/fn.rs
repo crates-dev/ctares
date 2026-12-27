@@ -1237,3 +1237,49 @@ fn test_wave26_batch_unbounded_hint_and_lazy_producer_batch_coverage() {
     }
     drop(pool2);
 }
+
+fn make_wave28_inc_job(counter: Arc<AtomicUsize>) -> impl FnOnce() + Send + 'static {
+    move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn test_wave28_single_worker_nested_and_batch_rearm_coverage() {
+    let one_pool: Arc<ThreadPool> = Arc::new(ThreadPool::new(1));
+    let nested_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let pool_clone: Arc<ThreadPool> = Arc::clone(&one_pool);
+    let done_clone: Arc<AtomicUsize> = Arc::clone(&nested_done);
+    one_pool
+        .execute(move || {
+            let inner_done: Arc<AtomicUsize> = Arc::clone(&done_clone);
+            pool_clone
+                .execute(move || {
+                    inner_done.fetch_add(1, Ordering::Relaxed);
+                })
+                .unwrap();
+        })
+        .unwrap();
+    while nested_done.load(Ordering::Acquire) < 1 {
+        yield_now();
+    }
+    drop(one_pool);
+    let pool4: ThreadPool = ThreadPool::new(4);
+    let done4: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    {
+        let mut pb: ProducerBatch<'_, _> = pool4.producer_batch_with_chunk_size(1);
+        for _ in 0..3usize {
+            assert!(pb.push(make_wave28_inc_job(Arc::clone(&done4))));
+        }
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done4);
+        assert_eq!(
+            pb.push_batch_fn(5, move |_: usize| make_wave28_inc_job(Arc::clone(&d_ref))),
+            5
+        );
+        assert_eq!(pb.flush(), 8);
+    }
+    while done4.load(Ordering::Acquire) < 8 {
+        yield_now();
+    }
+    drop(pool4);
+}

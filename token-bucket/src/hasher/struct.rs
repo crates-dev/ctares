@@ -17,8 +17,10 @@ pub(crate) struct FastBuildHasher {
 pub(crate) struct FastDivU64 {
     /// Magic 64-bit reciprocal multiplier (`0` for power-of-two divisors).
     pub(crate) mul: u64,
-    /// First post-subtraction right shift (`0` for power-of-two divisors, else `1`).
+    /// First post-subtraction right shift (`0` for power-of-two/simple divisors, else `1`).
     pub(crate) sh1: u32,
-    /// Final right shift (`trailing_zeros` for power-of-two divisors, else `ceil(log2(d)) - 1`).
+    /// Final right shift (`trailing_zeros` for power-of-two, `floor(log2(d))` for simple, else `ceil(log2(d)) - 1`).
     pub(crate) sh2: u32,
+    /// Whether `(mul * n >> 64) >> sh2` computes the exact quotient without 65-bit add-shift fixup.
+    pub(crate) simple: bool,
 }

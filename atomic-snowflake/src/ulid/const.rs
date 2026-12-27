@@ -46,17 +46,17 @@ pub(crate) const ULID_ENC_SHUF1_LE: [u8; 16] = [8, 9, 7, 8, 6, 7, 5, 6, 3, 4, 2,
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const ULID_NEON_SHIFT0_EVEN: [i16; 8] = [-5, -11, -9, -7, -5, -11, -9, -7];
 
-/// NEON positive left-shift counts placing odd ULID symbols (`1, 3, ..., 15`) directly into high bytes.
+/// NEON non-positive shift counts placing odd ULID symbols (`1, 3, ..., 15`) into low bytes for `vtrn1q_u8`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const ULID_NEON_SHIFT0_ODD_HI: [i16; 8] = [8, 2, 4, 6, 8, 2, 4, 6];
+pub(crate) const ULID_NEON_SHIFT0_ODD_LO: [i16; 8] = [0, -6, -4, -2, 0, -6, -4, -2];
 
 /// NEON negative right-shift counts extracting even ULID symbols (`10, 12, ..., 24`) from `ULID_ENC_SHUF1`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const ULID_NEON_SHIFT1_EVEN: [i16; 8] = [-11, -9, -7, -5, -11, -9, -7, -5];
 
-/// NEON positive left-shift counts placing odd ULID symbols (`11, 13, ..., 25`) directly into high bytes.
+/// NEON non-positive shift counts placing odd ULID symbols (`11, 13, ..., 25`) into low bytes for `vtrn1q_u8`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const ULID_NEON_SHIFT1_ODD_HI: [i16; 8] = [2, 4, 6, 8, 2, 4, 6, 8];
+pub(crate) const ULID_NEON_SHIFT1_ODD_LO: [i16; 8] = [-6, -4, -2, 0, -6, -4, -2, 0];
 
 /// x86_64 `pmulhuw` multipliers right-shifting even ULID symbols (`0, 2, ..., 14`) into the low byte of each `u16` lane.
 #[cfg(all(

@@ -158,7 +158,7 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
-            unsafe { alloc_ascii_string_10(cache.date_buf.bytes.as_ptr()) }
+            unsafe { alloc_ascii_string_10(cache.datetime_dot_buf.bytes.as_ptr()) }
         })
     }
 
@@ -172,7 +172,14 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
-            cache.date_buf.bytes
+            let mut out: MaybeUninit<[u8; DATE_BUF_LEN]> = MaybeUninit::uninit();
+            unsafe {
+                copy_non_overlapping_10(
+                    cache.datetime_dot_buf.bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                );
+                out.assume_init()
+            }
         })
     }
 
@@ -194,7 +201,7 @@ impl SystemClock {
             let doy: u32 =
                 ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
             let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
-            let year: u64 = (prod >> 32) + u64::from(md >> 12);
+            let year: u64 = (prod >> 32) + u64::from(doy >= EAF_JAN_FEB_DOY_THRESHOLD);
             let month: u64 = u64::from((md >> 8) & 0x0F);
             let day: u64 = u64::from(md & 0xFF);
             return (year, month, day);
@@ -285,7 +292,8 @@ impl SystemClock {
     /// # Arguments
     ///
     /// - `&mut [u8; 19]` - Destination ASCII byte buffer.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn write_time_into(dst: &mut [u8; 19]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -301,13 +309,14 @@ impl SystemClock {
     /// # Arguments
     ///
     /// - `&mut [u8; 10]` - Destination ASCII byte buffer.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn write_date_into(dst: &mut [u8; 10]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
             unsafe {
-                copy_non_overlapping_10(cache.date_buf.bytes.as_ptr(), dst.as_mut_ptr());
+                copy_non_overlapping_10(cache.datetime_dot_buf.bytes.as_ptr(), dst.as_mut_ptr());
             }
         })
     }
@@ -322,7 +331,14 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
-            cache.gmt_buf.bytes
+            let mut out: MaybeUninit<[u8; GMT_BUF_LEN]> = MaybeUninit::uninit();
+            unsafe {
+                copy_non_overlapping_29(
+                    cache.gmt_buf.bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                );
+                out.assume_init()
+            }
         })
     }
 
@@ -331,7 +347,8 @@ impl SystemClock {
     /// # Arguments
     ///
     /// - `&mut [u8; 29]` - Destination ASCII byte buffer for zero-copy HTTP `Date` headers.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn write_gmt_into(dst: &mut [u8; 29]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -366,7 +383,14 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             let _: u64 = cached_unix_sec(cache);
-            cache.rfc3339_buf.bytes
+            let mut out: MaybeUninit<[u8; RFC3339_BUF_LEN]> = MaybeUninit::uninit();
+            unsafe {
+                copy_non_overlapping_20(
+                    cache.rfc3339_buf.bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                );
+                out.assume_init()
+            }
         })
     }
 
@@ -375,7 +399,8 @@ impl SystemClock {
     /// # Arguments
     ///
     /// - `&mut [u8; 20]` - Destination ASCII byte buffer.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn write_rfc3339_into(dst: &mut [u8; 20]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -396,7 +421,14 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_rfc3339_micros_cache(cache);
-            cache.rfc3339_micros_buf.bytes
+            let mut out: MaybeUninit<[u8; RFC3339_MICROS_BUF_LEN]> = MaybeUninit::uninit();
+            unsafe {
+                copy_non_overlapping_27(
+                    cache.rfc3339_micros_buf.bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                );
+                out.assume_init()
+            }
         })
     }
 
@@ -435,7 +467,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current year
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn year() -> u64 {
         now_cached_ymd().0
     }
@@ -445,7 +478,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current month (1-12)
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn month() -> u64 {
         now_cached_ymd().1
     }
@@ -455,7 +489,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current day of the month
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn day() -> u64 {
         now_cached_ymd().2
     }
@@ -465,7 +500,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current hour (0-23)
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn hour() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -479,7 +515,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current minute (0-59)
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn minute() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -493,7 +530,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current second (0-59)
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn second() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -562,7 +600,14 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_millis_cache(cache);
-            cache.datetime_millis_buf.bytes
+            let mut out: MaybeUninit<[u8; DATETIME_MILLIS_BUF_LEN]> = MaybeUninit::uninit();
+            unsafe {
+                copy_non_overlapping_23(
+                    cache.datetime_millis_buf.bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                );
+                out.assume_init()
+            }
         })
     }
 
@@ -606,7 +651,14 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_micros_cache(cache);
-            cache.datetime_micros_buf.bytes
+            let mut out: MaybeUninit<[u8; DATETIME_MICROS_BUF_LEN]> = MaybeUninit::uninit();
+            unsafe {
+                copy_non_overlapping_26(
+                    cache.datetime_micros_buf.bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                );
+                out.assume_init()
+            }
         })
     }
 
@@ -645,7 +697,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current timestamp in seconds
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn timestamp() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -673,7 +726,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - The current timestamp in microseconds
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn timestamp_micros() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
@@ -687,7 +741,8 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `u64` - Whole UTC seconds since `UNIX_EPOCH`.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub fn unix_secs() -> u64 {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };

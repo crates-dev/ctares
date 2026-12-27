@@ -818,11 +818,13 @@ fn test_ulid_tls_lease_slots_batch_and_hi_rollover() {
     ul_c.next_batch_into(16, &mut out);
     assert_eq!(out.len(), 16);
     let ul_wrap: UlidGenerator = UlidGenerator::with_seed(204);
+    let ul_evict: UlidGenerator = UlidGenerator::with_seed(205);
     let base_ts: u64 = 40_000;
     let first_wrap: Ulid = ul_wrap.next_ulid_at(base_ts);
     let mut prev: Ulid = first_wrap;
     let mut carried: bool = false;
     for _ in 0..65_537usize {
+        let _: Ulid = ul_evict.next_ulid_at(base_ts);
         ul_wrap.next_batch_at_into(1, base_ts, &mut out);
         let cur: Ulid = out[0];
         assert!(cur > prev);
@@ -1528,4 +1530,35 @@ fn test_wave27_snowflake_uuidv7_batch_lease_and_overflow_coverage() {
     let max_ts_48: u64 = (1u64 << 48) - 1;
     uv_near_max.next_batch_at_into(8, max_ts_48 - 10, &mut uv_buf);
     assert_eq!(uv_buf.len(), 8);
+}
+
+#[test]
+fn test_wave28_ulid_batch_full_lease_and_format_mid_coverage() {
+    let ul: UlidGenerator = UlidGenerator::with_seed(901);
+    let mut ul_buf: Vec<Ulid> = Vec::new();
+    ul.next_batch_at_into(4_096, 50_000, &mut ul_buf);
+    assert_eq!(ul_buf.len(), 4_096);
+    ul.next_batch_at_into(8, 50_000, &mut ul_buf);
+    assert_eq!(ul_buf.len(), 8);
+    ul.next_batch_at_into(8, 50_001, &mut ul_buf);
+    assert_eq!(ul_buf.len(), 8);
+    let mut dec_buf: [u8; 20] = [0u8; 20];
+    for val in [
+        0u64,
+        7,
+        42,
+        512,
+        9_999,
+        10_000,
+        123_456,
+        99_999_999,
+        100_000_000,
+        123_456_789_012,
+        9_999_999_999_999_999,
+        10_000_000_000_000_000,
+        u64::MAX,
+    ] {
+        let len: usize = SnowflakeId::from_u64(val).format_into(&mut dec_buf);
+        assert_eq!(from_utf8(&dec_buf[..len]).unwrap(), val.to_string());
+    }
 }

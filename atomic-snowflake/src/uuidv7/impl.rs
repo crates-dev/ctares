@@ -208,8 +208,9 @@ impl UuidV7 {
             );
             vst1q_u8(dst, out0);
             vst1q_u8(dst.add(16), out1);
-            dst.add(32).cast::<u32>().write_unaligned(
-                vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zipped.0)).rotate_right(16),
+            vst1q_lane_u32::<0>(
+                dst.add(32).cast::<u32>(),
+                vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u8(zipped.0))),
             );
         }
     }
@@ -385,8 +386,9 @@ impl UuidV7 {
                 );
                 vst1q_u8(dst, vorrq_u8(vqtbl1q_u8(zip_a.1, shuf0), hyp0));
                 vst1q_u8(dst.add(16), vorrq_u8(vqtbl2q_u8(zip_a, shuf1), hyp1));
-                dst.add(32).cast::<u32>().write_unaligned(
-                    vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zip_a.0)).rotate_right(16),
+                vst1q_lane_u32::<0>(
+                    dst.add(32).cast::<u32>(),
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u8(zip_a.0))),
                 );
                 vst1q_u8(
                     dst.add(UUID_STR_LEN),
@@ -396,8 +398,9 @@ impl UuidV7 {
                     dst.add(UUID_STR_LEN + 16),
                     vorrq_u8(vqtbl2q_u8(zip_b, shuf1), hyp1),
                 );
-                dst.add(UUID_STR_LEN + 32).cast::<u32>().write_unaligned(
-                    vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zip_b.0)).rotate_right(16),
+                vst1q_lane_u32::<0>(
+                    dst.add(UUID_STR_LEN + 32).cast::<u32>(),
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u8(zip_b.0))),
                 );
                 vst1q_u8(
                     dst.add(UUID_STR_LEN * 2),
@@ -407,11 +410,10 @@ impl UuidV7 {
                     dst.add(UUID_STR_LEN * 2 + 16),
                     vorrq_u8(vqtbl2q_u8(zip_c, shuf1), hyp1),
                 );
-                dst.add(UUID_STR_LEN * 2 + 32)
-                    .cast::<u32>()
-                    .write_unaligned(
-                        vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zip_c.0)).rotate_right(16),
-                    );
+                vst1q_lane_u32::<0>(
+                    dst.add(UUID_STR_LEN * 2 + 32).cast::<u32>(),
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u8(zip_c.0))),
+                );
                 vst1q_u8(
                     dst.add(UUID_STR_LEN * 3),
                     vorrq_u8(vqtbl1q_u8(zip_d.1, shuf0), hyp0),
@@ -420,11 +422,10 @@ impl UuidV7 {
                     dst.add(UUID_STR_LEN * 3 + 16),
                     vorrq_u8(vqtbl2q_u8(zip_d, shuf1), hyp1),
                 );
-                dst.add(UUID_STR_LEN * 3 + 32)
-                    .cast::<u32>()
-                    .write_unaligned(
-                        vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zip_d.0)).rotate_right(16),
-                    );
+                vst1q_lane_u32::<0>(
+                    dst.add(UUID_STR_LEN * 3 + 32).cast::<u32>(),
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u8(zip_d.0))),
+                );
                 dst = dst.add(UUID_STR_LEN * 4);
                 idx += 4;
             }
@@ -436,8 +437,9 @@ impl UuidV7 {
                 );
                 vst1q_u8(dst, vorrq_u8(vqtbl1q_u8(zipped.1, shuf0), hyp0));
                 vst1q_u8(dst.add(16), vorrq_u8(vqtbl2q_u8(zipped, shuf1), hyp1));
-                dst.add(32).cast::<u32>().write_unaligned(
-                    vgetq_lane_u32::<0>(vreinterpretq_u32_u8(zipped.0)).rotate_right(16),
+                vst1q_lane_u32::<0>(
+                    dst.add(32).cast::<u32>(),
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u8(zipped.0))),
                 );
                 dst = dst.add(UUID_STR_LEN);
                 idx += 1;

@@ -353,22 +353,20 @@ pub(crate) fn parse_imf_fixdate_bytes(bytes: &[u8]) -> Option<u64> {
             let y_pairs: u32 = (y_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
             let year: u32 = (y_pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF;
             let dhms_vals: u64 = (dhms_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF_00FF_00FF;
+            let adj: u64 = dhms_vals.wrapping_sub(1);
+            let bad_range: u64 =
+                (adj | adj.wrapping_add(0x7FC3_7FC4_7FE8_7FE1)) & 0x8000_8000_8000_8000;
+            if bad_range != 0 || year < 1970 {
+                return None;
+            }
             let day: u32 = (dhms_vals & 0xFF) as u32;
             let hour: u32 = ((dhms_vals >> 16) & 0xFF) as u32;
             let minute: u32 = ((dhms_vals >> 32) & 0xFF) as u32;
             let second: u32 = ((dhms_vals >> 48) & 0xFF) as u32;
-            let mut out_of_range: bool = day.wrapping_sub(1) >= 31;
-            out_of_range |= year < 1970;
-            out_of_range |= hour > 23;
-            out_of_range |= minute > 59;
-            out_of_range |= second > 60;
-            if out_of_range {
-                return None;
-            }
             let y: u32 = year - ((meta >> 32) as u32 & 1);
             let doy: u32 = ((meta >> 33) as u32) + day - 1;
             let c: u32 = y / 100;
-            let days: u64 = u64::from(y * 365 + (y >> 2) - c + (c >> 2) + doy - 719_468);
+            let days: u64 = u64::from(((y * 1461) >> 2) - c + (c >> 2) + doy - 719_468);
             return Some(
                 days * 86_400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second),
             );

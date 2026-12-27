@@ -19,15 +19,31 @@ impl FastDivU64 {
                 mul: 0,
                 sh1: 0,
                 sh2: d.trailing_zeros(),
+                simple: false,
+            };
+        }
+        let sh: u32 = 63 - d.leading_zeros();
+        let p: u128 = 1u128 << (64 + sh);
+        let d_u128: u128 = d as u128;
+        let rem: u128 = p % d_u128;
+        let r: u128 = d_u128 - rem;
+        if (u64::MAX as u128) * r < p {
+            let simple_mul: u64 = ((p / d_u128) as u64) + 1;
+            return Self {
+                mul: simple_mul,
+                sh1: 0,
+                sh2: sh,
+                simple: true,
             };
         }
         let l: u32 = 64 - (d - 1).leading_zeros();
-        let num: u128 = (1u128 << 64) * ((1u128 << l) - (d as u128));
-        let mul: u64 = ((num / (d as u128)) as u64) + 1;
+        let num: u128 = (1u128 << 64) * ((1u128 << l) - d_u128);
+        let mul: u64 = ((num / d_u128) as u64) + 1;
         Self {
             mul,
             sh1: 1,
             sh2: l - 1,
+            simple: false,
         }
     }
 
@@ -61,6 +77,16 @@ impl FastDivU64 {
         self.sh2
     }
 
+    /// Returns whether single `umulh` exact division is active.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `(mul * n >> 64) >> sh2` is exact for all `u64`.
+    #[inline(always)]
+    pub(crate) fn get_simple(&self) -> bool {
+        self.simple
+    }
+
     /// Computes exact `n / divisor` branchlessly without hardware integer division.
     ///
     /// # Arguments
@@ -72,10 +98,29 @@ impl FastDivU64 {
     /// - `u64` - Exact unsigned quotient.
     #[inline(always)]
     pub(crate) fn div(&self, n: u64) -> u64 {
-        let mul: u64 = self.get_mul();
-        if mul == 0 {
+        if self.get_simple() {
+            return ((((self.get_mul() as u128).wrapping_mul(n as u128)) >> 64) as u64)
+                >> self.get_sh2();
+        }
+        if self.get_mul() == 0 {
             return n >> self.get_sh2();
         }
+        self.div_non_simple(n)
+    }
+
+    /// Fallback exact quotient computation for 65-bit Granlund-Montgomery divisors.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Unsigned dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact unsigned quotient.
+    #[cold]
+    #[inline(never)]
+    fn div_non_simple(&self, n: u64) -> u64 {
+        let mul: u64 = self.get_mul();
         let t1: u64 = (((mul as u128).wrapping_mul(n as u128)) >> 64) as u64;
         (((n.wrapping_sub(t1)) >> self.get_sh1()).wrapping_add(t1)) >> self.get_sh2()
     }

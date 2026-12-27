@@ -1674,19 +1674,15 @@ impl<K> ShardMap<K> {
             vec![SLOT_EMPTY; new_cap]
         };
         let mut new_slots: Vec<MaybeUninit<ShardSlot<K>>> = Vec::with_capacity(new_cap);
+        unsafe {
+            new_slots.set_len(new_cap);
+        }
         let mut new_padded_vec: Vec<PaddedKeyEntry> = Vec::new();
         if padded {
             new_padded_vec.reserve_exact(new_cap);
             let mut init_idx: usize = 0;
             while init_idx < new_cap {
-                new_slots.push(MaybeUninit::uninit());
                 new_padded_vec.push(PaddedKeyEntry::new(KeyEntry::new(0, 0)));
-                init_idx += 1;
-            }
-        } else {
-            let mut init_idx: usize = 0;
-            while init_idx < new_cap {
-                new_slots.push(MaybeUninit::uninit());
                 init_idx += 1;
             }
         }
@@ -1696,9 +1692,21 @@ impl<K> ShardMap<K> {
             mem::replace(self.get_mut_slots(), new_slots.into_boxed_slice());
         let old_padded: Box<[PaddedKeyEntry]> =
             mem::replace(self.get_mut_padded(), new_padded_vec.into_boxed_slice());
-        for (old_idx, (&tag, maybe_slot)) in old_ctrl.iter().zip(old_slots.into_vec()).enumerate() {
-            if tag >= SLOT_OCCUPIED_BIT {
-                let old_slot: ShardSlot<K> = unsafe { maybe_slot.assume_init() };
+        let new_ctrl_slice: &mut [u8] = if new_cap <= SHARD_INLINE_CTRL_CAP {
+            &mut new_inline[..new_cap]
+        } else {
+            &mut new_ctrl_vec
+        };
+        let mut old_group: usize = 0;
+        while old_group < old_cap {
+            let old_group_vec: CtrlGroup =
+                unsafe { Self::load_ctrl_group(old_ctrl.as_ptr(), old_group) };
+            let mut occ: CtrlMask = Self::match_occupied_group(old_group_vec);
+            while occ != 0 {
+                let old_idx: usize =
+                    old_group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                let old_slot: ShardSlot<K> =
+                    unsafe { old_slots.get_unchecked(old_idx).assume_init_read() };
                 let entry: KeyEntry = if padded {
                     let prev: &KeyEntry = old_padded[old_idx].get_entry();
                     KeyEntry::new(
@@ -1711,11 +1719,6 @@ impl<K> ShardMap<K> {
                 let hash: u64 = old_slot.key.get_hash();
                 let h2: u8 = Self::h2_tag(hash);
                 let mut group: usize = (hash as usize) & group_mask;
-                let new_ctrl_slice: &mut [u8] = if new_cap <= SHARD_INLINE_CTRL_CAP {
-                    &mut new_inline[..new_cap]
-                } else {
-                    &mut new_ctrl_vec
-                };
                 loop {
                     let group_vec: CtrlGroup =
                         unsafe { Self::load_ctrl_group(new_ctrl_slice.as_ptr(), group) };
@@ -1729,7 +1732,9 @@ impl<K> ShardMap<K> {
                     }
                     group = (group + CTRL_GROUP_WIDTH) & mask;
                 }
+                occ &= occ - 1;
             }
+            old_group += CTRL_GROUP_WIDTH;
         }
         *self.get_mut_inline_ctrl() = new_inline;
         *self.get_mut_ctrl() = new_ctrl_vec.into_boxed_slice();
@@ -2155,21 +2160,21 @@ impl<K> ShardMap<K> {
         removed + table_removed
     }
 
-    /// Evicts the least-recently-used entry in place, scanning inline slots and using O(1) bounded clock sampling on large shards.
+    /// Evicts the least-recently-used entry in place, scanning inline slots and using O(1) bounded SIMD clock sampling on large shards.
     pub(crate) fn evict_oldest(&mut self) {
         let mut oldest_inline: bool = false;
         let mut oldest_idx: usize = 0;
-        let mut oldest_ts: u128 = u128::MAX;
+        let mut oldest_ts: u64 = u64::MAX;
         let inline_n: usize = self.get_inline_len();
         let mut i: usize = 0;
         while i < inline_n {
-            let ts: u128 = u128::from({
+            let ts: u64 = {
                 let Self { inline_slots, .. } = self;
                 unsafe { inline_slots.get_unchecked(i).assume_init_ref() }
                     .entry
                     .load_last_seen_ns()
-            });
-            if ts < oldest_ts {
+            };
+            if ts <= oldest_ts {
                 oldest_ts = ts;
                 oldest_idx = i;
                 oldest_inline = true;
@@ -2181,35 +2186,47 @@ impl<K> ShardMap<K> {
             let cap: usize = self.get_ctrl().len();
             let mask: usize = cap - 1;
             if cap <= EVICT_FULL_SCAN_THRESHOLD {
-                let mut idx: usize = 0;
-                while idx < cap {
-                    if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
-                        let ts: u128 = u128::from(self.entry_at(idx).load_last_seen_ns());
-                        if ts < oldest_ts {
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup =
+                        unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        let ts: u64 = self.entry_at(idx).load_last_seen_ns();
+                        if ts <= oldest_ts {
                             oldest_ts = ts;
                             oldest_idx = idx;
                             oldest_inline = false;
                         }
+                        occ &= occ - 1;
                     }
-                    idx += 1;
+                    group += CTRL_GROUP_WIDTH;
                 }
             } else {
-                let mut cursor: usize = self.get_evict_cursor() & mask;
+                let mut group: usize = self.get_evict_cursor() & mask & !CTRL_GROUP_MASK;
                 let target: usize = EVICT_SAMPLE_LIMIT.min(table_len);
                 let mut sampled: usize = 0;
                 while sampled < target {
-                    if self.get_ctrl()[cursor] >= SLOT_OCCUPIED_BIT {
-                        let ts: u128 = u128::from(self.entry_at(cursor).load_last_seen_ns());
-                        if ts < oldest_ts {
+                    let group_vec: CtrlGroup =
+                        unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        let ts: u64 = self.entry_at(idx).load_last_seen_ns();
+                        if ts <= oldest_ts {
                             oldest_ts = ts;
-                            oldest_idx = cursor;
+                            oldest_idx = idx;
                             oldest_inline = false;
                         }
                         sampled += 1;
+                        occ &= occ - 1;
                     }
-                    cursor = (cursor + 1) & mask;
+                    group = (group + CTRL_GROUP_WIDTH) & mask;
                 }
-                self.set_evict_cursor(cursor);
+                self.set_evict_cursor(group);
             }
         }
         if oldest_inline {
@@ -2228,29 +2245,40 @@ impl<K> ShardMap<K> {
                 inline_slots,
                 ..
             } = self;
-            let mut i: usize = 0;
-            while i < inline_n {
-                unsafe {
-                    inline_slots.get_unchecked_mut(i).assume_init_drop();
+            if mem::needs_drop::<K>() {
+                let mut i: usize = 0;
+                while i < inline_n {
+                    unsafe {
+                        inline_slots.get_unchecked_mut(i).assume_init_drop();
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
             *inline_len = 0;
         }
+        let table_len: usize = self.len() - inline_n;
         let cap: usize = self.get_ctrl().len();
-        let mut idx: usize = 0;
-        while idx < cap {
-            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT {
-                self.get_mut_ctrl_slice()[idx] = SLOT_EMPTY;
-                unsafe {
-                    self.get_mut_slots()
-                        .get_unchecked_mut(idx)
-                        .assume_init_drop();
+        if cap > 0 {
+            if mem::needs_drop::<K>() && table_len > 0 {
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup =
+                        unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        unsafe {
+                            self.get_mut_slots()
+                                .get_unchecked_mut(idx)
+                                .assume_init_drop();
+                        }
+                        occ &= occ - 1;
+                    }
+                    group += CTRL_GROUP_WIDTH;
                 }
-            } else {
-                self.get_mut_ctrl_slice()[idx] = SLOT_EMPTY;
             }
-            idx += 1;
+            self.get_mut_ctrl_slice().fill(SLOT_EMPTY);
         }
         self.set_len(0);
         self.set_tombstones(0);
@@ -4644,6 +4672,9 @@ where
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        if shard.get_count().load(Ordering::Relaxed) == 0 {
+            return policy.peek_absent_at_ns(now_ns);
+        }
         let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
         let guard: ShardReadGuard<'_, ShardMap<K>> =
             shard.read_map(reader_slot, self.get_overflow_readers(), tid);
@@ -4653,7 +4684,7 @@ where
         }
     }
 
-    /// Removes `key` from its shard if present.
+    /// Removes `key` from its shard if present, using a lock-free empty/read pre-check before acquiring the shard write lock.
     ///
     /// # Arguments
     ///
@@ -4669,14 +4700,46 @@ where
     {
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        if shard.get_count().load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
+        let exists: bool = {
+            let guard: ShardReadGuard<'_, ShardMap<K>> =
+                shard.read_map(reader_slot, self.get_overflow_readers(), tid);
+            guard.get_by_hash(hash, key).is_some()
+        };
+        if !exists {
+            return false;
+        }
+        self.remove_cold(shard, hash, key)
+    }
+
+    /// Cold write-lock removal path invoked after a read-side existence hit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&KeyedShard<K>` - Target shard partition.
+    /// - `u64` - Precomputed 64-bit hash of `key`.
+    /// - `&Q` - Borrowed key reference.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if the key was still present and removed.
+    #[cold]
+    #[inline(never)]
+    fn remove_cold<Q>(&self, shard: &KeyedShard<K>, hash: u64, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
             shard.write_map(self.get_reader_slots(), self.get_overflow_readers());
         let removed: bool = guard.remove_by_hash(hash, key);
-        if removed {
-            self.bump_shard_epoch(shard);
-            shard.get_count().store(guard.len(), Ordering::Relaxed);
-            self.get_total_len().fetch_sub(1, Ordering::Relaxed);
-        }
+        self.bump_shard_epoch(shard);
+        shard.get_count().store(guard.len(), Ordering::Relaxed);
+        self.get_total_len()
+            .fetch_sub(usize::from(removed), Ordering::Relaxed);
         removed
     }
 
@@ -4937,6 +5000,9 @@ where
     {
         let (hash, shard_idx): (u64, usize) = self.hash_and_shard(key);
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
+        if shard.get_count().load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
         let guard: ShardReadGuard<'_, ShardMap<K>> =
             shard.read_map(reader_slot, self.get_overflow_readers(), tid);
