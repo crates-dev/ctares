@@ -930,3 +930,51 @@ fn test_cron_prev_n_and_six_field_subminute_simd_streaming() {
         fcur = ts;
     }
 }
+
+#[test]
+fn test_cron_swar_short_parse_eaf_calendar_and_uniform_matches_r56() {
+    let mut day: i64 = 0;
+    while day <= 47_481 {
+        let (y, m, d): (i32, u8, u8) = UtcDateTime::civil_from_days(day);
+        assert_eq!(UtcDateTime::days_from_civil(y, m, d), day);
+        day += 1;
+    }
+    assert!(
+        CronSchedule::parse("0 0 * * 7")
+            .unwrap()
+            .matches_unix_secs(UtcDateTime::days_from_civil(2026, 6, 14) * 86_400)
+    );
+    assert!(CronSchedule::parse("0 0 0 * *").is_err());
+    assert!(CronSchedule::parse("0 0 1 1 8").is_err());
+    assert!(CronSchedule::parse("0 0 * * 7,1").is_ok());
+    assert!(CronSchedule::parse("0 0 0,1 * *").is_err());
+    assert!(CronSchedule::parse("0\t0\t0\t1\t1\t*").is_ok());
+    assert!(CronSchedule::parse("0\t0\t0\t1\t1\t*\t*").is_err());
+    assert!(CronSchedule::parse("x 0 * * *").is_err());
+    assert!(CronSchedule::parse("60 0 * * *").is_err());
+    assert!(CronSchedule::parse("0 0 00 * *").is_err());
+    assert!(CronSchedule::parse("0\t0 * * *").is_ok());
+    assert!(CronSchedule::parse("0  0 * * *").is_ok());
+    assert!(CronSchedule::parse("0 0 * *").is_err());
+    let uni_5f: CronSchedule = CronSchedule::parse("*/5 * * * *").unwrap();
+    assert!(uni_5f.matches_unix_secs(0));
+    assert!(!uni_5f.matches_unix_secs(1));
+    assert!(!uni_5f.matches_unix_secs(4));
+    assert!(!uni_5f.matches_unix_secs(60));
+    assert!(uni_5f.matches_unix_secs(300));
+    assert!(uni_5f.matches_unix_secs(-300));
+    assert!(!uni_5f.matches_unix_secs(-1));
+    let uni_6f: CronSchedule = CronSchedule::parse("*/10 * * * * *").unwrap();
+    assert!(uni_6f.matches_unix_secs(0));
+    assert!(uni_6f.matches_unix_secs(10));
+    assert!(!uni_6f.matches_unix_secs(11));
+    assert!(uni_6f.matches_unix_secs(-10));
+    assert!(!uni_6f.matches_unix_secs(-9));
+    let wday_5f: CronSchedule = CronSchedule::parse("0 9 * * 1-5").unwrap();
+    assert!(!wday_5f.matches_unix_secs(1));
+    assert!(!wday_5f.matches_unix_secs(4));
+    assert!(!wday_5f.matches_unix_secs(60));
+    assert!(
+        wday_5f.matches_unix_secs(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 9 * 3600)
+    );
+}

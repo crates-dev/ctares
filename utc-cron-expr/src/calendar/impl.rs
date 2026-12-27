@@ -138,18 +138,17 @@ impl UtcDateTime {
     pub const fn civil_from_days(days: i64) -> (i32, u8, u8) {
         if days >= 0 && days <= FAST_MAX_DAYS_2099 {
             let d68: u32 = (days as u32) + 671;
-            let quad: u32 = d68 / 1461;
-            let rem4: u32 = d68 - quad * 1461;
-            let y_in_4: u32 = (rem4 - (rem4 == 1460) as u32) / 365;
-            let doy: u32 = rem4 - y_in_4 * 365;
-            let mp: u32 = (5 * doy + 2) / 153;
+            let n4: u32 = (d68 << 2) + 3;
+            let y_off: u32 = ((n4 as u64 * 2_939_745) >> 32) as u32;
+            let doy: u32 = (n4 - y_off * 1461) >> 2;
+            let mp: u32 = ((5 * doy + 2) * 1714) >> 18;
             let d: u8 = (doy - (DAYS_BEFORE_MARCH_MONTH[mp as usize] as u32) + 1) as u8;
             let m: u8 = if mp < 10 {
                 (mp + 3) as u8
             } else {
                 (mp - 9) as u8
             };
-            let year: i32 = (1968 + quad * 4 + y_in_4 + (mp >= 10) as u32) as i32;
+            let year: i32 = (1968 + y_off + (mp >= 10) as u32) as i32;
             return (year, m, d);
         }
         let z: i64 = days + 719_468;

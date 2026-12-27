@@ -122,9 +122,13 @@ impl<'a> Charset<'a> {
         cache.valid_lo = [0u8; 16];
         let mut min_ch: u8 = u8::MAX;
         let mut max_ch: u8 = 0;
+        let mut all_contiguous: bool = true;
         let mut s_idx: usize = 0;
         while s_idx < CHARSET_LEN {
             let ch: u8 = table[s_idx];
+            if ch != c0.wrapping_add(s_idx as u8) {
+                all_contiguous = false;
+            }
             if ch < min_ch {
                 min_ch = ch;
             }
@@ -204,6 +208,7 @@ impl<'a> Charset<'a> {
             }
         }
         cache.c2_contiguous = c2_contiguous;
+        cache.all_contiguous = all_contiguous;
         cache.fast_decode_ok = c2_contiguous && exc_count <= 2;
         cache.valid = true;
     }

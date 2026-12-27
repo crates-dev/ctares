@@ -127,6 +127,122 @@ pub(crate) unsafe fn base64url_decode_ssse3(bytes: &[u8], mut dst: *mut u8) -> (
     (src_off, err_mask == 0)
 }
 
+/// Decodes 16 Base64URL ASCII bytes in 4 NEON instructions via `vqtbx4q_u8` + `vqtbx1q_u8` (bit 7 set iff invalid).
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - Input Base64URL ASCII byte vector.
+/// - `uint8x16x4_t` - [`B64URL_NEON_LO`] 64-byte table covering ASCII `45..=108`.
+/// - `uint8x16_t` - [`B64URL_NEON_HI`] 16-byte table covering ASCII `109..=124`.
+/// - `(uint8x16_t, uint8x16_t, uint8x16_t)` - `(v45, v109, v80)` constants.
+///
+/// # Returns
+///
+/// - `uint8x16_t` - 6-bit decoded values (`0..=63`) with bit 7 set (`0x80`) on any invalid byte.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn neon_b64url_decode_tbx16(
+    r: uint8x16_t,
+    tbl_lo: uint8x16x4_t,
+    tbl_hi: uint8x16_t,
+    consts: (uint8x16_t, uint8x16_t, uint8x16_t),
+) -> uint8x16_t {
+    let (v45, v109, v80): (uint8x16_t, uint8x16_t, uint8x16_t) = consts;
+    unsafe {
+        let t: uint8x16_t = vqtbx4q_u8(v80, tbl_lo, vsubq_u8(r, v45));
+        vqtbx1q_u8(t, tbl_hi, vsubq_u8(r, v109))
+    }
+}
+
+/// Decodes 8 Base64URL ASCII bytes in 4 NEON instructions via `vqtbx4_u8` + `vqtbx1_u8` (bit 7 set iff invalid).
+///
+/// # Arguments
+///
+/// - `uint8x8_t` - Input Base64URL ASCII byte vector.
+/// - `uint8x16x4_t` - [`B64URL_NEON_LO`] 64-byte table covering ASCII `45..=108`.
+/// - `uint8x16_t` - [`B64URL_NEON_HI`] 16-byte table covering ASCII `109..=124`.
+/// - `(uint8x8_t, uint8x8_t, uint8x8_t)` - `(v45, v109, v80)` constants.
+///
+/// # Returns
+///
+/// - `uint8x8_t` - 6-bit decoded values (`0..=63`) with bit 7 set (`0x80`) on any invalid byte.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn neon_b64url_decode_tbx8(
+    r: uint8x8_t,
+    tbl_lo: uint8x16x4_t,
+    tbl_hi: uint8x16_t,
+    consts: (uint8x8_t, uint8x8_t, uint8x8_t),
+) -> uint8x8_t {
+    let (v45, v109, v80): (uint8x8_t, uint8x8_t, uint8x8_t) = consts;
+    unsafe {
+        let t: uint8x8_t = vqtbx4_u8(v80, tbl_lo, vsub_u8(r, v45));
+        vqtbx1_u8(t, tbl_hi, vsub_u8(r, v109))
+    }
+}
+
+/// Encodes a fixed 32-byte digest directly into 43 unpadded Base64URL ASCII bytes at `dst`.
+///
+/// # Arguments
+///
+/// - `&[u8; SHA256_DIGEST_LEN]` - 32-byte raw digest.
+/// - `*mut u8` - Destination pointer with at least 43 writable bytes.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn base64url_encode_32_raw(digest: &[u8; SHA256_DIGEST_LEN], dst: *mut u8) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let tbl_ptr: *const u8 = B64URL_ENCODE.as_ptr();
+        let tbl: uint8x16x4_t = uint8x16x4_t(
+            vld1q_u8(tbl_ptr),
+            vld1q_u8(tbl_ptr.add(16)),
+            vld1q_u8(tbl_ptr.add(32)),
+            vld1q_u8(tbl_ptr.add(48)),
+        );
+        let mask_3f: uint8x8_t = vdup_n_u8(0x3f);
+        let src_ptr: *const u8 = digest.as_ptr();
+        let raw0: uint8x8x3_t = vld3_u8(src_ptr);
+        let raw1: uint8x8x3_t = vld3_u8(src_ptr.add(6));
+        let i0: uint8x8_t = vshr_n_u8(raw0.0, 2);
+        let i1: uint8x8_t = vand_u8(vsli_n_u8(vshr_n_u8(raw0.1, 4), raw0.0, 4), mask_3f);
+        let i2: uint8x8_t = vand_u8(vsli_n_u8(vshr_n_u8(raw0.2, 6), raw0.1, 2), mask_3f);
+        let i3: uint8x8_t = vand_u8(raw0.2, mask_3f);
+        let j0: uint8x8_t = vshr_n_u8(raw1.0, 2);
+        let j1: uint8x8_t = vand_u8(vsli_n_u8(vshr_n_u8(raw1.1, 4), raw1.0, 4), mask_3f);
+        let j2: uint8x8_t = vand_u8(vsli_n_u8(vshr_n_u8(raw1.2, 6), raw1.1, 2), mask_3f);
+        let j3: uint8x8_t = vand_u8(raw1.2, mask_3f);
+        vst4_u8(
+            dst,
+            uint8x8x4_t(
+                vqtbl4_u8(tbl, i0),
+                vqtbl4_u8(tbl, i1),
+                vqtbl4_u8(tbl, i2),
+                vqtbl4_u8(tbl, i3),
+            ),
+        );
+        vst4_u8(
+            dst.add(8),
+            uint8x8x4_t(
+                vqtbl4_u8(tbl, j0),
+                vqtbl4_u8(tbl, j1),
+                vqtbl4_u8(tbl, j2),
+                vqtbl4_u8(tbl, j3),
+            ),
+        );
+        let n: usize = ((digest[30] as usize) << 4) | ((digest[31] as usize) >> 4);
+        let p0: [u8; 2] = *B64URL_PAIRS.get_unchecked(n);
+        *dst.add(40) = p0[0];
+        *dst.add(41) = p0[1];
+        *dst.add(42) = *B64URL_ENCODE.get_unchecked(((digest[31] as usize) & 0x0f) << 2);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    unsafe {
+        let _: usize = base64url_encode_raw(digest, dst);
+    }
+}
+
 /// Encodes `input` directly at `dst` and returns the number of written ASCII bytes.
 ///
 /// # Arguments
@@ -344,23 +460,6 @@ pub(crate) unsafe fn base64url_encode_raw(input: &[u8], mut dst: *mut u8) -> usi
     add_len
 }
 
-/// Appends unpadded RFC 4648 Base64URL ASCII bytes for `input` directly into `out`.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Raw input bytes.
-/// - `&mut Vec<u8>` - Destination byte vector.
-#[inline(always)]
-pub(crate) fn base64url_encode_into(input: &[u8], out: &mut Vec<u8>) {
-    let add_len: usize = base64url_encoded_len(input.len());
-    out.reserve(add_len);
-    let base: usize = out.len();
-    unsafe {
-        let _: usize = base64url_encode_raw(input, out.as_mut_ptr().add(base));
-        out.set_len(base + add_len);
-    }
-}
-
 /// Decodes a 32-byte Base64URL digest directly onto the stack without heap allocation.
 ///
 /// # Arguments
@@ -391,40 +490,15 @@ pub(crate) fn base64url_decode_32(mut bytes: &[u8]) -> Option<[u8; SHA256_DIGEST
                 vld1q_u8(lo_ptr.add(48)),
             );
             let tbl_hi: uint8x16_t = vld1q_u8(B64URL_NEON_HI.as_ptr());
-            let v45: uint8x8_t = vdup_n_u8(45);
-            let v109: uint8x8_t = vdup_n_u8(109);
-            let v80: uint8x8_t = vdup_n_u8(0x80);
+            let consts: (uint8x8_t, uint8x8_t, uint8x8_t) =
+                (vdup_n_u8(45), vdup_n_u8(109), vdup_n_u8(0x80));
             let src_ptr: *const u8 = bytes.as_ptr();
             let dst_ptr: *mut u8 = out.as_mut_ptr();
             let r0: uint8x8x4_t = vld4_u8(src_ptr);
-            let d0: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r0.0, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r0.0, v109)),
-                ),
-                v80,
-            );
-            let d1: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r0.1, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r0.1, v109)),
-                ),
-                v80,
-            );
-            let d2: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r0.2, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r0.2, v109)),
-                ),
-                v80,
-            );
-            let d3: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r0.3, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r0.3, v109)),
-                ),
-                v80,
-            );
+            let d0: uint8x8_t = neon_b64url_decode_tbx8(r0.0, tbl_lo, tbl_hi, consts);
+            let d1: uint8x8_t = neon_b64url_decode_tbx8(r0.1, tbl_lo, tbl_hi, consts);
+            let d2: uint8x8_t = neon_b64url_decode_tbx8(r0.2, tbl_lo, tbl_hi, consts);
+            let d3: uint8x8_t = neon_b64url_decode_tbx8(r0.3, tbl_lo, tbl_hi, consts);
             let err0: uint8x8_t = vorr_u8(vorr_u8(d0, d1), vorr_u8(d2, d3));
             vst3_u8(
                 dst_ptr,
@@ -435,34 +509,10 @@ pub(crate) fn base64url_decode_32(mut bytes: &[u8]) -> Option<[u8; SHA256_DIGEST
                 ),
             );
             let r1: uint8x8x4_t = vld4_u8(src_ptr.add(8));
-            let e0: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r1.0, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r1.0, v109)),
-                ),
-                v80,
-            );
-            let e1: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r1.1, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r1.1, v109)),
-                ),
-                v80,
-            );
-            let e2: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r1.2, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r1.2, v109)),
-                ),
-                v80,
-            );
-            let e3: uint8x8_t = veor_u8(
-                vorr_u8(
-                    vqtbl4_u8(tbl_lo, vsub_u8(r1.3, v45)),
-                    vqtbl1_u8(tbl_hi, vsub_u8(r1.3, v109)),
-                ),
-                v80,
-            );
+            let e0: uint8x8_t = neon_b64url_decode_tbx8(r1.0, tbl_lo, tbl_hi, consts);
+            let e1: uint8x8_t = neon_b64url_decode_tbx8(r1.1, tbl_lo, tbl_hi, consts);
+            let e2: uint8x8_t = neon_b64url_decode_tbx8(r1.2, tbl_lo, tbl_hi, consts);
+            let e3: uint8x8_t = neon_b64url_decode_tbx8(r1.3, tbl_lo, tbl_hi, consts);
             let err1: uint8x8_t = vorr_u8(vorr_u8(e0, e1), vorr_u8(e2, e3));
             vst3_u8(
                 dst_ptr.add(6),

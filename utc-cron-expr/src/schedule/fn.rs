@@ -172,10 +172,34 @@ pub(crate) fn parse_cron_field_bytes(
 ) -> Result<(u64, bool), CronError> {
     let len: usize = bytes.len();
     let b0: u8 = unsafe { *bytes.get_unchecked(0) };
-    if len == 1 && (b0 == CRON_STAR_BYTE || b0 == CRON_QUESTION_BYTE) {
-        let span: u32 = u32::from(max - min) + 1;
-        let full_mask: u64 = ((1u64 << span) - 1) << min;
-        return Ok((full_mask, true));
+    if len == 1 {
+        if b0 == CRON_STAR_BYTE || b0 == CRON_QUESTION_BYTE {
+            let span: u32 = u32::from(max - min) + 1;
+            let full_mask: u64 = ((1u64 << span) - 1) << min;
+            return Ok((full_mask, true));
+        }
+        let d0: u8 = b0.wrapping_sub(CRON_ZERO_BYTE);
+        if d0 <= 9 {
+            if mode == CRON_MODE_WEEKDAYS && d0 == 7 {
+                return Ok((1u64, false));
+            }
+            if d0 < min || d0 > max {
+                return Err(CronError::ValueOutOfRange);
+            }
+            return Ok((1u64 << d0, false));
+        }
+        return Err(CronError::InvalidFieldSyntax);
+    }
+    if len == 2 {
+        let d0: u8 = b0.wrapping_sub(CRON_ZERO_BYTE);
+        let d1: u8 = unsafe { *bytes.get_unchecked(1) }.wrapping_sub(CRON_ZERO_BYTE);
+        if d0 <= 9 && d1 <= 9 {
+            let val: u8 = d0 * 10 + d1;
+            if val < min || val > max {
+                return Err(CronError::ValueOutOfRange);
+            }
+            return Ok((1u64 << val, false));
+        }
     }
     let mut mask: u64 = 0;
     let mut pos: usize = 0;
@@ -488,6 +512,36 @@ pub(crate) fn prev_hms_same_day(
     };
     let s: u8 = 63 - s_mask.leading_zeros() as u8;
     Some((h, m, s))
+}
+
+/// Computes a 16-bit space-position bitmask for an ASCII-only byte slice of length `8..=15` using 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed byte slice of length `8..=15`.
+///
+/// # Returns
+///
+/// - `Option<u32>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn space_mask_swar_8_15(bytes: &[u8]) -> Option<u32> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let w0: u64 = u64::from_le(unsafe { read_unaligned(ptr.cast::<u64>()) });
+    let w1: u64 = u64::from_le(unsafe { read_unaligned(ptr.add(len - 8).cast::<u64>()) });
+    let bad0: u64 = (w0 | w0.wrapping_sub(SWAR_SPACE)) & SWAR_HI;
+    let bad1: u64 = (w1 | w1.wrapping_sub(SWAR_SPACE)) & SWAR_HI;
+    if (bad0 | bad1) != 0 {
+        return None;
+    }
+    let x0: u64 = w0 ^ SWAR_SPACE;
+    let sp0: u64 = x0.wrapping_sub(SWAR_LO) & !x0 & SWAR_HI;
+    let m0: u32 = (((sp0 >> 7).wrapping_mul(SWAR_PACK_BITS)) >> 56) as u32;
+    let x1: u64 = w1 ^ SWAR_SPACE;
+    let sp1: u64 = x1.wrapping_sub(SWAR_LO) & !x1 & SWAR_HI;
+    let m1: u32 = (((sp1 >> 7).wrapping_mul(SWAR_PACK_BITS)) >> 56) as u32;
+    Some(m0 | (m1 << (len - 8)))
 }
 
 /// Computes a 32-bit space-position bitmask for an ASCII-only byte slice of length `16..=32` using SIMD.

@@ -123,8 +123,9 @@ pub(crate) fn hash_key_bytes(bytes: &[u8]) -> u64 {
 /// # Returns
 ///
 /// - `usize` - Index of the next matching byte, or `bytes.len()` if none remains.
-#[inline(always)]
-fn find_byte_simd(bytes: &[u8], start: usize, needle: u8, swar_needle: u64) -> usize {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_byte_simd(bytes: &[u8], start: usize, needle: u8, swar_needle: u64) -> usize {
     let len: usize = bytes.len();
     let ptr: *const u8 = bytes.as_ptr();
     let mut p: usize = start;

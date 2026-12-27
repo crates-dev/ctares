@@ -12,6 +12,7 @@ thread_local! {
             min_ch: 0,
             compact_80_ok: false,
             c2_contiguous: false,
+            all_contiguous: false,
             fast_decode_ok: false,
             valid_lo: [0u8; 16],
             delta_hi: [0u8; 16],

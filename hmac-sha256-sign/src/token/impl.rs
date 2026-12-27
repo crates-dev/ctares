@@ -58,10 +58,23 @@ impl SignedTokenCodec {
     /// # Returns
     ///
     /// - `Option<u64>` - Parsed value or `None` on empty, non-digit, or overflowing input.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn parse_u64_bytes(bytes: &[u8]) -> Option<u64> {
-        if bytes.is_empty() {
+        let len: usize = bytes.len();
+        if len == 0 {
             return None;
+        }
+        if len <= 19 {
+            let mut val: u64 = 0;
+            for &b in bytes {
+                let d: u8 = b.wrapping_sub(ASCII_ZERO_BYTE);
+                if d > 9 {
+                    return None;
+                }
+                val = val * 10 + u64::from(d);
+            }
+            return Some(val);
         }
         let mut val: u64 = 0;
         for &b in bytes {
@@ -81,15 +94,24 @@ impl SignedTokenCodec {
     /// - `&[u8]` - Arbitrary payload bytes.
     /// - `&[u8]` - Formatted ASCII decimal expiration timestamp bytes.
     /// - `&mut Vec<u8>` - Empty destination buffer with sufficient capacity.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn write_signed_token(&self, payload: &[u8], exp_bytes: &[u8], out: &mut Vec<u8>) {
         let Self { key } = self;
-        base64url_encode_into(payload, out);
-        out.push(TOKEN_DOT_BYTE);
-        out.extend_from_slice(exp_bytes);
-        let tag: [u8; SHA256_DIGEST_LEN] = key.sign(out);
-        out.push(TOKEN_DOT_BYTE);
-        base64url_encode_into(&tag, out);
+        let payload_len: usize = base64url_encoded_len(payload.len());
+        let exp_len: usize = exp_bytes.len();
+        let base_ptr: *mut u8 = out.as_mut_ptr();
+        unsafe {
+            let _: usize = base64url_encode_raw(payload, base_ptr);
+            *base_ptr.add(payload_len) = TOKEN_DOT_BYTE;
+            copy_nonoverlapping(exp_bytes.as_ptr(), base_ptr.add(payload_len + 1), exp_len);
+            let signed_len: usize = payload_len + 1 + exp_len;
+            let signed_slice: &[u8] = slice::from_raw_parts(base_ptr.cast_const(), signed_len);
+            let tag: [u8; SHA256_DIGEST_LEN] = key.sign(signed_slice);
+            *base_ptr.add(signed_len) = TOKEN_DOT_BYTE;
+            base64url_encode_32_raw(&tag, base_ptr.add(signed_len + 1));
+            out.set_len(signed_len + 1 + 43);
+        }
     }
 
     /// Signs `payload` with an expiration Unix timestamp directly into a reusable `String` buffer.
@@ -164,23 +186,48 @@ impl SignedTokenCodec {
     ///
     /// - `Option<Vec<u8>>` - Verified payload bytes if any key authenticates the unexpired token.
     pub fn verify_any(keys: &[HmacSha256Key], token: &str, now_unix_secs: u64) -> Option<Vec<u8>> {
-        let (signed_part, sig_b64): (&str, &str) = token.rsplit_once('.')?;
-        let (payload_b64, exp_str): (&str, &str) = signed_part.split_once('.')?;
-        if exp_str.as_bytes().contains(&TOKEN_DOT_BYTE) {
-            return None;
+        let bytes: &[u8] = token.as_bytes();
+        let len: usize = bytes.len();
+        let dot2: usize =
+            if len >= 45 && unsafe { *bytes.get_unchecked(len - 44) } == TOKEN_DOT_BYTE {
+                len - 44
+            } else {
+                let mut p: usize = len;
+                loop {
+                    if p == 0 {
+                        return None;
+                    }
+                    p -= 1;
+                    if unsafe { *bytes.get_unchecked(p) } == TOKEN_DOT_BYTE {
+                        break p;
+                    }
+                }
+            };
+        let signed_bytes: &[u8] = unsafe { bytes.get_unchecked(..dot2) };
+        let sig_b64: &[u8] = unsafe { bytes.get_unchecked(dot2 + 1..) };
+        let sig_bytes: [u8; SHA256_DIGEST_LEN] = base64url_decode_32(sig_b64)?;
+        let mut dot1: usize = dot2;
+        loop {
+            if dot1 == 0 {
+                return None;
+            }
+            dot1 -= 1;
+            if unsafe { *signed_bytes.get_unchecked(dot1) } == TOKEN_DOT_BYTE {
+                break;
+            }
         }
-        let sig_bytes: [u8; SHA256_DIGEST_LEN] = base64url_decode_32(sig_b64.as_bytes())?;
+        let exp_bytes: &[u8] = unsafe { signed_bytes.get_unchecked(dot1 + 1..) };
         let authenticated: bool = keys
             .iter()
-            .any(|candidate: &HmacSha256Key| candidate.verify(signed_part.as_bytes(), &sig_bytes));
+            .any(|candidate: &HmacSha256Key| candidate.verify(signed_bytes, &sig_bytes));
         if !authenticated {
             return None;
         }
-        let exp_secs: u64 = Self::parse_u64_bytes(exp_str.as_bytes())?;
+        let exp_secs: u64 = Self::parse_u64_bytes(exp_bytes)?;
         if now_unix_secs > exp_secs {
             return None;
         }
-        Base64Url::decode(payload_b64)
+        Base64Url::decode_bytes(unsafe { signed_bytes.get_unchecked(..dot1) })
     }
 
     /// Verifies a signed UTF-8 string payload at `now_unix_secs`.

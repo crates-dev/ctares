@@ -248,6 +248,24 @@ pub(crate) const STEP_MASKS_24: [u64; 24] = {
     table
 };
 
+/// Multiplicative inverse of `15` modulo `2^64` for division-free exact divisibility by `60`.
+pub(crate) const INV_15_MOD_2_64: u64 = 0xEEEE_EEEE_EEEE_EEEF;
+
+/// Maximum quotient `(i64::MAX as u64) / 60` certifying exact `u % 60 == 0` via `INV_15_MOD_2_64`.
+pub(crate) const MAX_NONNEG_TOTAL_MINS: u64 = (i64::MAX as u64) / 60;
+
+/// Broadcast `0x01` byte pattern for 8-byte SWAR zero-byte detection.
+pub(crate) const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+
+/// Broadcast `0x80` byte pattern for 8-byte SWAR high-bit testing.
+pub(crate) const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// Broadcast `0x20` ASCII space pattern for 8-byte SWAR space detection.
+pub(crate) const SWAR_SPACE: u64 = 0x2020_2020_2020_2020;
+
+/// Multiplier packing 8 high-bit lane flags (`sp >> 7`) into the top byte (`bits 56..64`).
+pub(crate) const SWAR_PACK_BITS: u64 = 0x0102_0408_1020_4080;
+
 /// Precompiled schedule for `@hourly` (`0 0 * * * *`).
 pub(crate) const SCHEDULE_HOURLY: CronSchedule = CronSchedule {
     seconds: 1,

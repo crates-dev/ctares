@@ -208,8 +208,14 @@ impl CronSchedule {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let (fields, is_six): ([&[u8]; 6], bool) = {
             let len: usize = bytes.len();
-            if (16..=32).contains(&len)
-                && let Some(ws) = space_mask_simd_16_32(bytes)
+            let space_mask: Option<u32> = if (8..=15).contains(&len) {
+                space_mask_swar_8_15(bytes)
+            } else if (16..=32).contains(&len) {
+                space_mask_simd_16_32(bytes)
+            } else {
+                None
+            };
+            if let Some(ws) = space_mask
                 && (ws & (ws >> 1)) == 0
             {
                 let spaces: u32 = ws.count_ones();
@@ -344,15 +350,46 @@ impl CronSchedule {
             months,
             weekdays,
             day_restricted,
+            uniform_step_secs,
+            uniform_offset_units,
             ..
         } = self;
+        let step_u32: u32 = *uniform_step_secs;
+        if step_u32 != 0 {
+            if unix_secs >= 0 {
+                let u: u64 = unix_secs as u64;
+                if *seconds == 1 {
+                    let mins: u64 = (u >> 2).wrapping_mul(INV_15_MOD_2_64);
+                    if ((u & 3) != 0) | (mins > MAX_NONNEG_TOTAL_MINS) {
+                        return false;
+                    }
+                    return (mins % u64::from(step_u32 / 60)) == u64::from(*uniform_offset_units);
+                }
+                return (u % u64::from(step_u32)) == u64::from(*uniform_offset_units);
+            }
+            let offset_secs: i64 = if *seconds == 1 {
+                i64::from(*uniform_offset_units) * 60
+            } else {
+                i64::from(*uniform_offset_units)
+            };
+            return unix_secs.rem_euclid(i64::from(step_u32)) == offset_secs;
+        }
         let days: i64 = if unix_secs >= 0 {
             let u: u64 = unix_secs as u64;
-            let total_mins: u64 = u / 60;
-            let sec: u32 = (u - total_mins * 60) as u32;
-            if (*seconds & (1u64 << sec)) == 0 {
-                return false;
-            }
+            let total_mins: u64 = if *seconds == 1 {
+                let mins: u64 = (u >> 2).wrapping_mul(INV_15_MOD_2_64);
+                if ((u & 3) != 0) | (mins > MAX_NONNEG_TOTAL_MINS) {
+                    return false;
+                }
+                mins
+            } else {
+                let mins: u64 = u / 60;
+                let sec: u32 = (u - mins * 60) as u32;
+                if (*seconds & (1u64 << sec)) == 0 {
+                    return false;
+                }
+                mins
+            };
             let total_hrs: u64 = total_mins / 60;
             let min: u32 = (total_mins - total_hrs * 60) as u32;
             if (*minutes & (1u64 << min)) == 0 {

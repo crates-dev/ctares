@@ -329,4 +329,15 @@ fn test_decode_affine_and_scrambled_charset_edge_cases() {
     let mut gen_bad_tail: String = gen_enc_20.clone();
     gen_bad_tail.replace_range(gen_bad_tail.len() - 4..gen_bad_tail.len(), &four_zero);
     let _: String = Decode::execute(gen_cs64, &gen_bad_tail).unwrap();
+    let contig_cs: &str = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`";
+    for n in [0usize, 1, 7, 8, 15, 16, 17, 32, 63, 64, 65, 128, 140] {
+        let src: String = "0123456789abcdefghijklmnopqrstuvwxyz"
+            .chars()
+            .cycle()
+            .take(n)
+            .collect();
+        Encode::execute_into(contig_cs, &src, &mut enc).unwrap();
+        Decode::execute_into(contig_cs, &enc, &mut dec).unwrap();
+        assert_eq!(dec, src);
+    }
 }
