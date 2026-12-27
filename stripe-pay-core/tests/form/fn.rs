@@ -1464,3 +1464,30 @@ fn test_stripe_pay_core_form_hoisted_64b_and_simd_multi_fields_r66() {
         (Some("1"), Some("2"), Some("3"))
     );
 }
+
+#[test]
+fn test_json_simd_escape_carry_and_compound_open_str_r67() {
+    let carry_clean_next: String = format!(
+        "{{\"a\":\"{}\\\"\",\"pad\":\"{}\",\"status\":\"succeeded\"}}",
+        "x".repeat(58),
+        "y".repeat(64)
+    );
+    assert_eq!(carry_clean_next.as_bytes()[64], b'\\');
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&carry_clean_next, "status"),
+        Some("succeeded")
+    );
+    let compound_open_tail: String = format!(
+        "{{\"nested\":{{\"a\":\"{}\"}},\"id\":\"pi_ok\"}}",
+        "z".repeat(70)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&compound_open_tail, "nested", "id"),
+        (None, Some("pi_ok"))
+    );
+    let compound_unterminated: String = format!("{{\"nested\":{{\"a\":\"{}", "z".repeat(70));
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&compound_unterminated, "nested", "id"),
+        (None, None)
+    );
+}

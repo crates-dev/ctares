@@ -509,3 +509,97 @@ fn test_unicode_uniform_decode_and_contig_32_63_neon_r66() {
     bad_tail.replace_range(bad_tail.len() - 4..bad_tail.len(), "    ");
     let _: Result<(), DecodeError> = Decode::execute_into(contig_cs, &bad_tail, &mut dec);
 }
+
+#[test]
+fn test_unicode_uniform_single_prefix_and_multipage_r67() {
+    let cs_2b_sp: String = (0x0100u32..0x0140u32)
+        .map(|cp: u32| char::from_u32(cp).unwrap())
+        .collect();
+    let cs_3b_sp: String = (0x4E00u32..0x4E40u32)
+        .map(|cp: u32| char::from_u32(cp).unwrap())
+        .collect();
+    let cs_4b_sp: String = (0x1F600u32..0x1F640u32)
+        .map(|cp: u32| char::from_u32(cp).unwrap())
+        .collect();
+    let cs_2b_mp: String = (0x0100u32..0x0120u32)
+        .chain(0x0140u32..0x0160u32)
+        .map(|cp: u32| char::from_u32(cp).unwrap())
+        .collect();
+    let cs_3b_mp: String = (0x4E00u32..0x4E20u32)
+        .chain(0x4E40u32..0x4E60u32)
+        .map(|cp: u32| char::from_u32(cp).unwrap())
+        .collect();
+    let cs_4b_mp: String = (0x1F600u32..0x1F620u32)
+        .chain(0x1F640u32..0x1F660u32)
+        .map(|cp: u32| char::from_u32(cp).unwrap())
+        .collect();
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    for cs in [&cs_2b_sp, &cs_3b_sp, &cs_4b_sp] {
+        let chars: Vec<char> = cs.chars().collect();
+        let c0: char = chars[0];
+        let c4: char = chars[4];
+        let nul_quad: String = format!("{c0}{c0}{c0}{c0}");
+        let bad_c2_quad: String = format!("{c0}{c0}{c4}{c0}");
+        for payload in [
+            "",
+            "A",
+            "abcd",
+            "0123456789abcdef01234",
+            "0123456789abcdefA",
+        ] {
+            Encode::execute_into(cs, payload, &mut enc).unwrap();
+            Decode::execute_into(cs, &enc, &mut dec).unwrap();
+            assert_eq!(dec, payload);
+        }
+        Encode::execute_into(cs, "0123456789abcdef", &mut enc).unwrap();
+        let neon_nul: String = format!("{nul_quad}{}", &enc[c0.len_utf8() * 4..]);
+        Decode::execute_into(cs, &neon_nul, &mut dec).unwrap();
+        assert_eq!(dec, "123456789abcdef");
+        let neon_bad: String = format!("{bad_c2_quad}{}", &enc[c0.len_utf8() * 4..]);
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &neon_bad, &mut dec);
+        let one_unit: String = Encode::execute(cs, "A").unwrap();
+        for nul_idx in 0usize..4usize {
+            let mut s4: String = String::new();
+            for j in 0usize..4usize {
+                if j == nul_idx {
+                    s4.push_str(&nul_quad);
+                } else {
+                    s4.push_str(&one_unit);
+                }
+            }
+            Decode::execute_into(cs, &s4, &mut dec).unwrap();
+            assert_eq!(dec, "AAA");
+        }
+        let s4_bad_pre: String = format!("!{one_unit}{one_unit}{one_unit}{one_unit}");
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &s4_bad_pre, &mut dec);
+        let s4_bad_c2: String = format!("{one_unit}{bad_c2_quad}{one_unit}{one_unit}");
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &s4_bad_c2, &mut dec);
+        let s1_bad_pre: String = format!("!{one_unit}");
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &s1_bad_pre, &mut dec);
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &bad_c2_quad, &mut dec);
+        Decode::execute_into(cs, &nul_quad, &mut dec).unwrap();
+        assert_eq!(dec, "");
+    }
+    for cs in [&cs_2b_mp, &cs_3b_mp, &cs_4b_mp] {
+        let chars: Vec<char> = cs.chars().collect();
+        let c0: char = chars[0];
+        let c1: char = chars[1];
+        let c4: char = chars[4];
+        let nul_quad: String = format!("{c0}{c0}{c0}{c0}");
+        let bad_c2_quad: String = format!("{c0}{c0}{c4}{c0}");
+        let payload: &str = "\x01A\u{0081}\u{00c1}hello_world";
+        Encode::execute_into(cs, payload, &mut enc).unwrap();
+        Decode::execute_into(cs, &enc, &mut dec).unwrap();
+        assert_eq!(dec, payload);
+        Decode::execute_into(cs, "", &mut dec).unwrap();
+        assert_eq!(dec, "");
+        let bad_pre_hi: String = format!("{c0}{c1}{c0}{c0}");
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &bad_pre_hi, &mut dec);
+        let bad_pre_lo: String = format!("{c1}{c0}{c0}{c0}");
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &bad_pre_lo, &mut dec);
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &bad_c2_quad, &mut dec);
+        Decode::execute_into(cs, &nul_quad, &mut dec).unwrap();
+        assert_eq!(dec, "");
+    }
+}

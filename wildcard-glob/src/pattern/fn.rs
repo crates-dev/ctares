@@ -1665,16 +1665,10 @@ fn ends_with_fast(hay: &[u8], suf: &[u8]) -> bool {
 #[inline(always)]
 fn swar_eq_ci_lower_u64(raw: u64, lower: u64) -> bool {
     let diff: u64 = raw ^ lower;
-    if diff == 0 {
-        return true;
-    }
-    if (diff & !0x2020_2020_2020_2020u64) != 0 {
-        return false;
-    }
     let masked: u64 = lower & 0x7F7F_7F7F_7F7F_7F7Fu64;
     let ge_a: u64 = masked.wrapping_add(0x1F1F_1F1F_1F1F_1F1Fu64);
     let le_z: u64 = masked.wrapping_add(0x0505_0505_0505_0505u64);
-    let is_lower: u64 = (!lower & ge_a & !le_z) & 0x8080_8080_8080_8080u64;
+    let is_lower: u64 = ((!lower & ge_a) & !le_z) & 0x8080_8080_8080_8080u64;
     (diff & !(is_lower >> 2)) == 0
 }
 
@@ -1691,16 +1685,10 @@ fn swar_eq_ci_lower_u64(raw: u64, lower: u64) -> bool {
 #[inline(always)]
 fn swar_eq_ci_lower_u32(raw: u32, lower: u32) -> bool {
     let diff: u32 = raw ^ lower;
-    if diff == 0 {
-        return true;
-    }
-    if (diff & !0x2020_2020u32) != 0 {
-        return false;
-    }
     let masked: u32 = lower & 0x7F7F_7F7Fu32;
     let ge_a: u32 = masked.wrapping_add(0x1F1F_1F1Fu32);
     let le_z: u32 = masked.wrapping_add(0x0505_0505u32);
-    let is_lower: u32 = (!lower & ge_a & !le_z) & 0x8080_8080u32;
+    let is_lower: u32 = ((!lower & ge_a) & !le_z) & 0x8080_8080u32;
     (diff & !(is_lower >> 2)) == 0
 }
 
@@ -1717,16 +1705,10 @@ fn swar_eq_ci_lower_u32(raw: u32, lower: u32) -> bool {
 #[inline(always)]
 fn swar_eq_ci_lower_u16(raw: u16, lower: u16) -> bool {
     let diff: u16 = raw ^ lower;
-    if diff == 0 {
-        return true;
-    }
-    if (diff & !0x2020u16) != 0 {
-        return false;
-    }
     let masked: u16 = lower & 0x7F7Fu16;
     let ge_a: u16 = masked.wrapping_add(0x1F1Fu16);
     let le_z: u16 = masked.wrapping_add(0x0505u16);
-    let is_lower: u16 = (!lower & ge_a & !le_z) & 0x8080u16;
+    let is_lower: u16 = ((!lower & ge_a) & !le_z) & 0x8080u16;
     (diff & !(is_lower >> 2)) == 0
 }
 
@@ -1848,6 +1830,136 @@ fn bytes_eq_ci_lower(raw: &[u8], lower_lit: &[u8]) -> bool {
     low == unsafe { *lp }
 }
 
+/// Builds a per-byte ASCII case-folding mask (`0x20` on `a..=z`, `0x00` elsewhere) for `lower_lit` (`<= 32` bytes).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Pre-lowercased literal slice (`len <= 32`).
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Case-folding bitmask aligned to `lower_lit`.
+#[inline(always)]
+pub(crate) fn build_ci_mask_32(lower_lit: &[u8]) -> [u8; 32] {
+    let mut mask: [u8; 32] = [0u8; 32];
+    let len: usize = lower_lit.len();
+    let mut i: usize = 0;
+    while i < len {
+        let b: u8 = unsafe { *lower_lit.get_unchecked(i) };
+        mask[i] = if b.wrapping_sub(b'a') <= 25 { 0x20 } else { 0 };
+        i += 1;
+    }
+    mask
+}
+
+/// Evaluates ASCII case-insensitive equality against pre-lowercased `lower_lit` (`<= 32` bytes) using hoisted `ci_mask`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Unnormalized candidate slice of identical length.
+/// - `&[u8]` - Pre-lowercased literal slice (`len <= 32`).
+/// - `&[u8; 32]` - Precomputed case-folding mask from [`build_ci_mask_32`].
+///
+/// # Returns
+///
+/// - `bool` - `true` iff `(raw | ci_mask) == lower_lit`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn bytes_eq_ci_masked(raw: &[u8], lower_lit: &[u8], ci_mask: &[u8; 32]) -> bool {
+    let len: usize = lower_lit.len();
+    let rp: *const u8 = raw.as_ptr();
+    let lp: *const u8 = lower_lit.as_ptr();
+    let mp: *const u8 = ci_mask.as_ptr();
+    if len >= 16 {
+        let w0: u64 =
+            unsafe { read_unaligned(rp.cast::<u64>()) | read_unaligned(mp.cast::<u64>()) };
+        let l0: u64 = unsafe { read_unaligned(lp.cast::<u64>()) };
+        let w1: u64 = unsafe {
+            read_unaligned(rp.add(8).cast::<u64>()) | read_unaligned(mp.add(8).cast::<u64>())
+        };
+        let l1: u64 = unsafe { read_unaligned(lp.add(8).cast::<u64>()) };
+        let tail: usize = len - 16;
+        let w2: u64 = unsafe {
+            read_unaligned(rp.add(tail).cast::<u64>()) | read_unaligned(mp.add(tail).cast::<u64>())
+        };
+        let l2: u64 = unsafe { read_unaligned(lp.add(tail).cast::<u64>()) };
+        let w3: u64 = unsafe {
+            read_unaligned(rp.add(len - 8).cast::<u64>())
+                | read_unaligned(mp.add(len - 8).cast::<u64>())
+        };
+        let l3: u64 = unsafe { read_unaligned(lp.add(len - 8).cast::<u64>()) };
+        return (((w0 ^ l0) | (w1 ^ l1)) | ((w2 ^ l2) | (w3 ^ l3))) == 0;
+    }
+    if len >= 8 {
+        let w0: u64 =
+            unsafe { read_unaligned(rp.cast::<u64>()) | read_unaligned(mp.cast::<u64>()) };
+        let l0: u64 = unsafe { read_unaligned(lp.cast::<u64>()) };
+        let w1: u64 = unsafe {
+            read_unaligned(rp.add(len - 8).cast::<u64>())
+                | read_unaligned(mp.add(len - 8).cast::<u64>())
+        };
+        let l1: u64 = unsafe { read_unaligned(lp.add(len - 8).cast::<u64>()) };
+        return ((w0 ^ l0) | (w1 ^ l1)) == 0;
+    }
+    if len >= 4 {
+        let w0: u32 =
+            unsafe { read_unaligned(rp.cast::<u32>()) | read_unaligned(mp.cast::<u32>()) };
+        let l0: u32 = unsafe { read_unaligned(lp.cast::<u32>()) };
+        let w1: u32 = unsafe {
+            read_unaligned(rp.add(len - 4).cast::<u32>())
+                | read_unaligned(mp.add(len - 4).cast::<u32>())
+        };
+        let l1: u32 = unsafe { read_unaligned(lp.add(len - 4).cast::<u32>()) };
+        return ((w0 ^ l0) | (w1 ^ l1)) == 0;
+    }
+    let w0: u16 = unsafe { read_unaligned(rp.cast::<u16>()) | read_unaligned(mp.cast::<u16>()) };
+    let l0: u16 = unsafe { read_unaligned(lp.cast::<u16>()) };
+    let w1: u16 = unsafe {
+        read_unaligned(rp.add(len - 2).cast::<u16>())
+            | read_unaligned(mp.add(len - 2).cast::<u16>())
+    };
+    let l1: u16 = unsafe { read_unaligned(lp.add(len - 2).cast::<u16>()) };
+    ((w0 ^ l0) | (w1 ^ l1)) == 0
+}
+
+/// Extracts `(prefix, suffix, slash_mode)` from a simple structural branch when both literals are `<= 32` bytes.
+///
+/// `slash_mode`: `0` = no slash check, `1` = forbid `/` in middle, `2` = require `/` in middle, `3` = exact length.
+///
+/// # Arguments
+///
+/// - `&CompiledBranch` - Pre-lowercased compiled branch.
+///
+/// # Returns
+///
+/// - `Option<(&[u8], &[u8], u8)>` - Hoisted `(prefix, suffix, slash_mode)` descriptor or `None`.
+#[inline(always)]
+pub(crate) fn extract_ci_fast_spec(branch: &CompiledBranch) -> Option<(&[u8], &[u8], u8)> {
+    let spec: (&[u8], &[u8], u8) = match branch {
+        CompiledBranch::Exact(lit) => (lit.as_bytes(), &[], 3),
+        CompiledBranch::Prefix(pre) => (pre.as_bytes(), &[], 0),
+        CompiledBranch::Suffix(suf) => (&[], suf.as_bytes(), 0),
+        CompiledBranch::StarPrefix(pre) => (pre.as_bytes(), &[], 1),
+        CompiledBranch::StarSuffix(suf) => (&[], suf.as_bytes(), 1),
+        CompiledBranch::PrefixStarSuffix { prefix, suffix } => {
+            (prefix.as_bytes(), suffix.as_bytes(), 1)
+        }
+        CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => {
+            (prefix.as_bytes(), suffix.as_bytes(), 0)
+        }
+        CompiledBranch::DoubleStarSlashStarSuffix(suf) => (&[], suf.as_bytes(), 2),
+        CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix } => {
+            (prefix.as_bytes(), suffix.as_bytes(), 2)
+        }
+        _ => return None,
+    };
+    if spec.0.len() <= 32 && spec.1.len() <= 32 {
+        Some(spec)
+    } else {
+        None
+    }
+}
+
 /// Evaluates simple prefix/suffix/exact compiled branches case-insensitively without copying `candidate`.
 ///
 /// Returns `Some(bool)` for the nine direct structural variants whose literals are already ASCII-lowercased,
@@ -1861,7 +1973,8 @@ fn bytes_eq_ci_lower(raw: &[u8], lower_lit: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `Option<bool>` - Direct match result or `None` to fall back to buffered lowercasing.
-#[inline(never)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn try_match_branch_ci(branch: &CompiledBranch, candidate: &str) -> Option<bool> {
     let cbytes: &[u8] = candidate.as_bytes();
     let clen: usize = cbytes.len();

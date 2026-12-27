@@ -64,6 +64,16 @@ pub(crate) struct UnicodeCharsetCache {
     pub(crate) max_bytes_per_in: usize,
     /// Uniform UTF-8 byte width across all 64 charset symbols (`2`, `3`, or `4`), or `0` when mixed.
     pub(crate) uniform_char_len: u8,
+    /// Whether all 64 uniform-width symbols share the same leading `uniform_char_len - 1` UTF-8 bytes.
+    pub(crate) uniform_single_prefix: bool,
+    /// Direct 64-entry decode LUT mapping `(last_utf8_byte & 0x3F)` to symbol index (`0xFF` = invalid).
+    pub(crate) single_prefix_tail_lut: [u8; CHARSET_LEN],
+    /// Raw packed UTF-8 byte representations of `charset[0..4]` for zero-hash `c2` decoding.
+    pub(crate) c2_raw_patterns: [u32; 4],
+    /// Precomputed 256-entry L1 encode LUT holding exact `[c0, c0, c2, c3]` UTF-8 bytes for uniform charsets.
+    pub(crate) uniform_enc_lut: [[u8; 16]; DECODE_LUT_LEN],
+    /// Open-addressed raw-UTF8-to-position decode table for multi-page uniform Unicode charsets.
+    pub(crate) raw_decode_table: [(u32, u32); UNICODE_HASH_SLOTS],
     /// Open-addressed Unicode scalar-to-position decode table.
     pub(crate) decode_table: [(u32, u32); UNICODE_HASH_SLOTS],
 }

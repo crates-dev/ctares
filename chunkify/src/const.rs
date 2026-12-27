@@ -67,6 +67,27 @@ pub(crate) const UTF8_CONT_THRESHOLD: i8 = -65;
 pub(crate) const NEON_LANE_BIT_WEIGHTS: [u8; 16] =
     [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
+/// Precomputed 256×8 bit-select lookup table mapping `(byte, rank)` to the 0-based bit position (`0..8`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_endian = "little")]
+pub(crate) const SELECT_BYTE_BIT_LUT: [[u8; 8]; 256] = {
+    let mut lut: [[u8; 8]; 256] = [[0u8; 8]; 256];
+    let mut byte_val: usize = 0;
+    while byte_val < 256 {
+        let mut rank: usize = 0;
+        let mut bit: usize = 0;
+        while bit < 8 {
+            if ((byte_val >> bit) & 1) != 0 {
+                lut[byte_val][rank] = bit as u8;
+                rank += 1;
+            }
+            bit += 1;
+        }
+        byte_val += 1;
+    }
+    lut
+};
+
 /// Signed threshold (`-64`) separating UTF-8 leading bytes (`>= -64`) from continuation bytes (`< -64`).
 pub(crate) const UTF8_LEAD_MIN_I8: i8 = -64;
 

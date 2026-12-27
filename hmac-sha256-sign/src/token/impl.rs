@@ -217,9 +217,7 @@ impl SignedTokenCodec {
             }
         }
         let exp_bytes: &[u8] = unsafe { signed_bytes.get_unchecked(dot1 + 1..) };
-        let authenticated: bool = keys
-            .iter()
-            .any(|candidate: &HmacSha256Key| candidate.verify(signed_bytes, &sig_bytes));
+        let authenticated: bool = HmacSha256Key::verify_any_keys(keys, signed_bytes, &sig_bytes);
         if !authenticated {
             return None;
         }
