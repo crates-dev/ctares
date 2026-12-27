@@ -893,3 +893,37 @@ fn test_utf8_split_by_bytes_4way_ascii_and_multibyte_boundaries_r59() {
     let total: usize = parts.iter().map(|s: &&[u8]| s.len()).sum();
     assert_eq!(total, raw.len());
 }
+
+#[test]
+fn test_utf8_split_by_chars_simd_ascii_cooldown_and_advance_r61() {
+    for &mc in &[16usize, 17, 18, 20, 40, 80] {
+        let pure_ascii: String = "a".repeat(mc * 5 + 3);
+        let mut local_out: Vec<&str> = Vec::new();
+        Utf8Chunker::split_by_chars_into(&pure_ascii, mc, &mut local_out);
+        assert_eq!(local_out.concat(), pure_ascii);
+        assert_eq!(local_out[0].len(), mc);
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let non_ascii_64: String = format!("{}é{}", "a".repeat(10), "b".repeat(120));
+    Utf8Chunker::split_by_chars_into(&non_ascii_64, 16, &mut out);
+    assert_eq!(out.concat(), non_ascii_64);
+    let non_ascii_16_tail: String = format!("{}é{}", "a".repeat(66), "b".repeat(80));
+    Utf8Chunker::split_by_chars_into(&non_ascii_16_tail, 20, &mut out);
+    assert_eq!(out.concat(), non_ascii_16_tail);
+    let non_ascii_8_tail: String = format!("{}é{}", "a".repeat(66), "b".repeat(80));
+    Utf8Chunker::split_by_chars_into(&non_ascii_8_tail, 18, &mut out);
+    assert_eq!(out.concat(), non_ascii_8_tail);
+    let non_ascii_4_tail: String = format!("{}é{}", "a".repeat(65), "b".repeat(80));
+    Utf8Chunker::split_by_chars_into(&non_ascii_4_tail, 17, &mut out);
+    assert_eq!(out.concat(), non_ascii_4_tail);
+    let cooldown_recover: String = format!("é{}", "a".repeat(16 * 40));
+    Utf8Chunker::split_by_chars_into(&cooldown_recover, 16, &mut out);
+    assert_eq!(out.concat(), cooldown_recover);
+    let utf8_long: String = "é".repeat(200);
+    Utf8Chunker::split_by_chars_into(&utf8_long, 40, &mut out);
+    assert_eq!(out.len(), 5);
+    assert_eq!(out.concat(), utf8_long);
+    Utf8Chunker::split_by_chars_into(&utf8_long, 80, &mut out);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out.concat(), utf8_long);
+}

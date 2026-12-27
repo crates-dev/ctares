@@ -994,6 +994,77 @@ impl Utf8Chunker {
         pos
     }
 
+    /// Checks whether all bytes in `slice` are 7-bit ASCII (`< 0x80`) via 64-byte SIMD OR reduction.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice to inspect.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff every byte is strictly less than `0x80`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn is_all_ascii_simd(slice: &[u8]) -> bool {
+        let len: usize = slice.len();
+        let ptr: *const u8 = slice.as_ptr();
+        let mut i: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            while i + 64 <= len {
+                let v0: uint8x16_t = vld1q_u8(ptr.add(i));
+                let v1: uint8x16_t = vld1q_u8(ptr.add(i + 16));
+                let v2: uint8x16_t = vld1q_u8(ptr.add(i + 32));
+                let v3: uint8x16_t = vld1q_u8(ptr.add(i + 48));
+                let or_all: uint8x16_t = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+                if vmaxvq_u8(or_all) >= 0x80 {
+                    return false;
+                }
+                i += 64;
+            }
+            while i + 16 <= len {
+                if vmaxvq_u8(vld1q_u8(ptr.add(i))) >= 0x80 {
+                    return false;
+                }
+                i += 16;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            while i + 64 <= len {
+                let v0: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let v1: __m128i = _mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>());
+                let v2: __m128i = _mm_loadu_si128(ptr.add(i + 32).cast::<__m128i>());
+                let v3: __m128i = _mm_loadu_si128(ptr.add(i + 48).cast::<__m128i>());
+                let or_all: __m128i = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                if _mm_movemask_epi8(or_all) != 0 {
+                    return false;
+                }
+                i += 64;
+            }
+            while i + 16 <= len {
+                if _mm_movemask_epi8(_mm_loadu_si128(ptr.add(i).cast::<__m128i>())) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+        }
+        while i + 8 <= len {
+            let w: u64 = unsafe { read_unaligned(ptr.add(i).cast::<u64>()) };
+            if (w & 0x8080_8080_8080_8080) != 0 {
+                return false;
+            }
+            i += 8;
+        }
+        while i < len {
+            if unsafe { *ptr.add(i) } >= 0x80 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     /// Advances `count` Unicode scalar values from UTF-8 boundary `start` using 16-byte SIMD scanning.
     ///
     /// # Arguments
@@ -1063,6 +1134,15 @@ impl Utf8Chunker {
                     target -= (-vaddlvq_s8(sum64)) as usize;
                     pos += 64;
                 }
+                while target > 32 && pos + 32 <= len {
+                    let a0: int8x16_t =
+                        vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(pos)), v_thresh));
+                    let a1: int8x16_t =
+                        vreinterpretq_s8_u8(vcgtq_s8(vld1q_s8(ptr.add(pos + 16)), v_thresh));
+                    let sum32: int8x16_t = vaddq_s8(a0, a1);
+                    target -= (-vaddlvq_s8(sum32)) as usize;
+                    pos += 32;
+                }
                 while pos + 16 <= len {
                     let v: int8x16_t = vld1q_s8(ptr.add(pos));
                     let lead: uint8x16_t = vcgtq_s8(v, v_thresh);
@@ -1094,6 +1174,42 @@ impl Utf8Chunker {
             // SAFETY: SSE2 is baseline on x86_64 and every load stays within `bytes`.
             unsafe {
                 let v_thresh: __m128i = _mm_set1_epi8(UTF8_CONT_THRESHOLD);
+                let v_zero: __m128i = _mm_setzero_si128();
+                while target > 64 && pos + 64 <= len {
+                    let a0: __m128i = _mm_sub_epi8(
+                        v_zero,
+                        _mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(pos).cast::<__m128i>()), v_thresh),
+                    );
+                    let a1: __m128i = _mm_sub_epi8(
+                        v_zero,
+                        _mm_cmpgt_epi8(
+                            _mm_loadu_si128(ptr.add(pos + 16).cast::<__m128i>()),
+                            v_thresh,
+                        ),
+                    );
+                    let a2: __m128i = _mm_sub_epi8(
+                        v_zero,
+                        _mm_cmpgt_epi8(
+                            _mm_loadu_si128(ptr.add(pos + 32).cast::<__m128i>()),
+                            v_thresh,
+                        ),
+                    );
+                    let a3: __m128i = _mm_sub_epi8(
+                        v_zero,
+                        _mm_cmpgt_epi8(
+                            _mm_loadu_si128(ptr.add(pos + 48).cast::<__m128i>()),
+                            v_thresh,
+                        ),
+                    );
+                    let sum: __m128i = _mm_sad_epu8(
+                        _mm_add_epi8(_mm_add_epi8(a0, a1), _mm_add_epi8(a2, a3)),
+                        v_zero,
+                    );
+                    let chars64: usize = (_mm_cvtsi128_si64(sum) as usize)
+                        + (_mm_cvtsi128_si64(_mm_srli_si128::<8>(sum)) as usize);
+                    target -= chars64;
+                    pos += 64;
+                }
                 while pos + 16 <= len {
                     let v: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
                     let mut mask: u32 = _mm_movemask_epi8(_mm_cmpgt_epi8(v, v_thresh)) as u32;
@@ -1236,6 +1352,41 @@ impl Utf8Chunker {
             out.reserve((len / max_chars).max(1));
         }
         let mut pos: usize = 0;
+        let stride4: usize = max_chars.saturating_mul(4);
+        if max_chars >= 16 && stride4 <= len {
+            let step2: usize = max_chars * 2;
+            let step3: usize = max_chars * 3;
+            let mut cooldown: u8 = 0;
+            while pos + stride4 <= len {
+                if cooldown == 0
+                    && Self::is_all_ascii_simd(unsafe { bytes.get_unchecked(pos..pos + stride4) })
+                {
+                    out.reserve(4);
+                    let cur_len: usize = out.len();
+                    let dst: *mut &'a str = unsafe { out.as_mut_ptr().add(cur_len) };
+                    unsafe {
+                        dst.write(input.get_unchecked(pos..pos + max_chars));
+                        dst.add(1)
+                            .write(input.get_unchecked(pos + max_chars..pos + step2));
+                        dst.add(2)
+                            .write(input.get_unchecked(pos + step2..pos + step3));
+                        dst.add(3)
+                            .write(input.get_unchecked(pos + step3..pos + stride4));
+                        out.set_len(cur_len + 4);
+                    }
+                    pos += stride4;
+                    continue;
+                }
+                if cooldown == 0 {
+                    cooldown = 32;
+                } else {
+                    cooldown -= 1;
+                }
+                let end: usize = Self::advance_chars(bytes, pos, max_chars);
+                out.push(unsafe { input.get_unchecked(pos..end) });
+                pos = end;
+            }
+        }
         while pos < len {
             let end: usize = Self::advance_chars(bytes, pos, max_chars);
             out.push(unsafe { input.get_unchecked(pos..end) });

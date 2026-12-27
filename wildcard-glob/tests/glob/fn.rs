@@ -1610,3 +1610,92 @@ fn test_glob_pattern_ci_anchor_prefilter_all_branches_r56() {
     assert!(ci_star.is_match("A"));
     assert!(ci_star.is_match("é"));
 }
+
+#[test]
+fn test_glob_set_dir_fast_first_match_teddy_and_extra_hoist_r61() {
+    let dir2_zero: GlobSet = GlobSet::compile(["a/b/*.rs", "a/*.rs"]).unwrap();
+    assert_eq!(dir2_zero.first_match("a/b/main.rs"), Some(0));
+    assert_eq!(dir2_zero.first_match("a/b/sub/main.rs"), None);
+    assert_eq!(dir2_zero.matches("a/b/sub/main.rs"), Vec::<usize>::new());
+    assert_eq!(dir2_zero.matches("other/dir/main.rs"), Vec::<usize>::new());
+    assert_eq!(dir2_zero.matches("a/b/miss.ts"), Vec::<usize>::new());
+    let dir1_zero: GlobSet = GlobSet::compile(["a/**/*.rs", "a/b/*.rs"]).unwrap();
+    assert_eq!(dir1_zero.first_match("a/sub/x.rs"), Some(0));
+    let dir_dup_fast: GlobSet = GlobSet::compile(["{a/b/*.rs,a/**/*.rs}"]).unwrap();
+    assert_eq!(dir_dup_fast.matches("a/b/foo.rs"), vec![0]);
+    let short_allow: GlobSet = GlobSet::compile(["x", "a/b/*.rs"]).unwrap();
+    assert_eq!(short_allow.first_match("y"), None);
+    assert_eq!(short_allow.matches("y"), Vec::<usize>::new());
+    let exact_beats_fast: GlobSet = GlobSet::compile([
+        "other.txt",
+        "a/b/hit.rs",
+        "a/b/*.rs",
+        "a/**/*.rs",
+        "a/c/*.rs",
+        "a/c/*.ts",
+    ])
+    .unwrap();
+    assert_eq!(exact_beats_fast.first_match("a/b/hit.rs"), Some(1));
+    assert_eq!(exact_beats_fast.matches("a/c/item.rs"), vec![3, 4]);
+    let dir_chain_dup: GlobSet = GlobSet::compile(["a/b/{*.rs,*foo.rs}"]).unwrap();
+    assert_eq!(dir_chain_dup.matches("a/b/foo.rs"), vec![0]);
+    assert_eq!(dir_chain_dup.matches("a/b/sub/foo.rs"), Vec::<usize>::new());
+    let dir_beats_extra: GlobSet = {
+        let mut s: GlobSet = GlobSet::new();
+        s.add_str("skip.txt").unwrap();
+        s.add_str("a/b/**/*.rs").unwrap();
+        let mut k: usize = 0;
+        while k < 66 {
+            s.add_str(&format!("**/tok_{k:02}/**/*.txt")).unwrap();
+            k += 1;
+        }
+        s.add_str("**/hit_extra/**/*.rs").unwrap();
+        s
+    };
+    assert_eq!(dir_beats_extra.first_match("a/b/hit_extra/x.rs"), Some(1));
+    let brace_dup: GlobSet = GlobSet::compile(["{*.rs,*lib.rs}"]).unwrap();
+    assert_eq!(brace_dup.matches("my_lib.rs"), vec![0]);
+    let teddy_kinds: GlobSet = GlobSet::compile([
+        "**/needle/**/*.rs",
+        "**x/**/*.rs",
+        "app*/midlit*end.rs",
+        "app*/x*end.rs",
+        "p*ab*longstep*q",
+        "p*longstep*ab*q",
+        "p*a*b*q",
+    ])
+    .unwrap();
+    assert!(teddy_kinds.is_match("x/needle/y/lib.rs"));
+    assert!(teddy_kinds.is_match("ax/y/lib.rs"));
+    assert!(teddy_kinds.is_match("app1/midlit_end.rs"));
+    assert!(teddy_kinds.is_match("app1/x_end.rs"));
+    assert!(teddy_kinds.is_match("p1ab2longstep3q"));
+    assert!(teddy_kinds.is_match("p1a2b3q"));
+    let mut big_teddy: GlobSet = GlobSet::new();
+    let mut i: usize = 0;
+    while i < 72 {
+        big_teddy
+            .add_str(&format!("**/mod_{i:02}/**/*.rs"))
+            .unwrap();
+        i += 1;
+    }
+    let mut out: Vec<bool> = Vec::new();
+    let big_cands: [&str; 6] = [
+        "x/mod_00/y/a.rs",
+        "x/mod_70/y/b.rs",
+        "x/none/y/c.rs",
+        "x/mod_05/y/d.ts",
+        "0123456789abcdef/mod_65/sub/e.rs",
+        "0123456789abcdef/no_hit/sub/f.rs",
+    ];
+    big_teddy.matches_batch_into(&big_cands, &mut out);
+    assert_eq!(out, vec![true, true, false, false, true, false]);
+    let mut big_no_teddy: GlobSet = GlobSet::new();
+    let mut j: usize = 0;
+    while j < 72 {
+        big_no_teddy.add_str(&format!("*{j:02}")).unwrap();
+        j += 1;
+    }
+    big_no_teddy.matches_batch_into(&["abc00", "abc70", "abc99", "z"], &mut out);
+    assert_eq!(out, vec![true, true, false, false]);
+}

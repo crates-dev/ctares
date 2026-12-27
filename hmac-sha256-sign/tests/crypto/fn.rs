@@ -813,3 +813,85 @@ fn test_sha256_hex_decode_64_and_large_simd_paths_r59() {
     bad_64_hi.replace_range(60..61, "z");
     assert_eq!(Sha256::hex_decode(&bad_64_hi), None);
 }
+
+#[test]
+fn test_hkdf_expand_bounds_and_totp_window_lanes_r61() {
+    let prk: [u8; SHA256_DIGEST_LEN] = HkdfSha256::extract(b"salt", b"ikm");
+    let mut empty_out: [u8; 0] = [];
+    assert!(HkdfSha256::expand(&prk, b"info", &mut empty_out));
+    assert!(HkdfSha256::derive(b"salt", b"ikm", b"info", &mut empty_out));
+    let mut too_big: Vec<u8> = vec![0u8; 255 * SHA256_DIGEST_LEN + 1];
+    assert!(!HkdfSha256::expand(&prk, b"info", &mut too_big));
+    assert!(!HkdfSha256::derive(b"salt", b"ikm", b"info", &mut too_big));
+    let secret: &[u8] = b"r61-totp-secret-key-0123456789";
+    let step: u64 = 30;
+    let digits: u32 = 6;
+    let c0: u32 = TotpSha256::totp_sha256(secret, 0, step, digits);
+    let c1: u32 = TotpSha256::totp_sha256(secret, 30, step, digits);
+    let c2: u32 = TotpSha256::totp_sha256(secret, 60, step, digits);
+    let c3: u32 = TotpSha256::totp_sha256(secret, 90, step, digits);
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c0, 0, step, digits, 0
+    ));
+    assert!(!TotpSha256::verify_totp_sha256(
+        secret,
+        c0 ^ 1,
+        0,
+        step,
+        digits,
+        0
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c0, 0, step, digits, 1
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c1, 0, step, digits, 1
+    ));
+    assert!(!TotpSha256::verify_totp_sha256(
+        secret, 999_999, 0, step, digits, 1
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c0, 30, step, digits, 1
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c1, 30, step, digits, 1
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c2, 30, step, digits, 1
+    ));
+    assert!(!TotpSha256::verify_totp_sha256(
+        secret, 999_999, 30, step, digits, 1
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c0, 30, step, digits, 2
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c1, 30, step, digits, 2
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c2, 30, step, digits, 2
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret, c3, 30, step, digits, 2
+    ));
+    assert!(!TotpSha256::verify_totp_sha256(
+        secret, 999_999, 30, step, digits, 2
+    ));
+    let c_max: u32 = TotpSha256::totp_sha256(secret, u64::MAX, 1, digits);
+    assert!(TotpSha256::verify_totp_sha256(
+        secret,
+        c_max,
+        u64::MAX,
+        1,
+        digits,
+        1
+    ));
+    assert!(TotpSha256::verify_totp_sha256(
+        secret,
+        c_max,
+        u64::MAX,
+        1,
+        digits,
+        2
+    ));
+}

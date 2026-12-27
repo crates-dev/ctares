@@ -563,22 +563,22 @@ impl EnvConfig {
                 }
                 let full_len: usize = prefix_bytes.len() + key_bytes.len();
                 if full_len <= STACK_KEY_BUF_CAP {
-                    let mut stack_buf: [u8; STACK_KEY_BUF_CAP] = [0u8; STACK_KEY_BUF_CAP];
+                    let mut stack_buf: [MaybeUninit<u8>; STACK_KEY_BUF_CAP] =
+                        [MaybeUninit::uninit(); STACK_KEY_BUF_CAP];
+                    let buf_ptr: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
                     unsafe {
-                        copy_nonoverlapping(
-                            prefix_bytes.as_ptr(),
-                            stack_buf.as_mut_ptr(),
-                            prefix_bytes.len(),
-                        );
+                        copy_nonoverlapping(prefix_bytes.as_ptr(), buf_ptr, prefix_bytes.len());
                         copy_nonoverlapping(
                             key_bytes.as_ptr(),
-                            stack_buf.as_mut_ptr().add(prefix_bytes.len()),
+                            buf_ptr.add(prefix_bytes.len()),
                             key_bytes.len(),
                         );
+                        return self.probe_heap_table(
+                            slice,
+                            table,
+                            from_raw_parts(buf_ptr.cast_const(), full_len),
+                        );
                     }
-                    return self.probe_heap_table(slice, table, unsafe {
-                        stack_buf.get_unchecked(..full_len)
-                    });
                 }
                 let mut heap_key: Vec<u8> = Vec::with_capacity(full_len);
                 heap_key.extend_from_slice(prefix_bytes);
@@ -627,14 +627,62 @@ impl EnvConfig {
         if len == 0 {
             return None;
         }
+        let ptr: *const u8 = bytes.as_ptr();
+        if len <= 4 {
+            let d0: u8 = unsafe { *ptr }.wrapping_sub(LOADER_BYTE_ZERO);
+            if d0 > 9 {
+                return None;
+            }
+            if len == 1 {
+                return Some(u64::from(d0));
+            }
+            let d1: u8 = unsafe { *ptr.add(1) }.wrapping_sub(LOADER_BYTE_ZERO);
+            if d1 > 9 {
+                return None;
+            }
+            let v2: u64 = u64::from(d0) * 10 + u64::from(d1);
+            if len == 2 {
+                return Some(v2);
+            }
+            let d2: u8 = unsafe { *ptr.add(2) }.wrapping_sub(LOADER_BYTE_ZERO);
+            if d2 > 9 {
+                return None;
+            }
+            let v3: u64 = v2 * 10 + u64::from(d2);
+            if len == 3 {
+                return Some(v3);
+            }
+            let d3: u8 = unsafe { *ptr.add(3) }.wrapping_sub(LOADER_BYTE_ZERO);
+            if d3 > 9 {
+                return None;
+            }
+            return Some(v3 * 10 + u64::from(d3));
+        }
         if len <= 19 {
             let mut val: u64 = 0;
-            for &b in bytes {
-                let d: u8 = b.wrapping_sub(LOADER_BYTE_ZERO);
+            let mut i: usize = 0;
+            while i + 4 <= len {
+                let d0: u8 = unsafe { *ptr.add(i) }.wrapping_sub(LOADER_BYTE_ZERO);
+                let d1: u8 = unsafe { *ptr.add(i + 1) }.wrapping_sub(LOADER_BYTE_ZERO);
+                let d2: u8 = unsafe { *ptr.add(i + 2) }.wrapping_sub(LOADER_BYTE_ZERO);
+                let d3: u8 = unsafe { *ptr.add(i + 3) }.wrapping_sub(LOADER_BYTE_ZERO);
+                if ((d0 > 9) | (d1 > 9)) | ((d2 > 9) | (d3 > 9)) {
+                    return None;
+                }
+                val = val * 10_000
+                    + u64::from(d0) * 1_000
+                    + u64::from(d1) * 100
+                    + u64::from(d2) * 10
+                    + u64::from(d3);
+                i += 4;
+            }
+            while i < len {
+                let d: u8 = unsafe { *ptr.add(i) }.wrapping_sub(LOADER_BYTE_ZERO);
                 if d > 9 {
                     return None;
                 }
                 val = val * 10 + u64::from(d);
+                i += 1;
             }
             return Some(val);
         }

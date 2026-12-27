@@ -1064,3 +1064,44 @@ fn test_cron_calendar_simd_streaming_and_general_fallback_r59() {
     dense_cal.prev_n_before_into(oct_first_mon, 320, &mut out_bwd);
     assert_eq!(out_bwd.len(), 320);
 }
+
+#[test]
+fn test_cron_short_step_range_and_general_step_paths_r61() {
+    for ok_expr in [
+        "*/1 * * * *",
+        "*/5 */2 */3 */4 */2",
+        "1-5 2-6 1-9 1-9 1-6",
+        "0 0 * * 0-7",
+        "*/10 */12 */15 */10 */10",
+        "*/59 */23 * * *",
+        "*/60 * * * *",
+        "8-18 0-23 1-15 1-12 *",
+        "0 0 * * 0-07",
+        "0-59/5 0-23/2 * * *",
+        "0-59/60 0-23/24 * * *",
+    ] {
+        assert!(CronSchedule::parse(ok_expr).is_ok());
+    }
+    for bad_expr in [
+        "*/0 * * * *",
+        "*/a * * * *",
+        "*a5 * * * *",
+        "a-5 * * * *",
+        "1-a * * * *",
+        "0 0 0-5 * *",
+        "5-2 * * * *",
+        "0 0 * * 1-9",
+        "*/00 * * * *",
+        "*/a5 * * * *",
+        "*/5a * * * *",
+        "*123 * * * *",
+        "a-10 * * * *",
+        "1-a0 * * * *",
+        "1-1a * * * *",
+        "0 0 0-10 * *",
+        "0 1-25 * * *",
+        "9-05 * * * *",
+    ] {
+        assert!(CronSchedule::parse(bad_expr).is_err());
+    }
+}

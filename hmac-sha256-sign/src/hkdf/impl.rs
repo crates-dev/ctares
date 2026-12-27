@@ -96,6 +96,12 @@ impl HkdfSha256 {
     ///
     /// - `bool` - `true` on success, `false` if `out.len() > 8160`.
     pub fn derive(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> bool {
+        if out.len() > 255 * SHA256_DIGEST_LEN {
+            return false;
+        }
+        if out.is_empty() {
+            return true;
+        }
         let prk: [u8; SHA256_DIGEST_LEN] = Self::extract(salt, ikm);
         Self::expand(&prk, info, out)
     }
