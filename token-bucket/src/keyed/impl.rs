@@ -5776,32 +5776,22 @@ where
             let b1: usize = s1 * LEASE_CACHE_WAYS;
             let b2: usize = s2 * LEASE_CACHE_WAYS;
             let b3: usize = s3 * LEASE_CACHE_WAYS;
-            let next_pf: usize = i + 4;
-            if next_pf + 3 < len {
-                let pf0: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf) };
-                let pf1: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf + 1) };
-                let pf2: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf + 2) };
-                let pf3: &PrehashedKey<K> = unsafe { keys.get_unchecked(next_pf + 3) };
-                let ps0: usize = (pf0.hash as usize) & EXT_LEASE_SET_MASK;
-                let ps1: usize = (pf1.hash as usize) & EXT_LEASE_SET_MASK;
-                let ps2: usize = (pf2.hash as usize) & EXT_LEASE_SET_MASK;
-                let ps3: usize = (pf3.hash as usize) & EXT_LEASE_SET_MASK;
-                unsafe {
-                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps0));
-                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps0 * LEASE_CACHE_WAYS));
-                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps1));
-                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps1 * LEASE_CACHE_WAYS));
-                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps2));
-                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps2 * LEASE_CACHE_WAYS));
-                    ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(ps3));
-                    ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(ps3 * LEASE_CACHE_WAYS));
-                }
+            unsafe {
+                ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(s1));
+                ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(b1));
+                ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(s2));
+                ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(b2));
+                ShardMap::<K>::prefetch_l1(ext_tags.as_ptr().add(s3));
+                ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(b3));
             }
+            let seeds_bad: u64 = ((tok0.limiter_seed ^ expected_seed)
+                | (tok1.limiter_seed ^ expected_seed))
+                | ((tok2.limiter_seed ^ expected_seed) | (tok3.limiter_seed ^ expected_seed));
             let d0: RateLimitDecision = {
                 let tags0: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
                 let set0: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) };
-                if tok0.limiter_seed == expected_seed
+                if seeds_bad == 0
                     && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags0,
                         set0,
@@ -5826,7 +5816,7 @@ where
                 let tags1: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
                 let set1: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) };
-                if tok1.limiter_seed == expected_seed
+                if seeds_bad == 0
                     && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags1,
                         set1,
@@ -5851,7 +5841,7 @@ where
                 let tags2: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s2) };
                 let set2: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b2..b2 + LEASE_CACHE_WAYS) };
-                if tok2.limiter_seed == expected_seed
+                if seeds_bad == 0
                     && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags2,
                         set2,
@@ -5876,7 +5866,7 @@ where
                 let tags3: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s3) };
                 let set3: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b3..b3 + LEASE_CACHE_WAYS) };
-                if tok3.limiter_seed == expected_seed
+                if seeds_bad == 0
                     && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags3,
                         set3,

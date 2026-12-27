@@ -161,7 +161,7 @@ impl CircuitClock {
     /// - `u64` - Current TSC tick value.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn read_tsc() -> u64 {
+    pub(crate) fn read_tsc() -> u64 {
         unsafe { _rdtsc() }
     }
 
@@ -276,10 +276,12 @@ impl CircuitClock {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            let origin_ticks: u64 = Self::read_tsc();
             let origin_ns: u64 = Self::x86_now_ns();
             Self {
                 origin,
                 origin_ns,
+                origin_ticks,
                 use_hw_clock: true,
             }
         }
@@ -309,6 +311,7 @@ impl CircuitClock {
             Self {
                 origin,
                 origin_ns: 0,
+                origin_ticks: 0,
                 use_hw_clock: false,
             }
         }
@@ -363,6 +366,32 @@ impl CircuitClock {
     #[inline(always)]
     fn get_origin_ns(&self) -> u64 {
         self.origin_ns
+    }
+
+    /// Returns the captured x86_64 TSC origin tick count.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Origin hardware TSC tick count.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn get_origin_ticks(&self) -> u64 {
+        self.origin_ticks
+    }
+
+    /// Returns the calibrated x86_64 TSC frequency in Hz when hardware timing is enabled, or `0`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Calibrated TSC frequency in Hz, or `0` when uncalibrated or `from_instant`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn tsc_freq_if_hw(&self) -> u64 {
+        if self.get_use_hw_clock() {
+            X86_TSC_FREQ_HZ.load(Ordering::Relaxed)
+        } else {
+            0
+        }
     }
 
     /// Returns whether this x86_64 clock uses the 1ms-calibrated TSC fast path.

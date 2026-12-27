@@ -33,6 +33,7 @@ pub(crate) struct ClockAnchor {
 }
 
 /// Per-thread unified clock deadline and 2-slot generator lease cache avoiding dual TLS lookups.
+#[repr(C)]
 pub(crate) struct ThreadIdCache {
     /// ARM64 virtual-counter tick deadline for `clock_unix_ms`.
     #[cfg(target_arch = "aarch64")]
@@ -40,12 +41,18 @@ pub(crate) struct ThreadIdCache {
     /// Cached Unix wall-clock timestamp in milliseconds.
     #[cfg(target_arch = "aarch64")]
     pub(crate) clock_unix_ms: u64,
-    /// 2-slot thread-local Snowflake batch lease cache `[(gen_id, cur, end); 2]`.
-    pub(crate) sf_slots: [(u64, u64, u64); 2],
-    /// 2-slot thread-local UUIDv7 batch lease cache `[(gen_id, cur, end); 2]`.
-    pub(crate) uv_slots: [(u64, u64, u64); 2],
-    /// 2-slot thread-local ULID batch lease cache `[(gen_id, packed_hi, cur_lo, remaining); 2]`.
-    pub(crate) ul_slots: [(u64, u64, u64, u32); 2],
+    /// Hot primary ULID lease slot `(gen_id, packed_hi, cur_lo, remaining)` co-located on cache line 0.
+    pub(crate) ul_slot0: (u64, u64, u64, u32),
+    /// Hot primary Snowflake lease slot `(gen_id, cur_id, end_id, valid_unix_ms)` co-located on cache line 0.
+    pub(crate) sf_slot0: (u64, u64, u64, u64),
+    /// Hot primary UUIDv7 lease slot `(gen_id, cur_hi, end_hi, valid_ts_48)` co-located on cache line 0.
+    pub(crate) uv_slot0: (u64, u64, u64, u64),
+    /// Secondary Snowflake lease slot for interleaved dual-generator calls.
+    pub(crate) sf_slot1: (u64, u64, u64, u64),
+    /// Secondary UUIDv7 lease slot for interleaved dual-generator calls.
+    pub(crate) uv_slot1: (u64, u64, u64, u64),
+    /// Secondary ULID lease slot for interleaved dual-generator calls.
+    pub(crate) ul_slot1: (u64, u64, u64, u32),
 }
 
 /// Lock-free monotonic 64-bit Snowflake ID generator safe for multi-threaded sharing.

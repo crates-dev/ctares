@@ -110,3 +110,14 @@ pub(crate) const FLAG_OWNER_SUCCESS_MULTI_CLEAN_MASK: u32 =
 
 /// Combined mask indicating both owner failures and explicit `owner_consec` tracking are active.
 pub(crate) const FLAG_EXPLICIT_OWNER_CONSEC: u32 = FLAG_OWNER_FAILURES | FLAG_OWNER_CONSEC_ACTIVE;
+
+/// Combined mask testing single-lane dirty explicit owner consecutive tracking without shared failures.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const FLAG_EXPLICIT_DIRTY_MASK: u32 = FLAG_EXPLICIT_OWNER_CONSEC
+    + FLAG_SHARED_FAILURES
+    + FLAG_OWNER_FAILURES_MULTI_LANE
+    + FLAG_CONSEC_DIRTY;
+
+/// Expected masked `window_flags` value for the single-lane dirty explicit owner failure batch fast path.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const FLAG_EXPLICIT_DIRTY_EXPECTED: u32 = FLAG_EXPLICIT_OWNER_CONSEC | FLAG_CONSEC_DIRTY;

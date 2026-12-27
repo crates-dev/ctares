@@ -14,9 +14,12 @@ thread_local! {
             clock_deadline_ticks: 0,
             #[cfg(target_arch = "aarch64")]
             clock_unix_ms: 0,
-            sf_slots: [(0, 0, 0), (0, 0, 0)],
-            uv_slots: [(0, 0, 0), (0, 0, 0)],
-            ul_slots: [(0, 0, 0, 0), (0, 0, 0, 0)],
+            sf_slot0: (0, 0, 0, 0),
+            uv_slot0: (0, 0, 0, 0),
+            ul_slot0: (0, 0, 0, 0),
+            sf_slot1: (0, 0, 0, 0),
+            uv_slot1: (0, 0, 0, 0),
+            ul_slot1: (0, 0, 0, 0),
         })
     };
 }

@@ -704,6 +704,33 @@ impl Ulid {
         ((q & 0x000f_ffff) << 20) | (q >> 32)
     }
 
+    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on 64-bit ALU pipes.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Decoded tagged symbols `0..16` (`0x80 | val`).
+    /// - `uint8x16_t` - Decoded tagged symbols `10..26` (`0x80 | val`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Packed `(hi, lo)` 64-bit halves of the 128-bit ULID.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn pack_ulid_neon_swar(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
+        unsafe {
+            let x0: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(d0));
+            let x1: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d0));
+            let mid: u16 = vgetq_lane_u16::<3>(vreinterpretq_u16_u8(d1));
+            let x2: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d1));
+            let w0: u64 = Self::pack_8_symbols_swar(x0);
+            let w1: u64 = Self::pack_8_symbols_swar(x1);
+            let mid10: u64 = (u64::from(mid & 0x1f) << 5) | u64::from((mid >> 8) & 0x1f);
+            let w2: u64 = Self::pack_8_symbols_swar(x2);
+            ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
+        }
+    }
+
     /// Packs two decoded tagged ULID pairs `(d0a, d1a)` and `(d0b, d1b)` simultaneously on NEON pipes.
     ///
     /// # Arguments
@@ -808,33 +835,6 @@ impl Ulid {
             let w1: u64 = vgetq_lane_u64::<1>(w01);
             let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
             let w2: u64 = vgetq_lane_u64::<1>(w2_pair);
-            ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
-        }
-    }
-
-    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on 64-bit ALU pipes.
-    ///
-    /// # Arguments
-    ///
-    /// - `uint8x16_t` - Decoded tagged symbols `0..16` (`0x80 | val`).
-    /// - `uint8x16_t` - Decoded tagged symbols `10..26` (`0x80 | val`).
-    ///
-    /// # Returns
-    ///
-    /// - `(u64, u64)` - Packed `(hi, lo)` 64-bit halves of the 128-bit ULID.
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    unsafe fn pack_ulid_neon_swar(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
-        unsafe {
-            let x0: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(d0));
-            let x1: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d0));
-            let mid: u16 = vgetq_lane_u16::<3>(vreinterpretq_u16_u8(d1));
-            let x2: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d1));
-            let w0: u64 = Self::pack_8_symbols_swar(x0);
-            let w1: u64 = Self::pack_8_symbols_swar(x1);
-            let mid10: u64 = (u64::from(mid & 0x1f) << 5) | u64::from((mid >> 8) & 0x1f);
-            let w2: u64 = Self::pack_8_symbols_swar(x2);
             ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
         }
     }
@@ -1544,11 +1544,11 @@ impl UlidGenerator {
         (out_hi, base_lo)
     }
 
-    /// Attempts to consume one ULID sequence slot from a 2-slot per-thread lease cache.
+    /// Attempts to consume one ULID sequence slot from the per-thread 2-slot lease cache.
     ///
     /// # Arguments
     ///
-    /// - `&mut [(u64, u64, u64, u32); 2]` - Thread-local 2-slot ULID lease cache.
+    /// - `&mut ThreadIdCache` - Unified thread-local clock and lease cache.
     /// - `u64` - Unique generator instance identity.
     /// - `u64` - Masked 48-bit Unix millisecond timestamp.
     ///
@@ -1557,24 +1557,20 @@ impl UlidGenerator {
     /// - `Option<(u64, u64)>` - Reserved `(packed_hi, lo)` pair on hit, or `None` on miss.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    fn take_lease_slot(
-        slots: &mut [(u64, u64, u64, u32); 2],
-        gen_id: u64,
-        ts_48: u64,
-    ) -> Option<(u64, u64)> {
-        if slots[0].0 == gen_id && slots[0].3 > 0 && ts_48 <= (slots[0].1 >> 16) {
-            let hi: u64 = slots[0].1;
-            let lo: u64 = slots[0].2;
-            slots[0].2 = lo + 1;
-            slots[0].3 -= 1;
+    fn take_lease_slot(cache: &mut ThreadIdCache, gen_id: u64, ts_48: u64) -> Option<(u64, u64)> {
+        if cache.ul_slot0.0 == gen_id && cache.ul_slot0.3 > 0 && ts_48 <= (cache.ul_slot0.1 >> 16) {
+            let hi: u64 = cache.ul_slot0.1;
+            let lo: u64 = cache.ul_slot0.2;
+            cache.ul_slot0.2 = lo + 1;
+            cache.ul_slot0.3 -= 1;
             return Some((hi, lo));
         }
-        if slots[1].0 == gen_id && slots[1].3 > 0 && ts_48 <= (slots[1].1 >> 16) {
-            let hi: u64 = slots[1].1;
-            let lo: u64 = slots[1].2;
-            slots[1].2 = lo + 1;
-            slots[1].3 -= 1;
-            slots.swap(0, 1);
+        if cache.ul_slot1.0 == gen_id && cache.ul_slot1.3 > 0 && ts_48 <= (cache.ul_slot1.1 >> 16) {
+            let hi: u64 = cache.ul_slot1.1;
+            let lo: u64 = cache.ul_slot1.2;
+            cache.ul_slot1.2 = lo + 1;
+            cache.ul_slot1.3 -= 1;
+            swap(&mut cache.ul_slot0, &mut cache.ul_slot1);
             return Some((hi, lo));
         }
         None
@@ -1593,10 +1589,7 @@ impl UlidGenerator {
             THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
                 let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
                 let ts_48: u64 = current_unix_ms_in_cache(cache) & ULID_TS_MASK_48;
-                (
-                    Self::take_lease_slot(&mut cache.ul_slots, gen_id, ts_48),
-                    ts_48,
-                )
+                (Self::take_lease_slot(cache, gen_id, ts_48), ts_48)
             });
         if let Some((hi, lo)) = hit {
             return Ulid::from_u128((u128::from(hi) << 64) | u128::from(lo));
@@ -1652,18 +1645,18 @@ impl UlidGenerator {
         let gen_id: u64 = *instance_id;
         let tls_hit: Option<(u64, u64)> =
             THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
-                let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut (*cell.get()).ul_slots };
-                if slots[0].0 == gen_id {
-                    if count <= (slots[0].3 as usize) && ts_48 <= (slots[0].1 >> 16) {
-                        let hi: u64 = slots[0].1;
-                        let first_lo: u64 = slots[0].2;
-                        slots[0].2 = first_lo + (count as u64);
-                        slots[0].3 -= count as u32;
+                let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+                if cache.ul_slot0.0 == gen_id {
+                    if count <= (cache.ul_slot0.3 as usize) && ts_48 <= (cache.ul_slot0.1 >> 16) {
+                        let hi: u64 = cache.ul_slot0.1;
+                        let first_lo: u64 = cache.ul_slot0.2;
+                        cache.ul_slot0.2 = first_lo + (count as u64);
+                        cache.ul_slot0.3 -= count as u32;
                         return Some((hi, first_lo));
                     }
-                    slots[0].3 = 0;
-                } else if slots[1].0 == gen_id {
-                    slots[1].3 = 0;
+                    cache.ul_slot0.3 = 0;
+                } else if cache.ul_slot1.0 == gen_id {
+                    cache.ul_slot1.3 = 0;
                 }
                 None
             });
@@ -1723,8 +1716,8 @@ impl UlidGenerator {
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
         let hit: Option<(u64, u64)> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
-            let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut (*cell.get()).ul_slots };
-            Self::take_lease_slot(slots, gen_id, ts_48)
+            let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+            Self::take_lease_slot(cache, gen_id, ts_48)
         });
         if let Some((hi, lo)) = hit {
             return Ulid::from_u128((u128::from(hi) << 64) | u128::from(lo));
@@ -1748,13 +1741,13 @@ impl UlidGenerator {
         let Self { seed, state, .. } = self;
         let (packed_hi, base_lo): (u64, u64) = Self::reserve_hi_atomic(&state.inner, *seed, ts_48);
         THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
-            let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut (*cell.get()).ul_slots };
+            let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
             let next_slot: (u64, u64, u64, u32) =
                 (gen_id, packed_hi, base_lo + 1, ULID_LEASE_BATCH - 1);
-            if slots[0].0 != gen_id {
-                slots[1] = slots[0];
+            if cache.ul_slot0.0 != gen_id {
+                cache.ul_slot1 = cache.ul_slot0;
             }
-            slots[0] = next_slot;
+            cache.ul_slot0 = next_slot;
         });
         Ulid::from_u128((u128::from(packed_hi) << 64) | u128::from(base_lo))
     }
