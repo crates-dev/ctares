@@ -828,6 +828,184 @@ impl Encode {
         }
     }
 
+    /// Vectorized 16-bytes-in NEON encoder for uniform single-prefix and dual-prefix Unicode charsets.
+    ///
+    /// Emits 64 UTF-8 characters (`128`, `192`, or `256` bytes) per iteration using `vqtbl4q_u8` and
+    /// `vst2q_u8`/`vst3q_u8`/`vst4q_u8`, returning `(consumed_in_bytes, written_out_bytes)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&UnicodeCharsetCache` - Populated single- or dual-prefix uniform Unicode charset cache.
+    /// - `*const u8` - Input byte pointer.
+    /// - `usize` - Total input byte length.
+    /// - `*mut u8` - Output byte pointer with sufficient capacity.
+    /// - `usize` - Uniform UTF-8 width (`2`, `3`, or `4`).
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize)` - `(consumed_input_bytes, written_output_bytes)`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn encode_unicode_prefix_neon(
+        cache: &UnicodeCharsetCache,
+        in_ptr: *const u8,
+        in_len: usize,
+        dst: *mut u8,
+        w: usize,
+    ) -> (usize, usize) {
+        unsafe {
+            let tail_ptr: *const u8 = cache.single_prefix_enc_tail.as_ptr();
+            let tail_tbl: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(tail_ptr),
+                vld1q_u8(tail_ptr.add(16)),
+                vld1q_u8(tail_ptr.add(32)),
+                vld1q_u8(tail_ptr.add(48)),
+            );
+            let c0: [u8; 4] = cache.utf8_bufs[0];
+            let t0_u16: uint16x8_t = vreinterpretq_u16_u8(vdupq_n_u8(c0[w - 1]));
+            let mask63: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+            let va0: uint8x16_t = vdupq_n_u8(c0[0]);
+            let va1: uint8x16_t = vdupq_n_u8(c0[1]);
+            let va2: uint8x16_t = vdupq_n_u8(c0[2]);
+            let mut i: usize = 0;
+            let mut out_len: usize = 0;
+            if cache.uniform_single_prefix {
+                while i + 16 <= in_len {
+                    let raw: uint8x16_t = vld1q_u8(in_ptr.add(i));
+                    let t2: uint8x16_t = vqtbl1q_u8(tail_tbl.0, vshrq_n_u8::<6>(raw));
+                    let t3: uint8x16_t = vqtbl4q_u8(tail_tbl, vandq_u8(raw, mask63));
+                    let tb0: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(t2, t3));
+                    let tb1: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(t2, t3));
+                    let s0: uint8x16_t = vreinterpretq_u8_u16(vzip1q_u16(t0_u16, tb0));
+                    let s1: uint8x16_t = vreinterpretq_u8_u16(vzip2q_u16(t0_u16, tb0));
+                    let s2: uint8x16_t = vreinterpretq_u8_u16(vzip1q_u16(t0_u16, tb1));
+                    let s3: uint8x16_t = vreinterpretq_u8_u16(vzip2q_u16(t0_u16, tb1));
+                    let d: *mut u8 = dst.add(out_len);
+                    if w == 3 {
+                        vst3q_u8(d, uint8x16x3_t(va0, va1, s0));
+                        vst3q_u8(d.add(48), uint8x16x3_t(va0, va1, s1));
+                        vst3q_u8(d.add(96), uint8x16x3_t(va0, va1, s2));
+                        vst3q_u8(d.add(144), uint8x16x3_t(va0, va1, s3));
+                        out_len += 192;
+                    } else if w == 2 {
+                        vst2q_u8(d, uint8x16x2_t(va0, s0));
+                        vst2q_u8(d.add(32), uint8x16x2_t(va0, s1));
+                        vst2q_u8(d.add(64), uint8x16x2_t(va0, s2));
+                        vst2q_u8(d.add(96), uint8x16x2_t(va0, s3));
+                        out_len += 128;
+                    } else {
+                        vst4q_u8(d, uint8x16x4_t(va0, va1, va2, s0));
+                        vst4q_u8(d.add(64), uint8x16x4_t(va0, va1, va2, s1));
+                        vst4q_u8(d.add(128), uint8x16x4_t(va0, va1, va2, s2));
+                        vst4q_u8(d.add(192), uint8x16x4_t(va0, va1, va2, s3));
+                        out_len += 256;
+                    }
+                    i += 16;
+                }
+            } else {
+                let is_b_ptr: *const u8 = cache.dual_prefix_enc_is_b.as_ptr();
+                let is_b_tbl: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(is_b_ptr),
+                    vld1q_u8(is_b_ptr.add(16)),
+                    vld1q_u8(is_b_ptr.add(32)),
+                    vld1q_u8(is_b_ptr.add(48)),
+                );
+                let pb: [u8; 4] = cache.dual_prefix_b;
+                let vb0: uint8x16_t = vdupq_n_u8(pb[0]);
+                let vb1: uint8x16_t = vdupq_n_u8(pb[1]);
+                let vb2: uint8x16_t = vdupq_n_u8(pb[2]);
+                let z_u16: uint16x8_t = vreinterpretq_u16_u8(vdupq_n_u8(0));
+                while i + 16 <= in_len {
+                    let raw: uint8x16_t = vld1q_u8(in_ptr.add(i));
+                    let hi2: uint8x16_t = vshrq_n_u8::<6>(raw);
+                    let lo6: uint8x16_t = vandq_u8(raw, mask63);
+                    let t2: uint8x16_t = vqtbl1q_u8(tail_tbl.0, hi2);
+                    let t3: uint8x16_t = vqtbl4q_u8(tail_tbl, lo6);
+                    let b2: uint8x16_t = vqtbl1q_u8(is_b_tbl.0, hi2);
+                    let b3: uint8x16_t = vqtbl4q_u8(is_b_tbl, lo6);
+                    let tb0: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(t2, t3));
+                    let tb1: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(t2, t3));
+                    let s0: uint8x16_t = vreinterpretq_u8_u16(vzip1q_u16(t0_u16, tb0));
+                    let s1: uint8x16_t = vreinterpretq_u8_u16(vzip2q_u16(t0_u16, tb0));
+                    let s2: uint8x16_t = vreinterpretq_u8_u16(vzip1q_u16(t0_u16, tb1));
+                    let s3: uint8x16_t = vreinterpretq_u8_u16(vzip2q_u16(t0_u16, tb1));
+                    let mb0: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(b2, b3));
+                    let mb1: uint16x8_t = vreinterpretq_u16_u8(vzip2q_u8(b2, b3));
+                    let m0: uint8x16_t = vreinterpretq_u8_u16(vzip1q_u16(z_u16, mb0));
+                    let m1: uint8x16_t = vreinterpretq_u8_u16(vzip2q_u16(z_u16, mb0));
+                    let m2: uint8x16_t = vreinterpretq_u8_u16(vzip1q_u16(z_u16, mb1));
+                    let m3: uint8x16_t = vreinterpretq_u8_u16(vzip2q_u16(z_u16, mb1));
+                    let d: *mut u8 = dst.add(out_len);
+                    if w == 3 {
+                        vst3q_u8(
+                            d,
+                            uint8x16x3_t(vbslq_u8(m0, vb0, va0), vbslq_u8(m0, vb1, va1), s0),
+                        );
+                        vst3q_u8(
+                            d.add(48),
+                            uint8x16x3_t(vbslq_u8(m1, vb0, va0), vbslq_u8(m1, vb1, va1), s1),
+                        );
+                        vst3q_u8(
+                            d.add(96),
+                            uint8x16x3_t(vbslq_u8(m2, vb0, va0), vbslq_u8(m2, vb1, va1), s2),
+                        );
+                        vst3q_u8(
+                            d.add(144),
+                            uint8x16x3_t(vbslq_u8(m3, vb0, va0), vbslq_u8(m3, vb1, va1), s3),
+                        );
+                        out_len += 192;
+                    } else if w == 2 {
+                        vst2q_u8(d, uint8x16x2_t(vbslq_u8(m0, vb0, va0), s0));
+                        vst2q_u8(d.add(32), uint8x16x2_t(vbslq_u8(m1, vb0, va0), s1));
+                        vst2q_u8(d.add(64), uint8x16x2_t(vbslq_u8(m2, vb0, va0), s2));
+                        vst2q_u8(d.add(96), uint8x16x2_t(vbslq_u8(m3, vb0, va0), s3));
+                        out_len += 128;
+                    } else {
+                        vst4q_u8(
+                            d,
+                            uint8x16x4_t(
+                                vbslq_u8(m0, vb0, va0),
+                                vbslq_u8(m0, vb1, va1),
+                                vbslq_u8(m0, vb2, va2),
+                                s0,
+                            ),
+                        );
+                        vst4q_u8(
+                            d.add(64),
+                            uint8x16x4_t(
+                                vbslq_u8(m1, vb0, va0),
+                                vbslq_u8(m1, vb1, va1),
+                                vbslq_u8(m1, vb2, va2),
+                                s1,
+                            ),
+                        );
+                        vst4q_u8(
+                            d.add(128),
+                            uint8x16x4_t(
+                                vbslq_u8(m2, vb0, va0),
+                                vbslq_u8(m2, vb1, va1),
+                                vbslq_u8(m2, vb2, va2),
+                                s2,
+                            ),
+                        );
+                        vst4q_u8(
+                            d.add(192),
+                            uint8x16x4_t(
+                                vbslq_u8(m3, vb0, va0),
+                                vbslq_u8(m3, vb1, va1),
+                                vbslq_u8(m3, vb2, va2),
+                                s3,
+                            ),
+                        );
+                        out_len += 256;
+                    }
+                    i += 16;
+                }
+            }
+            (i, out_len)
+        }
+    }
+
     /// Encodes input string using specified character set directly into a reusable output buffer.
     ///
     /// Clears `out` and reuses its capacity to avoid per-call heap allocations.
@@ -913,8 +1091,16 @@ impl Encode {
                 let ulen: usize = cache.uniform_char_len as usize;
                 if ulen != 0 {
                     let enc_lut: &[[u8; 16]; DECODE_LUT_LEN] = &cache.uniform_enc_lut;
+                    let mut i: usize = 0;
+                    #[cfg(target_arch = "aarch64")]
+                    if in_len >= 16 && (cache.uniform_single_prefix || cache.uniform_dual_prefix) {
+                        let (done_in, done_out): (usize, usize) = unsafe {
+                            Self::encode_unicode_prefix_neon(cache, in_ptr, in_len, dst, ulen)
+                        };
+                        i = done_in;
+                        out_len = done_out;
+                    }
                     if ulen == 2 {
-                        let mut i: usize = 0;
                         while i + 4 <= in_len {
                             unsafe {
                                 let d: *mut u64 = dst.add(out_len).cast::<u64>();
@@ -960,7 +1146,6 @@ impl Encode {
                         }
                     } else {
                         let stride: usize = ulen * 4;
-                        let mut i: usize = 0;
                         while i + 4 <= in_len {
                             unsafe {
                                 let d0: *mut u8 = dst.add(out_len);
@@ -1004,17 +1189,53 @@ impl Encode {
                         }
                     }
                 } else {
-                    for &byte in input {
-                        let i2: usize = (byte >> 6) as usize;
-                        let i3: usize = (byte & SIX_BIT_MASK) as usize;
-                        let pl: usize = cache.prefix_lens[i2];
-                        let l3: usize = cache.utf8_lens[i3] as usize;
+                    let enc_lut: &[[u8; 16]; DECODE_LUT_LEN] = &cache.uniform_enc_lut;
+                    let lens: &[u8; DECODE_LUT_LEN] = &cache.mixed_enc_lens;
+                    let mut i: usize = 0;
+                    while i + 4 <= in_len {
                         unsafe {
-                            copy_nonoverlapping(cache.prefixes[i2].as_ptr(), dst.add(out_len), 16);
-                            out_len += pl;
-                            copy_nonoverlapping(cache.utf8_bufs[i3].as_ptr(), dst.add(out_len), 4);
-                            out_len += l3;
+                            let b0: usize = *in_ptr.add(i) as usize;
+                            let b1: usize = *in_ptr.add(i + 1) as usize;
+                            let b2: usize = *in_ptr.add(i + 2) as usize;
+                            let b3: usize = *in_ptr.add(i + 3) as usize;
+                            copy_nonoverlapping(
+                                enc_lut.get_unchecked(b0).as_ptr(),
+                                dst.add(out_len),
+                                16,
+                            );
+                            out_len += *lens.get_unchecked(b0) as usize;
+                            copy_nonoverlapping(
+                                enc_lut.get_unchecked(b1).as_ptr(),
+                                dst.add(out_len),
+                                16,
+                            );
+                            out_len += *lens.get_unchecked(b1) as usize;
+                            copy_nonoverlapping(
+                                enc_lut.get_unchecked(b2).as_ptr(),
+                                dst.add(out_len),
+                                16,
+                            );
+                            out_len += *lens.get_unchecked(b2) as usize;
+                            copy_nonoverlapping(
+                                enc_lut.get_unchecked(b3).as_ptr(),
+                                dst.add(out_len),
+                                16,
+                            );
+                            out_len += *lens.get_unchecked(b3) as usize;
                         }
+                        i += 4;
+                    }
+                    while i < in_len {
+                        unsafe {
+                            let b: usize = *in_ptr.add(i) as usize;
+                            copy_nonoverlapping(
+                                enc_lut.get_unchecked(b).as_ptr(),
+                                dst.add(out_len),
+                                16,
+                            );
+                            out_len += *lens.get_unchecked(b) as usize;
+                        }
+                        i += 1;
                     }
                 }
                 unsafe {

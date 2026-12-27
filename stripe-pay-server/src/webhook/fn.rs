@@ -2494,7 +2494,158 @@ unsafe fn load_blk0_two_parts_be_aarch64(
     }
 }
 
-/// Verifies four canonical `(ts_digits_ptr, payload, sig_hex)` webhooks simultaneously via 4-way ARMv8 SHA-2.
+/// Produces the next 64-byte big-endian SHA-256 block words for one active [`WebhookSha256Slot`].
+///
+/// Advances `slot.stage` and `slot.blk_idx`, resetting `*state = out_st` when transitioning to the outer HMAC block.
+///
+/// # Arguments
+///
+/// - `&mut WebhookSha256Slot` - Active slot descriptor updated in place.
+/// - `&mut (uint32x4_t, uint32x4_t)` - Lane SHA-256 state `(abcd, efgh)` updated on outer transition.
+/// - `(uint32x4_t, uint32x4_t)` - Hoisted outer HMAC midstate.
+/// - `(uint8x16_t, uint8x16_t)` - Hoisted `(m0_idx, m0_dot)` block-0 shuffle constants.
+///
+/// # Returns
+///
+/// - `[uint32x4_t; 4]` - Next 16-word big-endian SHA-256 block for this lane.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn webhook_slot_next_words_aarch64(
+    slot: &mut WebhookSha256Slot,
+    state: &mut (uint32x4_t, uint32x4_t),
+    out_st: (uint32x4_t, uint32x4_t),
+    blk0_consts: (uint8x16_t, uint8x16_t),
+) -> [uint32x4_t; 4] {
+    let WebhookSha256Slot {
+        ts_ptr,
+        pay_ptr,
+        pay_len,
+        blk_idx,
+        full_blocks,
+        stage,
+        ..
+    } = slot;
+    let (m0_idx, m0_dot): (uint8x16_t, uint8x16_t) = blk0_consts;
+    unsafe {
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        if *stage == 1 {
+            let cur_blk: usize = *blk_idx;
+            let full_b: usize = *full_blocks;
+            if cur_blk < full_b {
+                *blk_idx = cur_blk + 1;
+                if cur_blk == 0 {
+                    return load_blk0_two_parts_be_aarch64(*ts_ptr, *pay_ptr, m0_idx, m0_dot);
+                }
+                let off: usize = 53 + (cur_blk - 1) * 64;
+                return load_sha256_words_aarch64((*pay_ptr).add(off));
+            }
+            let total: usize = 11 + *pay_len;
+            let rem: usize = total & 63;
+            let bits: u64 = ((64 + total) as u64) * 8;
+            if rem == 0 {
+                *stage = 3;
+                let pad0: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+                let len_v: uint32x4_t = vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                    bits.rotate_right(32),
+                    vdupq_n_u64(0),
+                ));
+                return [pad0, zero, zero, len_v];
+            }
+            if full_b > 0 && rem < 56 {
+                *stage = 3;
+                let off: usize = 53 + (full_b - 1) * 64;
+                return load_tail_be_aarch64(*pay_ptr, *pay_len, off, rem, total);
+            }
+            let mut buf: [u8; 64] = [0u8; 64];
+            let bp: *mut u8 = buf.as_mut_ptr();
+            if full_b == 0 {
+                let px: *const u8 = *ts_ptr;
+                write_unaligned(bp.cast::<u64>(), read_unaligned(px.cast::<u64>()));
+                write_unaligned(
+                    bp.add(8).cast::<u16>(),
+                    read_unaligned(px.add(8).cast::<u16>()),
+                );
+                *bp.add(10) = SIGNED_PAYLOAD_DOT;
+                copy_short_le64(*pay_ptr, bp.add(11), *pay_len);
+            } else {
+                let off: usize = 53 + (full_b - 1) * 64;
+                copy_short_le64((*pay_ptr).add(off), bp, rem);
+            }
+            *bp.add(rem) = 0x80;
+            if rem < 56 {
+                write_unaligned(bp.add(56).cast::<u64>(), bits.to_be());
+                *stage = 3;
+            } else {
+                *stage = 2;
+            }
+            return load_sha256_words_aarch64(bp);
+        }
+        if *stage == 2 {
+            *stage = 3;
+            let total: usize = 11 + *pay_len;
+            let bits: u64 = ((64 + total) as u64) * 8;
+            let len_v: uint32x4_t =
+                vreinterpretq_u32_u64(vsetq_lane_u64::<1>(bits.rotate_right(32), vdupq_n_u64(0)));
+            return [zero, zero, zero, len_v];
+        }
+        if *stage == 3 {
+            let inner_res: (uint32x4_t, uint32x4_t) = *state;
+            *state = out_st;
+            *stage = 4;
+            let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+            let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+            return [inner_res.0, inner_res.1, pad2, pad3];
+        }
+        [zero; 4]
+    }
+}
+
+/// Steps four interleaved SHA-256 lanes one 64-byte block forward in place on `aarch64`.
+///
+/// # Arguments
+///
+/// - `&mut [(uint32x4_t, uint32x4_t); 4]` - Four `(abcd, efgh)` state pairs updated in place.
+/// - `[[uint32x4_t; 4]; 4]` - Four 16-word big-endian message blocks.
+/// - `*const u32` - Pointer to `SHA256_K`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(all(target_feature = "sha2", not(debug_assertions)), inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[cfg_attr(any(not(target_feature = "sha2"), debug_assertions), inline)]
+pub(crate) unsafe fn sha256_step_quad_aarch64(
+    states: &mut [(uint32x4_t, uint32x4_t); 4],
+    words: [[uint32x4_t; 4]; 4],
+    k_ptr: *const u32,
+) {
+    unsafe {
+        sha256_block_quad_distinct_regs_aarch64(states, words, k_ptr);
+    }
+}
+
+/// Steps one SHA-256 lane one 64-byte block forward in place on `aarch64`.
+///
+/// # Arguments
+///
+/// - `&mut (uint32x4_t, uint32x4_t)` - Single `(abcd, efgh)` state pair updated in place.
+/// - `[uint32x4_t; 4]` - 16-word big-endian message block.
+/// - `*const u32` - Pointer to `SHA256_K`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(all(target_feature = "sha2", not(debug_assertions)), inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[cfg_attr(any(not(target_feature = "sha2"), debug_assertions), inline)]
+pub(crate) unsafe fn sha256_step_single_aarch64(
+    state: &mut (uint32x4_t, uint32x4_t),
+    words: [uint32x4_t; 4],
+    k_ptr: *const u32,
+) {
+    unsafe {
+        *state = sha256_block_regs_aarch64(
+            state.0, state.1, words[0], words[1], words[2], words[3], k_ptr,
+        );
+    }
+}
+
+/// Verifies four uniform-block (`b0 == b1 == b2 == b3` and `rem < 56`) canonical webhooks via 4-way ARMv8 SHA-2.
 ///
 /// Uses hoisted key midstates, zero-copy pure-NEON `blk0` and tail construction without stack staging,
 /// shared-schedule empty-padding compression, and 4-way shared-padding outer compression with `vpmaxq_u8` verification.
@@ -2506,7 +2657,7 @@ unsafe fn load_blk0_two_parts_be_aarch64(
 /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(hex_lut, mask_0f, m0_idx, m0_dot)` vectors.
 /// - `*const u32` - Hoisted pointer to `SHA256_K`.
 /// - `[*const u8; 4]` - Four pointers to 10-byte ASCII timestamp digits inside canonical headers.
-/// - `[&[u8]; 4]` - Four webhook payload byte slices.
+/// - `[&[u8]; 4]` - Four webhook payload byte slices with identical full-block count and `rem < 56`.
 /// - `[&[u8; DIGEST_HEX_CHARS]; 4]` - Four candidate 64-byte lowercase hex signatures.
 ///
 /// # Returns
@@ -2531,14 +2682,13 @@ pub(crate) unsafe fn hmac_sha256_two_parts_verify_4_aarch64_hoisted(
         let t1: usize = 11 + payloads[1].len();
         let t2: usize = 11 + payloads[2].len();
         let t3: usize = 11 + payloads[3].len();
-        let b0: usize = t0 >> 6;
-        let b1: usize = t1 >> 6;
-        let b2: usize = t2 >> 6;
-        let b3: usize = t3 >> 6;
-        let common: usize = b0.min(b1).min(b2).min(b3);
-        let mut states: [(uint32x4_t, uint32x4_t); 4] = [in_st; 4];
-        if common > 0 {
-            states = sha256_block_quad_shared_regs_aarch64(
+        let common: usize = t0 >> 6;
+        let r0: usize = t0 & 63;
+        let r1: usize = t1 & 63;
+        let r2: usize = t2 & 63;
+        let r3: usize = t3 & 63;
+        let mut states: [(uint32x4_t, uint32x4_t); 4] = if common > 0 {
+            let mut st: [(uint32x4_t, uint32x4_t); 4] = sha256_block_quad_shared_regs_aarch64(
                 in_st,
                 [
                     load_blk0_two_parts_be_aarch64(
@@ -2572,7 +2722,7 @@ pub(crate) unsafe fn hmac_sha256_two_parts_verify_4_aarch64_hoisted(
             while idx < common {
                 let off: usize = 53 + (idx - 1) * 64;
                 sha256_block_quad_distinct_regs_aarch64(
-                    &mut states,
+                    &mut st,
                     [
                         load_sha256_words_aarch64(payloads[0].as_ptr().add(off)),
                         load_sha256_words_aarch64(payloads[1].as_ptr().add(off)),
@@ -2583,144 +2733,168 @@ pub(crate) unsafe fn hmac_sha256_two_parts_verify_4_aarch64_hoisted(
                 );
                 idx += 1;
             }
-        }
-        let r0: usize = t0 & 63;
-        let r1: usize = t1 & 63;
-        let r2: usize = t2 & 63;
-        let r3: usize = t3 & 63;
-        if ((b0 == common) & (b1 == common) & (b2 == common) & (b3 == common))
-            && (r0.max(r1).max(r2.max(r3)) < 56)
-        {
-            if common > 0 {
-                if ((r0 | r1) | (r2 | r3)) == 0 {
-                    let zero: uint32x4_t = vdupq_n_u32(0);
-                    let pad0: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
-                    let bits: u64 = ((64 + t0) as u64) * 8;
-                    let len_v: uint32x4_t = vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
-                        bits.rotate_right(32),
-                        vdupq_n_u64(0),
-                    ));
-                    sha256_block_quad_shared_msg_aarch64(
-                        &mut states,
-                        [pad0, zero, zero, len_v],
-                        k_ptr,
-                    );
-                } else {
-                    let off: usize = 53 + (common - 1) * 64;
+            if ((r0 | r1) | (r2 | r3)) == 0 {
+                let zero: uint32x4_t = vdupq_n_u32(0);
+                let pad0: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+                let bits: u64 = ((64 + t0) as u64) * 8;
+                let len_v: uint32x4_t = vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                    bits.rotate_right(32),
+                    vdupq_n_u64(0),
+                ));
+                sha256_block_quad_shared_msg_aarch64(&mut st, [pad0, zero, zero, len_v], k_ptr);
+            } else {
+                let off: usize = 53 + (common - 1) * 64;
+                if r0 < 56 {
                     let tail_words: [[uint32x4_t; 4]; 4] = [
                         load_tail_be_aarch64(payloads[0].as_ptr(), payloads[0].len(), off, r0, t0),
                         load_tail_be_aarch64(payloads[1].as_ptr(), payloads[1].len(), off, r1, t1),
                         load_tail_be_aarch64(payloads[2].as_ptr(), payloads[2].len(), off, r2, t2),
                         load_tail_be_aarch64(payloads[3].as_ptr(), payloads[3].len(), off, r3, t3),
                     ];
-                    sha256_block_quad_distinct_regs_aarch64(&mut states, tail_words, k_ptr);
+                    sha256_block_quad_distinct_regs_aarch64(&mut st, tail_words, k_ptr);
+                } else {
+                    let mut bufs: [[u8; 64]; 4] = [[0u8; 64]; 4];
+                    let rems: [usize; 4] = [r0, r1, r2, r3];
+                    let totals: [usize; 4] = [t0, t1, t2, t3];
+                    let mut l: usize = 0;
+                    while l < 4 {
+                        copy_short_le64(
+                            payloads[l].as_ptr().add(off),
+                            bufs[l].as_mut_ptr(),
+                            rems[l],
+                        );
+                        bufs[l][rems[l]] = 0x80;
+                        l += 1;
+                    }
+                    let tail1: [[uint32x4_t; 4]; 4] = [
+                        load_sha256_words_aarch64(bufs[0].as_ptr()),
+                        load_sha256_words_aarch64(bufs[1].as_ptr()),
+                        load_sha256_words_aarch64(bufs[2].as_ptr()),
+                        load_sha256_words_aarch64(bufs[3].as_ptr()),
+                    ];
+                    sha256_block_quad_distinct_regs_aarch64(&mut st, tail1, k_ptr);
+                    let zero: uint32x4_t = vdupq_n_u32(0);
+                    let zero64: uint64x2_t = vdupq_n_u64(0);
+                    let tail2: [[uint32x4_t; 4]; 4] = [
+                        [
+                            zero,
+                            zero,
+                            zero,
+                            vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                                (((64 + totals[0]) as u64) * 8).rotate_right(32),
+                                zero64,
+                            )),
+                        ],
+                        [
+                            zero,
+                            zero,
+                            zero,
+                            vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                                (((64 + totals[1]) as u64) * 8).rotate_right(32),
+                                zero64,
+                            )),
+                        ],
+                        [
+                            zero,
+                            zero,
+                            zero,
+                            vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                                (((64 + totals[2]) as u64) * 8).rotate_right(32),
+                                zero64,
+                            )),
+                        ],
+                        [
+                            zero,
+                            zero,
+                            zero,
+                            vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                                (((64 + totals[3]) as u64) * 8).rotate_right(32),
+                                zero64,
+                            )),
+                        ],
+                    ];
+                    sha256_block_quad_distinct_regs_aarch64(&mut st, tail2, k_ptr);
                 }
-            } else {
-                let mut bufs: [[u8; 64]; 4] = [[0u8; 64]; 4];
-                let totals: [usize; 4] = [t0, t1, t2, t3];
-                let rems: [usize; 4] = [r0, r1, r2, r3];
-                let mut l: usize = 0;
-                while l < 4 {
-                    let dst_b: *mut u8 = bufs[l].as_mut_ptr();
-                    let px: *const u8 = ts_ptrs[l];
-                    write_unaligned(dst_b.cast::<u64>(), read_unaligned(px.cast::<u64>()));
-                    write_unaligned(
-                        dst_b.add(8).cast::<u16>(),
-                        read_unaligned(px.add(8).cast::<u16>()),
-                    );
-                    *dst_b.add(10) = SIGNED_PAYLOAD_DOT;
-                    copy_short_le64(payloads[l].as_ptr(), dst_b.add(11), payloads[l].len());
-                    *dst_b.add(rems[l]) = 0x80;
-                    let bits: u64 = ((64 + totals[l]) as u64) * 8;
-                    write_unaligned(dst_b.add(56).cast::<u64>(), bits.to_be());
-                    l += 1;
-                }
-                let tail_words: [[uint32x4_t; 4]; 4] = [
-                    load_sha256_words_aarch64(bufs[0].as_ptr()),
-                    load_sha256_words_aarch64(bufs[1].as_ptr()),
-                    load_sha256_words_aarch64(bufs[2].as_ptr()),
-                    load_sha256_words_aarch64(bufs[3].as_ptr()),
-                ];
-                states = sha256_block_quad_shared_regs_aarch64(in_st, tail_words, k_ptr);
             }
+            st
         } else {
+            let mut bufs: [[u8; 64]; 4] = [[0u8; 64]; 4];
             let totals: [usize; 4] = [t0, t1, t2, t3];
+            let rems: [usize; 4] = [r0, r1, r2, r3];
             let mut l: usize = 0;
             while l < 4 {
-                let mut abcd: uint32x4_t = states[l].0;
-                let mut efgh: uint32x4_t = states[l].1;
-                let mut buf: [u8; 64] = [0u8; 64];
-                let tail_len: usize = if common == 0 {
-                    if totals[l] >= 64 {
-                        let px: *const u8 = ts_ptrs[l];
-                        write_unaligned(
-                            buf.as_mut_ptr().cast::<u64>(),
-                            read_unaligned(px.cast::<u64>()),
-                        );
-                        write_unaligned(
-                            buf.as_mut_ptr().add(8).cast::<u16>(),
-                            read_unaligned(px.add(8).cast::<u16>()),
-                        );
-                        buf[10] = SIGNED_PAYLOAD_DOT;
-                        copy_short_le64(payloads[l].as_ptr(), buf.as_mut_ptr().add(11), 53);
-                        (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), k_ptr);
-                        let (chunks, tail): (&[[u8; 64]], &[u8]) =
-                            payloads[l][53..].as_chunks::<64>();
-                        for ch in chunks {
-                            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, ch.as_ptr(), k_ptr);
-                        }
-                        buf = [0u8; 64];
-                        copy_short_le64(tail.as_ptr(), buf.as_mut_ptr(), tail.len());
-                        tail.len()
-                    } else {
-                        let px: *const u8 = ts_ptrs[l];
-                        write_unaligned(
-                            buf.as_mut_ptr().cast::<u64>(),
-                            read_unaligned(px.cast::<u64>()),
-                        );
-                        write_unaligned(
-                            buf.as_mut_ptr().add(8).cast::<u16>(),
-                            read_unaligned(px.add(8).cast::<u16>()),
-                        );
-                        buf[10] = SIGNED_PAYLOAD_DOT;
-                        copy_short_le64(
-                            payloads[l].as_ptr(),
-                            buf.as_mut_ptr().add(11),
-                            payloads[l].len(),
-                        );
-                        totals[l]
-                    }
-                } else {
-                    let off: usize = 53 + (common - 1) * 64;
-                    let (chunks, tail): (&[[u8; 64]], &[u8]) = payloads[l][off..].as_chunks::<64>();
-                    for ch in chunks {
-                        (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, ch.as_ptr(), k_ptr);
-                    }
-                    copy_short_le64(tail.as_ptr(), buf.as_mut_ptr(), tail.len());
-                    tail.len()
-                };
-                buf[tail_len] = 0x80;
-                let bits: u64 = ((64 + totals[l]) as u64) * 8;
-                if tail_len >= 56 {
-                    (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), k_ptr);
-                    let zero: uint32x4_t = vdupq_n_u32(0);
-                    let p3: uint32x4_t = vsetq_lane_u32(
-                        bits as u32,
-                        vsetq_lane_u32((bits >> 32) as u32, zero, 2),
-                        3,
-                    );
-                    (abcd, efgh) =
-                        sha256_block_regs_aarch64(abcd, efgh, zero, zero, zero, p3, k_ptr);
-                } else {
-                    write_unaligned(buf.as_mut_ptr().add(56).cast::<u64>(), bits.to_be());
-                    (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), k_ptr);
+                let dst_b: *mut u8 = bufs[l].as_mut_ptr();
+                let px: *const u8 = ts_ptrs[l];
+                write_unaligned(dst_b.cast::<u64>(), read_unaligned(px.cast::<u64>()));
+                write_unaligned(
+                    dst_b.add(8).cast::<u16>(),
+                    read_unaligned(px.add(8).cast::<u16>()),
+                );
+                *dst_b.add(10) = SIGNED_PAYLOAD_DOT;
+                copy_short_le64(payloads[l].as_ptr(), dst_b.add(11), payloads[l].len());
+                *dst_b.add(rems[l]) = 0x80;
+                if r0 < 56 {
+                    let bits: u64 = ((64 + totals[l]) as u64) * 8;
+                    write_unaligned(dst_b.add(56).cast::<u64>(), bits.to_be());
                 }
-                states[l] = (abcd, efgh);
                 l += 1;
             }
-        }
+            let tail_words: [[uint32x4_t; 4]; 4] = [
+                load_sha256_words_aarch64(bufs[0].as_ptr()),
+                load_sha256_words_aarch64(bufs[1].as_ptr()),
+                load_sha256_words_aarch64(bufs[2].as_ptr()),
+                load_sha256_words_aarch64(bufs[3].as_ptr()),
+            ];
+            let mut st: [(uint32x4_t, uint32x4_t); 4] =
+                sha256_block_quad_shared_regs_aarch64(in_st, tail_words, k_ptr);
+            if r0 >= 56 {
+                let zero: uint32x4_t = vdupq_n_u32(0);
+                let zero64: uint64x2_t = vdupq_n_u64(0);
+                let tail2: [[uint32x4_t; 4]; 4] = [
+                    [
+                        zero,
+                        zero,
+                        zero,
+                        vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                            (((64 + totals[0]) as u64) * 8).rotate_right(32),
+                            zero64,
+                        )),
+                    ],
+                    [
+                        zero,
+                        zero,
+                        zero,
+                        vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                            (((64 + totals[1]) as u64) * 8).rotate_right(32),
+                            zero64,
+                        )),
+                    ],
+                    [
+                        zero,
+                        zero,
+                        zero,
+                        vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                            (((64 + totals[2]) as u64) * 8).rotate_right(32),
+                            zero64,
+                        )),
+                    ],
+                    [
+                        zero,
+                        zero,
+                        zero,
+                        vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                            (((64 + totals[3]) as u64) * 8).rotate_right(32),
+                            zero64,
+                        )),
+                    ],
+                ];
+                sha256_block_quad_distinct_regs_aarch64(&mut st, tail2, k_ptr);
+            }
+            st
+        };
         let outer_states: [(uint32x4_t, uint32x4_t); 4] =
             sha256_block_quad_outer_aarch64(out_st, states, k_ptr);
+        let _: &mut [(uint32x4_t, uint32x4_t); 4] = &mut states;
         let d0: uint8x16_t = verify_regs_hex_diff_aarch64(
             outer_states[0].0,
             outer_states[0].1,
@@ -2818,7 +2992,7 @@ unsafe fn verify_regs_hex_diff_aarch64(
 /// - `bool` - `true` iff all 64 hex ASCII bytes match in constant time.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
-unsafe fn verify_regs_hex_eq_aarch64(
+pub(crate) unsafe fn verify_regs_hex_eq_aarch64(
     abcd: uint32x4_t,
     efgh: uint32x4_t,
     sig_bytes: &[u8; DIGEST_HEX_CHARS],

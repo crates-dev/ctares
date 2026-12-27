@@ -359,6 +359,7 @@ impl<'a> Charset<'a> {
         let ulen: u8 = if uniform { first_len } else { 0 };
         cache.uniform_char_len = ulen;
         cache.uniform_single_prefix = false;
+        cache.uniform_dual_prefix = false;
         if ulen != 0 {
             let w: usize = ulen as usize;
             let pl: usize = w * 3;
@@ -386,11 +387,51 @@ impl<'a> Charset<'a> {
                 cache.single_prefix_tail_lut = [INVALID_DECODE_VAL; CHARSET_LEN];
                 let mut sym: usize = 0;
                 while sym < CHARSET_LEN {
-                    let tail_b: usize = (cache.utf8_bufs[sym][pre_len] & SIX_BIT_MASK) as usize;
+                    let tail_byte: u8 = cache.utf8_bufs[sym][pre_len];
+                    cache.single_prefix_enc_tail[sym] = tail_byte;
+                    let tail_b: usize = (tail_byte & SIX_BIT_MASK) as usize;
                     cache.single_prefix_tail_lut[tail_b] = sym as u8;
                     sym += 1;
                 }
             } else {
+                let mut found_b: bool = false;
+                let mut p_b: [u8; 4] = [0u8; 4];
+                let mut dual_pre: bool = true;
+                let mut ds: usize = 1;
+                while ds < CHARSET_LEN {
+                    let cur: [u8; 4] = cache.utf8_bufs[ds];
+                    if cur[..pre_len] != p_ref[..pre_len] {
+                        if !found_b {
+                            p_b = cur;
+                            found_b = true;
+                        } else if cur[..pre_len] != p_b[..pre_len] {
+                            dual_pre = false;
+                            break;
+                        }
+                    }
+                    ds += 1;
+                }
+                if dual_pre {
+                    cache.uniform_dual_prefix = true;
+                    cache.dual_prefix_b = p_b;
+                    cache.dual_prefix_tail_lut_a = [INVALID_DECODE_VAL; CHARSET_LEN];
+                    cache.dual_prefix_tail_lut_b = [INVALID_DECODE_VAL; CHARSET_LEN];
+                    let mut sym: usize = 0;
+                    while sym < CHARSET_LEN {
+                        let ub: [u8; 4] = cache.utf8_bufs[sym];
+                        let tail_byte: u8 = ub[pre_len];
+                        cache.single_prefix_enc_tail[sym] = tail_byte;
+                        let tail_b: usize = (tail_byte & SIX_BIT_MASK) as usize;
+                        if ub[..pre_len] == p_ref[..pre_len] {
+                            cache.dual_prefix_tail_lut_a[tail_b] = sym as u8;
+                            cache.dual_prefix_enc_is_b[sym] = 0;
+                        } else {
+                            cache.dual_prefix_tail_lut_b[tail_b] = sym as u8;
+                            cache.dual_prefix_enc_is_b[sym] = 0xFF;
+                        }
+                        sym += 1;
+                    }
+                }
                 cache.raw_decode_table = [(0u32, UNICODE_EMPTY_SLOT); UNICODE_HASH_SLOTS];
                 let mut sym: usize = 0;
                 while sym < CHARSET_LEN {
@@ -417,6 +458,27 @@ impl<'a> Charset<'a> {
                     }
                     sym += 1;
                 }
+            }
+        } else {
+            cache.mixed_ascii_lut = [INVALID_DECODE_VAL; 128];
+            let mut sym: usize = 0;
+            while sym < CHARSET_LEN {
+                if cache.utf8_lens[sym] == 1 {
+                    cache.mixed_ascii_lut[cache.utf8_bufs[sym][0] as usize] = sym as u8;
+                }
+                sym += 1;
+            }
+            let mut b: usize = 0;
+            while b < DECODE_LUT_LEN {
+                let p_idx: usize = b >> 6;
+                let s_idx: usize = b & (SIX_BIT_MASK as usize);
+                let pl: usize = cache.prefix_lens[p_idx];
+                let sl: usize = cache.utf8_lens[s_idx] as usize;
+                cache.uniform_enc_lut[b][..pl].copy_from_slice(&cache.prefixes[p_idx][..pl]);
+                cache.uniform_enc_lut[b][pl..pl + sl]
+                    .copy_from_slice(&cache.utf8_bufs[s_idx][..sl]);
+                cache.mixed_enc_lens[b] = (pl + sl) as u8;
+                b += 1;
             }
         }
         cache.decode_table = decode_table;

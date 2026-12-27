@@ -33,6 +33,30 @@ pub struct WebhookVerifier {
     pub(crate) outer_state: [u32; 8],
 }
 
+/// Per-lane state for the 4-slot work-stealing multi-buffer ARMv8 SHA-2 webhook verifier.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[derive(Clone, Copy)]
+pub(crate) struct WebhookSha256Slot {
+    /// Output index in the batch destination slice.
+    pub(crate) item_idx: usize,
+    /// Parsed Unix timestamp in seconds.
+    pub(crate) ts: i64,
+    /// Pointer to 10 ASCII timestamp digits inside the canonical header.
+    pub(crate) ts_ptr: *const u8,
+    /// Pointer to raw webhook payload bytes.
+    pub(crate) pay_ptr: *const u8,
+    /// Byte length of the raw webhook payload.
+    pub(crate) pay_len: usize,
+    /// Pointer to the 64-byte candidate lowercase hexadecimal signature.
+    pub(crate) sig: *const [u8; DIGEST_HEX_CHARS],
+    /// Next 64-byte inner block index to compress.
+    pub(crate) blk_idx: usize,
+    /// Number of full 64-byte inner blocks (`(11 + pay_len) >> 6`).
+    pub(crate) full_blocks: usize,
+    /// Pipeline stage (`0` inactive, `1` inner/tail, `2` extra length pad, `3` outer, `4` ready).
+    pub(crate) stage: u8,
+}
+
 /// Thread-local cache holding precomputed HMAC-SHA256 midstates and formatted timestamp prefix.
 pub(crate) struct WebhookHmacCache {
     /// Inline secret bytes cache for secrets up to `INLINE_SECRET_CAP` bytes.

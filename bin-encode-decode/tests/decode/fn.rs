@@ -603,3 +603,106 @@ fn test_unicode_uniform_single_prefix_and_multipage_r67() {
         assert_eq!(dec, "");
     }
 }
+
+#[test]
+fn test_unicode_dual_prefix_triple_prefix_and_mixed_r69() {
+    let cs_2b_dual: String = (0u32..64u32)
+        .map(|i: u32| char::from_u32(0x0420 + i).unwrap())
+        .collect();
+    let cs_3b_dual_same0: String = (0u32..64u32)
+        .map(|i: u32| char::from_u32(0x4E20 + i).unwrap())
+        .collect();
+    let cs_3b_dual_diff0: String = (0u32..64u32)
+        .map(|i: u32| char::from_u32(0x4FE0 + i).unwrap())
+        .collect();
+    let cs_4b_dual: String = (0u32..64u32)
+        .map(|i: u32| char::from_u32(0x1F620 + i).unwrap())
+        .collect();
+    let mut cs_3b_triple: String = String::new();
+    for i in 0u32..22u32 {
+        cs_3b_triple.push(char::from_u32(0x4E00 + i).unwrap());
+    }
+    for i in 0u32..22u32 {
+        cs_3b_triple.push(char::from_u32(0x4E40 + i).unwrap());
+    }
+    for i in 0u32..20u32 {
+        cs_3b_triple.push(char::from_u32(0x4E80 + i).unwrap());
+    }
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    let long_pay: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd";
+    for cs in [
+        &cs_2b_dual,
+        &cs_3b_dual_same0,
+        &cs_3b_dual_diff0,
+        &cs_4b_dual,
+        &cs_3b_triple,
+    ] {
+        Encode::execute_into(cs, long_pay, &mut enc).unwrap();
+        Decode::execute_into(cs, &enc, &mut dec).unwrap();
+        assert_eq!(dec, long_pay);
+        let chars: Vec<char> = cs.chars().collect();
+        let c0: char = chars[0];
+        let c4: char = chars[4];
+        let nul_quad: String = format!("{c0}{c0}{c0}{c0}");
+        let bad_quad: String = format!("{c0}{c0}{c4}{c0}");
+        let unit_len: usize = c0.len_utf8() * 4;
+        let with_nul: String = format!("{nul_quad}{}", &enc[unit_len..]);
+        Decode::execute_into(cs, &with_nul, &mut dec).unwrap();
+        assert_eq!(dec, &long_pay[1..]);
+        let with_bad: String = format!("{bad_quad}{}", &enc[unit_len..]);
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &with_bad, &mut dec);
+    }
+    let mut cs_mixed: String = String::new();
+    for i in 0u32..16u32 {
+        cs_mixed.push((b'A' + i as u8) as char);
+    }
+    for i in 0u32..16u32 {
+        cs_mixed.push(char::from_u32(0x0400 + i).unwrap());
+    }
+    for i in 0u32..16u32 {
+        cs_mixed.push(char::from_u32(0x4E00 + i).unwrap());
+    }
+    for i in 0u32..16u32 {
+        cs_mixed.push(char::from_u32(0x1F600 + i).unwrap());
+    }
+    let mixed_pay: &str = "\x01\x15\x25\x35\x41\x55\x65\x75Hello_Mixed_1234567890!";
+    Encode::execute_into(&cs_mixed, mixed_pay, &mut enc).unwrap();
+    Decode::execute_into(&cs_mixed, &enc, &mut dec).unwrap();
+    assert_eq!(dec, mixed_pay);
+    let mchars: Vec<char> = cs_mixed.chars().collect();
+    let mc0: char = mchars[0];
+    let mc4: char = mchars[4];
+    Decode::execute_into(&cs_mixed, &format!("{mc0}{mc0}{mc0}{mc0}"), &mut dec).unwrap();
+    assert_eq!(dec, "");
+    let _: Result<(), DecodeError> = Decode::execute_into(&cs_mixed, "ZZZZ", &mut dec);
+    let _: Result<(), DecodeError> =
+        Decode::execute_into(&cs_mixed, &format!("{mc0}{mc0}{mc4}{mc0}"), &mut dec);
+    let _: Result<(), DecodeError> =
+        Decode::execute_into(&cs_mixed, &format!("{mc0}{mc0}{mc0}"), &mut dec);
+    let _: Result<(), DecodeError> =
+        Decode::execute_into(&cs_mixed, &format!("{mc0}{mc0}{mc0}z"), &mut dec);
+    let _: Result<(), DecodeError> =
+        Decode::execute_into(&cs_mixed, &format!("{mc0}{mc0}{mc0}\u{0420}"), &mut dec);
+    let _: Result<(), DecodeError> =
+        Decode::execute_into(&cs_mixed, &format!("{mc0}{mc0}{mc0}\u{4E20}"), &mut dec);
+    let _: Result<(), DecodeError> =
+        Decode::execute_into(&cs_mixed, &format!("{mc0}{mc0}{mc0}\u{1F620}"), &mut dec);
+    let mut cs_mixed_wide_c2: String = String::new();
+    cs_mixed_wide_c2.push('A');
+    cs_mixed_wide_c2.push('\u{4E00}');
+    for i in 1u32..16u32 {
+        cs_mixed_wide_c2.push((b'A' + i as u8) as char);
+    }
+    for i in 0u32..16u32 {
+        cs_mixed_wide_c2.push(char::from_u32(0x0400 + i).unwrap());
+    }
+    for i in 1u32..16u32 {
+        cs_mixed_wide_c2.push(char::from_u32(0x4E00 + i).unwrap());
+    }
+    for i in 0u32..16u32 {
+        cs_mixed_wide_c2.push(char::from_u32(0x1F600 + i).unwrap());
+    }
+    let _: Result<(), DecodeError> =
+        Decode::execute_into(&cs_mixed_wide_c2, "AA\u{4E00}", &mut dec);
+}

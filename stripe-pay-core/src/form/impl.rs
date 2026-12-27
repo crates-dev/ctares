@@ -1224,10 +1224,15 @@ impl FormParams {
         let count: usize = fields.len();
         let max_len: usize = raw_len * 3;
         out.reserve(max_len);
-        let mut sorted: Vec<&FormField> = fields.iter().collect();
-        sorted.sort_unstable_by(|left: &&FormField, right: &&FormField| {
-            left.get_key().cmp(right.get_key())
-        });
+        let mut already_sorted: bool = true;
+        let mut check_i: usize = 1;
+        while check_i < count {
+            if fields[check_i - 1].get_key().as_bytes() > fields[check_i].get_key().as_bytes() {
+                already_sorted = false;
+                break;
+            }
+            check_i += 1;
+        }
         let base: *mut u8 = out.as_mut_ptr();
         let mut pos: usize = 0;
         unsafe {
@@ -1245,33 +1250,68 @@ impl FormParams {
                 vdupq_n_u8(SPACE),
                 vdupq_n_u8(PLUS_BYTE),
             );
-            let mut idx: usize = 0;
-            while idx < count {
-                if idx > 0 {
-                    *base.add(pos) = FORM_PAIR_BYTE;
-                    pos += 1;
+            if already_sorted {
+                let mut idx: usize = 0;
+                while idx < count {
+                    if idx > 0 {
+                        *base.add(pos) = FORM_PAIR_BYTE;
+                        pos += 1;
+                    }
+                    let f: &FormField = fields.get_unchecked(idx);
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    {
+                        let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                            f.get_key().as_bytes(),
+                            base.add(pos),
+                            neon_consts,
+                        );
+                        *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                        let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                            f.get_value().as_bytes(),
+                            base.add(pos + k_len + 1),
+                            neon_consts,
+                        );
+                        pos += k_len + 1 + v_len;
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                    {
+                        pos += Self::write_encoded_field_raw(f, base.add(pos));
+                    }
+                    idx += 1;
                 }
-                let f: &FormField = sorted.get_unchecked(idx);
-                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                {
-                    let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
-                        f.get_key().as_bytes(),
-                        base.add(pos),
-                        neon_consts,
-                    );
-                    *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
-                    let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
-                        f.get_value().as_bytes(),
-                        base.add(pos + k_len + 1),
-                        neon_consts,
-                    );
-                    pos += k_len + 1 + v_len;
+            } else {
+                let mut sorted: Vec<&FormField> = fields.iter().collect();
+                sorted.sort_unstable_by(|left: &&FormField, right: &&FormField| {
+                    left.get_key().cmp(right.get_key())
+                });
+                let mut idx: usize = 0;
+                while idx < count {
+                    if idx > 0 {
+                        *base.add(pos) = FORM_PAIR_BYTE;
+                        pos += 1;
+                    }
+                    let f: &FormField = sorted.get_unchecked(idx);
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    {
+                        let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                            f.get_key().as_bytes(),
+                            base.add(pos),
+                            neon_consts,
+                        );
+                        *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                        let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                            f.get_value().as_bytes(),
+                            base.add(pos + k_len + 1),
+                            neon_consts,
+                        );
+                        pos += k_len + 1 + v_len;
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                    {
+                        pos += Self::write_encoded_field_raw(f, base.add(pos));
+                    }
+                    idx += 1;
                 }
-                #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-                {
-                    pos += Self::write_encoded_field_raw(f, base.add(pos));
-                }
-                idx += 1;
             }
             out.set_len(pos);
         }

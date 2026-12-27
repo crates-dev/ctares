@@ -683,25 +683,45 @@ impl HmacSha256Key {
             }
         }
         if !overflow {
-            let mut stack_buf: [u8; 256] = [0u8; 256];
+            let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+            let base: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
             let mut off: usize = 0;
             for part in parts {
                 let n: usize = part.len();
-                stack_buf[off..off + n].copy_from_slice(part);
+                unsafe {
+                    copy_nonoverlapping(part.as_ptr(), base.add(off), n);
+                }
                 off += n;
             }
-            return self.sign(&stack_buf[..total_len]);
+            let joined: &[u8] = unsafe { slice::from_raw_parts(base.cast_const(), total_len) };
+            return self.sign(joined);
         }
         let Self {
             inner_state,
             outer_state,
         } = self;
-        let mut inner: Sha256 = Sha256::from_midstate(*inner_state, SHA256_BLOCK_LEN as u64);
-        for part in parts {
-            inner.update(part);
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            unsafe { hmac_sha256_sign_parts_aarch64(inner_state, outer_state, parts) }
         }
-        let inner_digest: [u8; SHA256_DIGEST_LEN] = inner.finalize();
-        Self::finish_outer(outer_state, &inner_digest)
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                return unsafe { hmac_sha256_sign_parts_aarch64(inner_state, outer_state, parts) };
+            }
+            let mut inner: Sha256 = Sha256::from_midstate(*inner_state, SHA256_BLOCK_LEN as u64);
+            for part in parts {
+                inner.update(part);
+            }
+            let inner_digest: [u8; SHA256_DIGEST_LEN] = inner.finalize();
+            Self::finish_outer(outer_state, &inner_digest)
+        }
     }
 
     /// Computes the HMAC-SHA256 tag of `message` and writes its 64-char lowercase hex encoding into `out`.
