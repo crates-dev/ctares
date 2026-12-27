@@ -947,6 +947,61 @@ unsafe fn neon_movemask_64_pair(
     }
 }
 
+/// Computes the 64-bit `non_plain_mask` for a 64-byte block known to contain non-clean bytes.
+///
+/// Kept out of the clean-block register live range so clean `.env` inputs keep minimal register pressure.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 64 readable bytes.
+/// - `uint8x16_t` - Broadcast `0x0F` low-nibble mask.
+/// - `uint8x16_t` - Broadcast `1` shift base vector.
+/// - `uint8x16_t` - Preloaded `NEON_BIT_WEIGHTS` vector.
+///
+/// # Returns
+///
+/// - `u64` - Bitmask with bit `i` set iff byte `i` is outside plain unquoted `.env` characters.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn scan_non_plain_64_neon(
+    ptr: *const u8,
+    m0f: uint8x16_t,
+    v_one: uint8x16_t,
+    weights: uint8x16_t,
+) -> u64 {
+    unsafe {
+        let plain_lo: uint8x16_t = vld1q_u8(NEON_PLAIN_LO.as_ptr());
+        let v0: uint8x16_t = vld1q_u8(ptr);
+        let v1: uint8x16_t = vld1q_u8(ptr.add(16));
+        let v2: uint8x16_t = vld1q_u8(ptr.add(32));
+        let v3: uint8x16_t = vld1q_u8(ptr.add(48));
+        let p0: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(plain_lo, vandq_u8(v0, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0))),
+        );
+        let p1: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(plain_lo, vandq_u8(v1, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v1))),
+        );
+        let p2: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(plain_lo, vandq_u8(v2, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v2))),
+        );
+        let p3: uint8x16_t = vtstq_u8(
+            vqtbl1q_u8(plain_lo, vandq_u8(v3, m0f)),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v3))),
+        );
+        if vminvq_u8(vandq_u8(vandq_u8(p0, p1), vandq_u8(p2, p3))) == 0xFF {
+            return 0;
+        }
+        let np0: uint8x16_t = vpaddq_u8(vbicq_u8(weights, p0), vbicq_u8(weights, p1));
+        let np1: uint8x16_t = vpaddq_u8(vbicq_u8(weights, p2), vbicq_u8(weights, p3));
+        let np2: uint8x16_t = vpaddq_u8(np0, np1);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(np2, np2)))
+    }
+}
+
 /// Scans 64 contiguous bytes in one NEON pass into `(lf_mask, eq_mask, non_clean_mask)`.
 ///
 /// `non_clean_mask` has bit `i` set iff byte `i` is outside `[A-Za-z0-9_=\n]`; when all 64 bytes
@@ -962,7 +1017,8 @@ unsafe fn neon_movemask_64_pair(
 ///
 /// - `(u64, u64, u64)` - `(lf_mask, eq_mask, non_clean_mask)`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 unsafe fn scan_block_64_neon(
     ptr: *const u8,
     delims: (uint8x16_t, uint8x16_t, uint8x16_t),
@@ -992,19 +1048,19 @@ unsafe fn scan_block_64_neon(
         );
         let c0: uint8x16_t = vtstq_u8(
             vqtbl1q_u8(clean_lo, vandq_u8(v0, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v0, 4))),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0))),
         );
         let c1: uint8x16_t = vtstq_u8(
             vqtbl1q_u8(clean_lo, vandq_u8(v1, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v1, 4))),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v1))),
         );
         let c2: uint8x16_t = vtstq_u8(
             vqtbl1q_u8(clean_lo, vandq_u8(v2, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v2, 4))),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v2))),
         );
         let c3: uint8x16_t = vtstq_u8(
             vqtbl1q_u8(clean_lo, vandq_u8(v3, m0f)),
-            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8(v3, 4))),
+            vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v3))),
         );
         let non_clean: u64 = if vminvq_u8(vandq_u8(vandq_u8(c0, c1), vandq_u8(c2, c3))) == 0xFF {
             0
@@ -1028,7 +1084,8 @@ unsafe fn scan_block_64_neon(
 ///
 /// - `u64` - Packed `(lf | (eq << 16) | (non_clean << 32))` structural bitmasks.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 unsafe fn scan_block_16(ptr: *const u8) -> u64 {
     unsafe {
         let v: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
@@ -1065,7 +1122,8 @@ unsafe fn scan_block_16(ptr: *const u8) -> u64 {
 ///
 /// - `(u64, u64, u64)` - `(lf_mask, eq_mask, non_clean_mask)`.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 unsafe fn scan_block_64(ptr: *const u8) -> (u64, u64, u64) {
     unsafe {
         let w0: u64 = scan_block_16(ptr);
@@ -1083,6 +1141,64 @@ unsafe fn scan_block_64(ptr: *const u8) -> (u64, u64, u64) {
             | (((w2 >> 32) & 0xFFFF) << 32)
             | (((w3 >> 32) & 0xFFFF) << 48);
         (lf, eq, non_clean)
+    }
+}
+
+/// Computes the 16-bit `non_plain` mask for 16 bytes on `x86_64` SSE2.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 16 readable bytes.
+///
+/// # Returns
+///
+/// - `u64` - 16-bit mask with bit `i` set iff byte `i` is outside plain unquoted `.env` characters.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn scan_non_plain_16_sse2(ptr: *const u8) -> u64 {
+    unsafe {
+        let v: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let e_lf: __m128i = _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_LF as i8));
+        let in_vis: __m128i = _mm_and_si128(
+            _mm_cmpgt_epi8(v, _mm_set1_epi8(SSE2_ASCII_SPACE)),
+            _mm_cmpgt_epi8(_mm_set1_epi8(SSE2_ASCII_DEL), v),
+        );
+        let bad_p: __m128i = _mm_or_si128(
+            _mm_or_si128(
+                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_DQUOTE as i8)),
+                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_HASH as i8)),
+            ),
+            _mm_or_si128(
+                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_DOLLAR as i8)),
+                _mm_cmpeq_epi8(v, _mm_set1_epi8(BYTE_SQUOTE as i8)),
+            ),
+        );
+        let plain: u64 =
+            _mm_movemask_epi8(_mm_or_si128(e_lf, _mm_andnot_si128(bad_p, in_vis))) as u64;
+        (!plain) & 0xFFFF
+    }
+}
+
+/// Computes the 64-bit `non_plain_mask` for a 64-byte block on `x86_64` SSE2.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 64 readable bytes.
+///
+/// # Returns
+///
+/// - `u64` - Bitmask with bit `i` set iff byte `i` is outside plain unquoted `.env` characters.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn scan_non_plain_64_sse2(ptr: *const u8) -> u64 {
+    unsafe {
+        let p0: u64 = scan_non_plain_16_sse2(ptr);
+        let p1: u64 = scan_non_plain_16_sse2(ptr.add(16));
+        let p2: u64 = scan_non_plain_16_sse2(ptr.add(32));
+        let p3: u64 = scan_non_plain_16_sse2(ptr.add(48));
+        p0 | (p1 << 16) | (p2 << 32) | (p3 << 48)
     }
 }
 
@@ -1656,7 +1772,8 @@ where
         };
         let mut block_off: usize = 0;
         let mut carry_eq: usize = usize::MAX;
-        let mut carry_dirty: bool = false;
+        let mut carry_key_dirty: bool = false;
+        let mut carry_plain_dirty: bool = false;
         let entries_init: &mut Vec<EnvEntry> = sink.entries_mut();
         let mut out_ptr: *mut EnvEntry = entries_init.as_mut_ptr();
         let mut out_len: usize = entries_init.len();
@@ -1674,7 +1791,7 @@ where
             #[cfg(target_arch = "x86_64")]
             let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
                 unsafe { scan_block_64(ptr.add(block_off)) };
-            if (non_clean_mask == 0) & !carry_dirty {
+            if (non_clean_mask == 0) & !(carry_plain_dirty | carry_key_dirty) {
                 if lf_mask == 0 {
                     if carry_eq == usize::MAX && eq_mask != 0 {
                         carry_eq = block_off + (eq_mask.trailing_zeros() as usize);
@@ -1774,6 +1891,23 @@ where
                 block_off += 64;
                 continue;
             }
+            let non_plain_mask: u64 = if non_clean_mask == 0 {
+                0
+            } else {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                unsafe {
+                    scan_non_plain_64_neon(
+                        ptr.add(block_off),
+                        neon_delims.2,
+                        neon_luts.0,
+                        neon_luts.2,
+                    )
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    scan_non_plain_64_sse2(ptr.add(block_off))
+                }
+            };
             let mut rem_lf: u64 = lf_mask;
             while rem_lf != 0 {
                 let rel_end: usize = rem_lf.trailing_zeros() as usize;
@@ -1783,25 +1917,29 @@ where
                 let cur_start: usize = line_start;
                 line_start = line_end + 1;
                 let prev_eq: usize = carry_eq;
-                let prev_dirty: bool = carry_dirty;
+                let prev_key_dirty: bool = carry_key_dirty;
+                let prev_plain_dirty: bool = carry_plain_dirty;
                 carry_eq = usize::MAX;
-                carry_dirty = false;
+                carry_key_dirty = false;
+                carry_plain_dirty = false;
                 let first_b: u8 = unsafe { *ptr.add(cur_start) };
                 let rel: usize = cur_start.saturating_sub(block_off);
                 let line_bits: u64 = ((1u64 << rel_end) - 1) & (u64::MAX << rel);
                 let line_eq: u64 = eq_mask & line_bits;
-                let block_eq: usize = if line_eq != 0 {
-                    block_off + (line_eq.trailing_zeros() as usize)
+                let (eq_pos, key_dirty): (usize, bool) = if prev_eq != usize::MAX {
+                    (prev_eq, prev_key_dirty)
+                } else if line_eq != 0 {
+                    let rel_eq: usize = line_eq.trailing_zeros() as usize;
+                    let key_bits: u64 = ((1u64 << rel_eq) - 1) & (u64::MAX << rel);
+                    (
+                        block_off + rel_eq,
+                        prev_key_dirty | ((non_clean_mask & key_bits) != 0),
+                    )
                 } else {
-                    usize::MAX
+                    (usize::MAX, true)
                 };
-                let eq_pos: usize = prev_eq.min(block_eq);
-                let line_dirty: bool = prev_dirty | ((non_clean_mask & line_bits) != 0);
-                if !line_dirty
-                    && eq_pos != usize::MAX
-                    && eq_pos > cur_start
-                    && first_b > BYTE_ASCII_NINE
-                {
+                let plain_dirty: bool = prev_plain_dirty | ((non_plain_mask & line_bits) != 0);
+                if !plain_dirty && !key_dirty && eq_pos > cur_start && first_b > BYTE_ASCII_NINE {
                     let cur_key: &[u8] = unsafe { bytes.get_unchecked(cur_start..eq_pos) };
                     let (next_fp, next_state): (u64, u8) = cert_key_unique(
                         bytes,
@@ -1858,14 +1996,18 @@ where
             if line_start < block_end {
                 let rel: usize = line_start.saturating_sub(block_off);
                 let tail_bits: u64 = u64::MAX << rel;
-                let tail_eq: u64 = eq_mask & tail_bits;
-                let next_eq: usize = if tail_eq != 0 {
-                    block_off + (tail_eq.trailing_zeros() as usize)
-                } else {
-                    usize::MAX
-                };
-                carry_eq = carry_eq.min(next_eq);
-                carry_dirty |= (non_clean_mask & tail_bits) != 0;
+                if carry_eq == usize::MAX {
+                    let tail_eq: u64 = eq_mask & tail_bits;
+                    if tail_eq != 0 {
+                        let rel_eq: usize = tail_eq.trailing_zeros() as usize;
+                        let key_tail_bits: u64 = ((1u64 << rel_eq) - 1) & tail_bits;
+                        carry_key_dirty |= (non_clean_mask & key_tail_bits) != 0;
+                        carry_eq = block_off + rel_eq;
+                    } else {
+                        carry_key_dirty |= (non_clean_mask & tail_bits) != 0;
+                    }
+                }
+                carry_plain_dirty |= (non_plain_mask & tail_bits) != 0;
             }
             block_off = block_end;
         }
@@ -2122,7 +2264,8 @@ pub(crate) fn parse_bytes_into_slice<'a>(
         };
         let mut block_off: usize = 0;
         let mut carry_eq: usize = usize::MAX;
-        let mut carry_dirty: bool = false;
+        let mut carry_key_dirty: bool = false;
+        let mut carry_plain_dirty: bool = false;
         let mut out_ptr: *mut (&'a [u8], &'a [u8]) = out.as_mut_ptr();
         let mut out_len: usize = 0;
         let mut out_cap: usize = out.capacity();
@@ -2139,7 +2282,7 @@ pub(crate) fn parse_bytes_into_slice<'a>(
             #[cfg(target_arch = "x86_64")]
             let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
                 unsafe { scan_block_64(ptr.add(block_off)) };
-            if (non_clean_mask == 0) & !carry_dirty {
+            if (non_clean_mask == 0) & !(carry_plain_dirty | carry_key_dirty) {
                 if lf_mask == 0 {
                     if carry_eq == usize::MAX && eq_mask != 0 {
                         carry_eq = block_off + (eq_mask.trailing_zeros() as usize);
@@ -2219,6 +2362,23 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                 block_off += 64;
                 continue;
             }
+            let non_plain_mask: u64 = if non_clean_mask == 0 {
+                0
+            } else {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                unsafe {
+                    scan_non_plain_64_neon(
+                        ptr.add(block_off),
+                        neon_delims.2,
+                        neon_luts.0,
+                        neon_luts.2,
+                    )
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    scan_non_plain_64_sse2(ptr.add(block_off))
+                }
+            };
             let mut rem_lf: u64 = lf_mask;
             while rem_lf != 0 {
                 let rel_end: usize = rem_lf.trailing_zeros() as usize;
@@ -2228,25 +2388,29 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                 let cur_start: usize = line_start;
                 line_start = line_end + 1;
                 let prev_eq: usize = carry_eq;
-                let prev_dirty: bool = carry_dirty;
+                let prev_key_dirty: bool = carry_key_dirty;
+                let prev_plain_dirty: bool = carry_plain_dirty;
                 carry_eq = usize::MAX;
-                carry_dirty = false;
+                carry_key_dirty = false;
+                carry_plain_dirty = false;
                 let first_b: u8 = unsafe { *ptr.add(cur_start) };
                 let rel: usize = cur_start.saturating_sub(block_off);
                 let line_bits: u64 = ((1u64 << rel_end) - 1) & (u64::MAX << rel);
                 let line_eq: u64 = eq_mask & line_bits;
-                let block_eq: usize = if line_eq != 0 {
-                    block_off + (line_eq.trailing_zeros() as usize)
+                let (eq_pos, key_dirty): (usize, bool) = if prev_eq != usize::MAX {
+                    (prev_eq, prev_key_dirty)
+                } else if line_eq != 0 {
+                    let rel_eq: usize = line_eq.trailing_zeros() as usize;
+                    let key_bits: u64 = ((1u64 << rel_eq) - 1) & (u64::MAX << rel);
+                    (
+                        block_off + rel_eq,
+                        prev_key_dirty | ((non_clean_mask & key_bits) != 0),
+                    )
                 } else {
-                    usize::MAX
+                    (usize::MAX, true)
                 };
-                let eq_pos: usize = prev_eq.min(block_eq);
-                let line_dirty: bool = prev_dirty | ((non_clean_mask & line_bits) != 0);
-                if !line_dirty
-                    && eq_pos != usize::MAX
-                    && eq_pos > cur_start
-                    && first_b > BYTE_ASCII_NINE
-                {
+                let plain_dirty: bool = prev_plain_dirty | ((non_plain_mask & line_bits) != 0);
+                if !plain_dirty && !key_dirty && eq_pos > cur_start && first_b > BYTE_ASCII_NINE {
                     unsafe {
                         out_ptr.add(out_len).write((
                             bytes.get_unchecked(cur_start..eq_pos),
@@ -2276,14 +2440,18 @@ pub(crate) fn parse_bytes_into_slice<'a>(
             if line_start < block_end {
                 let rel: usize = line_start.saturating_sub(block_off);
                 let tail_bits: u64 = u64::MAX << rel;
-                let tail_eq: u64 = eq_mask & tail_bits;
-                let next_eq: usize = if tail_eq != 0 {
-                    block_off + (tail_eq.trailing_zeros() as usize)
-                } else {
-                    usize::MAX
-                };
-                carry_eq = carry_eq.min(next_eq);
-                carry_dirty |= (non_clean_mask & tail_bits) != 0;
+                if carry_eq == usize::MAX {
+                    let tail_eq: u64 = eq_mask & tail_bits;
+                    if tail_eq != 0 {
+                        let rel_eq: usize = tail_eq.trailing_zeros() as usize;
+                        let key_tail_bits: u64 = ((1u64 << rel_eq) - 1) & tail_bits;
+                        carry_key_dirty |= (non_clean_mask & key_tail_bits) != 0;
+                        carry_eq = block_off + rel_eq;
+                    } else {
+                        carry_key_dirty |= (non_clean_mask & tail_bits) != 0;
+                    }
+                }
+                carry_plain_dirty |= (non_plain_mask & tail_bits) != 0;
             }
             block_off = block_end;
         }

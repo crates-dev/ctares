@@ -1076,35 +1076,40 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
                 m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
             };
             if mask != 0 {
-                let nl_pos: usize = scan + (mask.trailing_zeros() as usize);
-                let raw_len: usize = nl_pos - pos;
-                if (mask & (mask - 1)) == 0
-                    && raw_len <= 63
-                    && dst <= end_safe
-                    && (nl_pos == 0 || unsafe { *ptr.add(nl_pos - 1) } != CR_BYTE)
-                {
-                    unsafe {
-                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                        copy_ts_and_64b_neon(dst, ts_v, ts_hi, ptr.add(pos));
-                        #[cfg(target_arch = "x86_64")]
-                        copy_ts_and_64b_sse2(dst, ts_v, ts_hi, ptr.add(pos));
-                        dst = dst.add(raw_len + 21);
+                let mut rem_m: u64 = mask;
+                while rem_m != 0 {
+                    let nl_pos: usize = scan + (rem_m.trailing_zeros() as usize);
+                    let raw_len: usize = nl_pos - pos;
+                    if raw_len <= 63
+                        && pos + 64 <= total_in
+                        && dst <= end_safe
+                        && (nl_pos == 0 || unsafe { *ptr.add(nl_pos - 1) } != CR_BYTE)
+                    {
+                        unsafe {
+                            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                            copy_ts_and_64b_neon(dst, ts_v, ts_hi, ptr.add(pos));
+                            #[cfg(target_arch = "x86_64")]
+                            copy_ts_and_64b_sse2(dst, ts_v, ts_hi, ptr.add(pos));
+                            dst = dst.add(raw_len + 21);
+                        }
+                        pos = nl_pos + 1;
+                        rem_m &= rem_m - 1;
+                    } else {
+                        let (b, d, e, p): (*mut u8, *mut u8, *mut u8, usize) = unsafe {
+                            drain_mask_64_slow(
+                                out,
+                                (base_dst, dst, end_cap),
+                                ts_parts,
+                                (ptr, pos, scan, total_in, rem_m),
+                            )
+                        };
+                        base_dst = b;
+                        dst = d;
+                        end_cap = e;
+                        end_safe = unsafe { end_cap.sub(84) };
+                        pos = p;
+                        break;
                     }
-                    pos = nl_pos + 1;
-                } else {
-                    let (b, d, e, p): (*mut u8, *mut u8, *mut u8, usize) = unsafe {
-                        drain_mask_64_slow(
-                            out,
-                            (base_dst, dst, end_cap),
-                            ts_parts,
-                            (ptr, pos, scan, total_in, mask),
-                        )
-                    };
-                    base_dst = b;
-                    dst = d;
-                    end_cap = e;
-                    end_safe = unsafe { end_cap.sub(84) };
-                    pos = p;
                 }
             }
             scan += 64;

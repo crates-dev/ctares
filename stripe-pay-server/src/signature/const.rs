@@ -94,6 +94,63 @@ pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"\
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const HEX_LOWER_LUT: [u8; 16] = *b"0123456789abcdef";
 
+/// NEON `vqtbl2q_u8` shuffle indices assembling big-endian word vector 0 of `ts[0..10] || '.' || payload[0..5]`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const BLK0_M0_BE_IDX: [u8; 16] =
+    [3, 2, 1, 0, 7, 6, 5, 4, 16, 0xFF, 9, 8, 20, 19, 18, 17];
+
+/// Big-endian byte mask inserting `SIGNED_PAYLOAD_DOT` (`'.'`) at byte offset 10 (NEON lane 9).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const BLK0_DOT_BE: [u8; 16] = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    SIGNED_PAYLOAD_DOT,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// NEON `vqtbl1q_u8` shuffle tables mapping the last `k` bytes of a 16-byte tail load into big-endian `u32x4` words.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const TAIL_BE_IDX: [[u8; 16]; 16] = {
+    let mut tbl: [[u8; 16]; 16] = [[0xFF; 16]; 16];
+    let mut k: usize = 0;
+    while k < 16 {
+        let mut lane: usize = 0;
+        while lane < 16 {
+            let j: usize = lane ^ 3;
+            if j < k {
+                tbl[k][lane] = (16 - k + j) as u8;
+            }
+            lane += 1;
+        }
+        k += 1;
+    }
+    tbl
+};
+
+/// Big-endian `0x80` SHA-256 padding byte masks indexed by partial chunk length `k in 0..16`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const TAIL_0X80_BE: [[u8; 16]; 16] = {
+    let mut tbl: [[u8; 16]; 16] = [[0u8; 16]; 16];
+    let mut k: usize = 0;
+    while k < 16 {
+        tbl[k][k ^ 3] = 0x80;
+        k += 1;
+    }
+    tbl
+};
+
 /// Precomputed lowercase 2-character ASCII hex pairs for every byte `0..=255`.
 #[cfg(not(all(
     target_arch = "aarch64",

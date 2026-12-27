@@ -728,8 +728,8 @@ impl WebhookEvent {
     #[cfg(target_arch = "aarch64")]
     #[cfg(target_endian = "little")]
     #[cfg(any(target_feature = "sha2", target_os = "macos", not(debug_assertions)))]
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+    #[inline]
     unsafe fn verify_batch_quads_aarch64(
         items: &[(&str, &str)],
         states: (&[u32; 8], &[u32; 8]),
@@ -745,6 +745,18 @@ impl WebhookEvent {
             return;
         }
         let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let in_st: (uint32x4_t, uint32x4_t) =
+            unsafe { (vld1q_u32(inner.as_ptr()), vld1q_u32(inner.as_ptr().add(4))) };
+        let out_st: (uint32x4_t, uint32x4_t) =
+            unsafe { (vld1q_u32(outer.as_ptr()), vld1q_u32(outer.as_ptr().add(4))) };
+        let consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+            (
+                vld1q_u8(HEX_LOWER_LUT.as_ptr()),
+                vdupq_n_u8(0x0f),
+                vld1q_u8(BLK0_M0_BE_IDX.as_ptr()),
+                vld1q_u8(BLK0_DOT_BE.as_ptr()),
+            )
+        };
         while i + 4 <= len {
             let (h0, p0): (&str, &str) = unsafe { *items.get_unchecked(i) };
             let (h1, p1): (&str, &str) = unsafe { *items.get_unchecked(i + 1) };
@@ -767,8 +779,9 @@ impl WebhookEvent {
             {
                 let ok: [bool; 4] = unsafe {
                     hmac_sha256_two_parts_verify_4_aarch64_hoisted(
-                        inner,
-                        outer,
+                        in_st,
+                        out_st,
+                        consts,
                         k_ptr,
                         [tp0, tp1, tp2, tp3],
                         [p0.as_bytes(), p1.as_bytes(), p2.as_bytes(), p3.as_bytes()],

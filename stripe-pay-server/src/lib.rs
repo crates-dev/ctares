@@ -16,11 +16,12 @@ pub use stripe_pay_core::*;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint32x4_t, vaddq_u32, vandq_u8, vceqq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8,
-    vget_lane_u64, vgetq_lane_u32, vld1q_u8, vld1q_u32, vmaxvq_u8, vorrq_u8, vpmaxq_u8, vqtbl1q_u8,
-    vreinterpret_u64_u8, vreinterpretq_u8_u32, vreinterpretq_u16_u8, vreinterpretq_u32_u8,
-    vrev32q_u8, vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
-    vshrn_n_u16, vshrq_n_u8, vst1q_u8, vst1q_u32, vzip1q_u8, vzip2q_u8,
+    uint8x16_t, uint8x16x2_t, uint32x4_t, vaddq_u32, vandq_u8, vceqq_u8, vdupq_n_u8, vdupq_n_u32,
+    vdupq_n_u64, veorq_u8, vget_lane_u64, vgetq_lane_u32, vld1q_u8, vld1q_u32, vmaxvq_u8, vorrq_u8,
+    vorrq_u32, vpmaxq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8, vreinterpretq_u8_u32,
+    vreinterpretq_u16_u8, vreinterpretq_u32_u8, vreinterpretq_u32_u64, vrev32q_u8, vsetq_lane_u32,
+    vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshrn_n_u16,
+    vshrq_n_u8, vst1q_u8, vst1q_u32, vzip1q_u8, vzip2q_u8,
 };
 #[cfg(target_arch = "aarch64")]
 #[cfg(target_endian = "little")]

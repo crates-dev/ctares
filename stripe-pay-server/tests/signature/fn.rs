@@ -1015,4 +1015,28 @@ fn webhook_verifier_single_and_batch_all_paths() {
     );
     assert_eq!(out[0], Ok(base_ts));
     assert!(out[1].is_err());
+    for payload_len in [53usize, 105, 117] {
+        let ps: Vec<String> = (0..4usize)
+            .map(|k: usize| format!("p{k}_{}", "a".repeat(payload_len - 3)))
+            .collect();
+        let hs: Vec<String> = ps
+            .iter()
+            .enumerate()
+            .map(|(k, p): (usize, &String)| {
+                let ts: i64 = base_ts + k as i64;
+                let s: String = verifier.compute_signature(ts, p);
+                format!("t={ts},v1={s}")
+            })
+            .collect();
+        let batch4: Vec<(&str, &str)> = hs
+            .iter()
+            .zip(ps.iter())
+            .map(|(h, p): (&String, &String)| (h.as_str(), p.as_str()))
+            .collect();
+        verifier.verify_batch_into(&batch4, base_ts + 10, DEFAULT_TOLERANCE_SECONDS, &mut out);
+        assert_eq!(out.len(), 4);
+        for (k, r) in out.iter().enumerate() {
+            assert_eq!(*r, Ok(base_ts + k as i64));
+        }
+    }
 }

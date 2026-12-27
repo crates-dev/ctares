@@ -280,8 +280,8 @@ impl ChineseIdCard {
 
     /// Validates eight 18-byte Chinese ID candidates simultaneously using fused 8-way NEON.
     ///
-    /// Processes all 8 candidates' 16-byte bodies, 17th digits, weighted sums, Barrett mod-11, and
-    /// check-code lookups in one SIMD wave, emitting all 8 `bool` results via a single 64-bit store.
+    /// Uses 8-bit `vpaddq_u8` first-stage reduction (max pairwise product sum `144 <= 255`) before
+    /// widening via `vpaddlq_u8`, cutting NEON reduction ops from 15 to 11 per 8-ID wave.
     ///
     /// # Arguments
     ///
@@ -301,32 +301,24 @@ impl ChineseIdCard {
             let d0: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[0]), v_zero);
             let d1: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[1]), v_zero);
             let m01: uint8x16_t = vmaxq_u8(d0, d1);
-            let p01: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d0, weights)),
-                vpaddlq_u8(vmulq_u8(d1, weights)),
-            );
+            let p01: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d0, weights), vmulq_u8(d1, weights)));
             let d2: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[2]), v_zero);
             let d3: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[3]), v_zero);
             let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
-            let p23: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d2, weights)),
-                vpaddlq_u8(vmulq_u8(d3, weights)),
-            );
+            let p23: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d2, weights), vmulq_u8(d3, weights)));
             let q03: uint16x8_t = vpaddq_u16(p01, p23);
             let d4: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[4]), v_zero);
             let d5: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[5]), v_zero);
             let m45: uint8x16_t = vmaxq_u8(d4, d5);
-            let p45: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d4, weights)),
-                vpaddlq_u8(vmulq_u8(d5, weights)),
-            );
+            let p45: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d4, weights), vmulq_u8(d5, weights)));
             let d6: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[6]), v_zero);
             let d7: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[7]), v_zero);
             let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
-            let p67: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d6, weights)),
-                vpaddlq_u8(vmulq_u8(d7, weights)),
-            );
+            let p67: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d6, weights), vmulq_u8(d7, weights)));
             let t0123: u64 = u64::from(read_unaligned(ptrs[0].add(16).cast::<u16>()))
                 | (u64::from(read_unaligned(ptrs[1].add(16).cast::<u16>())) << 16)
                 | (u64::from(read_unaligned(ptrs[2].add(16).cast::<u16>())) << 32)
@@ -361,17 +353,14 @@ impl ChineseIdCard {
         }
     }
 
-    /// Fuses 8-way NEON validation and birth-date redaction (`6..14` -> `'*'`) in a single pass.
-    ///
-    /// Reuses the already-loaded 16-byte body vectors and 2-byte tails to emit masked 18-byte outputs
-    /// via single-instruction `vbslq_u8` selection with zero redundant loads.
+    /// Fuses 8-way NEON validation with single-instruction `vbslq_u8` masking using 8-bit `vpaddq_u8` reduction.
     ///
     /// # Arguments
     ///
     /// - `[*const u8; 8]` - Eight pointers each referencing 18 candidate ASCII bytes.
     /// - `*mut [u8; 18]` - Destination pointer with room for 8 masked 18-byte arrays.
     /// - `*mut bool` - Destination pointer with room for 8 validity booleans.
-    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, mask_sel, v_star)`.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(v_zero, weights, check_tbl, mask_v, v_star)` vectors.
     #[cfg(target_arch = "aarch64")]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
@@ -381,7 +370,7 @@ impl ChineseIdCard {
         valid_dst: *mut bool,
         consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
     ) {
-        let (v_zero, weights, check_tbl, mask_sel, v_star): (
+        let (v_zero, weights, check_tbl, mask_v, v_star): (
             uint8x16_t,
             uint8x16_t,
             uint8x16_t,
@@ -391,73 +380,57 @@ impl ChineseIdCard {
         unsafe {
             let r0: uint8x16_t = vld1q_u8(ptrs[0]);
             let r1: uint8x16_t = vld1q_u8(ptrs[1]);
+            vst1q_u8(masked_dst.cast::<u8>(), vbslq_u8(mask_v, v_star, r0));
+            vst1q_u8(masked_dst.add(1).cast::<u8>(), vbslq_u8(mask_v, v_star, r1));
             let d0: uint8x16_t = vsubq_u8(r0, v_zero);
             let d1: uint8x16_t = vsubq_u8(r1, v_zero);
             let m01: uint8x16_t = vmaxq_u8(d0, d1);
-            let p01: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d0, weights)),
-                vpaddlq_u8(vmulq_u8(d1, weights)),
-            );
+            let p01: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d0, weights), vmulq_u8(d1, weights)));
             let w0: u16 = read_unaligned(ptrs[0].add(16).cast::<u16>());
             let w1: u16 = read_unaligned(ptrs[1].add(16).cast::<u16>());
-            let out0: *mut u8 = masked_dst.cast::<u8>();
-            let out1: *mut u8 = masked_dst.add(1).cast::<u8>();
-            vst1q_u8(out0, vbslq_u8(mask_sel, v_star, r0));
-            write_unaligned(out0.add(16).cast::<u16>(), w0);
-            vst1q_u8(out1, vbslq_u8(mask_sel, v_star, r1));
-            write_unaligned(out1.add(16).cast::<u16>(), w1);
+            write_unaligned(masked_dst.cast::<u8>().add(16).cast::<u16>(), w0);
+            write_unaligned(masked_dst.add(1).cast::<u8>().add(16).cast::<u16>(), w1);
             let r2: uint8x16_t = vld1q_u8(ptrs[2]);
             let r3: uint8x16_t = vld1q_u8(ptrs[3]);
+            vst1q_u8(masked_dst.add(2).cast::<u8>(), vbslq_u8(mask_v, v_star, r2));
+            vst1q_u8(masked_dst.add(3).cast::<u8>(), vbslq_u8(mask_v, v_star, r3));
             let d2: uint8x16_t = vsubq_u8(r2, v_zero);
             let d3: uint8x16_t = vsubq_u8(r3, v_zero);
             let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
-            let p23: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d2, weights)),
-                vpaddlq_u8(vmulq_u8(d3, weights)),
-            );
+            let p23: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d2, weights), vmulq_u8(d3, weights)));
             let q03: uint16x8_t = vpaddq_u16(p01, p23);
             let w2: u16 = read_unaligned(ptrs[2].add(16).cast::<u16>());
             let w3: u16 = read_unaligned(ptrs[3].add(16).cast::<u16>());
-            let out2: *mut u8 = masked_dst.add(2).cast::<u8>();
-            let out3: *mut u8 = masked_dst.add(3).cast::<u8>();
-            vst1q_u8(out2, vbslq_u8(mask_sel, v_star, r2));
-            write_unaligned(out2.add(16).cast::<u16>(), w2);
-            vst1q_u8(out3, vbslq_u8(mask_sel, v_star, r3));
-            write_unaligned(out3.add(16).cast::<u16>(), w3);
+            write_unaligned(masked_dst.add(2).cast::<u8>().add(16).cast::<u16>(), w2);
+            write_unaligned(masked_dst.add(3).cast::<u8>().add(16).cast::<u16>(), w3);
             let r4: uint8x16_t = vld1q_u8(ptrs[4]);
             let r5: uint8x16_t = vld1q_u8(ptrs[5]);
+            vst1q_u8(masked_dst.add(4).cast::<u8>(), vbslq_u8(mask_v, v_star, r4));
+            vst1q_u8(masked_dst.add(5).cast::<u8>(), vbslq_u8(mask_v, v_star, r5));
             let d4: uint8x16_t = vsubq_u8(r4, v_zero);
             let d5: uint8x16_t = vsubq_u8(r5, v_zero);
             let m45: uint8x16_t = vmaxq_u8(d4, d5);
-            let p45: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d4, weights)),
-                vpaddlq_u8(vmulq_u8(d5, weights)),
-            );
+            let p45: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d4, weights), vmulq_u8(d5, weights)));
             let w4: u16 = read_unaligned(ptrs[4].add(16).cast::<u16>());
             let w5: u16 = read_unaligned(ptrs[5].add(16).cast::<u16>());
-            let out4: *mut u8 = masked_dst.add(4).cast::<u8>();
-            let out5: *mut u8 = masked_dst.add(5).cast::<u8>();
-            vst1q_u8(out4, vbslq_u8(mask_sel, v_star, r4));
-            write_unaligned(out4.add(16).cast::<u16>(), w4);
-            vst1q_u8(out5, vbslq_u8(mask_sel, v_star, r5));
-            write_unaligned(out5.add(16).cast::<u16>(), w5);
+            write_unaligned(masked_dst.add(4).cast::<u8>().add(16).cast::<u16>(), w4);
+            write_unaligned(masked_dst.add(5).cast::<u8>().add(16).cast::<u16>(), w5);
             let r6: uint8x16_t = vld1q_u8(ptrs[6]);
             let r7: uint8x16_t = vld1q_u8(ptrs[7]);
+            vst1q_u8(masked_dst.add(6).cast::<u8>(), vbslq_u8(mask_v, v_star, r6));
+            vst1q_u8(masked_dst.add(7).cast::<u8>(), vbslq_u8(mask_v, v_star, r7));
             let d6: uint8x16_t = vsubq_u8(r6, v_zero);
             let d7: uint8x16_t = vsubq_u8(r7, v_zero);
             let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
-            let p67: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d6, weights)),
-                vpaddlq_u8(vmulq_u8(d7, weights)),
-            );
+            let p67: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d6, weights), vmulq_u8(d7, weights)));
             let w6: u16 = read_unaligned(ptrs[6].add(16).cast::<u16>());
             let w7: u16 = read_unaligned(ptrs[7].add(16).cast::<u16>());
-            let out6: *mut u8 = masked_dst.add(6).cast::<u8>();
-            let out7: *mut u8 = masked_dst.add(7).cast::<u8>();
-            vst1q_u8(out6, vbslq_u8(mask_sel, v_star, r6));
-            write_unaligned(out6.add(16).cast::<u16>(), w6);
-            vst1q_u8(out7, vbslq_u8(mask_sel, v_star, r7));
-            write_unaligned(out7.add(16).cast::<u16>(), w7);
+            write_unaligned(masked_dst.add(6).cast::<u8>().add(16).cast::<u16>(), w6);
+            write_unaligned(masked_dst.add(7).cast::<u8>().add(16).cast::<u16>(), w7);
             let t0123: u64 = u64::from(w0)
                 | (u64::from(w1) << 16)
                 | (u64::from(w2) << 32)
@@ -668,48 +641,28 @@ impl ChineseIdCard {
             let d0: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[0]), v_zero);
             let d1: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[1]), v_zero);
             let m01: uint8x16_t = vmaxq_u8(d0, d1);
-            let p01: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d0, weights)),
-                vpaddlq_u8(vmulq_u8(d1, weights)),
-            );
-            let u01: uint8x16_t = vuzp1q_u8(
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d0, pair_w))),
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d1, pair_w))),
-            );
+            let p01: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d0, weights), vmulq_u8(d1, weights)));
+            let u01: uint8x16_t = vpaddq_u8(vmulq_u8(d0, pair_w), vmulq_u8(d1, pair_w));
             let d2: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[2]), v_zero);
             let d3: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[3]), v_zero);
             let m03: uint8x16_t = vmaxq_u8(m01, vmaxq_u8(d2, d3));
-            let p23: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d2, weights)),
-                vpaddlq_u8(vmulq_u8(d3, weights)),
-            );
-            let u23: uint8x16_t = vuzp1q_u8(
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d2, pair_w))),
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d3, pair_w))),
-            );
+            let p23: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d2, weights), vmulq_u8(d3, weights)));
+            let u23: uint8x16_t = vpaddq_u8(vmulq_u8(d2, pair_w), vmulq_u8(d3, pair_w));
             let q03: uint16x8_t = vpaddq_u16(p01, p23);
             let d4: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[4]), v_zero);
             let d5: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[5]), v_zero);
             let m45: uint8x16_t = vmaxq_u8(d4, d5);
-            let p45: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d4, weights)),
-                vpaddlq_u8(vmulq_u8(d5, weights)),
-            );
-            let u45: uint8x16_t = vuzp1q_u8(
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d4, pair_w))),
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d5, pair_w))),
-            );
+            let p45: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d4, weights), vmulq_u8(d5, weights)));
+            let u45: uint8x16_t = vpaddq_u8(vmulq_u8(d4, pair_w), vmulq_u8(d5, pair_w));
             let d6: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[6]), v_zero);
             let d7: uint8x16_t = vsubq_u8(vld1q_u8(ptrs[7]), v_zero);
             let m_body: uint8x16_t = vmaxq_u8(m03, vmaxq_u8(m45, vmaxq_u8(d6, d7)));
-            let p67: uint16x8_t = vpaddq_u16(
-                vpaddlq_u8(vmulq_u8(d6, weights)),
-                vpaddlq_u8(vmulq_u8(d7, weights)),
-            );
-            let u67: uint8x16_t = vuzp1q_u8(
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d6, pair_w))),
-                vreinterpretq_u8_u16(vpaddlq_u8(vmulq_u8(d7, pair_w))),
-            );
+            let p67: uint16x8_t =
+                vpaddlq_u8(vpaddq_u8(vmulq_u8(d6, weights), vmulq_u8(d7, weights)));
+            let u67: uint8x16_t = vpaddq_u8(vmulq_u8(d6, pair_w), vmulq_u8(d7, pair_w));
             let t0123: u64 = u64::from(read_unaligned(ptrs[0].add(16).cast::<u16>()))
                 | (u64::from(read_unaligned(ptrs[1].add(16).cast::<u16>())) << 16)
                 | (u64::from(read_unaligned(ptrs[2].add(16).cast::<u16>())) << 32)
@@ -792,19 +745,26 @@ impl ChineseIdCard {
                 let out23: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg_lo, hi_lo));
                 let out45: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(reg_hi, hi_hi));
                 let out67: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(reg_hi, hi_hi));
-                let ok16: uint8x16_t = vcombine_u8(all_ok, all_ok);
-                let m2: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(ok16, ok16));
-                let m4_lo: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(m2, m2));
-                let m4_hi: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(m2, m2));
-                let mask01: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(m4_lo, m4_lo));
-                let mask23: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(m4_lo, m4_lo));
-                let mask45: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(m4_hi, m4_hi));
-                let mask67: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(m4_hi, m4_hi));
                 let dst_u8: *mut u8 = dst.cast::<u8>();
-                vst1q_u8(dst_u8, vandq_u8(out01, mask01));
-                vst1q_u8(dst_u8.add(16), vandq_u8(out23, mask23));
-                vst1q_u8(dst_u8.add(32), vandq_u8(out45, mask45));
-                vst1q_u8(dst_u8.add(48), vandq_u8(out67, mask67));
+                if vminv_u8(all_ok) != 0 {
+                    vst1q_u8(dst_u8, out01);
+                    vst1q_u8(dst_u8.add(16), out23);
+                    vst1q_u8(dst_u8.add(32), out45);
+                    vst1q_u8(dst_u8.add(48), out67);
+                } else {
+                    let ok16: uint8x16_t = vcombine_u8(all_ok, all_ok);
+                    let m2: uint16x8_t = vreinterpretq_u16_u8(vzip1q_u8(ok16, ok16));
+                    let m4_lo: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(m2, m2));
+                    let m4_hi: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(m2, m2));
+                    let mask01: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(m4_lo, m4_lo));
+                    let mask23: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(m4_lo, m4_lo));
+                    let mask45: uint8x16_t = vreinterpretq_u8_u32(vzip1q_u32(m4_hi, m4_hi));
+                    let mask67: uint8x16_t = vreinterpretq_u8_u32(vzip2q_u32(m4_hi, m4_hi));
+                    vst1q_u8(dst_u8, vandq_u8(out01, mask01));
+                    vst1q_u8(dst_u8.add(16), vandq_u8(out23, mask23));
+                    vst1q_u8(dst_u8.add(32), vandq_u8(out45, mask45));
+                    vst1q_u8(dst_u8.add(48), vandq_u8(out67, mask67));
+                }
             }
         }
     }
@@ -3181,10 +3141,10 @@ impl ChineseIdCard {
             let v_zero: uint8x16_t = vdupq_n_u8(ASCII_ZERO);
             let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
             let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
-            let mask_sel: uint8x16_t = vld1q_u8(MASK_SELECT_6_14.as_ptr());
+            let mask_v: uint8x16_t = vld1q_u8(MASK_NEON_SELECT.as_ptr());
             let v_star: uint8x16_t = vdupq_n_u8(MASK_BYTE);
             let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
-                (v_zero, weights, check_tbl, mask_sel, v_star);
+                (v_zero, weights, check_tbl, mask_v, v_star);
             while i + 8 <= len {
                 let b0: &[u8] = ids.get_unchecked(i).as_bytes();
                 let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
@@ -3301,10 +3261,10 @@ impl ChineseIdCard {
             let v_zero: uint8x16_t = vdupq_n_u8(ASCII_ZERO);
             let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
             let check_tbl: uint8x16_t = vld1q_u8(CHECK_CODES_16.as_ptr());
-            let mask_sel: uint8x16_t = vld1q_u8(MASK_SELECT_6_14.as_ptr());
+            let mask_v: uint8x16_t = vld1q_u8(MASK_NEON_SELECT.as_ptr());
             let v_star: uint8x16_t = vdupq_n_u8(MASK_BYTE);
-            let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
-                (v_zero, weights, check_tbl, mask_sel, v_star);
+            let consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
+                (v_zero, weights, check_tbl, mask_v, v_star);
             while i + 8 <= len {
                 Self::mask_8_neon_hoisted(
                     [
@@ -3319,7 +3279,7 @@ impl ChineseIdCard {
                     ],
                     m_dst.add(i),
                     v_dst.add(i),
-                    consts8,
+                    consts,
                 );
                 i += 8;
             }

@@ -1414,3 +1414,72 @@ fn test_glob_set_matches_any_batch_into_teddy_and_anchor_paths() {
         .collect();
     assert_eq!(out, expected_tail);
 }
+
+#[test]
+fn test_glob_wave11_dir_slot_masks_bytes_eq_and_dir_only_batch() {
+    let p_pre: GlobPattern =
+        GlobPattern::compile("prefix_0123456789abcdef_0123456789abcdef*").unwrap();
+    assert!(!p_pre.is_match("short"));
+    assert!(p_pre.is_match("prefix_0123456789abcdef_0123456789abcdef_ok"));
+    assert!(!p_pre.is_match("prefix_0123456789abcdef_0123456789abcdeX_bad"));
+    assert!(!p_pre.is_match("Xrefix_0123456789abcdef_0123456789abcdef_bad"));
+    assert!(!p_pre.is_match("pXefix_0123456789abcdef_0123456789abcdef_bad"));
+    let p_suf: GlobPattern = GlobPattern::compile("*_suffix_0123456789abcdef").unwrap();
+    assert!(!p_suf.is_match("hi"));
+    assert!(p_suf.is_match("abc_suffix_0123456789abcdef"));
+    assert!(!p_suf.is_match("abc_suffix_0123456789abcdeX"));
+    let dir_slot_set: GlobSet = GlobSet::compile([
+        "exact.txt",
+        "a/b/*.rs",
+        "longdir/sub/*.rs",
+        "src/*.rs",
+        "assets/*.json",
+    ])
+    .unwrap();
+    assert!(!dir_slot_set.is_match("longdir0123/x.rs"));
+    assert!(!dir_slot_set.is_match("sr/foo.rs"));
+    let batch9: [&str; 9] = [
+        "exact.txt",
+        "x",
+        "way_too_long_exact_candidate_name.bin",
+        "a/b/main.rs",
+        "longdir/",
+        "a/foo.rs",
+        "src/foo.json",
+        "assets/data.json",
+        "src/lib.rs",
+    ];
+    let mut out: Vec<bool> = Vec::new();
+    dir_slot_set.matches_batch_into(&batch9, &mut out);
+    let expected9: Vec<bool> = batch9
+        .iter()
+        .map(|s: &&str| dir_slot_set.is_match(s))
+        .collect();
+    assert_eq!(out, expected9);
+    assert_eq!(
+        out,
+        vec![true, false, false, true, false, false, false, true, true]
+    );
+    let dir1_only: GlobSet = GlobSet::compile(["src/*.rs", "assets/*.json"]).unwrap();
+    dir1_only.matches_batch_into(&batch9, &mut out);
+    assert_eq!(
+        out,
+        vec![false, false, false, false, false, false, false, true, true]
+    );
+    let exact_beats_dir: GlobSet = GlobSet::compile(["a/b/c.rs", "a/b/*.rs", "a/**/*.rs"]).unwrap();
+    assert_eq!(exact_beats_dir.first_match("a/b/c.rs"), Some(0));
+    let teddy_dir_tail: GlobSet = GlobSet::compile(["**/target/**", "src/*.rs"]).unwrap();
+    let five: [&str; 5] = [
+        "miss0.txt",
+        "miss1.txt",
+        "miss2.txt",
+        "miss3.txt",
+        "src/tail.rs",
+    ];
+    teddy_dir_tail.matches_batch_into(&five, &mut out);
+    assert_eq!(out, vec![false, false, false, false, true]);
+    let short_pre_suf: GlobSet =
+        GlobSet::compile(["verylongprefix_01234*", "*verylongsuffix_01234"]).unwrap();
+    assert!(!short_pre_suf.is_match("v4"));
+    assert!(!short_pre_suf.is_match("ve34"));
+}
