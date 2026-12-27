@@ -797,7 +797,7 @@ impl SlidingWindow {
     /// - `u32` - Current circuit breaker generation.
     /// - `u64` - Precomputed bucket epoch.
     /// - `u64` - Monotonic timestamp in nanoseconds used for ILP lane striping.
-    /// - `u64` - Per-lane owner failure bound (`fast_no_trip_limit / OWNER_ILP_LANES`).
+    /// - `u64` - Precomputed single-comparison per-lane failure threshold.
     ///
     /// # Returns
     ///
@@ -808,7 +808,7 @@ impl SlidingWindow {
         generation: u32,
         epoch: u64,
         now_ns: u64,
-        fast_lane_limit: u64,
+        fast_lane_threshold: u64,
     ) -> Option<(u16, Option<u64>)> {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
@@ -824,11 +824,10 @@ impl SlidingWindow {
         let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
         let delta: u64 = prev ^ cur_shifted_tag;
         let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
-        let fast_owner: bool = (owner == tid) & (delta < BUCKET_COUNT_SAFE_MAX);
-        if fast_owner
+        if (owner == tid)
             & (flags == FLAG_OWNER_FAILURES_ALL_LANES)
             & (epoch == 0)
-            & (delta + 1 < fast_lane_limit)
+            & (delta < fast_lane_threshold)
         {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
             return None;
@@ -878,7 +877,7 @@ impl SlidingWindow {
             epoch,
             (tid, owner),
             (slot, cycle),
-            (lane, fast_lane_limit),
+            (lane, fast_lane_threshold),
         );
         Some((consec, None))
     }
@@ -891,7 +890,7 @@ impl SlidingWindow {
     /// - `u64` - Precomputed bucket epoch.
     /// - `(u64, u64)` - Tuple of `(calling_tid, observed_owner_tid)`.
     /// - `(usize, u64)` - Tuple of precomputed `(slot, cycle)`.
-    /// - `(usize, u64)` - Tuple of `(ilp_lane, fast_lane_limit)`.
+    /// - `(usize, u64)` - Tuple of `(ilp_lane, fast_lane_threshold)`.
     ///
     /// # Returns
     ///
@@ -908,7 +907,7 @@ impl SlidingWindow {
     ) -> u16 {
         let (tid, owner): (u64, u64) = threads;
         let (slot, cycle): (usize, u64) = bucket;
-        let (lane, fast_lane_limit): (usize, u64) = lane_cfg;
+        let (lane, fast_lane_threshold): (usize, u64) = lane_cfg;
         let actual_owner: u64 = if owner == 0 {
             let _: Result<u64, u64> =
                 self.get_owner_tid()
@@ -921,7 +920,7 @@ impl SlidingWindow {
             let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
             if (epoch == 0)
                 && ((flags & (FLAG_ANY_SUCCESS | FLAG_OWNER_CONSEC_ACTIVE)) == 0)
-                && (fast_lane_limit > 1)
+                && (fast_lane_threshold > 0)
             {
                 let target: &AtomicU64 = unsafe {
                     self.get_owner_failures()
@@ -935,7 +934,7 @@ impl SlidingWindow {
                 } else {
                     0
                 };
-                if cur_cnt + 1 < fast_lane_limit {
+                if cur_cnt < fast_lane_threshold {
                     Self::increment_owner_counter(target, generation, 0);
                     self.set_window_flags(FLAG_OWNER_FAILURES_ALL_LANES);
                     let owner_cnt: u32 = self.extract_epoch0_owner_consec(

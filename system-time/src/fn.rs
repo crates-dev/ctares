@@ -61,6 +61,8 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
     cache.anchor_subsec_ms_q32 = (((subsec_ns as u128) << 32) / 1_000_000u128) as u64;
     cache.ticks_to_us_mul = (((MICROS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
     cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
+    cache.ms_to_ticks_q32 = (((freq as u128) << 32) / (MILLIS_PER_SEC as u128)) as u64;
+    cache.us_to_ticks_q32 = (((freq as u128) << 32) / (MICROS_PER_SEC as u128)) as u64;
     cache.anchor_sec = sec;
     cache.anchor_subsec_ns = subsec_ns;
     if cache.formatted_sec != sec {
@@ -128,15 +130,17 @@ fn reanchor_hw_clock(cache: &mut TimeFormatCache, ticks: u64) -> (u64, u64) {
         cache.resync_deadline_ticks = ticks.checked_add(resync_ticks).unwrap_or(0);
         cache.ticks_to_ns_mul = (((NANOS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
         cache.ticks_to_ms_mul = (((MILLIS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
-        cache.anchor_subsec_ms_q32 = (((subsec_ns as u128) << 32) / 1_000_000u128) as u64;
         cache.ticks_to_us_mul = (((MICROS_PER_SEC as u128) << 32) / (freq as u128)) as u64;
-        cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
+        cache.ms_to_ticks_q32 = (((freq as u128) << 32) / (MILLIS_PER_SEC as u128)) as u64;
+        cache.us_to_ticks_q32 = (((freq as u128) << 32) / (MICROS_PER_SEC as u128)) as u64;
     } else if cache.clock_origin.is_none() {
         cache.clock_origin = Some(now_inst);
         cache.anchor_ticks = ticks;
         cache.resync_ticks = 0;
         cache.resync_deadline_ticks = 0;
     }
+    cache.anchor_subsec_ms_q32 = (((subsec_ns as u128) << 32) / 1_000_000u128) as u64;
+    cache.anchor_subsec_us_q32 = (((subsec_ns as u128) << 32) / 1_000u128) as u64;
     cache.anchor_sec = sec;
     cache.anchor_subsec_ns = subsec_ns;
     if cache.formatted_sec != sec {
@@ -350,15 +354,15 @@ fn write_millis_digits(cache: &mut TimeFormatCache, value: u64) {
     }
 }
 
-/// Formats `value` (`0..=999_999`) into the 6 microsecond digit slots of both `datetime_micros_buf` and `rfc3339_micros_buf`.
+/// Formats `value` (`0..=999_999`) into the 6 microsecond ASCII digit slots at `dst[20..26]`.
 ///
 /// # Arguments
 ///
-/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+/// - `*mut u8` - Base pointer to a formatted microsecond timestamp buffer (`>= 26` bytes).
 /// - `u64` - Sub-second microseconds in `0..=999_999`.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-fn write_micros_digits(cache: &mut TimeFormatCache, value: u64) {
+unsafe fn write_micros_digits_at(dst: *mut u8, value: u64) {
     let d01: u64 = (value * DIV_10000_MUL) >> DIV_10000_SHIFT;
     let rem4: u64 = value - d01 * 10_000;
     let d23: u64 = (rem4 * DIV_100_MUL) >> DIV_100_SHIFT;
@@ -368,30 +372,14 @@ fn write_micros_digits(cache: &mut TimeFormatCache, value: u64) {
         let w01: u16 = *pairs.add(d01 as usize);
         let w23: u16 = *pairs.add(d23 as usize);
         let w45: u16 = *pairs.add(d45 as usize);
-        let dt_dst: *mut u8 = cache.datetime_micros_buf.bytes.as_mut_ptr();
-        dt_dst
-            .add(DATETIME_DOT_BUF_LEN)
-            .cast::<u16>()
-            .write_unaligned(w01);
-        dt_dst
-            .add(DATETIME_DOT_BUF_LEN + 2)
-            .cast::<u16>()
-            .write_unaligned(w23);
-        dt_dst
-            .add(DATETIME_DOT_BUF_LEN + 4)
-            .cast::<u16>()
-            .write_unaligned(w45);
-        let rfc_dst: *mut u8 = cache.rfc3339_micros_buf.bytes.as_mut_ptr();
-        rfc_dst
-            .add(DATETIME_DOT_BUF_LEN)
-            .cast::<u16>()
-            .write_unaligned(w01);
-        rfc_dst
-            .add(DATETIME_DOT_BUF_LEN + 2)
-            .cast::<u16>()
-            .write_unaligned(w23);
-        rfc_dst
-            .add(DATETIME_DOT_BUF_LEN + 4)
+        #[cfg(target_endian = "little")]
+        let w03: u32 = u32::from(w01) | (u32::from(w23) << 16);
+        #[cfg(target_endian = "big")]
+        let w03: u32 = (u32::from(w01) << 16) | u32::from(w23);
+        dst.add(DATETIME_DOT_BUF_LEN)
+            .cast::<u32>()
+            .write_unaligned(w03);
+        dst.add(DATETIME_DOT_BUF_LEN + 4)
             .cast::<u16>()
             .write_unaligned(w45);
     }
@@ -407,38 +395,59 @@ fn write_micros_digits(cache: &mut TimeFormatCache, value: u64) {
 #[cold]
 #[inline(never)]
 fn refresh_time_millis_slow(cache: &mut TimeFormatCache, ticks: u64) {
-    let (_, ms): (u64, u64) = cached_sec_and_subsec_ms_at(cache, ticks);
-    write_millis_digits(cache, ms);
-    let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
-    let rem_resync: u64 = cache.resync_ticks.saturating_sub(delta);
+    let mut delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
+    if delta >= cache.resync_ticks {
+        let _: (u64, u64) = reanchor_hw_clock(cache, ticks);
+        delta = 0;
+    }
     let q32: u64 = cache
         .anchor_subsec_ms_q32
         .wrapping_add(delta.wrapping_mul(cache.ticks_to_ms_mul));
+    write_millis_digits(cache, q32 >> 32);
+    let rem_resync: u64 = cache.resync_ticks.saturating_sub(delta);
     let rem_q32: u64 = (1u64 << 32) - (q32 & 0xffff_ffff);
-    let valid_ticks: u64 = (rem_q32 / cache.ticks_to_ms_mul.max(1)).min(rem_resync);
+    let valid_ticks: u64 = (((rem_q32 as u128) * (cache.ms_to_ticks_q32 as u128)) >> 64)
+        .min(rem_resync as u128) as u64;
     cache.ms_deadline_ticks = ticks.checked_add(valid_ticks).unwrap_or(0);
 }
 
-/// Cold microsecond cache refresh updating both formatted microsecond buffers and the tick-boundary validity window.
+/// Cold microsecond cache refresh updating a single microsecond buffer and returning its exclusive tick deadline.
 ///
 /// # Arguments
 ///
 /// - `&mut TimeFormatCache` - Thread-local timestamp cache.
 /// - `u64` - Observed hardware counter ticks.
+/// - `bool` - When `true`, updates `rfc3339_micros_buf`; otherwise updates `datetime_micros_buf`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
-fn refresh_time_micros_slow(cache: &mut TimeFormatCache, ticks: u64) {
-    let (_, us): (u64, u64) = cached_sec_and_subsec_us_at(cache, ticks);
-    write_micros_digits(cache, us);
-    let delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
-    let rem_resync: u64 = cache.resync_ticks.saturating_sub(delta);
+fn refresh_micros_buf_slow(cache: &mut TimeFormatCache, ticks: u64, is_rfc3339: bool) {
+    let mut delta: u64 = ticks.wrapping_sub(cache.anchor_ticks);
+    if delta >= cache.resync_ticks {
+        let _: (u64, u64) = reanchor_hw_clock(cache, ticks);
+        delta = 0;
+    }
     let q32: u64 = cache
         .anchor_subsec_us_q32
         .wrapping_add(delta.wrapping_mul(cache.ticks_to_us_mul));
+    let dst: *mut u8 = if is_rfc3339 {
+        cache.rfc3339_micros_buf.bytes.as_mut_ptr()
+    } else {
+        cache.datetime_micros_buf.bytes.as_mut_ptr()
+    };
+    unsafe {
+        write_micros_digits_at(dst, q32 >> 32);
+    }
+    let rem_resync: u64 = cache.resync_ticks.saturating_sub(delta);
     let rem_q32: u64 = (1u64 << 32) - (q32 & 0xffff_ffff);
-    let valid_ticks: u64 = (rem_q32 / cache.ticks_to_us_mul.max(1)).min(rem_resync);
-    cache.us_deadline_ticks = ticks.checked_add(valid_ticks).unwrap_or(0);
+    let valid_ticks: u64 = (((rem_q32 as u128) * (cache.us_to_ticks_q32 as u128)) >> 64)
+        .min(rem_resync as u128) as u64;
+    let deadline: u64 = ticks.checked_add(valid_ticks).unwrap_or(0);
+    if is_rfc3339 {
+        cache.rfc3339_us_deadline_ticks = deadline;
+    } else {
+        cache.us_deadline_ticks = deadline;
+    }
 }
 
 /// Ensures `cache.datetime_millis_buf` holds the current `YYYY-MM-DD HH:MM:SS.sss` ASCII bytes.
@@ -466,7 +475,7 @@ pub(crate) fn refresh_time_millis_cache(cache: &mut TimeFormatCache) {
     }
 }
 
-/// Ensures `cache.datetime_micros_buf` and `cache.rfc3339_micros_buf` hold the current microsecond ASCII bytes.
+/// Ensures `cache.datetime_micros_buf` holds the current `YYYY-MM-DD HH:MM:SS.ssssss` ASCII bytes.
 ///
 /// # Arguments
 ///
@@ -478,15 +487,44 @@ pub(crate) fn refresh_time_micros_cache(cache: &mut TimeFormatCache) {
     {
         let ticks: u64 = read_hw_counter();
         if ticks >= cache.us_deadline_ticks {
-            refresh_time_micros_slow(cache, ticks);
+            refresh_micros_buf_slow(cache, ticks, false);
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let (_, microsecond): (u64, u64) = cached_sec_and_subsec_us(cache);
         if cache.cached_us != microsecond {
-            write_micros_digits(cache, microsecond);
+            unsafe {
+                write_micros_digits_at(cache.datetime_micros_buf.bytes.as_mut_ptr(), microsecond);
+            }
             cache.cached_us = microsecond;
+        }
+    }
+}
+
+/// Ensures `cache.rfc3339_micros_buf` holds the current `YYYY-MM-DDTHH:MM:SS.ssssssZ` ASCII bytes.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn refresh_rfc3339_micros_cache(cache: &mut TimeFormatCache) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let ticks: u64 = read_hw_counter();
+        if ticks >= cache.rfc3339_us_deadline_ticks {
+            refresh_micros_buf_slow(cache, ticks, true);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (_, microsecond): (u64, u64) = cached_sec_and_subsec_us(cache);
+        if cache.cached_rfc_us != microsecond {
+            unsafe {
+                write_micros_digits_at(cache.rfc3339_micros_buf.bytes.as_mut_ptr(), microsecond);
+            }
+            cache.cached_rfc_us = microsecond;
         }
     }
 }
@@ -836,11 +874,13 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
     {
         cache.ms_deadline_ticks = 0;
         cache.us_deadline_ticks = 0;
+        cache.rfc3339_us_deadline_ticks = 0;
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         cache.cached_ms = u64::MAX;
         cache.cached_us = u64::MAX;
+        cache.cached_rfc_us = u64::MAX;
     }
     cache
         .date_buf

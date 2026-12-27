@@ -196,15 +196,15 @@ pub(crate) const UUID_COMPACT_ODD_X86: [u8; 16] = [
     1, 3, 5, 7, 9, 11, 13, 15, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
-/// NEON `vqtbl3q_u8` shuffle mask extracting the 16 high-nibble hex bytes from a 36-byte hyphenated UUID.
+/// NEON `vqtbl3q_u8` shuffle mask extracting the 16 high-nibble hex bytes in little-endian `u128` byte order.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const UUID_HI_SHUF: [u8; 16] =
-    [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 44, 46];
+pub(crate) const UUID_HI_SHUF_LE: [u8; 16] =
+    [46, 44, 30, 28, 26, 24, 21, 19, 16, 14, 11, 9, 6, 4, 2, 0];
 
-/// NEON `vqtbl3q_u8` shuffle mask extracting the 16 low-nibble hex bytes from a 36-byte hyphenated UUID.
+/// NEON `vqtbl3q_u8` shuffle mask extracting the 16 low-nibble hex bytes in little-endian `u128` byte order.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const UUID_LO_SHUF: [u8; 16] =
-    [1, 3, 5, 7, 10, 12, 15, 17, 20, 22, 25, 27, 29, 31, 45, 47];
+pub(crate) const UUID_LO_SHUF_LE: [u8; 16] =
+    [47, 45, 31, 29, 27, 25, 22, 20, 17, 15, 12, 10, 7, 5, 3, 1];
 
 /// Case-insensitive hexadecimal ASCII nibble decoding table (`0xff` marks invalid bytes).
 #[cfg(not(any(

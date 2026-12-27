@@ -75,10 +75,6 @@ pub(crate) const POW10_8: u64 = 100_000_000;
 ))]
 pub(crate) const POW10_16: u64 = 10_000_000_000_000_000;
 
-/// Packed 4-byte ASCII `'0'` bias subtracted from leading 4-byte Snowflake prefixes.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(crate) const ASCII_ZERO_U32: u32 = 0x3030_3030;
-
 /// Exact AVX2 `_mm256_mulhi_epu16` magic multiplier for `x / 100` (`>> 6`, valid for `0..=9999`).
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
 pub(crate) const AVX2_DIV_100_MAGIC: i16 = 41_944u16 as i16;

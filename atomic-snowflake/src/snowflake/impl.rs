@@ -491,23 +491,43 @@ impl SnowflakeId {
         }
     }
 
-    /// Evaluates the leading `len - 16` (`0..=3`) validated ASCII digits from a 4-byte little-endian prefix load.
+    /// Parses 4 leading `0..=3`-digit Snowflake prefixes simultaneously on ARM64 NEON from
+    /// already-unbiased 4-byte heads (`dh`) and per-lane extra lengths (`0..=3`).
     ///
     /// # Arguments
     ///
-    /// - `u32` - Unaligned 4-byte ASCII prefix load (`ptr[0..4]`).
-    /// - `usize` - Total decimal string length in `16..=19`.
+    /// - `uint8x16_t` - Four packed 4-byte unbiased decimal digit prefixes (`head - '0'`).
+    /// - `(usize, usize, usize, usize)` - Extra prefix digit counts `(ea, eb, ec, ed)` in `0..=3`.
+    /// - `uint8x8_t` - Alternating `[100, 1, ...]` byte weight vector.
+    /// - `uint16x4_t` - Broadcast `10` middle-digit weight vector.
     ///
     /// # Returns
     ///
-    /// - `u64` - Leading `0..=3` digit prefix value (`0..=999`).
+    /// - `uint32x4_t` - Four parsed prefix integers in `0..=999`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    fn parse_prefix_0_to_3(head_ascii: u32, len: usize) -> u64 {
-        let digits: u32 = head_ascii.wrapping_sub(ASCII_ZERO_U32);
-        let shifted: u64 = (u64::from(digits) << ((20 - len) * 8)) & 0xFFFF_FFFF;
-        ((shifted >> 8) & 0xFF) * 100 + ((shifted >> 16) & 0xFF) * 10 + (shifted >> 24)
+    unsafe fn parse_prefixes_4_neon(
+        dh: uint8x16_t,
+        extras: (usize, usize, usize, usize),
+        w100_1: uint8x8_t,
+        w10_u16: uint16x4_t,
+    ) -> uint32x4_t {
+        unsafe {
+            let sh_ab: u64 =
+                (((4 - extras.0) << 3) as u64) | ((((4 - extras.1) << 3) as u64) << 32);
+            let sh_cd: u64 =
+                (((4 - extras.2) << 3) as u64) | ((((4 - extras.3) << 3) as u64) << 32);
+            let shifts: int32x4_t =
+                vreinterpretq_s32_u64(vcombine_u64(vcreate_u64(sh_ab), vcreate_u64(sh_cd)));
+            let shifted: uint8x16_t =
+                vreinterpretq_u8_u32(vshlq_u32(vreinterpretq_u32_u8(dh), shifts));
+            let odd: uint8x8_t = vget_low_u8(vuzp2q_u8(shifted, shifted));
+            let even: uint8x8_t = vget_low_u8(vuzp1q_u8(shifted, shifted));
+            let d1_u16: uint16x4_t = vshr_n_u16::<8>(vreinterpret_u16_u8(even));
+            let p02_u32: uint32x4_t = vpaddlq_u16(vmull_u8(odd, w100_1));
+            vmlal_u16(p02_u32, d1_u16, w10_u16)
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
@@ -1190,6 +1210,8 @@ impl SnowflakeId {
             let v100: uint8x16_t = vdupq_n_u8(100);
             let v10000: uint16x8_t = vdupq_n_u16(10_000);
             let v10_8: uint32x4_t = vdupq_n_u32(POW10_8 as u32);
+            let w100_1: uint8x8_t = vreinterpret_u8_u16(vdup_n_u16(0x0164));
+            let w10_u16: uint16x4_t = vdup_n_u16(10);
             while idx + 3 < len {
                 let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
                 let bb: &[u8] = inputs.get_unchecked(idx + 1).as_ref().as_bytes();
@@ -1228,14 +1250,18 @@ impl SnowflakeId {
                 }
                 let (lo_ab, lo_cd): (uint64x2_t, uint64x2_t) =
                     Self::pack_4x16_digits_neon((da, db, dc, dd), v10, v100, v10000, v10_8);
-                let va: u64 =
-                    Self::parse_prefix_0_to_3(ha, la) * POW10_16 + vgetq_lane_u64::<0>(lo_ab);
-                let vb: u64 =
-                    Self::parse_prefix_0_to_3(hb, lb) * POW10_16 + vgetq_lane_u64::<1>(lo_ab);
-                let vc: u64 =
-                    Self::parse_prefix_0_to_3(hc, lc) * POW10_16 + vgetq_lane_u64::<0>(lo_cd);
-                let vd: u64 =
-                    Self::parse_prefix_0_to_3(hd, ld) * POW10_16 + vgetq_lane_u64::<1>(lo_cd);
+                let pref: uint64x2_t = vreinterpretq_u64_u32(Self::parse_prefixes_4_neon(
+                    dh,
+                    (ea, eb, ec, ed),
+                    w100_1,
+                    w10_u16,
+                ));
+                let pab: u64 = vgetq_lane_u64::<0>(pref);
+                let pcd: u64 = vgetq_lane_u64::<1>(pref);
+                let va: u64 = (pab & 0xFFFF_FFFF) * POW10_16 + vgetq_lane_u64::<0>(lo_ab);
+                let vb: u64 = (pab >> 32) * POW10_16 + vgetq_lane_u64::<1>(lo_ab);
+                let vc: u64 = (pcd & 0xFFFF_FFFF) * POW10_16 + vgetq_lane_u64::<0>(lo_cd);
+                let vd: u64 = (pcd >> 32) * POW10_16 + vgetq_lane_u64::<1>(lo_cd);
                 dst.add(idx).write(Self::from_u64(va));
                 dst.add(idx + 1).write(Self::from_u64(vb));
                 dst.add(idx + 2).write(Self::from_u64(vc));

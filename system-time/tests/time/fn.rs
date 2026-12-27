@@ -229,6 +229,10 @@ fn test_zero_alloc_bytes_format_and_benchmark() {
     thread::sleep(Duration::from_millis(2));
     let rfc_us_after: [u8; 27] = SystemClock::rfc3339_micros_bytes();
     assert_eq!(rfc_us_after[26], b'Z');
+    for _ in 0..64 {
+        let hit: [u8; 27] = SystemClock::rfc3339_micros_bytes();
+        assert_eq!(hit[26], b'Z');
+    }
     let mut date_dst: [u8; 10] = [0u8; 10];
     SystemClock::write_date_into(&mut date_dst);
     assert_eq!(date_dst[4], b'-');

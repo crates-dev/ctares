@@ -2455,9 +2455,15 @@ fn test_ext_lease_batch_and_prefetch_full_coverage() {
     assert!(p_out[4].is_allowed());
     let bad0: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-0");
     let bad1: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-1");
+    let bad2: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-2");
+    let bad3: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-3");
     let bad4: PrehashedKey<String> = other_pre_lim.prehash("bad-seed-4");
     let mix_refs: [&PrehashedKey<String>; 5] = [&bad0, &bad1, &p_toks[2], &p_toks[3], &bad4];
     pre_lim.check_prehashed_batch_at_ns_into(&mix_refs, 100, &mut p_out);
+    assert_eq!(p_out.len(), 5);
+    let mix_refs_hi: [&PrehashedKey<String>; 5] =
+        [&p_toks[0], &p_toks[1], &bad2, &bad3, &p_toks[4]];
+    pre_lim.check_prehashed_batch_at_ns_into(&mix_refs_hi, 100, &mut p_out);
     assert_eq!(p_out.len(), 5);
     assert!(
         pre_lim

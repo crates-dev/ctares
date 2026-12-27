@@ -7,14 +7,14 @@ pub struct CircuitBreaker {
     pub(crate) config: CircuitBreakerConfig,
     /// Precomputed lower bound below which a zero-success single-slot failure cannot trip.
     pub(crate) fast_no_trip_limit: u64,
-    /// Per-lane owner failure bound (`fast_no_trip_limit / OWNER_ILP_LANES`) guaranteeing total `< fast_no_trip_limit`.
-    pub(crate) fast_no_trip_lane_limit: u64,
+    /// Precomputed single-comparison per-lane failure threshold `((fast_no_trip_limit / OWNER_ILP_LANES).saturating_sub(1)).min(BUCKET_COUNT_SAFE_MAX)`.
+    pub(crate) fast_no_trip_lane_threshold: u64,
     /// Monotonic nanosecond clock anchored at creation.
     pub(crate) clock: CircuitClock,
     /// Absolute ARM64 hardware tick deadline guaranteed to fall inside bucket epoch `0` (`0` when unavailable).
     #[cfg(target_arch = "aarch64")]
     pub(crate) first_bucket_deadline_ticks: u64,
-    /// Generation-tagged ARM64 coarse tick deadline `((gen << 34) | coarse_ticks)` for multiply-free `Open` rejection.
+    /// State+generation-tagged ARM64 coarse tick deadline `((STATE_OPEN << 62) | (gen << 32) | coarse_ticks_32)`.
     #[cfg(target_arch = "aarch64")]
     pub(crate) open_tick_guard: AtomicU64,
     /// Cache-line-isolated packed `(state_2 | generation_30 | hi_aux_16 | lo_aux_16)` state word.

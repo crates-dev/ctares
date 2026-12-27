@@ -774,6 +774,44 @@ impl Ulid {
         }
     }
 
+    /// Packs both 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) simultaneously in a single NEON pass.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Decoded tagged symbols `0..16` (`0x80 | val`).
+    /// - `uint8x16_t` - Decoded tagged symbols `10..26` (`0x80 | val`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Packed `(hi, lo)` 64-bit halves of the 128-bit ULID.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn pack_ulid_single_neon(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
+        unsafe {
+            let m5: uint8x16_t = vdupq_n_u8(0x1f);
+            let v0: uint8x16_t = vandq_u8(d0, m5);
+            let v1: uint8x16_t = vandq_u8(d1, m5);
+            let ev: uint8x16_t = vuzp1q_u8(v0, v1);
+            let od: uint8x16_t = vuzp2q_u8(v0, v1);
+            let p0: uint16x8_t = vaddw_u8(vshll_n_u8::<5>(vget_low_u8(ev)), vget_low_u8(od));
+            let p1: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(ev), od);
+            let pe: uint16x8_t = vuzp1q_u16(p0, p1);
+            let po: uint16x8_t = vuzp2q_u16(p0, p1);
+            let q0: uint32x4_t = vaddw_u16(vshll_n_u16::<10>(vget_low_u16(pe)), vget_low_u16(po));
+            let q1: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(pe), po);
+            let qe: uint32x4_t = vuzp1q_u32(q0, q1);
+            let qo: uint32x4_t = vuzp2q_u32(q0, q1);
+            let w01: uint64x2_t = vaddw_u32(vshll_n_u32::<20>(vget_low_u32(qe)), vget_low_u32(qo));
+            let w2_pair: uint64x2_t = vaddw_high_u32(vshll_high_n_u32::<20>(qe), qo);
+            let w0: u64 = vgetq_lane_u64::<0>(w01);
+            let w1: u64 = vgetq_lane_u64::<1>(w01);
+            let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
+            let w2: u64 = vgetq_lane_u64::<1>(w2_pair);
+            ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
+        }
+    }
+
     /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on 64-bit ALU pipes.
     ///
     /// # Arguments
@@ -1185,7 +1223,7 @@ impl Ulid {
                 }
                 return Err(IdError::InvalidUlidCharacter);
             }
-            Self::pack_ulid_neon_swar(d0, d1)
+            Self::pack_ulid_single_neon(d0, d1)
         };
         Ok(Self {
             raw: (u128::from(hi) << 64) | u128::from(lo),
@@ -1218,7 +1256,7 @@ impl Ulid {
                 if vminvq_u8(vandq_u8(vaddq_u8(d0, lane0_bias), d1)) < 0x80 {
                     return Self::parse_neon_slow(b);
                 }
-                Self::pack_ulid_neon_swar(d0, d1)
+                Self::pack_ulid_single_neon(d0, d1)
             };
             Ok(Self {
                 raw: (u128::from(hi) << 64) | u128::from(lo),
