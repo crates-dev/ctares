@@ -1149,7 +1149,7 @@ impl CronSchedule {
             bool,
             bool,
         ) = rules;
-        let mut day_offsets: [i64; 144] = [0i64; 144];
+        let mut day_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
         let mut per_day: usize = 0;
         let mut first_idx: usize = 0;
         let mut h_bits: u64 = hours_mask;
@@ -1170,12 +1170,12 @@ impl CronSchedule {
                     if off == first_sod {
                         first_idx = per_day;
                     }
-                    day_offsets[per_day] = off;
+                    day_offsets[per_day].write(off);
                     per_day += 1;
                 }
             }
         }
-        let off_ptr: *const i64 = day_offsets.as_ptr();
+        let off_ptr: *const i64 = day_offsets.as_ptr().cast::<i64>();
         let mut written: usize = 1;
         let rem_first: usize = (per_day - (first_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -1216,6 +1216,299 @@ impl CronSchedule {
                         year_start_days += 365 + i64::from(UtcDateTime::is_leap_year(year));
                         year += 1;
                         month = first_month;
+                    }
+                }
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
+                let valid: u64 = if weekday_restricted {
+                    month_start_days =
+                        year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                    month_day_mask_weekday(days, weekdays, day_restricted, first_dow, dim)
+                } else {
+                    days & (((1u64 << dim) - 1) << 1)
+                };
+                if valid != 0 {
+                    if !weekday_restricted {
+                        month_start_days =
+                            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    }
+                    rem_days = valid;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Fills `dst[1..count]` for high-frequency calendar-restricted schedules (`<= 144` triggers/hour) via intra-hour SIMD streaming.
+    ///
+    /// Precomputes intra-hour `minute * 60 + second` offsets once on the stack and streams each
+    /// matching hour on matching calendar days across 8 lanes per SIMD iteration.
+    ///
+    /// # Arguments
+    ///
+    /// - `(i64, u8, i64)` - `(day_base, first_hour, first_soh)` of the already-written first occurrence.
+    /// - `(i32, u8, i64, u64)` - Initial `(year, month, year_start_days, rem_days)` cursor state.
+    /// - `(u64, u64, u64)` - `(hours_mask, minutes_mask, seconds_mask)` bitmasks.
+    /// - `(u64, u64, u64, bool, bool)` - `(months, days, weekdays, day_restricted, weekday_restricted)`.
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(never)]
+    unsafe fn fill_multi_ms_hourly_calendar(
+        first_day: (i64, u8, i64),
+        init: (i32, u8, i64, u64),
+        hms: (u64, u64, u64),
+        rules: (u64, u64, u64, bool, bool),
+        count: usize,
+        dst: *mut i64,
+    ) {
+        let (mut day_base, first_hour, first_soh): (i64, u8, i64) = first_day;
+        let (mut year, mut month, mut year_start_days, mut rem_days): (i32, u8, i64, u64) = init;
+        let (hours_mask, minutes_mask, seconds_mask): (u64, u64, u64) = hms;
+        let (months, days, weekdays, day_restricted, weekday_restricted): (
+            u64,
+            u64,
+            u64,
+            bool,
+            bool,
+        ) = rules;
+        let mut hr_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
+        let mut per_hour: usize = 0;
+        let mut first_idx: usize = 0;
+        let mut m_bits: u64 = minutes_mask;
+        while m_bits != 0 {
+            let m: u32 = m_bits.trailing_zeros();
+            m_bits &= m_bits - 1;
+            let m_sec: i64 = i64::from(m) * 60;
+            let mut s_bits: u64 = seconds_mask;
+            while s_bits != 0 {
+                let s: u32 = s_bits.trailing_zeros();
+                s_bits &= s_bits - 1;
+                let off: i64 = m_sec + i64::from(s);
+                if off == first_soh {
+                    first_idx = per_hour;
+                }
+                hr_offsets[per_hour].write(off);
+                per_hour += 1;
+            }
+        }
+        let mut day_hours: [i64; 24] = [0i64; 24];
+        let mut hr_count: usize = 0;
+        let mut first_h_idx: usize = 0;
+        let mut h_bits: u64 = hours_mask;
+        while h_bits != 0 {
+            let h: u32 = h_bits.trailing_zeros();
+            h_bits &= h_bits - 1;
+            if h == u32::from(first_hour) {
+                first_h_idx = hr_count;
+            }
+            day_hours[hr_count] = i64::from(h) * 3600;
+            hr_count += 1;
+        }
+        let off_ptr: *const i64 = hr_offsets.as_ptr().cast::<i64>();
+        let mut written: usize = 1;
+        let rem_first: usize = (per_hour - (first_idx + 1)).min(count - 1);
+        if rem_first > 0 {
+            let hr_base: i64 = day_base + day_hours[first_h_idx];
+            unsafe {
+                Self::add_day_offsets_simd(
+                    hr_base,
+                    off_ptr.add(first_idx + 1),
+                    rem_first,
+                    dst.add(1),
+                );
+            }
+            written += rem_first;
+            if written >= count {
+                return;
+            }
+        }
+        let mut hi: usize = first_h_idx + 1;
+        while hi < hr_count && written < count {
+            let hr_base: i64 = day_base + unsafe { *day_hours.get_unchecked(hi) };
+            let take: usize = per_hour.min(count - written);
+            unsafe {
+                Self::add_day_offsets_simd(hr_base, off_ptr, take, dst.add(written));
+            }
+            written += take;
+            hi += 1;
+        }
+        if written >= count {
+            return;
+        }
+        let first_month: u8 = months.trailing_zeros() as u8;
+        let mut month_start_days: i64 =
+            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        loop {
+            while rem_days != 0 && written < count {
+                let next_day: u32 = rem_days.trailing_zeros();
+                rem_days &= rem_days - 1;
+                day_base = (month_start_days + i64::from(next_day - 1)) * 86_400;
+                let mut h_idx: usize = 0;
+                while h_idx < hr_count && written < count {
+                    let hr_base: i64 = day_base + unsafe { *day_hours.get_unchecked(h_idx) };
+                    let take: usize = per_hour.min(count - written);
+                    unsafe {
+                        Self::add_day_offsets_simd(hr_base, off_ptr, take, dst.add(written));
+                    }
+                    written += take;
+                    h_idx += 1;
+                }
+            }
+            if written >= count {
+                return;
+            }
+            loop {
+                match next_set_bit(months, month + 1) {
+                    Some(next_m) => month = next_m,
+                    None => {
+                        year_start_days += 365 + i64::from(UtcDateTime::is_leap_year(year));
+                        year += 1;
+                        month = first_month;
+                    }
+                }
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
+                let valid: u64 = if weekday_restricted {
+                    month_start_days =
+                        year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                    month_day_mask_weekday(days, weekdays, day_restricted, first_dow, dim)
+                } else {
+                    days & (((1u64 << dim) - 1) << 1)
+                };
+                if valid != 0 {
+                    if !weekday_restricted {
+                        month_start_days =
+                            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    }
+                    rem_days = valid;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Fills `dst[1..count]` backwards for high-frequency calendar-restricted schedules (`<= 144` triggers/hour) via SIMD streaming.
+    ///
+    /// # Arguments
+    ///
+    /// - `(i64, u8, i64)` - `(day_base, first_hour, first_soh)` of the already-written first occurrence.
+    /// - `(i32, u8, i64, u64)` - Initial `(year, month, year_start_days, rem_days)` cursor state.
+    /// - `(u64, u64, u64)` - `(hours_mask, minutes_mask, seconds_mask)` bitmasks.
+    /// - `(u64, u64, u64, bool, bool)` - `(months, days, weekdays, day_restricted, weekday_restricted)`.
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(never)]
+    unsafe fn fill_multi_ms_hourly_calendar_prev(
+        first_day: (i64, u8, i64),
+        init: (i32, u8, i64, u64),
+        hms: (u64, u64, u64),
+        rules: (u64, u64, u64, bool, bool),
+        count: usize,
+        dst: *mut i64,
+    ) {
+        let (mut day_base, first_hour, first_soh): (i64, u8, i64) = first_day;
+        let (mut year, mut month, mut year_start_days, mut rem_days): (i32, u8, i64, u64) = init;
+        let (hours_mask, minutes_mask, seconds_mask): (u64, u64, u64) = hms;
+        let (months, days, weekdays, day_restricted, weekday_restricted): (
+            u64,
+            u64,
+            u64,
+            bool,
+            bool,
+        ) = rules;
+        let mut hr_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
+        let mut per_hour: usize = 0;
+        let mut first_idx: usize = 0;
+        let mut m_bits: u64 = minutes_mask;
+        while m_bits != 0 {
+            let m: u32 = 63 - m_bits.leading_zeros();
+            m_bits ^= 1u64 << m;
+            let m_sec: i64 = i64::from(m) * 60;
+            let mut s_bits: u64 = seconds_mask;
+            while s_bits != 0 {
+                let s: u32 = 63 - s_bits.leading_zeros();
+                s_bits ^= 1u64 << s;
+                let off: i64 = m_sec + i64::from(s);
+                if off == first_soh {
+                    first_idx = per_hour;
+                }
+                hr_offsets[per_hour].write(off);
+                per_hour += 1;
+            }
+        }
+        let mut day_hours: [i64; 24] = [0i64; 24];
+        let mut hr_count: usize = 0;
+        let mut first_h_idx: usize = 0;
+        let mut h_bits: u64 = hours_mask;
+        while h_bits != 0 {
+            let h: u32 = 63 - h_bits.leading_zeros();
+            h_bits ^= 1u64 << h;
+            if h == u32::from(first_hour) {
+                first_h_idx = hr_count;
+            }
+            day_hours[hr_count] = i64::from(h) * 3600;
+            hr_count += 1;
+        }
+        let off_ptr: *const i64 = hr_offsets.as_ptr().cast::<i64>();
+        let mut written: usize = 1;
+        let rem_first: usize = (per_hour - (first_idx + 1)).min(count - 1);
+        if rem_first > 0 {
+            let hr_base: i64 = day_base + day_hours[first_h_idx];
+            unsafe {
+                Self::add_day_offsets_simd(
+                    hr_base,
+                    off_ptr.add(first_idx + 1),
+                    rem_first,
+                    dst.add(1),
+                );
+            }
+            written += rem_first;
+            if written >= count {
+                return;
+            }
+        }
+        let mut hi: usize = first_h_idx + 1;
+        while hi < hr_count && written < count {
+            let hr_base: i64 = day_base + unsafe { *day_hours.get_unchecked(hi) };
+            let take: usize = per_hour.min(count - written);
+            unsafe {
+                Self::add_day_offsets_simd(hr_base, off_ptr, take, dst.add(written));
+            }
+            written += take;
+            hi += 1;
+        }
+        if written >= count {
+            return;
+        }
+        let last_month: u8 = 63 - months.leading_zeros() as u8;
+        let mut month_start_days: i64 =
+            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        loop {
+            while rem_days != 0 && written < count {
+                let prev_day: u32 = 63 - rem_days.leading_zeros();
+                rem_days ^= 1u64 << prev_day;
+                day_base = (month_start_days + i64::from(prev_day - 1)) * 86_400;
+                let mut h_idx: usize = 0;
+                while h_idx < hr_count && written < count {
+                    let hr_base: i64 = day_base + unsafe { *day_hours.get_unchecked(h_idx) };
+                    let take: usize = per_hour.min(count - written);
+                    unsafe {
+                        Self::add_day_offsets_simd(hr_base, off_ptr, take, dst.add(written));
+                    }
+                    written += take;
+                    h_idx += 1;
+                }
+            }
+            if written >= count {
+                return;
+            }
+            loop {
+                match prev_set_bit(months, month - 1) {
+                    Some(prev_m) => month = prev_m,
+                    None => {
+                        year -= 1;
+                        year_start_days -= 365 + i64::from(UtcDateTime::is_leap_year(year));
+                        month = last_month;
                     }
                 }
                 let dim: u8 = UtcDateTime::days_in_month(year, month);
@@ -1341,7 +1634,7 @@ impl CronSchedule {
             bool,
             bool,
         ) = rules;
-        let mut day_offsets: [i64; 144] = [0i64; 144];
+        let mut day_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
         let mut per_day: usize = 0;
         let mut first_idx: usize = 0;
         let mut h_bits: u64 = hours_mask;
@@ -1362,12 +1655,12 @@ impl CronSchedule {
                     if off == first_sod {
                         first_idx = per_day;
                     }
-                    day_offsets[per_day] = off;
+                    day_offsets[per_day].write(off);
                     per_day += 1;
                 }
             }
         }
-        let off_ptr: *const i64 = day_offsets.as_ptr();
+        let off_ptr: *const i64 = day_offsets.as_ptr().cast::<i64>();
         let mut written: usize = 1;
         let rem_first: usize = (per_day - (first_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -1453,7 +1746,7 @@ impl CronSchedule {
     ) {
         let (hours_mask, minutes_mask, seconds_mask, start_dow, w14): (u64, u64, u64, u8, u64) =
             masks;
-        let mut day_offsets: [i64; 144] = [0i64; 144];
+        let mut day_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
         let mut per_day: usize = 0;
         let mut first_idx: usize = 0;
         let mut h_bits: u64 = hours_mask;
@@ -1474,7 +1767,7 @@ impl CronSchedule {
                     if off == first_sod {
                         first_idx = per_day;
                     }
-                    day_offsets[per_day] = off;
+                    day_offsets[per_day].write(off);
                     per_day += 1;
                 }
             }
@@ -1495,7 +1788,7 @@ impl CronSchedule {
             unsafe {
                 Self::add_day_offsets_simd(
                     day_base,
-                    day_offsets.as_ptr().add(first_idx + 1),
+                    day_offsets.as_ptr().cast::<i64>().add(first_idx + 1),
                     rem_first,
                     dst.add(1),
                 );
@@ -1503,7 +1796,7 @@ impl CronSchedule {
             written += rem_first;
         }
         let mut d: usize = start_dow as usize;
-        let off_ptr: *const i64 = day_offsets.as_ptr();
+        let off_ptr: *const i64 = day_offsets.as_ptr().cast::<i64>();
         unsafe {
             while written < count {
                 day_base += *step_secs.get_unchecked(d);
@@ -1538,7 +1831,7 @@ impl CronSchedule {
         let (first_hour, first_soh): (u8, i64) = first_hm;
         let (hours_mask, minutes_mask, seconds_mask, start_dow, w14): (u64, u64, u64, u8, u64) =
             masks;
-        let mut hr_offsets: [i64; 144] = [0i64; 144];
+        let mut hr_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
         let mut per_hour: usize = 0;
         let mut first_idx: usize = 0;
         let mut m_bits: u64 = minutes_mask;
@@ -1554,7 +1847,7 @@ impl CronSchedule {
                 if off == first_soh {
                     first_idx = per_hour;
                 }
-                hr_offsets[per_hour] = off;
+                hr_offsets[per_hour].write(off);
                 per_hour += 1;
             }
         }
@@ -1581,7 +1874,7 @@ impl CronSchedule {
             next_dows[d_idx] = (if nd >= 7 { nd - 7 } else { nd }) as u8;
             d_idx += 1;
         }
-        let off_ptr: *const i64 = hr_offsets.as_ptr();
+        let off_ptr: *const i64 = hr_offsets.as_ptr().cast::<i64>();
         let mut written: usize = 1;
         let rem_first: usize = (per_hour - (first_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -1841,6 +2134,26 @@ impl CronSchedule {
                 unsafe {
                     Self::fill_multi_hms_calendar(
                         (day_base, i64::from(sod)),
+                        (year, month, year_start_days, rem_days),
+                        (*hours, *minutes, *seconds),
+                        (
+                            *months,
+                            *days,
+                            *weekdays,
+                            *day_restricted,
+                            *weekday_restricted,
+                        ),
+                        count,
+                        dst,
+                    );
+                    out.set_len(count);
+                }
+                return;
+            }
+            if count >= 16 && per_hour <= 144 {
+                unsafe {
+                    Self::fill_multi_ms_hourly_calendar(
+                        (day_base, hour, i64::from(rem)),
                         (year, month, year_start_days, rem_days),
                         (*hours, *minutes, *seconds),
                         (
@@ -2237,7 +2550,7 @@ impl CronSchedule {
     ) {
         let (hours_mask, minutes_mask, seconds_mask, start_dow, w14): (u64, u64, u64, u8, u64) =
             masks;
-        let mut day_offsets: [i64; 144] = [0i64; 144];
+        let mut day_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
         let mut per_day: usize = 0;
         let mut first_idx: usize = 0;
         let mut h_bits: u64 = hours_mask;
@@ -2258,7 +2571,7 @@ impl CronSchedule {
                     if off == first_sod {
                         first_idx = per_day;
                     }
-                    day_offsets[per_day] = off;
+                    day_offsets[per_day].write(off);
                     per_day += 1;
                 }
             }
@@ -2284,7 +2597,7 @@ impl CronSchedule {
             unsafe {
                 Self::add_day_offsets_simd(
                     day_base,
-                    day_offsets.as_ptr().add(first_idx + 1),
+                    day_offsets.as_ptr().cast::<i64>().add(first_idx + 1),
                     rem_first,
                     dst.add(1),
                 );
@@ -2292,7 +2605,7 @@ impl CronSchedule {
             written += rem_first;
         }
         let mut d: usize = start_dow as usize;
-        let off_ptr: *const i64 = day_offsets.as_ptr();
+        let off_ptr: *const i64 = day_offsets.as_ptr().cast::<i64>();
         unsafe {
             while written < count {
                 day_base -= *step_secs.get_unchecked(d);
@@ -2327,7 +2640,7 @@ impl CronSchedule {
         let (first_hour, first_soh): (u8, i64) = first_hm;
         let (hours_mask, minutes_mask, seconds_mask, start_dow, w14): (u64, u64, u64, u8, u64) =
             masks;
-        let mut hr_offsets: [i64; 144] = [0i64; 144];
+        let mut hr_offsets: [MaybeUninit<i64>; 144] = [MaybeUninit::uninit(); 144];
         let mut per_hour: usize = 0;
         let mut first_idx: usize = 0;
         let mut m_bits: u64 = minutes_mask;
@@ -2343,7 +2656,7 @@ impl CronSchedule {
                 if off == first_soh {
                     first_idx = per_hour;
                 }
-                hr_offsets[per_hour] = off;
+                hr_offsets[per_hour].write(off);
                 per_hour += 1;
             }
         }
@@ -2375,7 +2688,7 @@ impl CronSchedule {
             }) as u8;
             d_idx += 1;
         }
-        let off_ptr: *const i64 = hr_offsets.as_ptr();
+        let off_ptr: *const i64 = hr_offsets.as_ptr().cast::<i64>();
         let mut written: usize = 1;
         let rem_first: usize = (per_hour - (first_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -2628,6 +2941,26 @@ impl CronSchedule {
                 unsafe {
                     Self::fill_multi_hms_calendar_prev(
                         (day_base, i64::from(sod)),
+                        (year, month, year_start_days, rem_days),
+                        (*hours, *minutes, *seconds),
+                        (
+                            *months,
+                            *days,
+                            *weekdays,
+                            *day_restricted,
+                            *weekday_restricted,
+                        ),
+                        count,
+                        dst,
+                    );
+                    out.set_len(count);
+                }
+                return;
+            }
+            if count >= 16 && per_hour <= 144 {
+                unsafe {
+                    Self::fill_multi_ms_hourly_calendar_prev(
+                        (day_base, hour, i64::from(rem)),
                         (year, month, year_start_days, rem_days),
                         (*hours, *minutes, *seconds),
                         (

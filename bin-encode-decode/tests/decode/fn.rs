@@ -449,3 +449,63 @@ fn test_w16_decode_c2_contig_affine1_and_sse2_edges() {
     let _: String = Decode::execute(contig_cs, &contig_bad_nul).unwrap();
     Decode::execute_into(contig_cs, &contig_bad_nul, &mut dec).unwrap();
 }
+
+#[test]
+fn test_unicode_uniform_decode_and_contig_32_63_neon_r66() {
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    let cs_2b: String = (0x0391u32..0x03D1u32)
+        .map(|c: u32| char::from_u32(c).unwrap())
+        .collect();
+    let cs_3b: String = (0x4E00u32..0x4E40u32)
+        .map(|c: u32| char::from_u32(c).unwrap())
+        .collect();
+    let cs_4b: String = (0x1F600u32..0x1F640u32)
+        .map(|c: u32| char::from_u32(c).unwrap())
+        .collect();
+    for cs in [&cs_2b, &cs_3b, &cs_4b] {
+        let c0: char = cs.chars().next().unwrap();
+        let c5: char = cs.chars().nth(5).unwrap();
+        let nul_grp: String = format!("{c0}{c0}{c0}{c0}");
+        let hi_c2_grp: String = format!("{c0}{c0}{c5}{c0}");
+        for payload in ["", "a", "abc", "hello_world_1234567890", "héllo世界"] {
+            Encode::execute_into(cs, payload, &mut enc).unwrap();
+            Decode::execute_into(cs, &enc, &mut dec).unwrap();
+            assert_eq!(dec, payload);
+        }
+        let valid: String = Encode::execute(cs, "abcd").unwrap();
+        let with_space: String = format!(" {valid}");
+        Decode::execute_into(cs, &with_space, &mut dec).unwrap();
+        assert_eq!(dec, "abcd");
+        let with_ascii_c2: String = format!("{c0}{c0}a{c0}{valid}");
+        Decode::execute_into(cs, &with_ascii_c2, &mut dec).unwrap();
+        let with_ascii_c3: String = format!("{c0}{c0}{c0}a{valid}");
+        Decode::execute_into(cs, &with_ascii_c3, &mut dec).unwrap();
+        let with_hi_c2: String = format!("{hi_c2_grp}{valid}");
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &with_hi_c2, &mut dec);
+        let with_nul: String = format!("{nul_grp}{valid}");
+        Decode::execute_into(cs, &with_nul, &mut dec).unwrap();
+        assert_eq!(dec, "abcd");
+        let with_bad_tail: String = format!("{c0}{c0}!!{valid}");
+        let _: Result<(), DecodeError> = Decode::execute_into(cs, &with_bad_tail, &mut dec);
+    }
+    let bad_c0_hi: String = format!("{}{}{}", &cs_3b[0..3], &cs_3b[3..6], &cs_3b[0..6]);
+    let _: Result<(), DecodeError> = Decode::execute_into(&cs_3b, &bad_c0_hi, &mut dec);
+    let mixed_cs: String = format!("a{}", &cs_3b[3..]);
+    Encode::execute_into(&mixed_cs, "mixed_test_123", &mut enc).unwrap();
+    Decode::execute_into(&mixed_cs, &enc, &mut dec).unwrap();
+    assert_eq!(dec, "mixed_test_123");
+    let contig_cs: &str = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`";
+    for src in ["01234567", "0123456789ab", "0123456789abcde"] {
+        Encode::execute_into(contig_cs, src, &mut enc).unwrap();
+        Decode::execute_into(contig_cs, &enc, &mut dec).unwrap();
+        assert_eq!(dec, src);
+    }
+    let enc_12: String = Encode::execute(contig_cs, "0123456789ab").unwrap();
+    let mut bad_first: String = enc_12.clone();
+    bad_first.replace_range(0..4, "    ");
+    let _: Result<(), DecodeError> = Decode::execute_into(contig_cs, &bad_first, &mut dec);
+    let mut bad_tail: String = enc_12;
+    bad_tail.replace_range(bad_tail.len() - 4..bad_tail.len(), "    ");
+    let _: Result<(), DecodeError> = Decode::execute_into(contig_cs, &bad_tail, &mut dec);
+}

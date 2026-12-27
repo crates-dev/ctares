@@ -1831,6 +1831,12 @@ impl GlobSet {
         lower_state: &mut u8,
     ) -> bool {
         if case_insensitive {
+            if *lower_state == 0
+                && candidate.len() > 256
+                && let Some(matched) = try_match_branch_ci(branch, candidate)
+            {
+                return matched;
+            }
             let lowered: &str =
                 Self::resolve_lowered(candidate, stack_buf, heap_lower, lower_state);
             return match_branch(branch, lowered, path_aware);

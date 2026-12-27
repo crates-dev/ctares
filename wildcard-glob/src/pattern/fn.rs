@@ -1586,10 +1586,8 @@ pub(crate) fn bytes_eq_fast(left: &[u8], right: &[u8]) -> bool {
             }
             return true;
         }
-        #[cfg(not(any(
-            all(target_arch = "aarch64", target_endian = "little"),
-            all(target_arch = "x86_64", target_feature = "sse2")
-        )))]
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         return left == right;
     }
     if len >= 8 {
@@ -1652,6 +1650,295 @@ fn ends_with_fast(hay: &[u8], suf: &[u8]) -> bool {
     let hlen: usize = hay.len();
     let slen: usize = suf.len();
     hlen >= slen && bytes_eq_fast(unsafe { hay.get_unchecked(hlen - slen..) }, suf)
+}
+
+/// Evaluates branchless SWAR ASCII case-insensitive equality between `raw` and pre-lowercased `lower` (1..=8 bytes).
+///
+/// # Arguments
+///
+/// - `u64` - Little-endian unnormalized raw bytes.
+/// - `u64` - Little-endian pre-lowercased literal bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff every byte matches ignoring ASCII letter case.
+#[inline(always)]
+fn swar_eq_ci_lower_u64(raw: u64, lower: u64) -> bool {
+    let diff: u64 = raw ^ lower;
+    if diff == 0 {
+        return true;
+    }
+    if (diff & !0x2020_2020_2020_2020u64) != 0 {
+        return false;
+    }
+    let masked: u64 = lower & 0x7F7F_7F7F_7F7F_7F7Fu64;
+    let ge_a: u64 = masked.wrapping_add(0x1F1F_1F1F_1F1F_1F1Fu64);
+    let le_z: u64 = masked.wrapping_add(0x0505_0505_0505_0505u64);
+    let is_lower: u64 = (!lower & ge_a & !le_z) & 0x8080_8080_8080_8080u64;
+    (diff & !(is_lower >> 2)) == 0
+}
+
+/// Evaluates branchless SWAR ASCII case-insensitive equality between `raw` and pre-lowercased `lower` (4 bytes).
+///
+/// # Arguments
+///
+/// - `u32` - Little-endian unnormalized raw bytes.
+/// - `u32` - Little-endian pre-lowercased literal bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff every byte matches ignoring ASCII letter case.
+#[inline(always)]
+fn swar_eq_ci_lower_u32(raw: u32, lower: u32) -> bool {
+    let diff: u32 = raw ^ lower;
+    if diff == 0 {
+        return true;
+    }
+    if (diff & !0x2020_2020u32) != 0 {
+        return false;
+    }
+    let masked: u32 = lower & 0x7F7F_7F7Fu32;
+    let ge_a: u32 = masked.wrapping_add(0x1F1F_1F1Fu32);
+    let le_z: u32 = masked.wrapping_add(0x0505_0505u32);
+    let is_lower: u32 = (!lower & ge_a & !le_z) & 0x8080_8080u32;
+    (diff & !(is_lower >> 2)) == 0
+}
+
+/// Evaluates branchless SWAR ASCII case-insensitive equality between `raw` and pre-lowercased `lower` (2 bytes).
+///
+/// # Arguments
+///
+/// - `u16` - Little-endian unnormalized raw bytes.
+/// - `u16` - Little-endian pre-lowercased literal bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff both bytes match ignoring ASCII letter case.
+#[inline(always)]
+fn swar_eq_ci_lower_u16(raw: u16, lower: u16) -> bool {
+    let diff: u16 = raw ^ lower;
+    if diff == 0 {
+        return true;
+    }
+    if (diff & !0x2020u16) != 0 {
+        return false;
+    }
+    let masked: u16 = lower & 0x7F7Fu16;
+    let ge_a: u16 = masked.wrapping_add(0x1F1Fu16);
+    let le_z: u16 = masked.wrapping_add(0x0505u16);
+    let is_lower: u16 = (!lower & ge_a & !le_z) & 0x8080u16;
+    (diff & !(is_lower >> 2)) == 0
+}
+
+/// Compares `raw` against an already ASCII-lowercased `lower_lit` of identical length in registers without copying.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Unnormalized candidate byte slice.
+/// - `&[u8]` - Pre-lowercased literal byte slice of identical length.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff `raw` equals `lower_lit` ignoring ASCII letter case.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn bytes_eq_ci_lower(raw: &[u8], lower_lit: &[u8]) -> bool {
+    let len: usize = raw.len();
+    let rp: *const u8 = raw.as_ptr();
+    let lp: *const u8 = lower_lit.as_ptr();
+    if len >= 16 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let va: uint8x16_t = vdupq_n_u8(b'A');
+            let v25: uint8x16_t = vdupq_n_u8(25);
+            let v20: uint8x16_t = vdupq_n_u8(0x20);
+            let tail_r: uint8x16_t = vld1q_u8(rp.add(len - 16));
+            let tail_low: uint8x16_t =
+                vorrq_u8(tail_r, vandq_u8(vcleq_u8(vsubq_u8(tail_r, va), v25), v20));
+            let mut acc: uint8x16_t = veorq_u8(tail_low, vld1q_u8(lp.add(len - 16)));
+            let mut off: usize = 0;
+            while off + 16 < len {
+                let vr: uint8x16_t = vld1q_u8(rp.add(off));
+                let vlow: uint8x16_t = vorrq_u8(vr, vandq_u8(vcleq_u8(vsubq_u8(vr, va), v25), v20));
+                acc = vorrq_u8(acc, veorq_u8(vlow, vld1q_u8(lp.add(off))));
+                off += 16;
+            }
+            return vmaxvq_u8(acc) == 0;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            let vbias: __m128i = _mm_set1_epi8(b'A'.wrapping_add(128) as i8);
+            let vlim: __m128i = _mm_set1_epi8(-102);
+            let v20: __m128i = _mm_set1_epi8(0x20);
+            let tr: __m128i = _mm_loadu_si128(rp.add(len - 16).cast::<__m128i>());
+            let tl: __m128i = _mm_or_si128(
+                tr,
+                _mm_and_si128(_mm_cmpgt_epi8(vlim, _mm_sub_epi8(tr, vbias)), v20),
+            );
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(
+                tl,
+                _mm_loadu_si128(lp.add(len - 16).cast::<__m128i>()),
+            )) != 0xFFFF
+            {
+                return false;
+            }
+            let mut off: usize = 0;
+            while off + 16 < len {
+                let vr: __m128i = _mm_loadu_si128(rp.add(off).cast::<__m128i>());
+                let vl: __m128i = _mm_or_si128(
+                    vr,
+                    _mm_and_si128(_mm_cmpgt_epi8(vlim, _mm_sub_epi8(vr, vbias)), v20),
+                );
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    vl,
+                    _mm_loadu_si128(lp.add(off).cast::<__m128i>()),
+                )) != 0xFFFF
+                {
+                    return false;
+                }
+                off += 16;
+            }
+            return true;
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            return raw.eq_ignore_ascii_case(lower_lit);
+        }
+    }
+    if len >= 8 {
+        unsafe {
+            return swar_eq_ci_lower_u64(
+                read_unaligned(rp.cast::<u64>()),
+                read_unaligned(lp.cast::<u64>()),
+            ) && swar_eq_ci_lower_u64(
+                read_unaligned(rp.add(len - 8).cast::<u64>()),
+                read_unaligned(lp.add(len - 8).cast::<u64>()),
+            );
+        }
+    }
+    if len >= 4 {
+        unsafe {
+            return swar_eq_ci_lower_u32(
+                read_unaligned(rp.cast::<u32>()),
+                read_unaligned(lp.cast::<u32>()),
+            ) && swar_eq_ci_lower_u32(
+                read_unaligned(rp.add(len - 4).cast::<u32>()),
+                read_unaligned(lp.add(len - 4).cast::<u32>()),
+            );
+        }
+    }
+    if len >= 2 {
+        unsafe {
+            return swar_eq_ci_lower_u16(
+                read_unaligned(rp.cast::<u16>()),
+                read_unaligned(lp.cast::<u16>()),
+            ) && swar_eq_ci_lower_u16(
+                read_unaligned(rp.add(len - 2).cast::<u16>()),
+                read_unaligned(lp.add(len - 2).cast::<u16>()),
+            );
+        }
+    }
+    let b: u8 = unsafe { *rp };
+    let low: u8 = if b.wrapping_sub(b'A') <= 25 {
+        b | 0x20
+    } else {
+        b
+    };
+    low == unsafe { *lp }
+}
+
+/// Evaluates simple prefix/suffix/exact compiled branches case-insensitively without copying `candidate`.
+///
+/// Returns `Some(bool)` for the nine direct structural variants whose literals are already ASCII-lowercased,
+/// or `None` for general branches that require a lowercased candidate buffer.
+///
+/// # Arguments
+///
+/// - `&CompiledBranch` - Pre-lowercased compiled branch.
+/// - `&str` - Original unnormalized candidate string.
+///
+/// # Returns
+///
+/// - `Option<bool>` - Direct match result or `None` to fall back to buffered lowercasing.
+#[inline(never)]
+pub(crate) fn try_match_branch_ci(branch: &CompiledBranch, candidate: &str) -> Option<bool> {
+    let cbytes: &[u8] = candidate.as_bytes();
+    let clen: usize = cbytes.len();
+    match branch {
+        CompiledBranch::Exact(lit) => {
+            let lb: &[u8] = lit.as_bytes();
+            Some(clen == lb.len() && bytes_eq_ci_lower(cbytes, lb))
+        }
+        CompiledBranch::Prefix(pre) => {
+            let pb: &[u8] = pre.as_bytes();
+            Some(
+                clen >= pb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(..pb.len()) }, pb),
+            )
+        }
+        CompiledBranch::Suffix(suf) => {
+            let sb: &[u8] = suf.as_bytes();
+            Some(
+                clen >= sb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(clen - sb.len()..) }, sb),
+            )
+        }
+        CompiledBranch::StarPrefix(pre) => {
+            let pb: &[u8] = pre.as_bytes();
+            Some(
+                clen >= pb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                    && !contains_slash(unsafe { cbytes.get_unchecked(pb.len()..) }),
+            )
+        }
+        CompiledBranch::StarSuffix(suf) => {
+            let sb: &[u8] = suf.as_bytes();
+            Some(
+                clen >= sb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(clen - sb.len()..) }, sb)
+                    && !contains_slash(unsafe { cbytes.get_unchecked(..clen - sb.len()) }),
+            )
+        }
+        CompiledBranch::PrefixStarSuffix { prefix, suffix } => {
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            Some(
+                clen >= pb.len() + sb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(clen - sb.len()..) }, sb)
+                    && !contains_slash(unsafe { cbytes.get_unchecked(pb.len()..clen - sb.len()) }),
+            )
+        }
+        CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => {
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            Some(
+                clen >= pb.len() + sb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(clen - sb.len()..) }, sb),
+            )
+        }
+        CompiledBranch::DoubleStarSlashStarSuffix(suf) => {
+            let sb: &[u8] = suf.as_bytes();
+            Some(
+                clen >= sb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(clen - sb.len()..) }, sb)
+                    && contains_slash(unsafe { cbytes.get_unchecked(..clen - sb.len()) }),
+            )
+        }
+        CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix } => {
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            Some(
+                clen > pb.len() + sb.len()
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(clen - sb.len()..) }, sb)
+                    && bytes_eq_ci_lower(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                    && contains_slash(unsafe { cbytes.get_unchecked(pb.len()..clen - sb.len()) }),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// Evaluates whether a compiled [`CompiledBranch`] matches `candidate`.

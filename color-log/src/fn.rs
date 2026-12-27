@@ -1432,6 +1432,80 @@ unsafe fn write_line_44_59_fused_neon(
     }
 }
 
+/// Emits one LF-only pre-split line of length `60..=75` using 5 NEON loads and 6 fused 16-byte stores.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with at least `raw_len + 21` writable bytes.
+/// - `uint8x16_t` - Hoisted low 16 bytes of the cached timestamp prefix.
+/// - `uint8x16_t` - Hoisted high 4 bytes of the cached timestamp prefix positioned at bytes `12..16`.
+/// - `uint8x16_t` - Hoisted broadcast `'\n'` vector.
+/// - `*const u8` - Source pointer to line start with `raw_len` readable bytes (`60..=75`).
+/// - `usize` - Line byte length in `60..=75`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn write_line_60_75_fused_neon(
+    dst: *mut u8,
+    ts_v: uint8x16_t,
+    ts_hi_v: uint8x16_t,
+    v_nl: uint8x16_t,
+    src: *const u8,
+    raw_len: usize,
+) {
+    unsafe {
+        let a0: uint8x16_t = vld1q_u8(src);
+        let a1: uint8x16_t = vld1q_u8(src.add(12));
+        let a2: uint8x16_t = vld1q_u8(src.add(28));
+        let a3: uint8x16_t = vld1q_u8(src.add(44));
+        let a_end: uint8x16_t = vld1q_u8(src.add(raw_len - 16));
+        vst1q_u8(dst, ts_v);
+        vst1q_u8(dst.add(16), vextq_u8::<12>(ts_hi_v, a0));
+        vst1q_u8(dst.add(32), a1);
+        vst1q_u8(dst.add(48), a2);
+        vst1q_u8(dst.add(64), a3);
+        vst1q_u8(dst.add(raw_len + 5), vextq_u8::<1>(a_end, v_nl));
+    }
+}
+
+/// Emits one LF-only pre-split line of length `76..=91` using 6 NEON loads and 7 fused 16-byte stores.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with at least `raw_len + 21` writable bytes.
+/// - `uint8x16_t` - Hoisted low 16 bytes of the cached timestamp prefix.
+/// - `uint8x16_t` - Hoisted high 4 bytes of the cached timestamp prefix positioned at bytes `12..16`.
+/// - `uint8x16_t` - Hoisted broadcast `'\n'` vector.
+/// - `*const u8` - Source pointer to line start with `raw_len` readable bytes (`76..=91`).
+/// - `usize` - Line byte length in `76..=91`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn write_line_76_91_fused_neon(
+    dst: *mut u8,
+    ts_v: uint8x16_t,
+    ts_hi_v: uint8x16_t,
+    v_nl: uint8x16_t,
+    src: *const u8,
+    raw_len: usize,
+) {
+    unsafe {
+        let a0: uint8x16_t = vld1q_u8(src);
+        let a1: uint8x16_t = vld1q_u8(src.add(12));
+        let a2: uint8x16_t = vld1q_u8(src.add(28));
+        let a3: uint8x16_t = vld1q_u8(src.add(44));
+        let a4: uint8x16_t = vld1q_u8(src.add(60));
+        let a_end: uint8x16_t = vld1q_u8(src.add(raw_len - 16));
+        vst1q_u8(dst, ts_v);
+        vst1q_u8(dst.add(16), vextq_u8::<12>(ts_hi_v, a0));
+        vst1q_u8(dst.add(32), a1);
+        vst1q_u8(dst.add(48), a2);
+        vst1q_u8(dst.add(64), a3);
+        vst1q_u8(dst.add(80), a4);
+        vst1q_u8(dst.add(raw_len + 5), vextq_u8::<1>(a_end, v_nl));
+    }
+}
+
 /// Formats pre-split log lines directly into `out_str` with exact pre-sizing and zero newline scanning.
 ///
 /// # Arguments
@@ -1509,6 +1583,26 @@ pub(crate) fn common_log_lines_into_slice(lines: &[&str], out_str: &mut String) 
                     let dst1: *mut u8 = dst.add(l0 + 21);
                     write_line_44_59_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
                     write_line_44_59_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
+                    dst = dst1.add(l1 + 21);
+                }
+            } else if (l0.wrapping_sub(60) <= 15) & (l1.wrapping_sub(60) <= 15)
+                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
+                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
+            {
+                unsafe {
+                    let dst1: *mut u8 = dst.add(l0 + 21);
+                    write_line_60_75_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
+                    write_line_60_75_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
+                    dst = dst1.add(l1 + 21);
+                }
+            } else if (l0.wrapping_sub(76) <= 15) & (l1.wrapping_sub(76) <= 15)
+                && unsafe { *p0.add(l0 - 1) } != CR_BYTE
+                && unsafe { *p1.add(l1 - 1) } != CR_BYTE
+            {
+                unsafe {
+                    let dst1: *mut u8 = dst.add(l0 + 21);
+                    write_line_76_91_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, l0);
+                    write_line_76_91_fused_neon(dst1, ts_v, ts_hi_v, v_nl, p1, l1);
                     dst = dst1.add(l1 + 21);
                 }
             } else {
@@ -1842,6 +1936,135 @@ pub(crate) fn common_log_lines_fixed_width_into_slice(lines: &[&str], out_str: &
             }
             unsafe {
                 write_line_44_59_fused_neon(dst, ts_v, ts_hi_v, v_nl, s.as_ptr(), width);
+                dst = dst.add(stride);
+            }
+            j += 1;
+        }
+        unsafe {
+            out.set_len(total_out);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if width.wrapping_sub(60) <= 31 {
+        let stride: usize = width + 21;
+        let total_out: usize = count * stride;
+        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+        if out.capacity() < total_out {
+            out.reserve(total_out);
+        }
+        let (ts_lo, ts_hi): (u128, u32) = cached_timestamp_parts();
+        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+        let ts_v: uint8x16_t = unsafe { vld1q_u8(ts_bytes.as_ptr()) };
+        let ts_hi_v: uint8x16_t =
+            unsafe { vreinterpretq_u8_u32(vsetq_lane_u32::<3>(ts_hi, vdupq_n_u32(0))) };
+        let v_nl: uint8x16_t = unsafe { vdupq_n_u8(BR_BYTE) };
+        let base_dst: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 = base_dst;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let is_wide: bool = width >= 76;
+        let mut j: usize = 0;
+        while j + 4 <= count {
+            let s0: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            let s1: &[u8] = unsafe { lines.get_unchecked(j + 1) }.as_bytes();
+            let s2: &[u8] = unsafe { lines.get_unchecked(j + 2) }.as_bytes();
+            let s3: &[u8] = unsafe { lines.get_unchecked(j + 3) }.as_bytes();
+            let p0: *const u8 = s0.as_ptr();
+            let p1: *const u8 = s1.as_ptr();
+            let p2: *const u8 = s2.as_ptr();
+            let p3: *const u8 = s3.as_ptr();
+            let same_w: bool = (s0.len() == width)
+                & (s1.len() == width)
+                & (s2.len() == width)
+                & (s3.len() == width);
+            if !same_w
+                || unsafe { *p0.add(width - 1) } == CR_BYTE
+                || unsafe { *p1.add(width - 1) } == CR_BYTE
+                || unsafe { *p2.add(width - 1) } == CR_BYTE
+                || unsafe { *p3.add(width - 1) } == CR_BYTE
+            {
+                common_log_lines_into_slice(lines, out_str);
+                return;
+            }
+            unsafe {
+                if is_wide {
+                    write_line_76_91_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, width);
+                    write_line_76_91_fused_neon(dst.add(stride), ts_v, ts_hi_v, v_nl, p1, width);
+                    write_line_76_91_fused_neon(dst.add(stride2), ts_v, ts_hi_v, v_nl, p2, width);
+                    write_line_76_91_fused_neon(dst.add(stride3), ts_v, ts_hi_v, v_nl, p3, width);
+                } else {
+                    write_line_60_75_fused_neon(dst, ts_v, ts_hi_v, v_nl, p0, width);
+                    write_line_60_75_fused_neon(dst.add(stride), ts_v, ts_hi_v, v_nl, p1, width);
+                    write_line_60_75_fused_neon(dst.add(stride2), ts_v, ts_hi_v, v_nl, p2, width);
+                    write_line_60_75_fused_neon(dst.add(stride3), ts_v, ts_hi_v, v_nl, p3, width);
+                }
+                dst = dst.add(stride4);
+            }
+            j += 4;
+        }
+        while j < count {
+            let s: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            if s.len() != width || unsafe { *s.as_ptr().add(width - 1) } == CR_BYTE {
+                common_log_lines_into_slice(lines, out_str);
+                return;
+            }
+            unsafe {
+                if is_wide {
+                    write_line_76_91_fused_neon(dst, ts_v, ts_hi_v, v_nl, s.as_ptr(), width);
+                } else {
+                    write_line_60_75_fused_neon(dst, ts_v, ts_hi_v, v_nl, s.as_ptr(), width);
+                }
+                dst = dst.add(stride);
+            }
+            j += 1;
+        }
+        unsafe {
+            out.set_len(total_out);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if width.wrapping_sub(60) <= 31 {
+        let stride: usize = width + 21;
+        let total_out: usize = count * stride;
+        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+        if out.capacity() < total_out {
+            out.reserve(total_out);
+        }
+        let (ts_lo, ts_hi): (u128, u32) = cached_timestamp_parts();
+        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+        let ts_v: __m128i = unsafe { _mm_loadu_si128(ts_bytes.as_ptr().cast::<__m128i>()) };
+        let base_dst: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 = base_dst;
+        let tail_off: usize = width - 16;
+        let mid_off: usize = width - 32;
+        let mut j: usize = 0;
+        while j < count {
+            let s: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            let p: *const u8 = s.as_ptr();
+            if s.len() != width || unsafe { *p.add(width - 1) } == CR_BYTE {
+                common_log_lines_into_slice(lines, out_str);
+                return;
+            }
+            unsafe {
+                let a0: __m128i = _mm_loadu_si128(p.cast::<__m128i>());
+                let a1: __m128i = _mm_loadu_si128(p.add(16).cast::<__m128i>());
+                let a2: __m128i = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+                let a3: __m128i = _mm_loadu_si128(p.add(48).cast::<__m128i>());
+                let a4: __m128i = _mm_loadu_si128(p.add(mid_off).cast::<__m128i>());
+                let a5: __m128i = _mm_loadu_si128(p.add(tail_off).cast::<__m128i>());
+                _mm_storeu_si128(dst.cast::<__m128i>(), ts_v);
+                dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+                let body: *mut u8 = dst.add(20);
+                _mm_storeu_si128(body.cast::<__m128i>(), a0);
+                _mm_storeu_si128(body.add(16).cast::<__m128i>(), a1);
+                _mm_storeu_si128(body.add(32).cast::<__m128i>(), a2);
+                _mm_storeu_si128(body.add(48).cast::<__m128i>(), a3);
+                _mm_storeu_si128(body.add(mid_off).cast::<__m128i>(), a4);
+                _mm_storeu_si128(body.add(tail_off).cast::<__m128i>(), a5);
+                *body.add(width) = BR_BYTE;
                 dst = dst.add(stride);
             }
             j += 1;

@@ -28,6 +28,7 @@ use std::arch::x86_64::{
 use std::{
     error::Error,
     fmt,
+    mem::MaybeUninit,
     ptr::read_unaligned,
     str::{self, FromStr},
 };

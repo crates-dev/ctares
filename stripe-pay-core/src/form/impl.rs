@@ -227,6 +227,67 @@ impl FormField {
         let len: usize = bytes.len();
         let mut idx: usize = 0;
         unsafe {
+            while idx + 64 <= len {
+                let v0: uint8x16_t = vld1q_u8(src.add(idx));
+                let v1: uint8x16_t = vld1q_u8(src.add(idx + 16));
+                let v2: uint8x16_t = vld1q_u8(src.add(idx + 32));
+                let v3: uint8x16_t = vld1q_u8(src.add(idx + 48));
+                let ok0: uint8x16_t = vtstq_u8(
+                    vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v0)),
+                    vqtbl1q_u8(lo_tbl, vandq_u8(v0, mask0f)),
+                );
+                let ok1: uint8x16_t = vtstq_u8(
+                    vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v1)),
+                    vqtbl1q_u8(lo_tbl, vandq_u8(v1, mask0f)),
+                );
+                let ok2: uint8x16_t = vtstq_u8(
+                    vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v2)),
+                    vqtbl1q_u8(lo_tbl, vandq_u8(v2, mask0f)),
+                );
+                let ok3: uint8x16_t = vtstq_u8(
+                    vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v3)),
+                    vqtbl1q_u8(lo_tbl, vandq_u8(v3, mask0f)),
+                );
+                let all_ok: uint8x16_t = vandq_u8(vandq_u8(ok0, ok1), vandq_u8(ok2, ok3));
+                let m0: uint8x16_t = vbslq_u8(vceqq_u8(v0, vspace), vplus, v0);
+                let m1: uint8x16_t = vbslq_u8(vceqq_u8(v1, vspace), vplus, v1);
+                let m2: uint8x16_t = vbslq_u8(vceqq_u8(v2, vspace), vplus, v2);
+                let m3: uint8x16_t = vbslq_u8(vceqq_u8(v3, vspace), vplus, v3);
+                if vminvq_u8(all_ok) != 0 {
+                    vst1q_u8(p, m0);
+                    vst1q_u8(p.add(16), m1);
+                    vst1q_u8(p.add(32), m2);
+                    vst1q_u8(p.add(48), m3);
+                    p = p.add(64);
+                    idx += 64;
+                    continue;
+                }
+                vst1q_u8(p, m0);
+                p = if vminvq_u8(ok0) != 0 {
+                    p.add(16)
+                } else {
+                    Self::encode_dirty_block_16_neon(src.add(idx), p, m0, ok0)
+                };
+                vst1q_u8(p, m1);
+                p = if vminvq_u8(ok1) != 0 {
+                    p.add(16)
+                } else {
+                    Self::encode_dirty_block_16_neon(src.add(idx + 16), p, m1, ok1)
+                };
+                vst1q_u8(p, m2);
+                p = if vminvq_u8(ok2) != 0 {
+                    p.add(16)
+                } else {
+                    Self::encode_dirty_block_16_neon(src.add(idx + 32), p, m2, ok2)
+                };
+                vst1q_u8(p, m3);
+                p = if vminvq_u8(ok3) != 0 {
+                    p.add(16)
+                } else {
+                    Self::encode_dirty_block_16_neon(src.add(idx + 48), p, m3, ok3)
+                };
+                idx += 64;
+            }
             while idx + 16 <= len {
                 let v: uint8x16_t = vld1q_u8(src.add(idx));
                 let ok: uint8x16_t = vtstq_u8(
@@ -523,7 +584,7 @@ impl FormField {
         let mut idx: usize = 0;
         let len: usize = bytes.len();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        if len >= 16 {
+        {
             let src: *const u8 = bytes.as_ptr();
             unsafe {
                 let hi_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_HI.as_ptr());
@@ -587,11 +648,11 @@ impl FormField {
                     idx += 16;
                 }
                 extra += usize::from(vaddlvq_u8(tail_acc)) * 2;
-                has_space = vmaxvq_u8(sp_acc) != 0;
+                has_space |= vmaxvq_u8(sp_acc) != 0;
             }
         }
         #[cfg(target_arch = "x86_64")]
-        if len >= 16 {
+        {
             let src: *const u8 = bytes.as_ptr();
             unsafe {
                 let v20: __m128i = _mm_set1_epi8(0x20);
@@ -624,7 +685,7 @@ impl FormField {
                     extra += (bad_bits.count_ones() as usize) * 2;
                     idx += 16;
                 }
-                has_space = sp_mask != 0;
+                has_space |= sp_mask != 0;
             }
         }
         while idx < len {
@@ -637,57 +698,6 @@ impl FormField {
             idx += 1;
         }
         (extra, has_space)
-    }
-
-    /// Computes additional bytes beyond `bytes.len()` required by `%XX` escapes.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Raw input bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Extra bytes needed (`2` per percent-escaped byte).
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn encoded_extra_len(bytes: &[u8]) -> usize {
-        Self::encoded_extra_len_and_space(bytes).0
-    }
-
-    /// Appends the percent-encoded representation of `bytes` into `out`, assuming caller already reserved sufficient capacity.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Raw bytes to encode.
-    /// - `&mut Vec<u8>` - Destination ASCII byte buffer with pre-reserved spare capacity.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    pub(crate) unsafe fn percent_encode_into_prealloc(bytes: &[u8], out: &mut Vec<u8>) {
-        let base: usize = out.len();
-        // SAFETY: Caller guarantees `out` has spare capacity for all encoded bytes of `bytes`.
-        unsafe {
-            let written: usize = Self::percent_encode_raw(bytes, out.as_mut_ptr().add(base));
-            out.set_len(base + written);
-        }
-    }
-
-    /// Appends the percent-encoded representation of `bytes` directly into `out`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Raw bytes to encode.
-    /// - `&mut Vec<u8>` - Destination ASCII byte buffer.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn percent_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
-        let max_add: usize = bytes.len() * 3;
-        if out.capacity() - out.len() < max_add {
-            let exact_add: usize = bytes.len() + Self::encoded_extra_len(bytes);
-            out.reserve(exact_add);
-        }
-        unsafe {
-            Self::percent_encode_into_prealloc(bytes, out);
-        }
     }
 
     /// Formats an `i64` in ASCII decimal into a caller-provided stack buffer.
@@ -1188,6 +1198,7 @@ impl FormParams {
     /// # Returns
     ///
     /// - `usize` - Number of ASCII bytes written.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     #[inline]
     unsafe fn write_encoded_field_raw(field: &FormField, dst: *mut u8) -> usize {
         // SAFETY: Caller guarantees sufficient writable capacity at `dst`.
@@ -1205,23 +1216,64 @@ impl FormParams {
     /// # Arguments
     ///
     /// - `&[FormField]` - Non-empty field slice.
-    /// - `usize` - Raw unescaped total length.
+    /// - `usize` - Raw unescaped total length (including separators).
     /// - `&mut Vec<u8>` - Cleared ASCII byte destination buffer.
     #[cold]
     #[inline(never)]
     fn encode_slow_into(fields: &[FormField], raw_len: usize, out: &mut Vec<u8>) {
-        out.reserve(raw_len + 24);
+        let count: usize = fields.len();
+        let max_len: usize = raw_len * 3;
+        out.reserve(max_len);
         let mut sorted: Vec<&FormField> = fields.iter().collect();
         sorted.sort_unstable_by(|left: &&FormField, right: &&FormField| {
             left.get_key().cmp(right.get_key())
         });
-        let mut first: bool = true;
-        for field in sorted {
-            if !first {
-                out.push(FORM_PAIR_BYTE);
+        let base: *mut u8 = out.as_mut_ptr();
+        let mut pos: usize = 0;
+        unsafe {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            let neon_consts: (
+                uint8x16_t,
+                uint8x16_t,
+                uint8x16_t,
+                uint8x16_t,
+                uint8x16_t,
+            ) = (
+                vld1q_u8(FORM_NIBBLE_HI.as_ptr()),
+                vld1q_u8(FORM_NIBBLE_LO.as_ptr()),
+                vdupq_n_u8(0x0F),
+                vdupq_n_u8(SPACE),
+                vdupq_n_u8(PLUS_BYTE),
+            );
+            let mut idx: usize = 0;
+            while idx < count {
+                if idx > 0 {
+                    *base.add(pos) = FORM_PAIR_BYTE;
+                    pos += 1;
+                }
+                let f: &FormField = sorted.get_unchecked(idx);
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                {
+                    let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                        f.get_key().as_bytes(),
+                        base.add(pos),
+                        neon_consts,
+                    );
+                    *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                    let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                        f.get_value().as_bytes(),
+                        base.add(pos + k_len + 1),
+                        neon_consts,
+                    );
+                    pos += k_len + 1 + v_len;
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                {
+                    pos += Self::write_encoded_field_raw(f, base.add(pos));
+                }
+                idx += 1;
             }
-            first = false;
-            Self::write_encoded_field(field, out);
+            out.set_len(pos);
         }
     }
 
@@ -1420,6 +1472,20 @@ impl FormParams {
             }
             // SAFETY: Maximum encoded length `raw_kv_len * 3 + sep_bytes <= STACK_FORM_ENCODE_BUF`.
             unsafe {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                let neon_consts: (
+                    uint8x16_t,
+                    uint8x16_t,
+                    uint8x16_t,
+                    uint8x16_t,
+                    uint8x16_t,
+                ) = (
+                    vld1q_u8(FORM_NIBBLE_HI.as_ptr()),
+                    vld1q_u8(FORM_NIBBLE_LO.as_ptr()),
+                    vdupq_n_u8(0x0F),
+                    vdupq_n_u8(SPACE),
+                    vdupq_n_u8(PLUS_BYTE),
+                );
                 if already_sorted {
                     let mut out_idx: usize = 0;
                     while out_idx < count {
@@ -1427,7 +1493,26 @@ impl FormParams {
                             *base.add(pos) = FORM_PAIR_BYTE;
                             pos += 1;
                         }
-                        pos += Self::write_encoded_field_raw(&fields[out_idx], base.add(pos));
+                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                        {
+                            let f: &FormField = &fields[out_idx];
+                            let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_key().as_bytes(),
+                                base.add(pos),
+                                neon_consts,
+                            );
+                            *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                            let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_value().as_bytes(),
+                                base.add(pos + k_len + 1),
+                                neon_consts,
+                            );
+                            pos += k_len + 1 + v_len;
+                        }
+                        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                        {
+                            pos += Self::write_encoded_field_raw(&fields[out_idx], base.add(pos));
+                        }
                         out_idx += 1;
                     }
                 } else {
@@ -1457,10 +1542,29 @@ impl FormParams {
                             *base.add(pos) = FORM_PAIR_BYTE;
                             pos += 1;
                         }
-                        pos += Self::write_encoded_field_raw(
-                            &fields[order[out_idx] as usize],
-                            base.add(pos),
-                        );
+                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                        {
+                            let f: &FormField = &fields[order[out_idx] as usize];
+                            let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_key().as_bytes(),
+                                base.add(pos),
+                                neon_consts,
+                            );
+                            *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                            let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_value().as_bytes(),
+                                base.add(pos + k_len + 1),
+                                neon_consts,
+                            );
+                            pos += k_len + 1 + v_len;
+                        }
+                        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                        {
+                            pos += Self::write_encoded_field_raw(
+                                &fields[order[out_idx] as usize],
+                                base.add(pos),
+                            );
+                        }
                         out_idx += 1;
                     }
                 }
@@ -1471,19 +1575,6 @@ impl FormParams {
             }
         }
         Self::encode_slow(fields, raw_kv_len + sep_bytes)
-    }
-
-    /// Appends one percent-encoded `key=value` pair into `out`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&FormField` - Field to encode.
-    /// - `&mut Vec<u8>` - Destination ASCII buffer.
-    #[inline(always)]
-    fn write_encoded_field(field: &FormField, out: &mut Vec<u8>) {
-        FormField::percent_encode_into(field.get_key().as_bytes(), out);
-        out.push(FORM_KEY_VALUE_BYTE);
-        FormField::percent_encode_into(field.get_value().as_bytes(), out);
     }
 
     /// Encodes the request body for creating a PaymentIntent directly into a reusable `String`.

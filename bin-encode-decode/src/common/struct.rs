@@ -62,6 +62,8 @@ pub(crate) struct UnicodeCharsetCache {
     pub(crate) utf8_lens: [u8; CHARSET_LEN],
     /// Maximum encoded byte length per input byte (`c0_pair_len + 8`).
     pub(crate) max_bytes_per_in: usize,
+    /// Uniform UTF-8 byte width across all 64 charset symbols (`2`, `3`, or `4`), or `0` when mixed.
+    pub(crate) uniform_char_len: u8,
     /// Open-addressed Unicode scalar-to-position decode table.
     pub(crate) decode_table: [(u32, u32); UNICODE_HASH_SLOTS],
 }

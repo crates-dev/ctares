@@ -14,8 +14,11 @@ impl HkdfSha256 {
     /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte pseudorandom key (PRK).
     pub fn extract(salt: &[u8], ikm: &[u8]) -> [u8; SHA256_DIGEST_LEN] {
         if salt.is_empty() {
-            let zeros: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
-            HmacSha256Key::hmac_sha256(&zeros, ikm)
+            let zero_key: HmacSha256Key = HmacSha256Key::from_midstates(
+                HKDF_ZERO_SALT_INNER_STATE,
+                HKDF_ZERO_SALT_OUTER_STATE,
+            );
+            zero_key.sign(ikm)
         } else {
             HmacSha256Key::hmac_sha256(salt, ikm)
         }
@@ -102,7 +105,20 @@ impl HkdfSha256 {
         if out.is_empty() {
             return true;
         }
-        let prk: [u8; SHA256_DIGEST_LEN] = Self::extract(salt, ikm);
-        Self::expand(&prk, info, out)
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            unsafe {
+                hmac_hkdf_derive_aarch64(salt, ikm, info, out);
+            }
+            true
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            let prk: [u8; SHA256_DIGEST_LEN] = Self::extract(salt, ikm);
+            Self::expand(&prk, info, out)
+        }
     }
 }

@@ -38,16 +38,19 @@ impl GlobPattern {
     ///
     /// - `Result<Self, GlobError>` - Compiled ASCII case-insensitive matcher or syntax error.
     pub fn compile_case_insensitive(pattern: &str) -> Result<Self, GlobError> {
+        let bytes: &[u8] = pattern.as_bytes();
+        let len: usize = bytes.len();
+        if len <= 256 {
+            let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+            let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            unsafe {
+                ascii_lowercase_simd_into(bytes, dst);
+                let lowered: &str = from_utf8_unchecked(from_raw_parts(dst.cast_const(), len));
+                return Self::compile_internal(pattern, lowered, true, true);
+            }
+        }
         let lower: String = pattern.to_ascii_lowercase();
-        let mut compiled: Self = Self::compile_with_mode(&lower, true)?;
-        let Self {
-            source,
-            case_insensitive,
-            ..
-        } = &mut compiled;
-        *source = pattern.to_owned();
-        *case_insensitive = true;
-        Ok(compiled)
+        Self::compile_internal(pattern, &lower, true, true)
     }
 
     /// Updates the 128-bit ASCII first/last byte anchor masks from one compiled branch.
@@ -83,6 +86,63 @@ impl GlobPattern {
         }
     }
 
+    /// Compiles a glob pattern from an original `source` text and pre-normalized `compiled_input`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Original source pattern retained for display.
+    /// - `&str` - Pattern text to compile (already lowercased when `case_insensitive` is `true`).
+    /// - `bool` - When `true`, `*` and `?` stop at `/`; `**` crosses `/`.
+    /// - `bool` - Whether ASCII letters match case-insensitively.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, GlobError>` - Compiled matcher or syntax error.
+    fn compile_internal(
+        source: &str,
+        compiled_input: &str,
+        path_aware: bool,
+        case_insensitive: bool,
+    ) -> Result<Self, GlobError> {
+        let mut first_ascii: (u64, u64) = (0, 0);
+        let mut last_ascii: (u64, u64) = (0, 0);
+        if let Some(branch) = try_compile_simple_branch(compiled_input, path_aware) {
+            let min_len: usize = branch_min_len(&branch);
+            Self::accumulate_anchor_masks(&branch, &mut first_ascii, &mut last_ascii);
+            return Ok(Self {
+                source: source.to_owned(),
+                path_aware,
+                case_insensitive,
+                min_len,
+                first_ascii_lo: first_ascii.0,
+                first_ascii_hi: first_ascii.1,
+                last_ascii_lo: last_ascii.0,
+                last_ascii_hi: last_ascii.1,
+                branches: vec![branch],
+            });
+        }
+        let expanded: Vec<String> = expand_braces(compiled_input)?;
+        let mut branches: Vec<CompiledBranch> = Vec::with_capacity(expanded.len());
+        let mut min_len: usize = usize::MAX;
+        for raw in expanded {
+            let branch: CompiledBranch = compile_branch(&raw, path_aware)?;
+            min_len = min_len.min(branch_min_len(&branch));
+            Self::accumulate_anchor_masks(&branch, &mut first_ascii, &mut last_ascii);
+            branches.push(branch);
+        }
+        Ok(Self {
+            source: source.to_owned(),
+            path_aware,
+            case_insensitive,
+            min_len,
+            first_ascii_lo: first_ascii.0,
+            first_ascii_hi: first_ascii.1,
+            last_ascii_lo: last_ascii.0,
+            last_ascii_hi: last_ascii.1,
+            branches,
+        })
+    }
+
     /// Compiles a glob pattern with explicit path-separator awareness.
     ///
     /// # Arguments
@@ -94,43 +154,7 @@ impl GlobPattern {
     ///
     /// - `Result<Self, GlobError>` - Compiled matcher or syntax error.
     pub fn compile_with_mode(pattern: &str, path_aware: bool) -> Result<Self, GlobError> {
-        let mut first_ascii: (u64, u64) = (0, 0);
-        let mut last_ascii: (u64, u64) = (0, 0);
-        if let Some(branch) = try_compile_simple_branch(pattern, path_aware) {
-            let min_len: usize = branch_min_len(&branch);
-            Self::accumulate_anchor_masks(&branch, &mut first_ascii, &mut last_ascii);
-            return Ok(Self {
-                source: pattern.to_owned(),
-                path_aware,
-                case_insensitive: false,
-                min_len,
-                first_ascii_lo: first_ascii.0,
-                first_ascii_hi: first_ascii.1,
-                last_ascii_lo: last_ascii.0,
-                last_ascii_hi: last_ascii.1,
-                branches: vec![branch],
-            });
-        }
-        let expanded: Vec<String> = expand_braces(pattern)?;
-        let mut branches: Vec<CompiledBranch> = Vec::with_capacity(expanded.len());
-        let mut min_len: usize = usize::MAX;
-        for raw in expanded {
-            let branch: CompiledBranch = compile_branch(&raw, path_aware)?;
-            min_len = min_len.min(branch_min_len(&branch));
-            Self::accumulate_anchor_masks(&branch, &mut first_ascii, &mut last_ascii);
-            branches.push(branch);
-        }
-        Ok(Self {
-            source: pattern.to_owned(),
-            path_aware,
-            case_insensitive: false,
-            min_len,
-            first_ascii_lo: first_ascii.0,
-            first_ascii_hi: first_ascii.1,
-            last_ascii_lo: last_ascii.0,
-            last_ascii_hi: last_ascii.1,
-            branches,
-        })
+        Self::compile_internal(pattern, pattern, path_aware, false)
     }
 
     /// Returns the original pattern text.
@@ -186,6 +210,7 @@ impl GlobPattern {
             first_ascii_hi,
             last_ascii_lo,
             last_ascii_hi,
+            branches,
             ..
         } = self;
         if *case_insensitive {
@@ -236,6 +261,12 @@ impl GlobPattern {
                     let lowered: &str = from_utf8_unchecked(from_raw_parts(dst.cast_const(), len));
                     return self.is_match_branches(lowered);
                 }
+            }
+            if branches.len() == 1
+                && let Some(matched) =
+                    try_match_branch_ci(unsafe { branches.get_unchecked(0) }, candidate)
+            {
+                return matched;
             }
             let lowered: String = candidate.to_ascii_lowercase();
             return self.is_match_branches(&lowered);
@@ -338,6 +369,10 @@ impl GlobPattern {
                                     None => self.is_match_branches(lowered),
                                 };
                             }
+                        } else if let Some(branch) = single_branch
+                            && let Some(matched) = try_match_branch_ci(branch, s)
+                        {
+                            hit = matched;
                         } else {
                             let lowered: String = s.to_ascii_lowercase();
                             hit = match single_branch {

@@ -849,3 +849,52 @@ fn test_common_log_lines_fixed_width_44_to_59_bytes() {
     FileLogger::common_log_into(mixed_in.as_str(), &mut out_ref);
     assert_eq!(out_ref.lines().count(), 24);
 }
+
+#[test]
+fn test_common_log_lines_fixed_width_60_to_91_bytes_r66() {
+    let mut out_fixed: String = String::new();
+    let mut out_ref: String = String::new();
+    for width in [60usize, 68, 75, 76, 84, 91] {
+        let lines: Vec<String> = (0..17usize)
+            .map(|i: usize| {
+                let prefix: String = format!("INFO idx={i:02} ");
+                format!("{prefix}{}", "x".repeat(width - prefix.len()))
+            })
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(refs[0].len(), width);
+        FileLogger::common_log_lines_fixed_width_into(&refs, &mut out_fixed);
+        FileLogger::common_log_lines_into(&refs, &mut out_ref);
+        assert_eq!(out_fixed.len(), out_ref.len());
+        assert_eq!(out_fixed.lines().count(), 17);
+        for (a, b) in out_fixed.lines().zip(out_ref.lines()) {
+            assert_eq!(&a[20..], &b[20..]);
+        }
+        let mut fresh: String = String::new();
+        FileLogger::common_log_lines_fixed_width_into(&refs, &mut fresh);
+        assert_eq!(fresh.lines().count(), 17);
+        let cr_line: String = format!("{}\r", "y".repeat(width - 1));
+        let cr_q0: [&str; 4] = [&cr_line, refs[1], refs[2], refs[3]];
+        let cr_q1: [&str; 4] = [refs[0], &cr_line, refs[2], refs[3]];
+        let cr_q2: [&str; 4] = [refs[0], refs[1], &cr_line, refs[3]];
+        let cr_q3: [&str; 4] = [refs[0], refs[1], refs[2], &cr_line];
+        let mix_q: [&str; 4] = [refs[0], refs[1], "short", refs[3]];
+        let mix_t: [&str; 5] = [refs[0], refs[1], refs[2], refs[3], "short"];
+        let cr_t: [&str; 5] = [refs[0], refs[1], refs[2], refs[3], &cr_line];
+        for grp in [
+            &cr_q0[..],
+            &cr_q1[..],
+            &cr_q2[..],
+            &cr_q3[..],
+            &mix_q[..],
+            &mix_t[..],
+            &cr_t[..],
+        ] {
+            FileLogger::common_log_lines_fixed_width_into(grp, &mut out_fixed);
+            assert_eq!(out_fixed.lines().count(), grp.len());
+        }
+        let cr_pairs: [&str; 4] = [&cr_line, refs[0], refs[0], &cr_line];
+        FileLogger::common_log_lines_into(&cr_pairs, &mut out_ref);
+        assert_eq!(out_ref.lines().count(), 4);
+    }
+}
