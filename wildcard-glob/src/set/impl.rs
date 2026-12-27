@@ -349,7 +349,6 @@ impl DirPrefixIndex {
     /// - `&[u8]` - Candidate UTF-8 bytes (`len >= 2`).
     /// - `bool` - When `true`, extracts a 2-segment `"seg1/seg2/"` key; otherwise 1-segment `"seg1/"`.
     /// - `usize` - Precomputed 8-bit `last2_bit_index` (`0..256`).
-    /// - `bool` - When `true`, skips per-slot `last_mask`/`penult_mask` check when `slot.fast_kind != 0`.
     ///
     /// # Returns
     ///
@@ -361,7 +360,6 @@ impl DirPrefixIndex {
         bytes: &[u8],
         two_seg: bool,
         h2: usize,
-        skip_slot_mask_on_fast: bool,
     ) -> Option<(&DirPrefixSlot, usize)> {
         let Self {
             keys,
@@ -430,7 +428,7 @@ impl DirPrefixIndex {
                     bytes_eq_fast(unsafe { keys.get_unchecked(ks..ks + key_len) }, key)
                 };
                 if key_eq {
-                    if !skip_slot_mask_on_fast || slot.fast_kind == 0 {
+                    if slot.fast_kind == 0 {
                         let last_b: u8 = unsafe { *ptr.add(len - 1) };
                         let penult_b: u8 = unsafe { *ptr.add(len - 2) };
                         if (((slot.last_mask >> (last_b & 63))
@@ -448,31 +446,145 @@ impl DirPrefixIndex {
         }
     }
 
-    /// Looks up the head `branches` chain index matching `bytes`'s 1-segment or 2-segment prefix in O(1).
+    /// Evaluates a single-branch inline fast-match slot (`slot.fast_kind != 0`) without touching `self.branches`.
     ///
     /// # Arguments
     ///
+    /// - `&DirPrefixSlot` - Matched slot with `fast_kind != 0`.
+    /// - `usize` - Byte length of the matched directory prefix key.
     /// - `&[u8]` - Candidate UTF-8 bytes.
-    /// - `bool` - When `true`, extracts a 2-segment `"seg1/seg2/"` key; otherwise 1-segment `"seg1/"`.
     ///
     /// # Returns
     ///
-    /// - `Option<u32>` - Head index into `self.branches` if the prefix and trailing bytes are compatible.
+    /// - `bool` - `true` iff the inline branch matches `bytes`.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn lookup_head(&self, bytes: &[u8], two_seg: bool) -> Option<u32> {
+    fn match_slot_fast(slot: &DirPrefixSlot, key_len: usize, bytes: &[u8]) -> bool {
         let len: usize = bytes.len();
-        if len < 2 {
-            return None;
+        let fk: u8 = slot.fast_kind;
+        if fk <= 2 {
+            return fk == 1 || !contains_slash(unsafe { bytes.get_unchecked(key_len..) });
         }
-        let ptr: *const u8 = bytes.as_ptr();
-        let pair: u32 = u32::from(u16::from_le(unsafe {
-            read_unaligned(ptr.add(len - 2).cast::<u16>())
-        }));
-        let h2: usize = (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize;
-        let (slot, _): (&DirPrefixSlot, usize) =
-            self.lookup_slot_with_h2(bytes, two_seg, h2, false)?;
-        Some(slot.head)
+        let slen: usize = slot.suf_len as usize;
+        let min_req: usize = key_len + slen + usize::from(fk == 5);
+        if len < min_req {
+            return false;
+        }
+        let suf_ok: bool = if len >= 8 {
+            let tail_w: u64 =
+                u64::from_le(unsafe { read_unaligned(bytes.as_ptr().add(len - 8).cast::<u64>()) });
+            let want_w: u64 = u64::from_le_bytes(slot.inline_suf);
+            (tail_w >> ((8 - slen) << 3)) == want_w
+        } else {
+            bytes_eq_fast(unsafe { bytes.get_unchecked(len - slen..) }, unsafe {
+                slot.inline_suf.get_unchecked(..slen)
+            })
+        };
+        if !suf_ok {
+            return false;
+        }
+        if fk == 4 {
+            return true;
+        }
+        let has_sl: bool = contains_slash(unsafe { bytes.get_unchecked(key_len..len - slen) });
+        has_sl == (fk == 5)
+    }
+
+    /// Updates `best` with the lowest matching pattern index under `candidate`'s directory prefix using precomputed `h2`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string (`len >= 2`).
+    /// - `bool` - When `true`, looks up a 2-segment prefix; otherwise 1-segment.
+    /// - `usize` - Precomputed 8-bit `last2_bit_index` (`0..256`).
+    /// - `&mut Option<usize>` - Running minimum pattern index updated in place if beaten.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn first_match_with_h2(
+        &self,
+        candidate: &str,
+        two_seg: bool,
+        h2: usize,
+        best: &mut Option<usize>,
+    ) {
+        let bytes: &[u8] = candidate.as_bytes();
+        let Some((slot, key_len)) = self.lookup_slot_with_h2(bytes, two_seg, h2) else {
+            return;
+        };
+        let Self { branches, .. } = self;
+        if slot.fast_kind != 0 {
+            let pat_idx: usize = unsafe { branches.get_unchecked(slot.head as usize) }.2;
+            if best.is_some_and(|cur: usize| pat_idx >= cur) {
+                return;
+            }
+            if Self::match_slot_fast(slot, key_len, bytes) {
+                *best = Some(pat_idx);
+            }
+            return;
+        }
+        let mut dir_idx: u32 = slot.head;
+        while dir_idx != u32::MAX {
+            let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
+                unsafe { branches.get_unchecked(dir_idx as usize) };
+            if best.is_some_and(|cur: usize| *pat_idx >= cur) {
+                break;
+            }
+            if match_branch(branch, candidate, *path_aware) {
+                *best = Some(*pat_idx);
+                break;
+            }
+            dir_idx = *next;
+        }
+    }
+
+    /// Appends all matching pattern indices under `candidate`'s directory prefix into `matched` using precomputed `h2`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string (`len >= 2`).
+    /// - `bool` - When `true`, looks up a 2-segment prefix; otherwise 1-segment.
+    /// - `usize` - Precomputed 8-bit `last2_bit_index` (`0..256`).
+    /// - `&mut Vec<usize>` - Output vector receiving ascending matching pattern indices.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one pattern index was pushed.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn matches_with_h2(
+        &self,
+        candidate: &str,
+        two_seg: bool,
+        h2: usize,
+        matched: &mut Vec<usize>,
+    ) -> bool {
+        let bytes: &[u8] = candidate.as_bytes();
+        let Some((slot, key_len)) = self.lookup_slot_with_h2(bytes, two_seg, h2) else {
+            return false;
+        };
+        let Self { branches, .. } = self;
+        if slot.fast_kind != 0 {
+            if Self::match_slot_fast(slot, key_len, bytes) {
+                let pat_idx: usize = unsafe { branches.get_unchecked(slot.head as usize) }.2;
+                if matched.last() != Some(&pat_idx) {
+                    matched.push(pat_idx);
+                }
+                return true;
+            }
+            return false;
+        }
+        let mut any: bool = false;
+        let mut dir_idx: u32 = slot.head;
+        while dir_idx != u32::MAX {
+            let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
+                unsafe { branches.get_unchecked(dir_idx as usize) };
+            if matched.last() != Some(pat_idx) && match_branch(branch, candidate, *path_aware) {
+                matched.push(*pat_idx);
+                any = true;
+            }
+            dir_idx = *next;
+        }
+        any
     }
 
     /// Tests whether any branch indexed under `candidate`'s directory prefix matches using a precomputed `last2` hash index.
@@ -490,39 +602,11 @@ impl DirPrefixIndex {
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn is_match_with_h2(&self, candidate: &str, two_seg: bool, h2: usize) -> bool {
         let bytes: &[u8] = candidate.as_bytes();
-        let Some((slot, key_len)) = self.lookup_slot_with_h2(bytes, two_seg, h2, true) else {
+        let Some((slot, key_len)) = self.lookup_slot_with_h2(bytes, two_seg, h2) else {
             return false;
         };
-        let len: usize = bytes.len();
-        let fk: u8 = slot.fast_kind;
-        if fk != 0 {
-            if fk <= 2 {
-                return fk == 1 || !contains_slash(unsafe { bytes.get_unchecked(key_len..) });
-            }
-            let slen: usize = slot.suf_len as usize;
-            let min_req: usize = key_len + slen + usize::from(fk == 5);
-            if len < min_req {
-                return false;
-            }
-            let suf_ok: bool = if len >= 8 {
-                let tail_w: u64 = u64::from_le(unsafe {
-                    read_unaligned(bytes.as_ptr().add(len - 8).cast::<u64>())
-                });
-                let want_w: u64 = u64::from_le_bytes(slot.inline_suf);
-                (tail_w >> ((8 - slen) << 3)) == want_w
-            } else {
-                bytes_eq_fast(unsafe { bytes.get_unchecked(len - slen..) }, unsafe {
-                    slot.inline_suf.get_unchecked(..slen)
-                })
-            };
-            if !suf_ok {
-                return false;
-            }
-            if fk == 4 {
-                return true;
-            }
-            let has_sl: bool = contains_slash(unsafe { bytes.get_unchecked(key_len..len - slen) });
-            return has_sl == (fk == 5);
+        if slot.fast_kind != 0 {
+            return Self::match_slot_fast(slot, key_len, bytes);
         }
         let Self { branches, .. } = self;
         let mut idx: u32 = slot.head;
@@ -535,32 +619,6 @@ impl DirPrefixIndex {
             idx = *next;
         }
         false
-    }
-
-    /// Tests whether any branch indexed under `candidate`'s directory prefix matches using single-cache-line inline slots.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Candidate string.
-    /// - `bool` - When `true`, looks up a 2-segment prefix; otherwise 1-segment.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when any indexed branch matches.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn is_match(&self, candidate: &str, two_seg: bool) -> bool {
-        let bytes: &[u8] = candidate.as_bytes();
-        let len: usize = bytes.len();
-        if len < 2 {
-            return false;
-        }
-        let ptr: *const u8 = bytes.as_ptr();
-        let pair: u32 = u32::from(u16::from_le(unsafe {
-            read_unaligned(ptr.add(len - 2).cast::<u16>())
-        }));
-        let h2: usize = (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize;
-        self.is_match_with_h2(candidate, two_seg, h2)
     }
 }
 
@@ -997,22 +1055,6 @@ impl GlobSet {
         (prod as u64) ^ ((prod >> 64) as u64)
     }
 
-    /// Tests whether any 1-segment or 2-segment directory-prefix branch matches `candidate`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Candidate string.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when any indexed directory-prefix branch matches.
-    #[inline(always)]
-    fn match_dir_prefix(&self, candidate: &str) -> bool {
-        let Self { dir1, dir2, .. } = self;
-        (!dir2.is_empty() && dir2.is_match(candidate, true))
-            || (!dir1.is_empty() && dir1.is_match(candidate, false))
-    }
-
     /// Selects a representative 3-byte adjacent fingerprint from a `Contains` literal (`len >= 3`), avoiding `'/'` when possible.
     ///
     /// # Arguments
@@ -1320,18 +1362,25 @@ impl GlobSet {
         u16::from(hit_lo) | (u16::from(hit_hi) << 8)
     }
 
-    /// Scans `bytes` once against the 16-bucket 3-byte SIMD Teddy tables, caching the 16-bit bucket mask in `teddy_state`.
+    /// Scans `bytes` once against the 16-bucket 3-byte SIMD Teddy tables using an optional pre-hoisted scanner.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Candidate UTF-8 bytes.
     /// - `&mut u32` - Lazy Teddy cache (`0` = uncomputed, `0x1_0000 | hit_buckets` = computed).
+    /// - `Option<&HoistedTeddy8<'_>>` - Pre-hoisted 8-bucket folded Teddy scanner when available.
     ///
     /// # Returns
     ///
     /// - `u16` - 16-bit mask of active Teddy buckets hit by `bytes`.
-    #[inline(always)]
-    fn resolve_teddy_hits(&self, bytes: &[u8], teddy_state: &mut u32) -> u16 {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn resolve_teddy_hits_with_hoisted(
+        &self,
+        bytes: &[u8],
+        teddy_state: &mut u32,
+        hoisted: Option<&HoistedTeddy8<'_>>,
+    ) -> u16 {
         if *teddy_state != 0 {
             return (*teddy_state & 0xFFFF) as u16;
         }
@@ -1356,12 +1405,15 @@ impl GlobSet {
             teddy_fold_hi2,
             ..
         } = self;
-        let fold: HoistedTeddy8<'_> = HoistedTeddy8::load(
-            (teddy_fold_lo0, teddy_fold_hi0),
-            (teddy_fold_lo1, teddy_fold_hi1),
-            (teddy_fold_lo2, teddy_fold_hi2),
-        );
-        let hit8: u8 = fold.scan(bytes);
+        let hit8: u8 = match hoisted {
+            Some(h) => h.scan(bytes),
+            None => HoistedTeddy8::load(
+                (teddy_fold_lo0, teddy_fold_hi0),
+                (teddy_fold_lo1, teddy_fold_hi1),
+                (teddy_fold_lo2, teddy_fold_hi2),
+            )
+            .scan(bytes),
+        };
         let combined: u16 = if hit8 == 0 {
             0
         } else if *teddy_count <= 8 {
@@ -1390,23 +1442,26 @@ impl GlobSet {
     /// - `u64` - Bitmask of branches in this block covered by Teddy.
     /// - `&[u64; 16]` - Per-bucket branch bitmasks for this block.
     /// - `&mut u32` - Lazy candidate-wide Teddy hit cache.
+    /// - `Option<&HoistedTeddy8<'_>>` - Pre-hoisted 8-bucket folded Teddy scanner when available.
     ///
     /// # Returns
     ///
     /// - `u64` - Pruned 64-branch candidate bitmask.
-    #[inline(always)]
-    fn apply_block_teddy_filter(
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn apply_block_teddy_filter_hoisted(
         &self,
         bytes: &[u8],
         mask: u64,
         block_teddy_mask: u64,
         block_teddy_slots: &[u64; 16],
         teddy_state: &mut u32,
+        hoisted: Option<&HoistedTeddy8<'_>>,
     ) -> u64 {
         if (mask & block_teddy_mask) == 0 {
             return mask;
         }
-        let hit_buckets: u16 = self.resolve_teddy_hits(bytes, teddy_state);
+        let hit_buckets: u16 = self.resolve_teddy_hits_with_hoisted(bytes, teddy_state, hoisted);
         if hit_buckets == 0 {
             return mask & !block_teddy_mask;
         }
@@ -1418,6 +1473,71 @@ impl GlobSet {
             allowed |= unsafe { *block_teddy_slots.get_unchecked(bucket) };
         }
         (mask & !block_teddy_mask) | (mask & allowed)
+    }
+
+    /// Prunes a 64-branch block mask using the lazily computed 16-bucket SIMD Teddy hit mask.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `u64` - Current 64-branch candidate bitmask.
+    /// - `u64` - Bitmask of branches in this block covered by Teddy.
+    /// - `&[u64; 16]` - Per-bucket branch bitmasks for this block.
+    /// - `&mut u32` - Lazy candidate-wide Teddy hit cache.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Pruned 64-branch candidate bitmask.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn apply_block_teddy_filter(
+        &self,
+        bytes: &[u8],
+        mask: u64,
+        block_teddy_mask: u64,
+        block_teddy_slots: &[u64; 16],
+        teddy_state: &mut u32,
+    ) -> u64 {
+        self.apply_block_teddy_filter_hoisted(
+            bytes,
+            mask,
+            block_teddy_mask,
+            block_teddy_slots,
+            teddy_state,
+            None,
+        )
+    }
+
+    /// Extracts the longest mandatory literal substring (`>= 3` bytes) from a case-sensitive branch for SIMD Teddy indexing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledBranch` - Compiled wildcard branch.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&[u8]>` - Mandatory inner literal slice of at least 3 bytes, or `None`.
+    #[inline]
+    fn extract_teddy_literal(branch: &CompiledBranch) -> Option<&[u8]> {
+        match branch {
+            CompiledBranch::Contains(lit) if lit.len() >= 3 => Some(lit.as_bytes()),
+            CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { mid, .. }
+            | CompiledBranch::PrefixStarSlashMidStarSuffix { mid, .. }
+                if mid.len() >= 3 =>
+            {
+                Some(mid.as_bytes())
+            }
+            CompiledBranch::WildAnchors { steps, .. } => {
+                let mut best: &[u8] = &[];
+                for (_, lit, _) in steps {
+                    if lit.len() > best.len() {
+                        best = lit.as_bytes();
+                    }
+                }
+                if best.len() >= 3 { Some(best) } else { None }
+            }
+            _ => None,
+        }
     }
 
     /// Computes the active overflow-block bitmask for one 64-block summary chunk.
@@ -1761,14 +1881,13 @@ impl GlobSet {
                 let idx: usize = branches.len();
                 let bit: u64 = 1u64 << (idx & 63);
                 let teddy_bucket: Option<usize> = if !case_insensitive
-                    && let CompiledBranch::Contains(ref lit) = branch
-                    && lit.len() >= 3
+                    && let Some(lit_bytes) = Self::extract_teddy_literal(&branch)
                 {
                     let bucket: usize = *teddy_count & 15;
                     *teddy_count += 1;
                     let grp: usize = bucket >> 3;
                     let bbit: u8 = 1u8 << (bucket & 7);
-                    let (b0, b1, b2): (u8, u8, u8) = Self::pick_teddy_triple(lit.as_bytes());
+                    let (b0, b1, b2): (u8, u8, u8) = Self::pick_teddy_triple(lit_bytes);
                     teddy_lo0[grp][(b0 & 0x0F) as usize] |= bbit;
                     teddy_hi0[grp][(b0 >> 4) as usize] |= bbit;
                     teddy_lo1[grp][(b1 & 0x0F) as usize] |= bbit;
@@ -1889,13 +2008,14 @@ impl GlobSet {
         self.len() == 0
     }
 
-    /// Tests whether `candidate` matches at least one pattern using caller-owned lowercase scratch buffers.
+    /// Tests whether `candidate` matches at least one pattern using caller-owned scratch and optional hoisted Teddy scanner.
     ///
     /// # Arguments
     ///
     /// - `&str` - Input string to match.
     /// - `&mut [MaybeUninit<u8>; 256]` - Reusable stack lowercase buffer.
     /// - `&mut String` - Reusable heap lowercase fallback buffer.
+    /// - `Option<&HoistedTeddy8<'_>>` - Pre-hoisted 8-bucket folded Teddy scanner when available.
     ///
     /// # Returns
     ///
@@ -1906,11 +2026,13 @@ impl GlobSet {
         candidate: &str,
         stack_buf: &mut [MaybeUninit<u8>; 256],
         heap_lower: &mut String,
+        hoisted: Option<&HoistedTeddy8<'_>>,
     ) -> bool {
         let Self {
             exact,
-            min_exact_len,
-            max_exact_len,
+            dir1,
+            dir2,
+            dir_exact_last2,
             branches,
             first_masks,
             second_masks,
@@ -1926,12 +2048,14 @@ impl GlobSet {
             ..
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
-        let len: usize = bytes.len();
-        if len >= *min_exact_len && len <= *max_exact_len && exact.contains_key(candidate) {
-            return true;
-        }
-        if self.match_dir_prefix(candidate) {
-            return true;
+        let has_exact: bool = !exact.is_empty();
+        let has_dir2: bool = !dir2.is_empty();
+        let has_dir1: bool = !dir1.is_empty();
+        if (has_exact || has_dir2) || has_dir1 {
+            let (may_hit, h2): (bool, usize) = Self::probe_last2_h2(bytes, dir_exact_last2);
+            if may_hit && self.match_dir_or_exact(candidate, has_exact, has_dir2, has_dir1, h2) {
+                return true;
+            }
         }
         if branches.is_empty() {
             return false;
@@ -1939,7 +2063,7 @@ impl GlobSet {
         let mut lower_state: u8 = 0;
         let mut slash_state: u8 = 0;
         let mut teddy_state: u32 = 0;
-        let mut mask: u64 = self.apply_block_teddy_filter(
+        let mut mask: u64 = self.apply_block_teddy_filter_hoisted(
             bytes,
             Self::raw_anchor_mask(
                 bytes,
@@ -1949,6 +2073,7 @@ impl GlobSet {
             *teddy_mask,
             teddy_slots,
             &mut teddy_state,
+            hoisted,
         );
         if (mask & *req_slash_mask) != 0 {
             slash_state = if has_byte_simd(bytes, PATH_SEP_BYTE) {
@@ -1986,7 +2111,7 @@ impl GlobSet {
                 let block_idx: usize = block_base + rel_blk;
                 let block: &AnchorBlock = unsafe { extra_masks.get_unchecked(block_idx) };
                 let base: usize = (block_idx + 1) << 6;
-                let mut extra_mask: u64 = self.apply_block_teddy_filter(
+                let mut extra_mask: u64 = self.apply_block_teddy_filter_hoisted(
                     bytes,
                     Self::prefilter_block_mask(
                         bytes,
@@ -1997,6 +2122,7 @@ impl GlobSet {
                     block.teddy_mask,
                     &block.teddy_slots,
                     &mut teddy_state,
+                    hoisted,
                 );
                 while extra_mask != 0 {
                     let idx: usize = base + (extra_mask.trailing_zeros() as usize);
@@ -2037,7 +2163,7 @@ impl GlobSet {
     pub fn is_match(&self, candidate: &str) -> bool {
         let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
         let mut heap_lower: String = String::new();
-        self.is_match_with_scratch(candidate, &mut stack_buf, &mut heap_lower)
+        self.is_match_with_scratch(candidate, &mut stack_buf, &mut heap_lower, None)
     }
 
     /// Issues a non-blocking L1 data-cache prefetch for a candidate byte pointer.
@@ -2331,8 +2457,6 @@ impl GlobSet {
         let dst: *mut bool = out.as_mut_ptr();
         let Self {
             exact,
-            min_exact_len,
-            max_exact_len,
             dir1,
             dir2,
             dir_exact_last2,
@@ -2415,8 +2539,7 @@ impl GlobSet {
             let has_exact: bool = !exact.is_empty();
             let has_dir1: bool = !dir1.is_empty();
             let has_dir2: bool = !dir2.is_empty();
-            let min_ex: usize = *min_exact_len;
-            let max_ex: usize = *max_exact_len;
+            let has_dir_or_exact: bool = (has_exact || has_dir1) || has_dir2;
             let tables: (&[u64; 256], &[u64; 256], &[u64; 256], &[u64; 256]) =
                 (first_masks, second_masks, penult_masks, last_masks);
             let flags: (u64, u64) = (*len1_mask, *empty_mask);
@@ -2429,7 +2552,6 @@ impl GlobSet {
                     (teddy_fold_lo1, teddy_fold_hi1),
                     (teddy_fold_lo2, teddy_fold_hi2),
                 );
-                let has_dir: bool = has_dir1 || has_dir2;
                 let mut i: usize = 0;
                 while i + 4 <= len {
                     if i + 8 <= len {
@@ -2444,26 +2566,24 @@ impl GlobSet {
                     let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
                     let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
                     let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
-                    let e0: bool = (has_exact
-                        && s0.len() >= min_ex
-                        && s0.len() <= max_ex
-                        && exact.contains_key(s0))
-                        || (has_dir && self.match_dir_prefix(s0));
-                    let e1: bool = (has_exact
-                        && s1.len() >= min_ex
-                        && s1.len() <= max_ex
-                        && exact.contains_key(s1))
-                        || (has_dir && self.match_dir_prefix(s1));
-                    let e2: bool = (has_exact
-                        && s2.len() >= min_ex
-                        && s2.len() <= max_ex
-                        && exact.contains_key(s2))
-                        || (has_dir && self.match_dir_prefix(s2));
-                    let e3: bool = (has_exact
-                        && s3.len() >= min_ex
-                        && s3.len() <= max_ex
-                        && exact.contains_key(s3))
-                        || (has_dir && self.match_dir_prefix(s3));
+                    let (e0, e1, e2, e3): (bool, bool, bool, bool) = if has_dir_or_exact {
+                        let (p0, h0): (bool, usize) =
+                            Self::probe_last2_h2(s0.as_bytes(), dir_exact_last2);
+                        let (p1, h1): (bool, usize) =
+                            Self::probe_last2_h2(s1.as_bytes(), dir_exact_last2);
+                        let (p2, h2): (bool, usize) =
+                            Self::probe_last2_h2(s2.as_bytes(), dir_exact_last2);
+                        let (p3, h3): (bool, usize) =
+                            Self::probe_last2_h2(s3.as_bytes(), dir_exact_last2);
+                        (
+                            p0 && self.match_dir_or_exact(s0, has_exact, has_dir2, has_dir1, h0),
+                            p1 && self.match_dir_or_exact(s1, has_exact, has_dir2, has_dir1, h1),
+                            p2 && self.match_dir_or_exact(s2, has_exact, has_dir2, has_dir1, h2),
+                            p3 && self.match_dir_or_exact(s3, has_exact, has_dir2, has_dir1, h3),
+                        )
+                    } else {
+                        (false, false, false, false)
+                    };
                     let m0: u64 = if e0 {
                         0
                     } else {
@@ -2543,12 +2663,14 @@ impl GlobSet {
                 }
                 while i < len {
                     let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
-                    let matched: bool = if (has_exact
-                        && s.len() >= min_ex
-                        && s.len() <= max_ex
-                        && exact.contains_key(s))
-                        || (has_dir && self.match_dir_prefix(s))
-                    {
+                    let dir_hit: bool = if has_dir_or_exact {
+                        let (p, h): (bool, usize) =
+                            Self::probe_last2_h2(s.as_bytes(), dir_exact_last2);
+                        p && self.match_dir_or_exact(s, has_exact, has_dir2, has_dir1, h)
+                    } else {
+                        false
+                    };
+                    let matched: bool = if dir_hit {
                         true
                     } else {
                         let mut m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
@@ -2588,7 +2710,6 @@ impl GlobSet {
                 }
                 return;
             }
-            let has_dir: bool = has_dir1 || has_dir2;
             let mut i: usize = 0;
             while i + 4 <= len {
                 if i + 8 <= len {
@@ -2603,26 +2724,24 @@ impl GlobSet {
                 let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
                 let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
                 let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
-                let e0: bool = (has_exact
-                    && s0.len() >= min_ex
-                    && s0.len() <= max_ex
-                    && exact.contains_key(s0))
-                    || (has_dir && self.match_dir_prefix(s0));
-                let e1: bool = (has_exact
-                    && s1.len() >= min_ex
-                    && s1.len() <= max_ex
-                    && exact.contains_key(s1))
-                    || (has_dir && self.match_dir_prefix(s1));
-                let e2: bool = (has_exact
-                    && s2.len() >= min_ex
-                    && s2.len() <= max_ex
-                    && exact.contains_key(s2))
-                    || (has_dir && self.match_dir_prefix(s2));
-                let e3: bool = (has_exact
-                    && s3.len() >= min_ex
-                    && s3.len() <= max_ex
-                    && exact.contains_key(s3))
-                    || (has_dir && self.match_dir_prefix(s3));
+                let (e0, e1, e2, e3): (bool, bool, bool, bool) = if has_dir_or_exact {
+                    let (p0, h0): (bool, usize) =
+                        Self::probe_last2_h2(s0.as_bytes(), dir_exact_last2);
+                    let (p1, h1): (bool, usize) =
+                        Self::probe_last2_h2(s1.as_bytes(), dir_exact_last2);
+                    let (p2, h2): (bool, usize) =
+                        Self::probe_last2_h2(s2.as_bytes(), dir_exact_last2);
+                    let (p3, h3): (bool, usize) =
+                        Self::probe_last2_h2(s3.as_bytes(), dir_exact_last2);
+                    (
+                        p0 && self.match_dir_or_exact(s0, has_exact, has_dir2, has_dir1, h0),
+                        p1 && self.match_dir_or_exact(s1, has_exact, has_dir2, has_dir1, h1),
+                        p2 && self.match_dir_or_exact(s2, has_exact, has_dir2, has_dir1, h2),
+                        p3 && self.match_dir_or_exact(s3, has_exact, has_dir2, has_dir1, h3),
+                    )
+                } else {
+                    (false, false, false, false)
+                };
                 let m0: u64 = if e0 {
                     0
                 } else {
@@ -2694,19 +2813,16 @@ impl GlobSet {
             }
             while i < len {
                 let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
-                let r: bool =
-                    (has_exact && s.len() >= min_ex && s.len() <= max_ex && exact.contains_key(s))
-                        || (has_dir && self.match_dir_prefix(s))
-                        || {
-                            let m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
-                            m != 0
-                                && self.eval_first_block_with_mask(
-                                    s,
-                                    m,
-                                    &mut stack_buf,
-                                    &mut heap_lower,
-                                )
-                        };
+                let dir_hit: bool = if has_dir_or_exact {
+                    let (p, h): (bool, usize) = Self::probe_last2_h2(s.as_bytes(), dir_exact_last2);
+                    p && self.match_dir_or_exact(s, has_exact, has_dir2, has_dir1, h)
+                } else {
+                    false
+                };
+                let r: bool = dir_hit || {
+                    let m: u64 = Self::raw_anchor_mask(s.as_bytes(), tables, flags);
+                    m != 0 && self.eval_first_block_with_mask(s, m, &mut stack_buf, &mut heap_lower)
+                };
                 unsafe {
                     dst.add(i).write(r);
                 }
@@ -2717,6 +2833,12 @@ impl GlobSet {
             }
             return;
         }
+        let hoisted_storage: HoistedTeddy8<'_> = HoistedTeddy8::load(
+            (teddy_fold_lo0, teddy_fold_hi0),
+            (teddy_fold_lo1, teddy_fold_hi1),
+            (teddy_fold_lo2, teddy_fold_hi2),
+        );
+        let hoisted_opt: Option<&HoistedTeddy8<'_>> = Some(&hoisted_storage);
         let mut stack_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
         let mut heap_lower: String = String::new();
         let mut i: usize = 0;
@@ -2734,21 +2856,25 @@ impl GlobSet {
                     candidates.get_unchecked(i).as_ref(),
                     &mut stack_buf,
                     &mut heap_lower,
+                    hoisted_opt,
                 ));
                 dst.add(i + 1).write(self.is_match_with_scratch(
                     candidates.get_unchecked(i + 1).as_ref(),
                     &mut stack_buf,
                     &mut heap_lower,
+                    hoisted_opt,
                 ));
                 dst.add(i + 2).write(self.is_match_with_scratch(
                     candidates.get_unchecked(i + 2).as_ref(),
                     &mut stack_buf,
                     &mut heap_lower,
+                    hoisted_opt,
                 ));
                 dst.add(i + 3).write(self.is_match_with_scratch(
                     candidates.get_unchecked(i + 3).as_ref(),
                     &mut stack_buf,
                     &mut heap_lower,
+                    hoisted_opt,
                 ));
             }
             i += 4;
@@ -2759,6 +2885,7 @@ impl GlobSet {
                     candidates.get_unchecked(i).as_ref(),
                     &mut stack_buf,
                     &mut heap_lower,
+                    hoisted_opt,
                 ));
             }
             i += 1;
@@ -2798,6 +2925,7 @@ impl GlobSet {
             max_exact_len,
             dir1,
             dir2,
+            dir_exact_last2,
             branches,
             first_masks,
             second_masks,
@@ -2814,41 +2942,28 @@ impl GlobSet {
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
-        let mut best: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
-            exact.get(candidate).copied()
-        } else {
-            None
-        };
-        if !dir2.is_empty()
-            && let Some(mut dir_idx) = dir2.lookup_head(bytes, true)
-        {
-            while dir_idx != u32::MAX {
-                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
-                    unsafe { dir2.branches.get_unchecked(dir_idx as usize) };
-                if best.is_some_and(|cur: usize| *pat_idx >= cur) {
-                    break;
+        let mut best: Option<usize> = None;
+        let (may_dir_exact, h2): (bool, usize) = Self::probe_last2_h2(bytes, dir_exact_last2);
+        if may_dir_exact {
+            if len >= *min_exact_len && len <= *max_exact_len {
+                best = exact.get(candidate).copied();
+                if best == Some(0) {
+                    return best;
                 }
-                if match_branch(branch, candidate, *path_aware) {
-                    best = Some(*pat_idx);
-                    break;
-                }
-                dir_idx = *next;
             }
-        }
-        if !dir1.is_empty()
-            && let Some(mut dir_idx) = dir1.lookup_head(bytes, false)
-        {
-            while dir_idx != u32::MAX {
-                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
-                    unsafe { dir1.branches.get_unchecked(dir_idx as usize) };
-                if best.is_some_and(|cur: usize| *pat_idx >= cur) {
-                    break;
+            if h2 != usize::MAX {
+                if !dir2.is_empty() {
+                    dir2.first_match_with_h2(candidate, true, h2, &mut best);
+                    if best == Some(0) {
+                        return best;
+                    }
                 }
-                if match_branch(branch, candidate, *path_aware) {
-                    best = Some(*pat_idx);
-                    break;
+                if !dir1.is_empty() {
+                    dir1.first_match_with_h2(candidate, false, h2, &mut best);
+                    if best == Some(0) {
+                        return best;
+                    }
                 }
-                dir_idx = *next;
             }
         }
         if branches.is_empty() {
@@ -2961,6 +3076,7 @@ impl GlobSet {
             max_exact_len,
             dir1,
             dir2,
+            dir_exact_last2,
             branches,
             first_masks,
             second_masks,
@@ -2977,38 +3093,22 @@ impl GlobSet {
         } = self;
         let bytes: &[u8] = candidate.as_bytes();
         let len: usize = bytes.len();
-        let exact_idx: Option<usize> = if len >= *min_exact_len && len <= *max_exact_len {
-            exact.get(candidate).copied()
-        } else {
-            None
-        };
+        let mut exact_idx: Option<usize> = None;
         let mut matched: Vec<usize> = Vec::new();
         let mut has_dir2_matches: bool = false;
         let mut has_dir1_matches: bool = false;
-        if !dir2.is_empty()
-            && let Some(mut dir_idx) = dir2.lookup_head(bytes, true)
-        {
-            while dir_idx != u32::MAX {
-                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
-                    unsafe { dir2.branches.get_unchecked(dir_idx as usize) };
-                if matched.last() != Some(pat_idx) && match_branch(branch, candidate, *path_aware) {
-                    matched.push(*pat_idx);
-                    has_dir2_matches = true;
-                }
-                dir_idx = *next;
+        let (may_dir_exact, h2): (bool, usize) = Self::probe_last2_h2(bytes, dir_exact_last2);
+        if may_dir_exact {
+            if len >= *min_exact_len && len <= *max_exact_len {
+                exact_idx = exact.get(candidate).copied();
             }
-        }
-        if !dir1.is_empty()
-            && let Some(mut dir_idx) = dir1.lookup_head(bytes, false)
-        {
-            while dir_idx != u32::MAX {
-                let (branch, path_aware, pat_idx, next): &(CompiledBranch, bool, usize, u32) =
-                    unsafe { dir1.branches.get_unchecked(dir_idx as usize) };
-                if matched.last() != Some(pat_idx) && match_branch(branch, candidate, *path_aware) {
-                    matched.push(*pat_idx);
-                    has_dir1_matches = true;
+            if h2 != usize::MAX {
+                if !dir2.is_empty() {
+                    has_dir2_matches = dir2.matches_with_h2(candidate, true, h2, &mut matched);
                 }
-                dir_idx = *next;
+                if !dir1.is_empty() {
+                    has_dir1_matches = dir1.matches_with_h2(candidate, false, h2, &mut matched);
+                }
             }
         }
         let dir_count: usize = matched.len();

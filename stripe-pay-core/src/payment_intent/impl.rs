@@ -861,20 +861,27 @@ impl PaymentIntent {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         #[cfg(target_endian = "little")]
         {
-            let i: usize = pos + 1;
             let len: usize = bytes.len();
-            if i >= win.1 && i + 64 <= len {
-                let sm: u64 = unsafe { Self::json_special_mask_64(bytes.as_ptr().add(i)) };
-                *win = (i, i + 64, sm);
-            }
-            if i < win.1 {
-                let m: u64 = win.2 >> (i - win.0);
-                if m != 0 {
-                    let hit: usize = i + (m.trailing_zeros() as usize);
-                    if unsafe { *bytes.get_unchecked(hit) } == b'"' {
-                        return Some((hit + 1, false));
+            if len >= 64 {
+                let mut i: usize = pos + 1;
+                while i < len {
+                    if i >= win.1 {
+                        let base: usize = if i + 64 <= len { i } else { len - 64 };
+                        let sm: u64 =
+                            unsafe { Self::json_special_mask_64(bytes.as_ptr().add(base)) };
+                        *win = (base, base + 64, sm);
                     }
+                    let m: u64 = win.2 >> (i - win.0);
+                    if m != 0 {
+                        let hit: usize = i + (m.trailing_zeros() as usize);
+                        if unsafe { *bytes.get_unchecked(hit) } == b'"' {
+                            return Some((hit + 1, false));
+                        }
+                        return Self::scan_json_string(bytes, pos);
+                    }
+                    i = win.1;
                 }
+                return None;
             }
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1018,6 +1025,7 @@ impl PaymentIntent {
         let mut rem: usize = 2;
         let k0: &[u8] = key0.as_bytes();
         let k1: &[u8] = key1.as_bytes();
+        let wanted_lens: u64 = (1u64 << k0.len().min(63)) | (1u64 << k1.len().min(63));
         let bytes: &[u8] = json.as_bytes();
         let len: usize = bytes.len();
         let mut pos: usize = Self::skip_json_ws(bytes, 0);
@@ -1049,7 +1057,8 @@ impl PaymentIntent {
                 break;
             }
             let val_start: usize = Self::skip_json_ws(bytes, pos + 1);
-            if !key_escaped && !s0 && Self::key_bytes_eq(key_slice, k0) {
+            let len_hit: bool = !key_escaped && ((wanted_lens >> key_slice.len().min(63)) & 1) != 0;
+            if len_hit && !s0 && Self::key_bytes_eq(key_slice, k0) {
                 let Some((val, next_pos)) =
                     Self::parse_json_scalar_cached(json, bytes, val_start, &mut win)
                 else {
@@ -1062,7 +1071,7 @@ impl PaymentIntent {
                     break;
                 }
                 pos = next_pos;
-            } else if !key_escaped && !s1 && Self::key_bytes_eq(key_slice, k1) {
+            } else if len_hit && !s1 && Self::key_bytes_eq(key_slice, k1) {
                 let Some((val, next_pos)) =
                     Self::parse_json_scalar_cached(json, bytes, val_start, &mut win)
                 else {
@@ -1126,6 +1135,9 @@ impl PaymentIntent {
         let k0: &[u8] = key0.as_bytes();
         let k1: &[u8] = key1.as_bytes();
         let k2: &[u8] = key2.as_bytes();
+        let mut wanted_lens: u64 = 1u64 << k0.len().min(63);
+        wanted_lens |= 1u64 << k1.len().min(63);
+        wanted_lens |= 1u64 << k2.len().min(63);
         let bytes: &[u8] = json.as_bytes();
         let len: usize = bytes.len();
         let mut pos: usize = Self::skip_json_ws(bytes, 0);
@@ -1157,7 +1169,8 @@ impl PaymentIntent {
                 break;
             }
             let val_start: usize = Self::skip_json_ws(bytes, pos + 1);
-            if !key_escaped && !s0 && Self::key_bytes_eq(key_slice, k0) {
+            let len_hit: bool = !key_escaped && ((wanted_lens >> key_slice.len().min(63)) & 1) != 0;
+            if len_hit && !s0 && Self::key_bytes_eq(key_slice, k0) {
                 let Some((val, next_pos)) =
                     Self::parse_json_scalar_cached(json, bytes, val_start, &mut win)
                 else {
@@ -1170,7 +1183,7 @@ impl PaymentIntent {
                     break;
                 }
                 pos = next_pos;
-            } else if !key_escaped && !s1 && Self::key_bytes_eq(key_slice, k1) {
+            } else if len_hit && !s1 && Self::key_bytes_eq(key_slice, k1) {
                 let Some((val, next_pos)) =
                     Self::parse_json_scalar_cached(json, bytes, val_start, &mut win)
                 else {
@@ -1183,7 +1196,7 @@ impl PaymentIntent {
                     break;
                 }
                 pos = next_pos;
-            } else if !key_escaped && !s2 && Self::key_bytes_eq(key_slice, k2) {
+            } else if len_hit && !s2 && Self::key_bytes_eq(key_slice, k2) {
                 let Some((val, next_pos)) =
                     Self::parse_json_scalar_cached(json, bytes, val_start, &mut win)
                 else {

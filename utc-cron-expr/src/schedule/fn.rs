@@ -201,6 +201,58 @@ pub(crate) fn parse_cron_field_bytes(
             return Ok((1u64 << val, false));
         }
     }
+    if len == 3 {
+        let b1: u8 = unsafe { *bytes.get_unchecked(1) };
+        let b2: u8 = unsafe { *bytes.get_unchecked(2) };
+        if b0 == CRON_STAR_BYTE && b1 == CRON_SLASH_BYTE {
+            let step: u8 = b2.wrapping_sub(CRON_ZERO_BYTE);
+            if (1..=9).contains(&step) {
+                let span: u32 = u32::from(max - min) + 1;
+                let full_mask: u64 = ((1u64 << span) - 1) << min;
+                let raw: u64 = unsafe { *STEP_MASKS_60.get_unchecked(step as usize) };
+                return Ok(((raw << min) & full_mask, false));
+            }
+        } else if b1 == CRON_DASH_BYTE {
+            let lo: u8 = b0.wrapping_sub(CRON_ZERO_BYTE);
+            let hi: u8 = b2.wrapping_sub(CRON_ZERO_BYTE);
+            if lo <= 9 && hi <= 9 && lo >= min && hi <= max && lo <= hi {
+                let span: u32 = u32::from(hi - lo) + 1;
+                return Ok((((1u64 << span) - 1) << lo, false));
+            }
+        }
+    } else if len == 4 {
+        let b1: u8 = unsafe { *bytes.get_unchecked(1) };
+        let b2: u8 = unsafe { *bytes.get_unchecked(2) };
+        let b3: u8 = unsafe { *bytes.get_unchecked(3) };
+        if b0 == CRON_STAR_BYTE && b1 == CRON_SLASH_BYTE {
+            let d0: u8 = b2.wrapping_sub(CRON_ZERO_BYTE);
+            let d1: u8 = b3.wrapping_sub(CRON_ZERO_BYTE);
+            if d0 <= 9 && d1 <= 9 {
+                let step: u8 = d0 * 10 + d1;
+                if step >= 1 {
+                    let span: u32 = u32::from(max - min) + 1;
+                    let full_mask: u64 = ((1u64 << span) - 1) << min;
+                    let raw: u64 = if (step as usize) < 60 {
+                        unsafe { *STEP_MASKS_60.get_unchecked(step as usize) }
+                    } else {
+                        1u64
+                    };
+                    return Ok(((raw << min) & full_mask, false));
+                }
+            }
+        } else if b1 == CRON_DASH_BYTE {
+            let lo: u8 = b0.wrapping_sub(CRON_ZERO_BYTE);
+            let h0: u8 = b2.wrapping_sub(CRON_ZERO_BYTE);
+            let h1: u8 = b3.wrapping_sub(CRON_ZERO_BYTE);
+            if lo <= 9 && h0 <= 9 && h1 <= 9 {
+                let hi: u8 = h0 * 10 + h1;
+                if lo >= min && hi <= max && lo <= hi {
+                    let span: u32 = u32::from(hi - lo) + 1;
+                    return Ok((((1u64 << span) - 1) << lo, false));
+                }
+            }
+        }
+    }
     let mut mask: u64 = 0;
     let mut pos: usize = 0;
     loop {

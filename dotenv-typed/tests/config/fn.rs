@@ -1184,3 +1184,79 @@ fn test_dotenv_single_pass_dq_unescape_stack_heap_and_errors_r59() {
     assert_eq!(view_stack.get("SHORT"), Some("\nworld\\$5"));
     assert_eq!(view_stack.get("LEAD_BSLASH"), Some("\nhello"));
 }
+
+#[test]
+fn test_dotenv_prefixed_heap_and_parse_u64_ascii_r61() {
+    let mut doc: String = String::new();
+    let mut i: usize = 0;
+    while i < 40 {
+        doc.push_str(&format!("APP_KEY_{i:02}=val_{i:02}\n"));
+        i += 1;
+    }
+    let long_suffix: String = "Z".repeat(70);
+    doc.push_str(&format!("APP_{long_suffix}=long_ok\n"));
+    doc.push_str(concat!(
+        "D1=5ms\n",
+        "D1_BAD=xms\n",
+        "D2=12ms\n",
+        "D2_B0=a2ms\n",
+        "D2_B1=1ams\n",
+        "D3=123ms\n",
+        "D3_B0=a23ms\n",
+        "D3_B1=1a3ms\n",
+        "D3_B2=12ams\n",
+        "D4=1234ms\n",
+        "D4_B0=a234ms\n",
+        "D4_B1=1a34ms\n",
+        "D4_B2=12a4ms\n",
+        "D4_B3=123ams\n",
+        "D5=12345ms\n",
+        "D5_B0=a2345ms\n",
+        "D5_B1=1a345ms\n",
+        "D5_B2=12a45ms\n",
+        "D5_B3=123a5ms\n",
+        "D5_B4=1234ams\n",
+        "D8=12345678ms\n",
+        "D19=1234567890123456789ms\n",
+    ));
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(&doc).unwrap();
+    let prefixed: EnvConfig = cfg.clone().with_prefix("APP_");
+    assert_eq!(prefixed.get("KEY_00"), Some("val_00"));
+    assert_eq!(prefixed.get("KEY_39"), Some("val_39"));
+    assert_eq!(prefixed.get("MISSING_KEY"), None);
+    assert_eq!(prefixed.get(&long_suffix), Some("long_ok"));
+    assert_eq!(
+        cfg.get_duration_or("D1", Duration::ZERO).unwrap(),
+        Duration::from_millis(5)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D2", Duration::ZERO).unwrap(),
+        Duration::from_millis(12)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D3", Duration::ZERO).unwrap(),
+        Duration::from_millis(123)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D4", Duration::ZERO).unwrap(),
+        Duration::from_millis(1234)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D5", Duration::ZERO).unwrap(),
+        Duration::from_millis(12345)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D8", Duration::ZERO).unwrap(),
+        Duration::from_millis(12_345_678)
+    );
+    assert_eq!(
+        cfg.get_duration_or("D19", Duration::ZERO).unwrap(),
+        Duration::from_millis(1_234_567_890_123_456_789)
+    );
+    for bad in [
+        "D1_BAD", "D2_B0", "D2_B1", "D3_B0", "D3_B1", "D3_B2", "D4_B0", "D4_B1", "D4_B2", "D4_B3",
+        "D5_B0", "D5_B1", "D5_B2", "D5_B3", "D5_B4",
+    ] {
+        assert!(cfg.get_duration_or(bad, Duration::ZERO).is_err());
+    }
+}

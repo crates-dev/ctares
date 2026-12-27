@@ -341,3 +341,111 @@ fn test_decode_affine_and_scrambled_charset_edge_cases() {
         assert_eq!(dec, src);
     }
 }
+
+#[test]
+fn test_w16_decode_c2_contig_affine1_and_sse2_edges() {
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    let aff1_cs: &str = "0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!";
+    let aff2_cs: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY!=~";
+    let payload_big: String = "0123456789abcdef".repeat(12);
+    for aff_cs in [aff1_cs, aff2_cs] {
+        for n in [20usize, 40, 80, 192] {
+            let src: String = payload_big.chars().cycle().take(n).collect();
+            Encode::execute_into(aff_cs, &src, &mut enc).unwrap();
+            Decode::execute_into(aff_cs, &enc, &mut dec).unwrap();
+            assert_eq!(dec, src);
+        }
+        let aff_big: String = Encode::execute(aff_cs, &payload_big).unwrap();
+        let mut aff_bad_big: String = aff_big.clone();
+        aff_bad_big.replace_range(0..4, "    ");
+        let _: String = Decode::execute(aff_cs, &aff_bad_big).unwrap();
+        let mut aff_nul_big: String = aff_big;
+        aff_nul_big.replace_range(0..4, "0000");
+        let _: String = Decode::execute(aff_cs, &aff_nul_big).unwrap();
+        let aff_med: String = Encode::execute(aff_cs, &"a".repeat(20)).unwrap();
+        let mut aff_bad_64: String = aff_med.clone();
+        aff_bad_64.replace_range(0..4, "    ");
+        let _: String = Decode::execute(aff_cs, &aff_bad_64).unwrap();
+        let mut aff_nul_64: String = aff_med.clone();
+        aff_nul_64.replace_range(0..4, "0000");
+        let _: String = Decode::execute(aff_cs, &aff_nul_64).unwrap();
+        let mut aff_bad_tail: String = aff_med.clone();
+        aff_bad_tail.replace_range(aff_bad_tail.len() - 4..aff_bad_tail.len(), "    ");
+        let _: String = Decode::execute(aff_cs, &aff_bad_tail).unwrap();
+        let mut aff_nul_tail: String = aff_med.clone();
+        aff_nul_tail.replace_range(aff_nul_tail.len() - 4..aff_nul_tail.len(), "0000");
+        let _: String = Decode::execute(aff_cs, &aff_nul_tail).unwrap();
+        let aff_unaligned: String = format!("{aff_med} ");
+        Decode::execute_into(aff_cs, &aff_unaligned, &mut dec).unwrap();
+        assert_eq!(dec, "a".repeat(20));
+    }
+    let gen_c2_cs: &str = "!\"#$~zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543";
+    let gen_nc2_cs: &str = "!#$%&()*,-.:;<=>?@[]^_`{|}~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZa";
+    for cs in [gen_c2_cs, gen_nc2_cs] {
+        let zero4: String = cs[0..1].repeat(4);
+        for n in [16usize, 20, 40, 80] {
+            let src: String = payload_big.chars().cycle().take(n).collect();
+            Encode::execute_into(cs, &src, &mut enc).unwrap();
+            Decode::execute_into(cs, &enc, &mut dec).unwrap();
+            assert_eq!(dec, src);
+            assert_eq!(Decode::execute(cs, &enc).unwrap(), src);
+        }
+        let enc_big: String = Encode::execute(cs, &"m".repeat(40)).unwrap();
+        let mut bad_big: String = enc_big.clone();
+        bad_big.replace_range(0..4, "    ");
+        let _: String = Decode::execute(cs, &bad_big).unwrap();
+        Decode::execute_into(cs, &bad_big, &mut dec).unwrap();
+        let mut nul_big: String = enc_big;
+        nul_big.replace_range(0..4, &zero4);
+        let _: String = Decode::execute(cs, &nul_big).unwrap();
+        Decode::execute_into(cs, &nul_big, &mut dec).unwrap();
+        let enc_20: String = Encode::execute(cs, &"n".repeat(20)).unwrap();
+        let mut bad_64: String = enc_20.clone();
+        bad_64.replace_range(0..4, "    ");
+        let _: String = Decode::execute(cs, &bad_64).unwrap();
+        Decode::execute_into(cs, &bad_64, &mut dec).unwrap();
+        let mut nul_64: String = enc_20.clone();
+        nul_64.replace_range(0..4, &zero4);
+        let _: String = Decode::execute(cs, &nul_64).unwrap();
+        Decode::execute_into(cs, &nul_64, &mut dec).unwrap();
+        let mut bad_tail: String = enc_20.clone();
+        bad_tail.replace_range(bad_tail.len() - 4..bad_tail.len(), "    ");
+        let _: String = Decode::execute(cs, &bad_tail).unwrap();
+        Decode::execute_into(cs, &bad_tail, &mut dec).unwrap();
+        let mut nul_tail: String = enc_20.clone();
+        nul_tail.replace_range(nul_tail.len() - 4..nul_tail.len(), &zero4);
+        let _: String = Decode::execute(cs, &nul_tail).unwrap();
+        Decode::execute_into(cs, &nul_tail, &mut dec).unwrap();
+        let unaligned: String = format!("{enc_20} ");
+        Decode::execute_into(cs, &unaligned, &mut dec).unwrap();
+        assert_eq!(dec, "n".repeat(20));
+        assert_eq!(Decode::execute(cs, &unaligned).unwrap(), "n".repeat(20));
+    }
+    let contig_cs: &str = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`";
+    let utf8_src: String = "é".repeat(32);
+    Encode::execute_into(contig_cs, &utf8_src, &mut enc).unwrap();
+    Decode::execute_into(contig_cs, &enc, &mut dec).unwrap();
+    assert_eq!(dec, utf8_src);
+    assert_eq!(Decode::execute(contig_cs, &enc).unwrap(), utf8_src);
+    let ascii_src: String = "a".repeat(24);
+    let contig_ascii: String = Encode::execute(contig_cs, &ascii_src).unwrap();
+    assert_eq!(
+        Decode::execute(contig_cs, &contig_ascii).unwrap(),
+        ascii_src
+    );
+    Decode::execute_into(contig_cs, &contig_ascii, &mut dec).unwrap();
+    assert_eq!(dec, ascii_src);
+    let mut contig_bad_hi: String = contig_ascii.clone();
+    contig_bad_hi.replace_range(0..2, "é");
+    let _: String = Decode::execute(contig_cs, &contig_bad_hi).unwrap();
+    Decode::execute_into(contig_cs, &contig_bad_hi, &mut dec).unwrap();
+    let mut contig_bad_ascii: String = contig_ascii.clone();
+    contig_bad_ascii.replace_range(0..4, "    ");
+    let _: String = Decode::execute(contig_cs, &contig_bad_ascii).unwrap();
+    Decode::execute_into(contig_cs, &contig_bad_ascii, &mut dec).unwrap();
+    let mut contig_bad_nul: String = contig_ascii;
+    contig_bad_nul.replace_range(0..4, "!!!!");
+    let _: String = Decode::execute(contig_cs, &contig_bad_nul).unwrap();
+    Decode::execute_into(contig_cs, &contig_bad_nul, &mut dec).unwrap();
+}

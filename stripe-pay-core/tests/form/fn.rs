@@ -1093,3 +1093,30 @@ fn test_payment_intent_prefix_xor_compound_skip_i64_overflow_and_card_brands_r59
         None
     );
 }
+
+#[test]
+fn test_json_scan_string_cached_unterminated_and_wanted_lens_r61() {
+    let unterm_64: String = format!("{{\"a\":\"{}", "x".repeat(70));
+    assert_eq!(PaymentIntent::extract_json_str_field(&unterm_64, "a"), None);
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&unterm_64, "a", "b"),
+        (None, None)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(&unterm_64, "a", "b", "c"),
+        (None, None, None)
+    );
+    let long_key: String = "k".repeat(70);
+    let doc_long_key: String = format!(
+        "{{\"{long_key}\":\"v_long\",\"pad\":\"{}\",\"tail\":\"ok_tail\",\"esc\":\"a\\\"b\"}}",
+        "p".repeat(60)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&doc_long_key, &long_key, "tail"),
+        (Some("v_long"), Some("ok_tail"))
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_3(&doc_long_key, &long_key, "tail", "esc"),
+        (Some("v_long"), Some("ok_tail"), None)
+    );
+}
