@@ -316,7 +316,7 @@ pub(crate) fn try_format_markdown_fast(input: &str) -> Option<String> {
             }
             let body: &str = &input[body_start..body_end];
             let formatted_body: Option<String> = match lang_lower {
-                MD_EMBED_JSON => Some(try_format_json_fast(body)?),
+                MD_EMBED_JSON => Some(try_format_json_fast(body, false)?),
                 MD_EMBED_YAML_FULL | MD_EMBED_YML => Some(try_format_yaml_fast(body)?),
                 _ => None,
             };

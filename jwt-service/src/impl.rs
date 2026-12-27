@@ -515,6 +515,14 @@ impl JwtTlsScratch {
             hmac_ready: false,
             inner_state: [0u32; 8],
             outer_state: [0u32; 8],
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            // SAFETY: Zero-initializing NEON `uint32x4_t` registers is always valid on aarch64.
+            hdr_w01_pre: unsafe {
+                let z: uint32x4_t = vdupq_n_u32(0);
+                (z, z, z, z)
+            },
             last_exp: 0,
             last_now: 0,
             ts_tail_ready: false,
@@ -658,6 +666,10 @@ impl JwtTlsScratch {
             hmac_ready,
             inner_state,
             outer_state,
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            hdr_w01_pre,
             batch_prefix_ready,
             ..
         } = self;
@@ -673,6 +685,19 @@ impl JwtTlsScratch {
         *hmac_key_len = len;
         *inner_state = inner;
         *outer_state = outer;
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target and `HS256_HEADER_PREFIX` has 37 >= 32 bytes.
+        unsafe {
+            let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+            let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+            *hdr_w01_pre = sha256_precompute_w01_aarch64(
+                (in_abcd, in_efgh),
+                HS256_HEADER_PREFIX.as_ptr(),
+                black_box(SHA256_K.as_ptr()),
+            );
+        }
         *hmac_ready = true;
         *batch_prefix_ready = false;
     }
@@ -800,10 +825,40 @@ impl JwtTlsScratch {
     /// - `*mut u8` - Destination pointer with at least 43 writable bytes.
     #[inline(always)]
     unsafe fn sign_hs256_b64_into(&mut self, key_bytes: &[u8], message: &[u8], out_ptr: *mut u8) {
-        let (inner, outer): (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
-        // SAFETY: Caller guarantees 43 writable bytes at `out_ptr`.
-        unsafe {
-            hmac_sha256_b64_into(inner, outer, message, out_ptr);
+        let _: (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let Self {
+                inner_state,
+                outer_state,
+                hdr_w01_pre,
+                ..
+            } = self;
+            // SAFETY: Caller guarantees 43 writable bytes at `out_ptr` and `message` starts with `HS256_HEADER_PREFIX`.
+            unsafe {
+                hmac_sha256_b64_into_hdr_aarch64(
+                    inner_state,
+                    hdr_w01_pre,
+                    outer_state,
+                    message,
+                    out_ptr,
+                );
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            let Self {
+                inner_state,
+                outer_state,
+                ..
+            } = self;
+            // SAFETY: Caller guarantees 43 writable bytes at `out_ptr`.
+            unsafe {
+                hmac_sha256_b64_into(inner_state, outer_state, message, out_ptr);
+            }
         }
     }
 
@@ -831,8 +886,39 @@ impl JwtTlsScratch {
         payload_b64: &[u8],
         sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
     ) -> Result<bool, JwtValidationError> {
-        let (inner, outer): (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
-        if hmac_sha256_verify_b64(inner, outer, message, sig_b64) {
+        let _: (&[u32; 8], &[u32; 8]) = self.get_or_init_hmac_states(key_bytes);
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        let verified: bool = {
+            let Self {
+                inner_state,
+                outer_state,
+                hdr_w01_pre,
+                ..
+            } = self;
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `message` starts with `HS256_HEADER_PREFIX`.
+            unsafe {
+                hmac_sha256_verify_b64_hdr_aarch64(
+                    inner_state,
+                    hdr_w01_pre,
+                    outer_state,
+                    message,
+                    sig_b64,
+                )
+            }
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        let verified: bool = {
+            let Self {
+                inner_state,
+                outer_state,
+                ..
+            } = self;
+            hmac_sha256_verify_b64(inner_state, outer_state, message, sig_b64)
+        };
+        if verified {
             return Ok(true);
         }
         if !is_valid_b64url_sig_43(sig_b64) || contains_byte_fast(payload_b64, JWT_DOT_BYTE) {

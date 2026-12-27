@@ -50,16 +50,17 @@ pub(crate) const BLOOM_SALT: [u32; 16] = [
 ];
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const LANE_INDICES: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", not(debug_assertions))
-))]
-pub(crate) const SUB128_BIT_TABLE_16: [u8; 16] =
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SUB64_BIT_TABLE_16: [u8; 16] =
     [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(target_arch = "x86_64", not(debug_assertions))
-))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SUB64_SKIP_BCAST_16: [u8; 16] =
+    [7, 7, 7, 7, 7, 7, 7, 7, 15, 15, 15, 15, 15, 15, 15, 15];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SUB64_LANE_ID_16: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SUB64_REV_LANE_ID_16: [u8; 16] = [7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const SUB128_ACTIVE_MASK_16: [[u8; 16]; 8] = {
     let mut table: [[u8; 16]; 8] = [[0u8; 16]; 8];
     let mut k_idx: usize = 0;
@@ -75,53 +76,10 @@ pub(crate) const SUB128_ACTIVE_MASK_16: [[u8; 16]; 8] = {
     }
     table
 };
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(
-        target_arch = "x86_64",
-        any(target_feature = "avx2", not(debug_assertions))
-    )
-))]
-pub(crate) const ACTIVE_ONE_8: [[[u32; 8]; 8]; 8] = {
-    let mut table: [[[u32; 8]; 8]; 8] = [[[0u32; 8]; 8]; 8];
-    let mut k_idx: usize = 0;
-    while k_idx < 8 {
-        let k: usize = k_idx + 1;
-        let mut rot: usize = 0;
-        while rot < 8 {
-            let mut step: usize = 0;
-            while step < k {
-                table[k_idx][rot][(rot + step) & 7] = 1;
-                step += 1;
-            }
-            rot += 1;
-        }
-        k_idx += 1;
-    }
-    table
-};
-#[cfg(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    all(
-        target_arch = "x86_64",
-        any(target_feature = "avx2", not(debug_assertions))
-    )
-))]
-pub(crate) const ACTIVE_NIBBLE_8: [[[u32; 8]; 8]; 8] = {
-    let mut table: [[[u32; 8]; 8]; 8] = [[[0u32; 8]; 8]; 8];
-    let mut k_idx: usize = 0;
-    while k_idx < 8 {
-        let k: usize = k_idx + 1;
-        let mut rot: usize = 0;
-        while rot < 8 {
-            let mut step: usize = 0;
-            while step < k {
-                table[k_idx][rot][(rot + step) & 7] = 0x0f;
-                step += 1;
-            }
-            rot += 1;
-        }
-        k_idx += 1;
-    }
-    table
-};
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const CBF_LANE_BASE_16: [u8; 16] =
+    [0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const CBF_NIBBLE_MASK_16: [u8; 16] = [
+    0x0f, 0x0f, 0x0f, 0x0f, 0xf0, 0xf0, 0xf0, 0xf0, 0, 0, 0, 0, 0, 0, 0, 0,
+];

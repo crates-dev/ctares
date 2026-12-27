@@ -2006,22 +2006,50 @@ impl AliasRouter {
         } else {
             Cow::Borrowed(trimmed)
         };
+        let mut first_match: Option<usize> = None;
         let mut matched: Vec<usize> = Vec::new();
         if !self.get_token_aliases().is_empty() {
             for token in lower.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
                 if let Some(indices) = self.get_token_aliases().get(token) {
-                    matched.extend_from_slice(indices);
+                    for &idx in indices {
+                        if let Some(prev) = first_match {
+                            if matched.is_empty() {
+                                if prev == idx {
+                                    continue;
+                                }
+                                matched.push(prev);
+                            }
+                            matched.push(idx);
+                        } else {
+                            first_match = Some(idx);
+                        }
+                    }
                 }
             }
         }
         let aliases: &[(String, String)] = self.get_aliases();
         for &idx in self.get_phrase_aliases() {
             if lower.contains(aliases[idx].0.as_str()) {
-                matched.push(idx);
+                if let Some(prev) = first_match {
+                    if matched.is_empty() {
+                        matched.push(prev);
+                    }
+                    matched.push(idx);
+                } else {
+                    first_match = Some(idx);
+                }
             }
         }
-        if matched.is_empty() {
+        let Some(single_idx) = first_match else {
             return trimmed.to_string();
+        };
+        if matched.is_empty() {
+            let expansion: &str = aliases[single_idx].1.as_str();
+            let mut expanded: String = String::with_capacity(trimmed.len() + 1 + expansion.len());
+            expanded.push_str(trimmed);
+            expanded.push(' ');
+            expanded.push_str(expansion);
+            return expanded;
         }
         matched.sort_unstable();
         matched.dedup();

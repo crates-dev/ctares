@@ -922,7 +922,7 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Evaluates one packed 32-bit Jaccard pair (`1 <= s_len <= 8`, `ua_len == ub_len == 32 - s_len`) stored in one contiguous 128-byte cache line `[u16; 64]` starting from its precomputed shared prefix `sh`.
+    /// Evaluates one packed 32-bit Jaccard pair (`1 <= s_len <= 8`, `ua_len == ub_len == 32 - s_len`) stored in one contiguous 128-byte cache line `[u16; 64]` and directly returns exact `>= THR` masks by fusing the final tail bit into the threshold predicate.
     ///
     /// # Arguments
     ///
@@ -932,15 +932,15 @@ impl BitPlaneMatrix {
     ///
     /// # Returns
     ///
-    /// - `([uint64x2_t; 4], [uint64x2_t; 4])` - Completed saturating 4-plane accumulators `(acc_a, acc_b)`.
+    /// - `(uint64x2_t, uint64x2_t)` - Exact 128-lane threshold masks `(ge_a, ge_b)`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
     #[inline]
-    unsafe fn neon_finish_pair32_packed64_128(
+    unsafe fn neon_finish_pair32_packed64_thr_128<const THR: u32>(
         base: *const u8,
         sh: [uint64x2_t; 4],
         p64: &[u16; 64],
-    ) -> ([uint64x2_t; 4], [uint64x2_t; 4]) {
+    ) -> (uint64x2_t, uint64x2_t) {
         // SAFETY: Caller guarantees `1 <= p64[63] <= 8` and all packed offsets stay in bounds of `base`.
         unsafe {
             let mut acc_a: [uint64x2_t; 4] = sh;
@@ -970,16 +970,28 @@ impl BitPlaneMatrix {
             let s_len: usize = usize::from(*p16.add(63));
             let rem: usize = 8 - s_len;
             if rem != 0 {
-                Self::neon_sat4_2q_add_rem7_128(
-                    base,
-                    p16.add(48 + s_len),
-                    p16.add(56),
-                    rem,
-                    &mut acc_a,
-                    &mut acc_b,
-                );
+                let tail_a: *const u16 = p16.add(48 + s_len);
+                let tail_b: *const u16 = p16.add(56);
+                let body: usize = rem - 1;
+                if body != 0 {
+                    Self::neon_sat4_2q_add_rem7_128(
+                        base, tail_a, tail_b, body, &mut acc_a, &mut acc_b,
+                    );
+                }
+                let wa: uint64x2_t =
+                    Self::neon_load_packed32_half(base, usize::from(*tail_a.add(body)));
+                let wb: uint64x2_t =
+                    Self::neon_load_packed32_half(base, usize::from(*tail_b.add(body)));
+                (
+                    Self::neon_threshold_ge_sat4_plus1::<THR>(&acc_a, wa),
+                    Self::neon_threshold_ge_sat4_plus1::<THR>(&acc_b, wb),
+                )
+            } else {
+                (
+                    Self::neon_threshold_ge_sat4::<THR>(&acc_a),
+                    Self::neon_threshold_ge_sat4::<THR>(&acc_b),
+                )
             }
-            (acc_a, acc_b)
         }
     }
 
@@ -1080,7 +1092,7 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Initializes and accumulates two 32-bit queries packed contiguously `[qa0..32, qb0..32]` in one 128-byte cache line using a 15:4 + 8 + 8 + 1 Harley-Seal tree (`82` NEON ops/query).
+    /// Evaluates two 32-bit queries packed contiguously `[qa0..32, qb0..32]` in one 128-byte cache line using a 15:4 + 8 + 8 tree and fuses the 32nd bit directly into the exact `>= THR` predicate (`-6` NEON ops/query).
     ///
     /// # Arguments
     ///
@@ -1089,14 +1101,14 @@ impl BitPlaneMatrix {
     ///
     /// # Returns
     ///
-    /// - `([uint64x2_t; 4], [uint64x2_t; 4])` - Completed saturating 4-plane accumulators `(acc_a, acc_b)`.
+    /// - `(uint64x2_t, uint64x2_t)` - Exact 128-lane threshold masks `(ge_a, ge_b)`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
     #[inline]
-    unsafe fn neon_init_sat4_2q_packed64_128(
+    unsafe fn neon_eval_sat4_2q_packed64_thr_128<const THR: u32>(
         base: *const u8,
         p64: &[u16; 64],
-    ) -> ([uint64x2_t; 4], [uint64x2_t; 4]) {
+    ) -> (uint64x2_t, uint64x2_t) {
         // SAFETY: Caller guarantees every pre-scaled byte offset in `p64` stays in bounds of `base`.
         unsafe {
             let p16: *const u16 = p64.as_ptr();
@@ -1118,19 +1130,10 @@ impl BitPlaneMatrix {
             );
             let wa: uint64x2_t = Self::neon_load_packed32_half(base, usize::from(*p16.add(31)));
             let wb: uint64x2_t = Self::neon_load_packed32_half(base, usize::from(*p16.add(63)));
-            let k1a: uint64x2_t = vandq_u64(acc_a[0], wa);
-            acc_a[0] = veorq_u64(acc_a[0], wa);
-            let k1b: uint64x2_t = vandq_u64(acc_b[0], wb);
-            acc_b[0] = veorq_u64(acc_b[0], wb);
-            let k2a: uint64x2_t = vandq_u64(acc_a[1], k1a);
-            acc_a[1] = veorq_u64(acc_a[1], k1a);
-            let k2b: uint64x2_t = vandq_u64(acc_b[1], k1b);
-            acc_b[1] = veorq_u64(acc_b[1], k1b);
-            acc_a[3] = vorrq_u64(acc_a[3], vandq_u64(acc_a[2], k2a));
-            acc_a[2] = veorq_u64(acc_a[2], k2a);
-            acc_b[3] = vorrq_u64(acc_b[3], vandq_u64(acc_b[2], k2b));
-            acc_b[2] = veorq_u64(acc_b[2], k2b);
-            (acc_a, acc_b)
+            (
+                Self::neon_threshold_ge_sat4_plus1::<THR>(&acc_a, wa),
+                Self::neon_threshold_ge_sat4_plus1::<THR>(&acc_b, wb),
+            )
         }
     }
 
@@ -1450,7 +1453,8 @@ impl BitPlaneMatrix {
     ///
     /// - `uint64x2_t` - 128-lane bitmask of lanes meeting or exceeding `THR`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn neon_threshold_ge_sat4<const THR: u32>(acc: &[uint64x2_t; 4]) -> uint64x2_t {
         // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
         unsafe {
@@ -1463,6 +1467,62 @@ impl BitPlaneMatrix {
                 6 => vorrq_u64(vandq_u64(acc[1], acc[2]), acc[3]),
                 7 => vorrq_u64(vandq_u64(vandq_u64(acc[0], acc[1]), acc[2]), acc[3]),
                 _ => acc[3],
+            }
+        }
+    }
+
+    /// Evaluates the exact `count(acc) + extra >= THR` bitmask for a saturating 4-plane accumulator `[a0, a1, a2, ge8]` and one final bit-plane `extra`, avoiding a 7-op ripple-carry increment.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[uint64x2_t; 4]` - Saturating 4-plane accumulator `[a0, a1, a2, ge8]`.
+    /// - `uint64x2_t` - Final 128-lane bit-plane to fuse into the threshold check.
+    ///
+    /// # Returns
+    ///
+    /// - `uint64x2_t` - 128-lane bitmask of lanes where `count(acc) + extra >= THR`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn neon_threshold_ge_sat4_plus1<const THR: u32>(
+        acc: &[uint64x2_t; 4],
+        extra: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        unsafe {
+            match THR {
+                1 => vorrq_u64(
+                    vorrq_u64(vorrq_u64(acc[0], acc[1]), vorrq_u64(acc[2], acc[3])),
+                    extra,
+                ),
+                2 => vorrq_u64(
+                    vorrq_u64(vorrq_u64(acc[1], acc[2]), acc[3]),
+                    vandq_u64(acc[0], extra),
+                ),
+                3 => vorrq_u64(
+                    vorrq_u64(acc[2], acc[3]),
+                    vandq_u64(acc[1], vorrq_u64(acc[0], extra)),
+                ),
+                4 => vorrq_u64(
+                    vorrq_u64(acc[2], acc[3]),
+                    vandq_u64(vandq_u64(acc[0], acc[1]), extra),
+                ),
+                5 => vorrq_u64(
+                    acc[3],
+                    vandq_u64(acc[2], vorrq_u64(vorrq_u64(acc[0], acc[1]), extra)),
+                ),
+                6 => vorrq_u64(
+                    acc[3],
+                    vandq_u64(acc[2], vorrq_u64(acc[1], vandq_u64(acc[0], extra))),
+                ),
+                7 => vorrq_u64(
+                    acc[3],
+                    vandq_u64(vandq_u64(acc[1], acc[2]), vorrq_u64(acc[0], extra)),
+                ),
+                _ => vorrq_u64(
+                    acc[3],
+                    vandq_u64(vandq_u64(acc[0], acc[1]), vandq_u64(acc[2], extra)),
+                ),
             }
         }
     }
@@ -2372,14 +2432,10 @@ impl BitPlaneMatrix {
                                 p1.get_unchecked(48..48 + s1_l),
                                 zero,
                             );
-                        let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                            Self::neon_finish_pair32_packed64_128(blk_base, sh0, p0);
-                        let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
-                        let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
-                        let (a1, b1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                            Self::neon_finish_pair32_packed64_128(blk_base, sh1, p1);
-                        let ge_a1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a1);
-                        let ge_b1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b1);
+                        let (ge_a0, ge_b0): (uint64x2_t, uint64x2_t) =
+                            Self::neon_finish_pair32_packed64_thr_128::<THR>(blk_base, sh0, p0);
+                        let (ge_a1, ge_b1): (uint64x2_t, uint64x2_t) =
+                            Self::neon_finish_pair32_packed64_thr_128::<THR>(blk_base, sh1, p1);
                         let any4: uint64x2_t =
                             vorrq_u64(vorrq_u64(ge_a0, ge_b0), vorrq_u64(ge_a1, ge_b1));
                         if vmaxvq_u32(vreinterpretq_u32_u64(any4)) != 0 {
@@ -2417,10 +2473,8 @@ impl BitPlaneMatrix {
                             p0.get_unchecked(48..48 + s0_l),
                             zero,
                         );
-                        let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                            Self::neon_finish_pair32_packed64_128(blk_base, sh0, p0);
-                        let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
-                        let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
+                        let (ge_a0, ge_b0): (uint64x2_t, uint64x2_t) =
+                            Self::neon_finish_pair32_packed64_thr_128::<THR>(blk_base, sh0, p0);
                         if vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(ge_a0, ge_b0))) != 0 {
                             let (sa0, sb0): (usize, usize) = *pair32_slots.get_unchecked(pp_i);
                             for (slot, ge) in [(sa0, ge_a0), (sb0, ge_b0)] {
@@ -2542,20 +2596,16 @@ impl BitPlaneMatrix {
                             Self::neon_prefetch_l1(pf_base.add(pf_off + 384));
                             pf_off += 512;
                         }
-                        let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                            Self::neon_init_sat4_2q_packed64_128(
+                        let (ge_a0, ge_b0): (uint64x2_t, uint64x2_t) =
+                            Self::neon_eval_sat4_2q_packed64_thr_128::<THR>(
                                 blk_base,
                                 singles32_pairs.get_unchecked(p32_i),
                             );
-                        let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
-                        let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
-                        let (a1, b1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                            Self::neon_init_sat4_2q_packed64_128(
+                        let (ge_a1, ge_b1): (uint64x2_t, uint64x2_t) =
+                            Self::neon_eval_sat4_2q_packed64_thr_128::<THR>(
                                 blk_base,
                                 singles32_pairs.get_unchecked(p32_i + 1),
                             );
-                        let ge_a1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a1);
-                        let ge_b1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b1);
                         let any4: uint64x2_t =
                             vorrq_u64(vorrq_u64(ge_a0, ge_b0), vorrq_u64(ge_a1, ge_b1));
                         if vmaxvq_u32(vreinterpretq_u32_u64(any4)) != 0 {
@@ -2587,13 +2637,11 @@ impl BitPlaneMatrix {
                             Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                             pf_off += 256;
                         }
-                        let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
-                            Self::neon_init_sat4_2q_packed64_128(
+                        let (ge_a0, ge_b0): (uint64x2_t, uint64x2_t) =
+                            Self::neon_eval_sat4_2q_packed64_thr_128::<THR>(
                                 blk_base,
                                 singles32_pairs.get_unchecked(p32_i),
                             );
-                        let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
-                        let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
                         if vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(ge_a0, ge_b0))) != 0 {
                             let (sa0, sb0): (usize, usize) = *singles32_slots.get_unchecked(p32_i);
                             for (slot, ge) in [(sa0, ge_a0), (sb0, ge_b0)] {

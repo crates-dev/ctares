@@ -469,7 +469,9 @@ impl Ipv4Cidr {
     /// # Returns
     ///
     /// - `Option<u32>` - Parsed octet value in `0..=255`, or `None` on invalid syntax.
-    #[inline(always)]
+    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn parse_octet_delim_unchecked(bytes: &[u8], cur: &mut usize, delim: u8) -> Option<u32> {
         let p: usize = *cur;
         let b0: u8 = unsafe { *bytes.get_unchecked(p) };
@@ -516,7 +518,9 @@ impl Ipv4Cidr {
     /// # Returns
     ///
     /// - `Option<u32>` - Parsed octet value in `0..=255`, or `None` on invalid syntax.
-    #[inline(always)]
+    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn parse_octet_back_unchecked(bytes: &[u8], bwd: &mut usize) -> Option<u32> {
         let p: usize = *bwd;
         let b1: u8 = unsafe { *bytes.get_unchecked(p - 1) };
@@ -579,6 +583,90 @@ impl Ipv4Cidr {
         IpCidrError::InvalidIpAddress
     }
 
+    /// Parses a dotted-quad IPv4 address (`7..=15` bytes) using branchless ARM64 NEON shuffle and horizontal decimal reduction.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Full input CIDR byte slice (`len >= 9`, `ip_len in 7..=15`).
+    /// - `usize` - Byte length of the IPv4 address portion preceding `'/'`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Host-order parsed IPv4 address, or `None` on malformed input.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn parse_ipv4_addr_neon(bytes: &[u8], ip_len: usize) -> Option<u32> {
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v: uint8x16_t = if len >= 16 {
+                vld1q_u8(ptr)
+            } else {
+                let mut buf: [u8; 16] = [0u8; 16];
+                let lo: u64 = ptr.cast::<u64>().read_unaligned();
+                let hi: u64 = ptr.add(len - 8).cast::<u64>().read_unaligned();
+                buf.as_mut_ptr().cast::<u64>().write_unaligned(lo);
+                buf.as_mut_ptr()
+                    .add(len - 8)
+                    .cast::<u64>()
+                    .write_unaligned(hi);
+                vld1q_u8(buf.as_ptr())
+            };
+            let active: uint8x16_t = vld1q_u8(IPV4_LEN_MASKS.get_unchecked(ip_len).as_ptr());
+            let digits: uint8x16_t = vsubq_u8(v, vdupq_n_u8(ASCII_ZERO));
+            let is_dot: uint8x16_t = vceqq_u8(v, vdupq_n_u8(ASCII_DOT));
+            let is_digit: uint8x16_t = vcleq_u8(digits, vdupq_n_u8(MAX_DECIMAL_DIGIT));
+            let valid: uint8x16_t = vorrq_u8(vorrq_u8(is_dot, is_digit), vmvnq_u8(active));
+            if vminvq_u8(valid) == 0 {
+                return None;
+            }
+            let dot_bits: uint8x16_t = vandq_u8(
+                vandq_u8(is_dot, active),
+                vld1q_u8(IPV4_DOT_BIT_WEIGHTS.as_ptr()),
+            );
+            let dot_mask: u32 = u32::from(vaddv_u8(vget_low_u8(dot_bits)))
+                | (u32::from(vaddv_u8(vget_high_u8(dot_bits))) << 8);
+            if dot_mask.count_ones() != 3 {
+                return None;
+            }
+            let d0: u32 = dot_mask.trailing_zeros();
+            let m1: u32 = dot_mask & (dot_mask - 1);
+            let d1: u32 = m1.trailing_zeros();
+            let d2: u32 = (m1 & (m1 - 1)).trailing_zeros();
+            let l0: u32 = d0;
+            let l1: u32 = d1.wrapping_sub(d0 + 1);
+            let l2: u32 = d2.wrapping_sub(d1 + 1);
+            let l3: u32 = (ip_len as u32).wrapping_sub(d2 + 1);
+            let k0: u32 = l0.wrapping_sub(1);
+            let k1: u32 = l1.wrapping_sub(1);
+            let k2: u32 = l2.wrapping_sub(1);
+            let k3: u32 = l3.wrapping_sub(1);
+            if k0.max(k1).max(k2.max(k3)) > 2 {
+                return None;
+            }
+            let slot: usize = (k0 * 27 + k1 * 9 + k2 * 3 + k3) as usize;
+            let shuf: uint8x16_t = vld1q_u8(IPV4_SHUFFLE_81.get_unchecked(slot).as_ptr());
+            let aligned: uint8x16_t = vqtbl1q_u8(digits, shuf);
+            let w_all: uint8x16_t = vld1q_u8(IPV4_DEC_WEIGHTS.as_ptr());
+            let w_lo: uint8x8_t = vld1_u8(IPV4_DEC_WEIGHTS.as_ptr());
+            let prod_lo: uint16x8_t = vmull_u8(vget_low_u8(aligned), w_lo);
+            let prod_hi: uint16x8_t = vmull_high_u8(aligned, w_all);
+            let pair_sum: uint16x8_t = vpaddq_u16(prod_lo, prod_hi);
+            let octets: uint16x8_t = vpaddq_u16(pair_sum, pair_sum);
+            let min_vec: uint16x8_t = vld1q_u16(IPV4_MIN_81.get_unchecked(slot).as_ptr());
+            let range_ok: uint16x8_t = vandq_u16(
+                vcleq_u16(octets, vdupq_n_u16(IPV4_MAX_OCTET as u16)),
+                vcgeq_u16(octets, min_vec),
+            );
+            if vminvq_u16(range_ok) == 0 {
+                return None;
+            }
+            let packed_be: u32 = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(octets)), 0);
+            Some(packed_be.swap_bytes())
+        }
+    }
+
     /// Single-pass zero-allocation forward byte parser for IPv4 CIDR strings.
     ///
     /// # Arguments
@@ -621,11 +709,7 @@ impl Ipv4Cidr {
         if !(9..=18).contains(&len) {
             return Err(Self::classify_parse_error(bytes));
         }
-        let mut fwd: usize = 0;
-        let Some(o0) = Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT) else {
-            return Err(Self::classify_parse_error(bytes));
-        };
-        let (mut bwd, prefix_len): (usize, u8) =
+        let (bwd_init, prefix_len): (usize, u8) =
             if unsafe { *bytes.get_unchecked(len - 3) } == ASCII_SLASH {
                 let d0: u8 = unsafe { *bytes.get_unchecked(len - 2) }.wrapping_sub(ASCII_ZERO);
                 let d1: u8 = unsafe { *bytes.get_unchecked(len - 1) }.wrapping_sub(ASCII_ZERO);
@@ -646,25 +730,40 @@ impl Ipv4Cidr {
             } else {
                 return Err(Self::classify_parse_error(bytes));
             };
-        if bwd < 7 {
+        if !(7..=15).contains(&bwd_init) {
             return Err(Self::classify_parse_error(bytes));
         }
-        let Some(o1) = Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT) else {
-            return Err(Self::classify_parse_error(bytes));
+        #[cfg(target_arch = "aarch64")]
+        let ip: u32 = {
+            let Some(addr) = Self::parse_ipv4_addr_neon(bytes, bwd_init) else {
+                return Err(Self::classify_parse_error(bytes));
+            };
+            addr
         };
-        let Some(o3) = Self::parse_octet_back_unchecked(bytes, &mut bwd) else {
-            return Err(Self::classify_parse_error(bytes));
+        #[cfg(not(target_arch = "aarch64"))]
+        let ip: u32 = {
+            let mut fwd: usize = 0;
+            let mut bwd: usize = bwd_init;
+            let Some(o0) = Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT) else {
+                return Err(Self::classify_parse_error(bytes));
+            };
+            let Some(o1) = Self::parse_octet_delim_unchecked(bytes, &mut fwd, ASCII_DOT) else {
+                return Err(Self::classify_parse_error(bytes));
+            };
+            let Some(o3) = Self::parse_octet_back_unchecked(bytes, &mut bwd) else {
+                return Err(Self::classify_parse_error(bytes));
+            };
+            if bwd < 5 {
+                return Err(Self::classify_parse_error(bytes));
+            }
+            let Some(o2) = Self::parse_octet_back_unchecked(bytes, &mut bwd) else {
+                return Err(Self::classify_parse_error(bytes));
+            };
+            if fwd != bwd + 1 {
+                return Err(Self::classify_parse_error(bytes));
+            }
+            (o0 << 24) | (o1 << 16) | (o2 << 8) | o3
         };
-        if bwd < 5 {
-            return Err(Self::classify_parse_error(bytes));
-        }
-        let Some(o2) = Self::parse_octet_back_unchecked(bytes, &mut bwd) else {
-            return Err(Self::classify_parse_error(bytes));
-        };
-        if fwd != bwd + 1 {
-            return Err(Self::classify_parse_error(bytes));
-        }
-        let ip: u32 = (o0 << 24) | (o1 << 16) | (o2 << 8) | o3;
         let mask: u32 = Self::prefix_to_mask(prefix_len);
         let network: u32 = ip & mask;
         if strict_canonical && ip != network {

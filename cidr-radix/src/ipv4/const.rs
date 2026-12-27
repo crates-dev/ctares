@@ -18,3 +18,105 @@ pub(crate) const DECIMAL_BASE: u32 = 10;
 
 /// Maximum ASCII digit value (`0..=9`).
 pub(crate) const MAX_DECIMAL_DIGIT: u8 = 9;
+
+/// Per-lane bit weights extracting a 16-bit NEON dot bitmask via two 8-byte horizontal sums.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_DOT_BIT_WEIGHTS: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Positional decimal weights `[100, 10, 1, 0]` repeated four times for parallel NEON octet evaluation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_DEC_WEIGHTS: [u8; 16] =
+    [100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0];
+
+/// Active-byte masks (`0xFF` for `0..len`, `0x00` for `len..16`) indexed by IPv4 address length `0..=15`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_LEN_MASKS: [[u8; 16]; 16] = {
+    let mut table: [[u8; 16]; 16] = [[0u8; 16]; 16];
+    let mut len: usize = 0;
+    while len < 16 {
+        let mut idx: usize = 0;
+        while idx < len {
+            table[len][idx] = 0xFF;
+            idx += 1;
+        }
+        len += 1;
+    }
+    table
+};
+
+/// 81-entry NEON shuffle table aligning all four IPv4 octets into `[h, t, o, 0xFF]` quads by `(l0-1, l1-1, l2-1, l3-1)`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_SHUFFLE_81: [[u8; 16]; 81] = {
+    let mut table: [[u8; 16]; 81] = [[0xFFu8; 16]; 81];
+    let mut l0: usize = 1;
+    while l0 <= 3 {
+        let mut l1: usize = 1;
+        while l1 <= 3 {
+            let mut l2: usize = 1;
+            while l2 <= 3 {
+                let mut l3: usize = 1;
+                while l3 <= 3 {
+                    let slot: usize = (l0 - 1) * 27 + (l1 - 1) * 9 + (l2 - 1) * 3 + (l3 - 1);
+                    let starts: [usize; 4] = [0, l0 + 1, l0 + l1 + 2, l0 + l1 + l2 + 3];
+                    let lens: [usize; 4] = [l0, l1, l2, l3];
+                    let mut oct: usize = 0;
+                    while oct < 4 {
+                        let base: usize = oct * 4;
+                        let s: u8 = starts[oct] as u8;
+                        let l: usize = lens[oct];
+                        if l == 1 {
+                            table[slot][base + 2] = s;
+                        } else if l == 2 {
+                            table[slot][base + 1] = s;
+                            table[slot][base + 2] = s + 1;
+                        } else {
+                            table[slot][base] = s;
+                            table[slot][base + 1] = s + 1;
+                            table[slot][base + 2] = s + 2;
+                        }
+                        oct += 1;
+                    }
+                    l3 += 1;
+                }
+                l2 += 1;
+            }
+            l1 += 1;
+        }
+        l0 += 1;
+    }
+    table
+};
+
+/// 81-entry minimum valid octet value table (`0` for 1-digit, `10` for 2-digit, `100` for 3-digit) rejecting leading zeros branchlessly.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IPV4_MIN_81: [[u16; 8]; 81] = {
+    let mut table: [[u16; 8]; 81] = [[0u16; 8]; 81];
+    let mins: [u16; 3] = [0, 10, 100];
+    let mut l0: usize = 0;
+    while l0 < 3 {
+        let mut l1: usize = 0;
+        while l1 < 3 {
+            let mut l2: usize = 0;
+            while l2 < 3 {
+                let mut l3: usize = 0;
+                while l3 < 3 {
+                    let slot: usize = l0 * 27 + l1 * 9 + l2 * 3 + l3;
+                    table[slot][0] = mins[l0];
+                    table[slot][1] = mins[l1];
+                    table[slot][2] = mins[l2];
+                    table[slot][3] = mins[l3];
+                    table[slot][4] = mins[l0];
+                    table[slot][5] = mins[l1];
+                    table[slot][6] = mins[l2];
+                    table[slot][7] = mins[l3];
+                    l3 += 1;
+                }
+                l2 += 1;
+            }
+            l1 += 1;
+        }
+        l0 += 1;
+    }
+    table
+};

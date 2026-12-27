@@ -171,4 +171,29 @@ fn alias_router_persistence_roundtrip_and_corruption_rejection() {
         AliasRouter::from_bytes(&empty_rule_env),
         Err(EngramError::CorruptData(_))
     ));
+    let mut multi: AliasRouter = AliasRouter::new();
+    multi.add_alias("k8s", "kubernetes");
+    multi.add_alias("db", "database");
+    multi.add_alias("api", "gateway");
+    multi.add_alias("k8s db", "cluster-store");
+    let dup_tok: String = multi.expand_query("k8s k8s");
+    assert_eq!(dup_tok, "k8s k8s kubernetes");
+    let two_tok: String = multi.expand_query("k8s db");
+    assert!(two_tok.contains("kubernetes"));
+    assert!(two_tok.contains("database"));
+    assert!(two_tok.contains("cluster-store"));
+    let three_tok: String = multi.expand_query("k8s db api");
+    assert!(three_tok.contains("gateway"));
+    let mut phrase_only: AliasRouter = AliasRouter::new();
+    phrase_only.add_alias("alpha", "one");
+    phrase_only.add_alias("alpha beta", "two");
+    let phrase_hit: String = phrase_only.expand_query("alpha beta");
+    assert!(phrase_hit.contains("one"));
+    assert!(phrase_hit.contains("two"));
+    let mut two_phrase: AliasRouter = AliasRouter::new();
+    two_phrase.add_alias("foo bar", "p1");
+    two_phrase.add_alias("baz qux", "p2");
+    let both_phrase: String = two_phrase.expand_query("foo bar baz qux");
+    assert!(both_phrase.contains("p1"));
+    assert!(both_phrase.contains("p2"));
 }

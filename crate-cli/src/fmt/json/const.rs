@@ -2,16 +2,16 @@
 pub(crate) const ERROR_JSON_PARSE_FAILED: &str = "invalid JSON syntax";
 
 /// Maximum AST nodes handled by the stack-allocated JSON fast path before delegating to `tidy`.
-pub(crate) const JSON_FAST_MAX_NODES: usize = 64;
+pub(crate) const JSON_FAST_MAX_NODES: usize = 256;
 
 /// Maximum object entries handled by the stack-allocated JSON fast path.
-pub(crate) const JSON_FAST_MAX_ENTRIES: usize = 64;
+pub(crate) const JSON_FAST_MAX_ENTRIES: usize = 256;
 
 /// Maximum array items handled by the stack-allocated JSON fast path.
-pub(crate) const JSON_FAST_MAX_ITEMS: usize = 64;
+pub(crate) const JSON_FAST_MAX_ITEMS: usize = 256;
 
 /// Maximum container nesting depth handled by the stack-allocated JSON fast path.
-pub(crate) const JSON_FAST_MAX_DEPTH: usize = 8;
+pub(crate) const JSON_FAST_MAX_DEPTH: usize = 12;
 
 /// Maximum input byte size handled by the stack-allocated JSON fast path before delegating to `tidy`.
 pub(crate) const JSON_FAST_MAX_BYTES: usize = 65_536;

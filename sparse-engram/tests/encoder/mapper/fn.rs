@@ -378,4 +378,10 @@ fn encoder_triple_fallback_and_cjk_stopword_and_negation_edges() {
             .encode_text("srv-1 srv-1 v1.2.3 _-_ _._")
             .is_empty()
     );
+    let long_ascii: String = "a".repeat(70);
+    assert!(!enc_default.encode_text(&long_ascii).is_empty());
+    let mut cfg_ng4: EncoderConfig = EncoderConfig::default();
+    cfg_ng4.set_char_ngram_len(4);
+    let enc_ng4: SdrEncoder = SdrEncoder::new(SdrConfig::new(80, 4, 20), cfg_ng4);
+    assert!(!enc_ng4.encode_text("routing protocol gateway").is_empty());
 }

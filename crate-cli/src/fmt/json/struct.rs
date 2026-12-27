@@ -10,8 +10,8 @@ pub(crate) struct FastJsonArena {
     pub(crate) entries: [(u32, u32, u16); JSON_FAST_MAX_ENTRIES],
     /// Number of valid entries in `entries`.
     pub(crate) entry_len: usize,
-    /// Flat primitive array item buffer `(start, end)`.
-    pub(crate) items: [(u32, u32); JSON_FAST_MAX_ITEMS],
+    /// Flat array child-node buffer `(node_idx, scalar_start, scalar_end)`.
+    pub(crate) items: [(u16, u32, u32); JSON_FAST_MAX_ITEMS],
     /// Number of valid items in `items`.
     pub(crate) item_len: usize,
 }

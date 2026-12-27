@@ -1161,3 +1161,16 @@ fn test_round53_radix_inline_packed32_collisions_and_maglev_stride36() {
         assert_eq!(batch_res[idx], ring.get_by_hash(h));
     }
 }
+
+#[test]
+fn test_round58_large_eytzinger_clears_radix_inline_coverage() {
+    let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::new(190_000);
+    ring.add_node("dense-r58", 42);
+    let keys: [[u8; 4]; 16] = core::array::from_fn(|i: usize| (i as u32).to_le_bytes());
+    let key_refs: Vec<&[u8]> = keys.iter().map(|k: &[u8; 4]| k.as_slice()).collect();
+    let batch: Vec<Option<&usize>> = ring.get_batch(&key_refs);
+    for (idx, &k) in key_refs.iter().enumerate() {
+        assert_eq!(batch[idx], Some(&42));
+        assert_eq!(ring.get(k), Some(&42));
+    }
+}

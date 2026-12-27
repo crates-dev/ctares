@@ -2897,3 +2897,43 @@ fn test_round53_v4_dir18_materialization_sync_and_batch_coverage() {
     );
     assert_eq!(map.get_v4(Ipv4Addr::new(120, 1, 2, 9)), Some(&20_001));
 }
+
+#[test]
+fn test_round58_v4_dir19_all_lanes_inline_and_direct_coverage() {
+    let mut map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = map.insert(IpCidr::parse("1.0.0.0/16").unwrap(), 100);
+    for i in 0..520_u32 {
+        let base: u32 = (i + 512) << 16;
+        let _: Option<u32> = map.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::from(base), 22).unwrap()),
+            1_000 + i,
+        );
+        let _: Option<u32> = map.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::from(base | 0x0400), 22).unwrap()),
+            2_000 + i,
+        );
+    }
+    for i in 0..16_000_u32 {
+        let addr: Ipv4Addr = Ipv4Addr::from((i + 1_100) << 16);
+        let _: Option<u32> = map.insert(IpCidr::V4(Ipv4Cidr::new(addr, 22).unwrap()), 10_000 + i);
+    }
+    let q_direct: u32 = u32::from(Ipv4Addr::new(1, 0, 5, 1));
+    let q_inline: u32 = (1_100_u32 << 16) | 0x0109;
+    let mut qs: Vec<u32> = Vec::with_capacity(144);
+    for lane in 0..8usize {
+        let mut blk: [u32; 8] = [q_direct; 8];
+        blk[lane] = q_inline;
+        qs.extend_from_slice(&blk);
+    }
+    for _ in 0..10usize {
+        let mut blk_inv: [u32; 8] = [q_inline; 8];
+        blk_inv[0] = q_direct;
+        blk_inv[4] = q_direct;
+        qs.extend_from_slice(&blk_inv);
+    }
+    let res: Vec<Option<&u32>> = map.lookup_v4_u32_batch(&qs);
+    assert_eq!(res.len(), qs.len());
+    for (idx, &raw) in qs.iter().enumerate() {
+        assert_eq!(res[idx], map.get_v4(Ipv4Addr::from(raw)));
+    }
+}
