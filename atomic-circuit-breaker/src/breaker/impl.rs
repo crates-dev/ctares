@@ -45,12 +45,12 @@ impl CircuitBreaker {
         let consec_lim: u64 = config
             .get_consecutive_failure_threshold()
             .map_or(u64::MAX, u64::from);
-        let fail_lim: u64 = config
-            .get_failure_threshold()
-            .map_or(u64::MAX, |limit: u64| limit.max(min_calls));
-        let rate_lim: u64 = config
-            .get_failure_rate_bps()
-            .map_or(u64::MAX, |_: u32| min_calls);
+        let fail_lim: u64 = config.get_failure_threshold().unwrap_or(u64::MAX);
+        let rate_lim: u64 = config.get_failure_rate_bps().map_or(u64::MAX, |bps: u32| {
+            (u128::from(min_calls) * u128::from(bps))
+                .div_ceil(u128::from(FAILURE_RATE_BPS_SCALE))
+                .min(u128::from(u64::MAX)) as u64
+        });
         let fast_no_trip_limit: u64 = consec_lim.min(fail_lim).min(rate_lim);
         Ok(Self {
             config,
@@ -943,10 +943,9 @@ impl CircuitBreaker {
         if tag == STATE_CLOSED {
             let window: &SlidingWindow = self.get_window();
             let epoch: u64 = window.epoch_of(now_ns);
-            let (new_consec, fast_failures, has_successes): (u16, Option<u64>, bool) =
+            let (new_consec, fast_failures): (u16, Option<u64>) =
                 window.record_failure_batch_at_epoch(generation, epoch, count);
             if let Some(f) = fast_failures
-                && !has_successes
                 && f.max(u64::from(new_consec)) < self.get_fast_no_trip_limit()
             {
                 return;
@@ -1232,10 +1231,9 @@ impl CircuitBreaker {
         if tag == STATE_CLOSED {
             let window: &SlidingWindow = self.get_window();
             let epoch: u64 = window.epoch_of(now_ns);
-            let (new_consec, fast_failures, has_successes): (u16, Option<u64>, bool) =
+            let (new_consec, fast_failures): (u16, Option<u64>) =
                 window.record_failure_at_epoch(generation, epoch);
             if let Some(f) = fast_failures
-                && !has_successes
                 && f.max(u64::from(new_consec)) < self.get_fast_no_trip_limit()
             {
                 return;

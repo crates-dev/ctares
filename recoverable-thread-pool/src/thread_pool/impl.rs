@@ -2025,6 +2025,78 @@ impl SharedQueue {
         count
     }
 
+    /// Executes strided indices `start, start + 4, ... < count` with register-hoisted 4-way unrolling
+    /// and exact panic recovery.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Starting worker stripe index (`0..4`).
+    /// - `usize` - Exclusive upper bound.
+    /// - `F` - Cloneable static indexed callback.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn run_strided_range_4<F>(start: usize, count: usize, f: F)
+    where
+        F: Fn(usize),
+    {
+        let mut i: usize = start;
+        loop {
+            let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
+                let mut cur: usize = i;
+                while cur + 12 < count {
+                    i = cur + 4;
+                    f(cur);
+                    i = cur + 8;
+                    f(cur + 4);
+                    i = cur + 12;
+                    f(cur + 8);
+                    i = cur + 16;
+                    f(cur + 12);
+                    cur += 16;
+                }
+                while cur < count {
+                    i = cur + 4;
+                    f(cur);
+                    cur += 4;
+                }
+            }));
+            if res.is_ok() {
+                break;
+            }
+        }
+    }
+
+    /// Executes strided indices `start, start + stride, ... < count` with register-hoisted index tracking
+    /// and exact panic recovery.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Starting worker stripe index.
+    /// - `usize` - Exclusive upper bound.
+    /// - `usize` - Worker stripe stride.
+    /// - `F` - Cloneable static indexed callback.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn run_strided_range<F>(start: usize, count: usize, stride: usize, f: F)
+    where
+        F: Fn(usize),
+    {
+        let mut i: usize = start;
+        loop {
+            let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
+                let mut cur: usize = i;
+                while cur < count {
+                    i = cur + stride;
+                    f(cur);
+                    cur += stride;
+                }
+            }));
+            if res.is_ok() {
+                break;
+            }
+        }
+    }
+
     /// Distributes `0..count` across active workers as zero-allocation strided index tasks preserving stripe affinity.
     ///
     /// # Arguments
@@ -2047,6 +2119,22 @@ impl SharedQueue {
         }
         let tid: usize = SingleProducerLane::current_tid();
         let active: usize = len.min(count);
+        if active == 4 {
+            let mut idx: usize = 0;
+            while idx < 4 {
+                let start: usize = idx;
+                let f: F = job.clone();
+                self.push_batch_task(
+                    tid,
+                    idx,
+                    InlineTask::new_guarded(move || {
+                        Self::run_strided_range_4(start, count, f);
+                    }),
+                );
+                idx += 1;
+            }
+            return count;
+        }
         let mut idx: usize = 0;
         while idx < active {
             let start: usize = idx;
@@ -2056,20 +2144,7 @@ impl SharedQueue {
                 tid,
                 idx,
                 InlineTask::new_guarded(move || {
-                    let mut i: usize = start;
-                    loop {
-                        let res: Result<(), Box<dyn Any + Send>> =
-                            catch_unwind(AssertUnwindSafe(|| {
-                                while i < count {
-                                    let cur: usize = i;
-                                    i += stride;
-                                    f(cur);
-                                }
-                            }));
-                        if res.is_ok() {
-                            break;
-                        }
-                    }
+                    Self::run_strided_range(start, count, stride, f);
                 }),
             );
             idx += 1;

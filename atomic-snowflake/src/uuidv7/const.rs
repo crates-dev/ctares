@@ -241,7 +241,7 @@ pub(crate) const UUID_VARIANT_RFC4122_HI: u64 = 0x8000_0000_0000_0000;
 pub(crate) const UUID_HYPHEN_BYTE: u8 = b'-';
 
 /// Number of consecutive `(timestamp, sequence)` UUIDv7 slots leased per CAS into each thread's local cache.
-pub(crate) const UUID_V7_LEASE_BATCH: u64 = 512;
+pub(crate) const UUID_V7_LEASE_BATCH: u64 = 4_096;
 
 /// ASCII `'0'` byte as `i8` for SSSE3/AVX2 hex decoding.
 #[cfg(all(

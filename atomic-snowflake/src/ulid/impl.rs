@@ -638,25 +638,7 @@ impl Ulid {
         _mm256_or_si256(_mm256_or_si256(d0, d1), d2)
     }
 
-    /// Packs 8 little-endian tagged 5-bit ULID bytes (`0x80 | val`) into a 40-bit big-endian integer using branchless SWAR.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Eight packed tagged 5-bit symbol bytes.
-    ///
-    /// # Returns
-    ///
-    /// - `u64` - 40-bit big-endian concatenated symbol bits.
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    fn pack_8_symbols_swar(x: u64) -> u64 {
-        let p: u64 = ((x & 0x001f_001f_001f_001f) << 5) | ((x >> 8) & 0x001f_001f_001f_001f);
-        let q: u64 = ((p & 0x0000_03ff_0000_03ff) << 10) | ((p >> 16) & 0x0000_03ff_0000_03ff);
-        ((q & 0x000f_ffff) << 20) | (q >> 32)
-    }
-
-    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on Integer ALU pipes without NEON masking.
+    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` directly on NEON vector pipes.
     ///
     /// # Arguments
     ///
@@ -671,14 +653,30 @@ impl Ulid {
     #[cfg_attr(debug_assertions, inline)]
     unsafe fn pack_ulid_neon_swar(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
         unsafe {
-            let x0: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(d0));
-            let x1: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d0));
-            let mid: u16 = vgetq_lane_u16::<3>(vreinterpretq_u16_u8(d1));
-            let x2: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d1));
-            let w0: u64 = Self::pack_8_symbols_swar(x0);
-            let w1: u64 = Self::pack_8_symbols_swar(x1);
-            let mid10: u64 = (u64::from(mid & 0x1f) << 5) | u64::from((mid >> 8) & 0x1f);
-            let w2: u64 = Self::pack_8_symbols_swar(x2);
+            let v1f: uint8x16_t = vdupq_n_u8(0x1f);
+            let v03ff: uint16x8_t = vdupq_n_u16(0x03ff);
+            let v0fffff: uint32x4_t = vdupq_n_u32(0x000f_ffff);
+            let v40bit: uint64x2_t = vdupq_n_u64(0x0000_00ff_ffff_ffff);
+            let m0: uint16x8_t = vreinterpretq_u16_u8(vandq_u8(d0, v1f));
+            let m1: uint16x8_t = vreinterpretq_u16_u8(vandq_u8(d1, v1f));
+            let p0: uint16x8_t = vandq_u16(vsliq_n_u16::<5>(vshrq_n_u16::<8>(m0), m0), v03ff);
+            let p1: uint16x8_t = vandq_u16(vsliq_n_u16::<5>(vshrq_n_u16::<8>(m1), m1), v03ff);
+            let q0_in: uint32x4_t = vreinterpretq_u32_u16(p0);
+            let q1_in: uint32x4_t = vreinterpretq_u32_u16(p1);
+            let q0: uint32x4_t =
+                vandq_u32(vsliq_n_u32::<10>(vshrq_n_u32::<16>(q0_in), q0_in), v0fffff);
+            let q1: uint32x4_t =
+                vandq_u32(vsliq_n_u32::<10>(vshrq_n_u32::<16>(q1_in), q1_in), v0fffff);
+            let w0_in: uint64x2_t = vreinterpretq_u64_u32(q0);
+            let w1_in: uint64x2_t = vreinterpretq_u64_u32(q1);
+            let w01: uint64x2_t =
+                vandq_u64(vsliq_n_u64::<20>(vshrq_n_u64::<32>(w0_in), w0_in), v40bit);
+            let w2_vec: uint64x2_t =
+                vandq_u64(vsliq_n_u64::<20>(vshrq_n_u64::<32>(w1_in), w1_in), v40bit);
+            let w0: u64 = vgetq_lane_u64::<0>(w01);
+            let w1: u64 = vgetq_lane_u64::<1>(w01);
+            let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
+            let w2: u64 = vgetq_lane_u64::<1>(w2_vec);
             ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
         }
     }
@@ -954,59 +952,34 @@ impl Ulid {
                 let lane0_bias: uint8x16_t = vld1q_u8(ULID_LANE0_BIAS.as_ptr());
                 let lut3: uint8x16x3_t = vld1q_u8_x3(CROCKFORD_NEON_LUT48.as_ptr());
                 let mut idx: usize = 0;
-                while idx + 3 < len {
+                while idx + 1 < len {
                     let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
                     let bb: &[u8] = inputs.get_unchecked(idx + 1).as_ref().as_bytes();
-                    let bc: &[u8] = inputs.get_unchecked(idx + 2).as_ref().as_bytes();
-                    let bd: &[u8] = inputs.get_unchecked(idx + 3).as_ref().as_bytes();
-                    if ((ba.len() ^ ULID_STR_LEN)
-                        | (bb.len() ^ ULID_STR_LEN)
-                        | (bc.len() ^ ULID_STR_LEN)
-                        | (bd.len() ^ ULID_STR_LEN))
-                        != 0
-                    {
+                    if ((ba.len() ^ ULID_STR_LEN) | (bb.len() ^ ULID_STR_LEN)) != 0 {
                         break;
                     }
                     let pa: *const u8 = ba.as_ptr();
                     let pb: *const u8 = bb.as_ptr();
-                    let pc: *const u8 = bc.as_ptr();
-                    let pd: *const u8 = bd.as_ptr();
                     let d0a: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pa), v30));
                     let d1a: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pa.add(10)), v30));
                     let d0b: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pb), v30));
                     let d1b: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pb.add(10)), v30));
-                    let d0c: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pc), v30));
-                    let d1c: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pc.add(10)), v30));
-                    let d0d: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pd), v30));
-                    let d1d: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pd.add(10)), v30));
-                    let chk_ab: uint8x16_t = vandq_u8(
+                    let chk: uint8x16_t = vandq_u8(
                         vandq_u8(vaddq_u8(d0a, lane0_bias), d1a),
                         vandq_u8(vaddq_u8(d0b, lane0_bias), d1b),
                     );
-                    let chk_cd: uint8x16_t = vandq_u8(
-                        vandq_u8(vaddq_u8(d0c, lane0_bias), d1c),
-                        vandq_u8(vaddq_u8(d0d, lane0_bias), d1d),
-                    );
-                    if vminvq_u8(vandq_u8(chk_ab, chk_cd)) < 0x80 {
+                    if vminvq_u8(chk) < 0x80 {
                         break;
                     }
                     let (hi_a, lo_a): (u64, u64) = Self::pack_ulid_neon_swar(d0a, d1a);
                     let (hi_b, lo_b): (u64, u64) = Self::pack_ulid_neon_swar(d0b, d1b);
-                    let (hi_c, lo_c): (u64, u64) = Self::pack_ulid_neon_swar(d0c, d1c);
-                    let (hi_d, lo_d): (u64, u64) = Self::pack_ulid_neon_swar(d0d, d1d);
                     dst.add(idx).write(Self {
                         raw: (u128::from(hi_a) << 64) | u128::from(lo_a),
                     });
                     dst.add(idx + 1).write(Self {
                         raw: (u128::from(hi_b) << 64) | u128::from(lo_b),
                     });
-                    dst.add(idx + 2).write(Self {
-                        raw: (u128::from(hi_c) << 64) | u128::from(lo_c),
-                    });
-                    dst.add(idx + 3).write(Self {
-                        raw: (u128::from(hi_d) << 64) | u128::from(lo_d),
-                    });
-                    idx += 4;
+                    idx += 2;
                 }
                 while idx < len {
                     let tail: Ulid = Self::parse(inputs.get_unchecked(idx).as_ref())?;
@@ -1468,6 +1441,26 @@ impl UlidGenerator {
         let dst: *mut Ulid = out.as_mut_ptr();
         let hi_shifted: u128 = u128::from(packed_hi) << 64;
         let mut idx: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let mut v0: uint64x2_t = vcombine_u64(vcreate_u64(base_lo), vcreate_u64(packed_hi));
+            let mut v1: uint64x2_t = vcombine_u64(vcreate_u64(base_lo + 1), vcreate_u64(packed_hi));
+            let mut v2: uint64x2_t = vcombine_u64(vcreate_u64(base_lo + 2), vcreate_u64(packed_hi));
+            let mut v3: uint64x2_t = vcombine_u64(vcreate_u64(base_lo + 3), vcreate_u64(packed_hi));
+            let step4: uint64x2_t = vcombine_u64(vcreate_u64(4), vcreate_u64(0));
+            let out_u64: *mut u64 = dst.cast::<u64>();
+            while idx + 3 < count {
+                vst1q_u64(out_u64.add(idx * 2), v0);
+                vst1q_u64(out_u64.add(idx * 2 + 2), v1);
+                vst1q_u64(out_u64.add(idx * 2 + 4), v2);
+                vst1q_u64(out_u64.add(idx * 2 + 6), v3);
+                v0 = vaddq_u64(v0, step4);
+                v1 = vaddq_u64(v1, step4);
+                v2 = vaddq_u64(v2, step4);
+                v3 = vaddq_u64(v3, step4);
+                idx += 4;
+            }
+        }
         while idx < count {
             let lo: u64 = base_lo + (idx as u64);
             unsafe {

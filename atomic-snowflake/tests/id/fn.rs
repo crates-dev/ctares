@@ -418,6 +418,18 @@ fn test_snowflake_batch_stack_base62_and_uuidv7_compact() {
     let wrap_first: Vec<SnowflakeId> =
         wrap_gen.next_batch_at(4_096, DEFAULT_SNOWFLAKE_EPOCH_MS + 200);
     assert_eq!(wrap_first.last().unwrap().sequence(), MAX_SEQUENCE);
+    let uuid_wrap_gen: UuidV7Generator = UuidV7Generator::with_seed(99);
+    let mut uuid_wrap_out: Vec<UuidV7> = Vec::with_capacity(4_096);
+    uuid_wrap_gen.next_batch_at_into(4_096, 1_700_000_555_000, &mut uuid_wrap_out);
+    assert_eq!(uuid_wrap_out.len(), 4_096);
+    let mut uuid_tail_out: Vec<UuidV7> = Vec::with_capacity(5);
+    uuid_wrap_gen.next_batch_at_into(5, 1_700_000_555_000, &mut uuid_tail_out);
+    assert_eq!(uuid_tail_out.len(), 5);
+    assert!(uuid_tail_out[0] > *uuid_wrap_out.last().unwrap());
+    let mut uuid_tail_out2: Vec<UuidV7> = Vec::with_capacity(5);
+    uuid_wrap_gen.next_batch_at_into(5, 1_700_000_555_000, &mut uuid_tail_out2);
+    assert_eq!(uuid_tail_out2.len(), 5);
+    assert!(uuid_tail_out2[0] > *uuid_tail_out.last().unwrap());
     let wrap_next: Vec<SnowflakeId> = wrap_gen.next_batch_at(4, DEFAULT_SNOWFLAKE_EPOCH_MS + 200);
     assert_eq!(wrap_next[0].sequence(), 0);
     assert!(wrap_next[0] > *wrap_first.last().unwrap());
@@ -704,7 +716,7 @@ fn test_snowflake_and_uuidv7_tls_lease_slots_and_batch() {
     let a2: SnowflakeId = sf_a.next_id_at(ts + 50);
     assert!(a2 > a1);
     let mut sf_out: Vec<SnowflakeId> = Vec::with_capacity(32);
-    sf_a.next_batch_at_into(512, ts + 50, &mut sf_out);
+    sf_a.next_batch_at_into(4_096, ts + 50, &mut sf_out);
     let _: SnowflakeId = sf_b.next_id_at(ts);
     let a3: SnowflakeId = sf_a.next_id_at(ts + 50);
     assert!(a3 > *sf_out.last().unwrap());
@@ -745,8 +757,8 @@ fn test_snowflake_and_uuidv7_tls_lease_slots_and_batch() {
     let _: UuidV7 = uv_b.next_uuid_at(10_000);
     let u_a2: UuidV7 = uv_a.next_uuid_at(16_000);
     assert!(u_a2 > *uv_out.last().unwrap());
-    uv_a.next_batch_at_into(600, 16_000, &mut uv_out);
-    assert_eq!(uv_out.len(), 600);
+    uv_a.next_batch_at_into(4_200, 16_000, &mut uv_out);
+    assert_eq!(uv_out.len(), 4_200);
     let _: UuidV7 = uv_b.next_uuid_at(10_000);
     let u_a3: UuidV7 = uv_a.next_uuid_at(16_000);
     assert!(u_a3 > *uv_out.last().unwrap());

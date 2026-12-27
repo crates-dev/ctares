@@ -86,6 +86,26 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
         1
     );
     pre_writer.join().unwrap();
+    let bar_quad_w: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let m_qw: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+    let b_qw: Arc<Barrier> = Arc::clone(&bar_quad_w);
+    let quad_writer: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = m_qw.0.hash_and_shard("k-busy");
+        let _guard: BroadcastWriteGuard<'_, u64> = m_qw.0.write_shard(shard);
+        b_qw.wait();
+        thread::sleep(Duration::from_millis(50));
+    });
+    bar_quad_w.wait();
+    assert_eq!(
+        map.try_send_batch([
+            ("k-busy", 1u64),
+            ("k-empty", 2u64),
+            ("k-missing", 3u64),
+            ("k-other", 4u64),
+        ]),
+        1
+    );
+    quad_writer.join().unwrap();
     let bar_pre_sl: Arc<Barrier> = Arc::new(Barrier::new(2));
     let m_ps: Arc<BroadcastMap<u64>> = Arc::clone(&map);
     let b_ps: Arc<Barrier> = Arc::clone(&bar_pre_sl);
@@ -242,6 +262,20 @@ fn test_try_send_batch_handles_active_writer_flag_and_overflow_fallback() {
     assert_eq!(
         map.try_send_batch_prehashed([(&pk_missing, 1u64), (&pk_missing, 2u64)]),
         0
+    );
+    assert_eq!(
+        map.try_send_batch_prehashed([(&pk_busy, 1u64), (&pk_empty, 2u64), (&pk_missing, 3u64)]),
+        1
+    );
+    assert_eq!(
+        map.try_send_batch([
+            ("k-busy", 1u64),
+            ("k-empty", 2u64),
+            ("k-missing", 3u64),
+            ("k-other", 4u64),
+            ("k-busy", 5u64),
+        ]),
+        2
     );
     let pk_ov: Arc<PrehashedKey> = Arc::new(PrehashedKey::new("k-ov"));
     let pk_ov_miss: Arc<PrehashedKey> = Arc::new(PrehashedKey::new("k-ov-missing"));

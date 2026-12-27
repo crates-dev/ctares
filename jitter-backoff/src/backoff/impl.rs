@@ -206,7 +206,7 @@ impl RetryPolicy {
                 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                 if base_ms < u64::from(u32::MAX) {
                     unsafe {
-                        fill_jitter_neon_u32(dst, count, seed, 0, (base_ms + 1) as u32);
+                        fill_jitter_neon_u32::<false>(dst, count, seed, 0, (base_ms + 1) as u32);
                         out.set_len(count);
                     }
                     return;
@@ -214,7 +214,7 @@ impl RetryPolicy {
                 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
                 if base_ms < u64::from(u32::MAX) && has_avx2() {
                     unsafe {
-                        fill_jitter_avx2_u32(dst, count, seed, 0, (base_ms + 1) as u32);
+                        fill_jitter_avx2_u32::<false>(dst, count, seed, 0, (base_ms + 1) as u32);
                         out.set_len(count);
                     }
                     return;
@@ -288,7 +288,7 @@ impl RetryPolicy {
                 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                 if span_u64 <= u64::from(u32::MAX) {
                     unsafe {
-                        fill_jitter_neon_u32(dst, count, seed, half, span_u64 as u32);
+                        fill_jitter_neon_u32::<true>(dst, count, seed, half, span_u64 as u32);
                         out.set_len(count);
                     }
                     return;
@@ -296,7 +296,7 @@ impl RetryPolicy {
                 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
                 if span_u64 <= u64::from(u32::MAX) && has_avx2() {
                     unsafe {
-                        fill_jitter_avx2_u32(dst, count, seed, half, span_u64 as u32);
+                        fill_jitter_avx2_u32::<true>(dst, count, seed, half, span_u64 as u32);
                         out.set_len(count);
                     }
                     return;
@@ -343,6 +343,22 @@ impl RetryPolicy {
             JitterMode::Decorrelated => {
                 let lo: u64 = *initial_delay_ms;
                 let cap: u64 = (*max_delay_ms).max(lo);
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                if cap <= DECORR_FAST_MAX_CAP {
+                    unsafe {
+                        fill_decorrelated_neon_u32(dst, count, seed, lo, cap, base_ms.min(cap));
+                        out.set_len(count);
+                    }
+                    return;
+                }
+                #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+                if cap <= DECORR_FAST_MAX_CAP && has_avx2() {
+                    unsafe {
+                        fill_decorrelated_avx2_u32(dst, count, seed, lo, cap, base_ms.min(cap));
+                        out.set_len(count);
+                    }
+                    return;
+                }
                 let mut prev: u64 = base_ms;
                 let mut st: u64 = seed;
                 let mut idx: usize = 0;
@@ -448,13 +464,14 @@ impl RetryPolicy {
 
 /// Step-by-step delay computation for [`RetrySchedule`].
 impl RetrySchedule {
-    /// Computes the next jittered delay in milliseconds while advancing `attempts_used` and `rng_state`.
+    /// Computes the next jittered delay in milliseconds assuming `attempts_used < policy.max_retries`.
     ///
     /// # Returns
     ///
-    /// - `Option<u64>` - Next delay in milliseconds, or `None` when retries are exhausted.
-    #[inline(always)]
-    fn step_jittered_ms(&mut self) -> Option<u64> {
+    /// - `u64` - Next delay in milliseconds.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn step_jittered_ms_unchecked(&mut self) -> u64 {
         let Self {
             policy,
             attempts_used,
@@ -463,11 +480,8 @@ impl RetrySchedule {
             ..
         } = self;
         let attempt: u32 = *attempts_used;
-        if attempt >= policy.max_retries {
-            return None;
-        }
         *attempts_used = attempt + 1;
-        let ms: u64 = match policy.jitter {
+        match policy.jitter {
             JitterMode::Full => {
                 let base_ms: u64 = *prev_delay_ms;
                 if attempt < 31 {
@@ -512,8 +526,25 @@ impl RetrySchedule {
                 *prev_delay_ms = val;
                 val
             }
-        };
-        Some(ms)
+        }
+    }
+
+    /// Computes the next jittered delay in milliseconds while advancing `attempts_used` and `rng_state`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Next delay in milliseconds, or `None` when retries are exhausted.
+    #[inline(always)]
+    fn step_jittered_ms(&mut self) -> Option<u64> {
+        let Self {
+            policy,
+            attempts_used,
+            ..
+        } = self;
+        if *attempts_used >= policy.max_retries {
+            return None;
+        }
+        Some(self.step_jittered_ms_unchecked())
     }
 
     /// Returns the delay before the next retry, or `None` if retries or total timeout are exhausted.
@@ -583,13 +614,111 @@ impl RetrySchedule {
             return;
         }
         out.reserve(limit);
+        let has_timeout: bool = {
+            let Self { started_at, .. } = self;
+            started_at.is_some()
+        };
+        if has_timeout {
+            let mut idx: usize = 0;
+            while idx < limit {
+                let Some(delay) = self.next_delay() else {
+                    break;
+                };
+                out.push(delay);
+                idx += 1;
+            }
+            return;
+        }
+        let Self {
+            policy,
+            attempts_used,
+            prev_delay_ms,
+            rng_state,
+            ..
+        } = self;
+        let dst: *mut Duration = out.as_mut_ptr();
+        let cap: u64 = policy.max_delay_ms.max(policy.initial_delay_ms);
+        let mult: u32 = policy.multiplier_tenths;
+        let mut attempt: u32 = *attempts_used;
+        let mut base_ms: u64 = *prev_delay_ms;
+        let mut st: u64 = *rng_state;
         let mut idx: usize = 0;
-        while idx < limit {
-            let Some(delay) = self.next_delay() else {
-                break;
-            };
-            out.push(delay);
-            idx += 1;
+        match policy.jitter {
+            JitterMode::Full => {
+                while idx < limit && attempt < 31 && base_ms < cap {
+                    let cur_base: u64 = base_ms;
+                    base_ms = advance_delay_ms(cur_base, mult, cap);
+                    attempt += 1;
+                    st = st.wrapping_add(JITTER_MIX_INC);
+                    let ms: u64 = rand_inclusive(splitmix_rand(st), cur_base);
+                    unsafe {
+                        dst.add(idx).write(Duration::from_millis(ms));
+                    }
+                    idx += 1;
+                }
+                if idx < limit {
+                    let plateau: u64 = base_ms;
+                    let rem_n: usize = limit - idx;
+                    if plateau < u64::MAX {
+                        let span: u128 = u128::from(plateau + 1);
+                        let inc4: u64 = JITTER_MIX_INC.wrapping_mul(4);
+                        let mut s0: u64 = st.wrapping_add(JITTER_MIX_INC);
+                        let mut s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+                        let mut s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+                        let mut s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+                        while idx + 3 < limit {
+                            let m0: u64 =
+                                (u128::from(splitmix_rand(s0)).wrapping_mul(span) >> 64) as u64;
+                            let m1: u64 =
+                                (u128::from(splitmix_rand(s1)).wrapping_mul(span) >> 64) as u64;
+                            let m2: u64 =
+                                (u128::from(splitmix_rand(s2)).wrapping_mul(span) >> 64) as u64;
+                            let m3: u64 =
+                                (u128::from(splitmix_rand(s3)).wrapping_mul(span) >> 64) as u64;
+                            unsafe {
+                                dst.add(idx).write(Duration::from_millis(m0));
+                                dst.add(idx + 1).write(Duration::from_millis(m1));
+                                dst.add(idx + 2).write(Duration::from_millis(m2));
+                                dst.add(idx + 3).write(Duration::from_millis(m3));
+                            }
+                            s0 = s0.wrapping_add(inc4);
+                            s1 = s1.wrapping_add(inc4);
+                            s2 = s2.wrapping_add(inc4);
+                            s3 = s3.wrapping_add(inc4);
+                            idx += 4;
+                        }
+                        st = s0.wrapping_sub(JITTER_MIX_INC);
+                    }
+                    while idx < limit {
+                        st = st.wrapping_add(JITTER_MIX_INC);
+                        let ms: u64 = rand_inclusive(splitmix_rand(st), plateau);
+                        unsafe {
+                            dst.add(idx).write(Duration::from_millis(ms));
+                        }
+                        idx += 1;
+                    }
+                    attempt += rem_n as u32;
+                }
+            }
+            _ => {
+                while idx < limit {
+                    let ms: u64 = self.step_jittered_ms_unchecked();
+                    unsafe {
+                        dst.add(idx).write(Duration::from_millis(ms));
+                    }
+                    idx += 1;
+                }
+                unsafe {
+                    out.set_len(limit);
+                }
+                return;
+            }
+        }
+        *attempts_used = attempt;
+        *prev_delay_ms = base_ms;
+        *rng_state = st;
+        unsafe {
+            out.set_len(limit);
         }
     }
 

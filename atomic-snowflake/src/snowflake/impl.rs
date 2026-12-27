@@ -1530,6 +1530,26 @@ impl SnowflakeGenerator {
             let chunk: usize = (count - written).min(avail);
             let base: u64 = ((ts << TIMESTAMP_SHIFT) | node_bits) | seq;
             let mut k: usize = 0;
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            unsafe {
+                let mut v0: uint64x2_t = vcombine_u64(vcreate_u64(base), vcreate_u64(base + 1));
+                let mut v1: uint64x2_t = vcombine_u64(vcreate_u64(base + 2), vcreate_u64(base + 3));
+                let mut v2: uint64x2_t = vcombine_u64(vcreate_u64(base + 4), vcreate_u64(base + 5));
+                let mut v3: uint64x2_t = vcombine_u64(vcreate_u64(base + 6), vcreate_u64(base + 7));
+                let step8: uint64x2_t = vdupq_n_u64(8);
+                let out_u64: *mut u64 = dst.add(written).cast::<u64>();
+                while k + 7 < chunk {
+                    vst1q_u64(out_u64.add(k), v0);
+                    vst1q_u64(out_u64.add(k + 2), v1);
+                    vst1q_u64(out_u64.add(k + 4), v2);
+                    vst1q_u64(out_u64.add(k + 6), v3);
+                    v0 = vaddq_u64(v0, step8);
+                    v1 = vaddq_u64(v1, step8);
+                    v2 = vaddq_u64(v2, step8);
+                    v3 = vaddq_u64(v3, step8);
+                    k += 8;
+                }
+            }
             while k < chunk {
                 // SAFETY: `out.reserve(count)` guarantees `written + k < out.capacity()`.
                 unsafe {

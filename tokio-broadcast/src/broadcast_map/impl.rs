@@ -3214,12 +3214,29 @@ where
                 d0 = nd;
                 continue;
             }
-            sent += self.eval_batch_prehashed_pair(map, (k0, k1), (d0, d1), tid, &mut guard);
-            let Some((nk, nd)) = iter.next() else {
+            if let Some((k2, d2)) = iter.next() {
+                if let Some((k3, d3)) = iter.next() {
+                    sent += self.eval_batch_prehashed_quad(
+                        map,
+                        (k0, k1, k2, k3),
+                        (d0, d1, d2, d3),
+                        tid,
+                        &mut guard,
+                    );
+                    let Some((nk, nd)) = iter.next() else {
+                        break;
+                    };
+                    k0 = nk;
+                    d0 = nd;
+                    continue;
+                }
+                sent += self.eval_batch_prehashed_pair(map, (k0, k1), (d0, d1), tid, &mut guard);
+                let s2: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(k2.shard_idx) };
+                sent += self.eval_batch_prehashed_one(s2, k2, d2, tid, &mut guard);
                 break;
-            };
-            k0 = nk;
-            d0 = nd;
+            }
+            sent += self.eval_batch_prehashed_pair(map, (k0, k1), (d0, d1), tid, &mut guard);
+            break;
         }
         sent
     }
@@ -3423,6 +3440,58 @@ where
             sent += usize::from(h.channel().send_with_tid(d.clone(), tid).is_ok());
         }
         sent
+    }
+
+    /// Evaluates four batched sends with 4-way overlapped biased-owner Dekker commits when uncontended.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&BroadcastShard<T>; 4]` - Quad of target shard partitions.
+    /// - `(u64, u64, u64, u64)` - Precomputed 64-bit hashes for all four keys.
+    /// - `(&str, &str, &str, &str)` - Quad of channel key slices.
+    /// - `(T, T, T, T)` - Quad of payload messages.
+    /// - `u64` - Hoisted calling thread token.
+    /// - `&mut BroadcastBatchGuard<'_>` - Active amortized batch reader guard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`0..=4`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn eval_batch_send_quad(
+        &self,
+        shards: [&BroadcastShard<T>; 4],
+        hashes: (u64, u64, u64, u64),
+        keys: (&str, &str, &str, &str),
+        data: (T, T, T, T),
+        tid: u64,
+        guard: &mut BroadcastBatchGuard<'_>,
+    ) -> usize {
+        let [s0, s1, s2, s3]: [&BroadcastShard<T>; 4] = shards;
+        let (h0, h1, h2, h3): (u64, u64, u64, u64) = hashes;
+        let (key0, key1, key2, key3): (&str, &str, &str, &str) = keys;
+        let (d0, d1, d2, d3): (T, T, T, T) = data;
+        if (s0.writer_flag.load(Ordering::Relaxed)
+            | s1.writer_flag.load(Ordering::Relaxed)
+            | s2.writer_flag.load(Ordering::Relaxed)
+            | s3.writer_flag.load(Ordering::Relaxed))
+            == 0
+        {
+            let t0: &ShardStorage<T> = unsafe { &*s0.storage.get() };
+            let t1: &ShardStorage<T> = unsafe { &*s1.storage.get() };
+            let t2: &ShardStorage<T> = unsafe { &*s2.storage.get() };
+            let t3: &ShardStorage<T> = unsafe { &*s3.storage.get() };
+            if let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
+                t0.get_by_hash(h0, key0),
+                t1.get_by_hash(h1, key1),
+                t2.get_by_hash(h2, key2),
+                t3.get_by_hash(h3, key3),
+            ) {
+                return Broadcast::send_quad_with_tid((c0, c1, c2, c3), (d0, d1, d2, d3), tid);
+            }
+        }
+        self.eval_batch_send_pair((s0, s1), (h0, h1), (key0, key1), (d0, d1), tid, guard)
+            + self.eval_batch_send_pair((s2, s3), (h2, h3), (key2, key3), (d2, d3), tid, guard)
     }
 
     /// Evaluates a pair of batched sends with a single shared Dekker biased-owner fence when uncontended.
@@ -3645,11 +3714,10 @@ where
             let next_b: Option<(K, T)> = if next_a.is_some() { iter.next() } else { None };
             match (next_a, next_b) {
                 (Some((k2, d2)), Some((k3, d3))) => {
-                    let (h2, h3): (u64, u64) = hash_bytes_pair(
-                        HASH_SECRET_0,
-                        k2.as_ref().as_bytes(),
-                        k3.as_ref().as_bytes(),
-                    );
+                    let key2: &str = k2.as_ref();
+                    let key3: &str = k3.as_ref();
+                    let (h2, h3): (u64, u64) =
+                        hash_bytes_pair(HASH_SECRET_0, key2.as_bytes(), key3.as_bytes());
                     let s2: &BroadcastShard<T> = unsafe {
                         map.shards
                             .get_unchecked(((h2 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
@@ -3662,22 +3730,53 @@ where
                         prefetch_l1(s2 as *const BroadcastShard<T>);
                         prefetch_l1(s3 as *const BroadcastShard<T>);
                     }
-                    sent += self.eval_batch_send_pair(
-                        (s0, s1),
-                        (h0, h1),
-                        (key0, key1),
-                        (d0, d1),
+                    sent += self.eval_batch_send_quad(
+                        [s0, s1, s2, s3],
+                        (h0, h1, h2, h3),
+                        (key0, key1, key2, key3),
+                        (d0, d1, d2, d3),
                         tid,
                         &mut guard,
                     );
-                    k0 = k2;
-                    d0 = d2;
-                    k1 = k3;
-                    d1 = d3;
-                    h0 = h2;
-                    h1 = h3;
-                    s0 = s2;
-                    s1 = s3;
+                    let Some((nk0, nd0)) = iter.next() else {
+                        break;
+                    };
+                    let Some((nk1, nd1)) = iter.next() else {
+                        let (nh0, ns0): (u64, &BroadcastShard<T>) =
+                            map.hash_and_shard(nk0.as_ref());
+                        sent += self.eval_batch_send(
+                            ns0,
+                            (nh0, SLOT_HINT_NONE),
+                            nk0.as_ref(),
+                            nd0,
+                            tid,
+                            &mut guard,
+                        );
+                        break;
+                    };
+                    let (nh0, nh1): (u64, u64) = hash_bytes_pair(
+                        HASH_SECRET_0,
+                        nk0.as_ref().as_bytes(),
+                        nk1.as_ref().as_bytes(),
+                    );
+                    k0 = nk0;
+                    d0 = nd0;
+                    k1 = nk1;
+                    d1 = nd1;
+                    h0 = nh0;
+                    h1 = nh1;
+                    s0 = unsafe {
+                        map.shards
+                            .get_unchecked(((h0 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+                    };
+                    s1 = unsafe {
+                        map.shards
+                            .get_unchecked(((h1 >> MAP_SHARD_SHIFT) as usize) & MAP_SHARD_MASK)
+                    };
+                    unsafe {
+                        prefetch_l1(s0 as *const BroadcastShard<T>);
+                        prefetch_l1(s1 as *const BroadcastShard<T>);
+                    }
                 }
                 (Some((k2, d2)), None) => {
                     sent += self.eval_batch_send_pair(
