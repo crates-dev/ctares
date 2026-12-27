@@ -11246,7 +11246,7 @@ pub(crate) unsafe fn neon_byte_mask(cmp: uint8x16_t) -> u64 {
 ///
 /// - `Option<(&str, usize)>` - Borrowed string slice and index of closing `"`, or `None`.
 #[inline(always)]
-fn scan_plain_json_str(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+pub(crate) fn scan_plain_json_str(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
     let mut idx: usize = start;
     let len: usize = bytes.len();
     let mut ascii_or: u8 = 0;

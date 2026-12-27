@@ -4462,3 +4462,194 @@ fn test_round83_extra_claims_prefix_cache_and_fallback_coverage() {
         &long_iss
     );
 }
+
+#[test]
+fn test_round86_validate_tokens_batch_into_full_branch_coverage() {
+    fn make_custom(enc_key: &EncodingKey, payload_json: &str) -> String {
+        let mut hdr_b64: String = String::from("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.");
+        let encoded_payload: String = encode_test_b64url(payload_json.as_bytes());
+        hdr_b64.push_str(&encoded_payload);
+        let sig: String = sign(hdr_b64.as_bytes(), enc_key, Algorithm::HS256).unwrap();
+        format!("{hdr_b64}.{sig}")
+    }
+    let secret: &str = "r86_batch_secret_key_0123456789abcdef";
+    let enc_key: EncodingKey = EncodingKey::from_secret(secret.as_bytes()).unwrap();
+    let dec_key: DecodingKey = DecodingKey::from_secret(secret.as_bytes()).unwrap();
+    let iss_a: &str = "iss_28_chars_01234567_A_bcde";
+    let iss_b: &str = "iss_28_chars_01234567_B_bcde";
+    let mut val_any_iss: Validation = Validation::new(Algorithm::HS256);
+    val_any_iss.validate_nbf = true;
+    let svc_any: JwtService = JwtService::new(
+        JwtConfig::new(secret.to_string(), 3600, iss_a.to_string()),
+        enc_key.clone(),
+        dec_key.clone(),
+        val_any_iss,
+    );
+    let mut batch: Vec<String> = Vec::new();
+    for i in 0..8usize {
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_a}\",\"exp\":1800000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        let exp_v: u64 = if i == 0 { 1900000000 } else { 1800000000 };
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_a}\",\"exp\":{exp_v},\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        let exp_v: u64 = if i == 0 { 1900000000 } else { 1800000000 };
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_a}\",\"exp\":{exp_v},\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        let exp_v: u64 = if i == 0 { 1900000000 } else { 1800000000 };
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_b}\",\"exp\":{exp_v},\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_b}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        let iss_v: &str = if i == 1 { iss_b } else { iss_a };
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_v}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        let iss_v: &str = if i == 2 { iss_b } else { iss_a };
+        batch.push(make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_v}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"sub_{i:02}\"}}"
+            ),
+        ));
+    }
+    for i in 0..4usize {
+        batch.push(make_custom(
+            &enc_key,
+            &format!("{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"sub\":\"{i}\"}}"),
+        ));
+    }
+    batch.push(make_custom(
+        &enc_key,
+        &format!(
+            "{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"esc\\\"sub\"}}"
+        ),
+    ));
+    batch.push(make_custom(
+        &enc_key,
+        &format!(
+            "{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"extra_tail\",\"x\":1}}"
+        ),
+    ));
+    batch.push(make_custom(
+        &enc_key,
+        "{\"iss\":\"a\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"x\"}",
+    ));
+    let bad_b64_input: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.!!!invalid_b64!!!";
+    let bad_b64_sig: String = sign(bad_b64_input.as_bytes(), &enc_key, Algorithm::HS256).unwrap();
+    batch.push(format!("{bad_b64_input}.{bad_b64_sig}"));
+    let mut out: Vec<Result<JwtExtraJwtClaims, JwtValidationError>> = Vec::new();
+    svc_any.validate_tokens_batch_into(&batch, &mut out);
+    assert_eq!(out.len(), batch.len());
+    assert!(out[0].is_ok());
+    assert!(out[out.len() - 2].is_ok());
+    assert!(out[out.len() - 1].is_err());
+    let non_ascii_tok: String = make_custom(
+        &enc_key,
+        &format!(
+            "{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"\u{00e9}_non_ascii_01\"}}"
+        ),
+    );
+    let non_ascii_batch: [String; 2] = [non_ascii_tok.clone(), non_ascii_tok];
+    svc_any.validate_tokens_batch_into(&non_ascii_batch, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(Result::is_ok));
+    let huge_iss: String = "i".repeat(130);
+    let huge_iss_tok: String = make_custom(
+        &enc_key,
+        &format!(
+            "{{\"iss\":\"{huge_iss}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"u0\"}}"
+        ),
+    );
+    let huge_iss_batch: [String; 2] = [huge_iss_tok.clone(), huge_iss_tok];
+    svc_any.validate_tokens_batch_into(&huge_iss_batch, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(Result::is_ok));
+    let mut val_sub: Validation = Validation::new(Algorithm::HS256);
+    val_sub.sub = Some("expected_sub".to_string());
+    let svc_sub: JwtService = JwtService::new(
+        JwtConfig::new(secret.to_string(), 3600, iss_a.to_string()),
+        enc_key.clone(),
+        dec_key,
+        val_sub,
+    );
+    let sub_batch: [String; 3] = [
+        make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"expected_sub\"}}"
+            ),
+        ),
+        make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"expected_sub\"}}"
+            ),
+        ),
+        make_custom(
+            &enc_key,
+            &format!(
+                "{{\"iss\":\"{iss_a}\",\"exp\":1900000000,\"iat\":1700000000,\"nbf\":1700000000,\"sub\":\"wrong_sub\"}}"
+            ),
+        ),
+    ];
+    svc_sub.validate_tokens_batch_into(&sub_batch, &mut out);
+    assert_eq!(out.len(), 3);
+    assert!(out[0].is_ok());
+    assert!(out[1].is_ok());
+    assert_eq!(
+        out[2].as_ref().unwrap_err(),
+        &JwtValidationError::InvalidSubject
+    );
+    let exp_tok: String = make_custom(
+        &enc_key,
+        &format!("{{\"iss\":\"{iss_a}\",\"exp\":1,\"iat\":1,\"nbf\":1,\"sub\":\"u0\"}}"),
+    );
+    let exp_batch: [String; 2] = [exp_tok.clone(), exp_tok];
+    svc_any.validate_tokens_batch_into(&exp_batch, &mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].as_ref().unwrap_err(), &JwtValidationError::Expired);
+    assert_eq!(out[1].as_ref().unwrap_err(), &JwtValidationError::Expired);
+}

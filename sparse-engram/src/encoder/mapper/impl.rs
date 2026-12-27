@@ -55,6 +55,43 @@ impl SdrEncoder {
     /// - `Vec<String>` - Non-empty normalized tokens in order of appearance.
     #[must_use]
     pub fn tokenize(text: &str) -> Vec<String> {
+        if text.is_ascii() {
+            let bytes: &[u8] = text.as_bytes();
+            let len: usize = bytes.len();
+            let mut tokens: Vec<String> = Vec::with_capacity((len >> 3) + 4);
+            let mut idx: usize = 0;
+            while idx < len {
+                let mut flags: u8 = ASCII_CLASS_LUT[usize::from(bytes[idx])];
+                if (flags & (ASCII_WORD_BIT | ASCII_OUTER_BIT)) != ASCII_WORD_BIT {
+                    idx += 1;
+                    continue;
+                }
+                let start: usize = idx;
+                idx += 1;
+                while idx < len {
+                    let f: u8 = ASCII_CLASS_LUT[usize::from(bytes[idx])];
+                    if (f & (ASCII_WORD_BIT | ASCII_OUTER_BIT)) != ASCII_WORD_BIT {
+                        break;
+                    }
+                    flags |= f;
+                    idx += 1;
+                }
+                if (flags & ASCII_UPPER_BIT) == 0 {
+                    tokens.push(text[start..idx].to_owned());
+                } else {
+                    let word_len: usize = idx - start;
+                    let mut lower: Vec<u8> = Vec::with_capacity(word_len);
+                    let mut k: usize = start;
+                    while k < idx {
+                        lower.push(bytes[k].to_ascii_lowercase());
+                        k += 1;
+                    }
+                    // SAFETY: Every byte in `bytes[start..idx]` is ASCII, so lowercasing stays valid UTF-8.
+                    tokens.push(unsafe { String::from_utf8_unchecked(lower) });
+                }
+            }
+            return tokens;
+        }
         let mut tokens: Vec<String> = Vec::new();
         let mut cjk_run: Vec<char> = Vec::new();
         let mut word_run: String = String::new();
@@ -896,6 +933,75 @@ impl SdrEncoder {
     where
         F: FnMut(&str, bool),
     {
+        if text.is_ascii() {
+            let bytes: &[u8] = text.as_bytes();
+            let len: usize = bytes.len();
+            let mut stack_lower: [u8; ASCII_NGRAM_STACK_CAP] = [0u8; ASCII_NGRAM_STACK_CAP];
+            let mut heap_lower: Vec<u8> = Vec::new();
+            let mut idx: usize = 0;
+            while idx < len {
+                let mut flags: u8 = ASCII_CLASS_LUT[usize::from(bytes[idx])];
+                if (flags & ASCII_WORD_BIT) == 0 {
+                    idx += 1;
+                    continue;
+                }
+                let start: usize = idx;
+                idx += 1;
+                while idx < len {
+                    let f: u8 = ASCII_CLASS_LUT[usize::from(bytes[idx])];
+                    if (f & ASCII_WORD_BIT) == 0 {
+                        break;
+                    }
+                    flags |= f;
+                    idx += 1;
+                }
+                let mut s: usize = start;
+                let mut e: usize = idx;
+                if (flags & ASCII_OUTER_BIT) != 0 {
+                    while s < e && (ASCII_CLASS_LUT[usize::from(bytes[s])] & ASCII_OUTER_BIT) != 0 {
+                        s += 1;
+                    }
+                    while e > s
+                        && (ASCII_CLASS_LUT[usize::from(bytes[e - 1])] & ASCII_OUTER_BIT) != 0
+                    {
+                        e -= 1;
+                    }
+                }
+                if s == e {
+                    continue;
+                }
+                let trimmed_len: usize = e - s;
+                let lower: &str = if (flags & ASCII_UPPER_BIT) == 0 {
+                    &text[s..e]
+                } else if trimmed_len <= ASCII_NGRAM_STACK_CAP {
+                    let mut k: usize = 0;
+                    while k < trimmed_len {
+                        stack_lower[k] = bytes[s + k].to_ascii_lowercase();
+                        k += 1;
+                    }
+                    // SAFETY: Pure ASCII bytes remain valid UTF-8 after lowercasing.
+                    unsafe { from_utf8_unchecked(&stack_lower[..trimmed_len]) }
+                } else {
+                    heap_lower.clear();
+                    heap_lower.reserve(trimmed_len);
+                    let mut k: usize = s;
+                    while k < e {
+                        heap_lower.push(bytes[k].to_ascii_lowercase());
+                        k += 1;
+                    }
+                    // SAFETY: Pure ASCII bytes remain valid UTF-8 after lowercasing.
+                    unsafe { from_utf8_unchecked(heap_lower.as_slice()) }
+                };
+                if Self::is_en_negation(lower) {
+                    continue;
+                }
+                let stem: &str = lower.strip_suffix(POSSESSIVE_SUFFIX).unwrap_or(lower);
+                if !Self::is_stopword(stem) {
+                    emit(stem, false);
+                }
+            }
+            return;
+        }
         let mut word_start: Option<usize> = None;
         let mut word_needs_lower: bool = false;
         let mut word_buf: String = String::new();

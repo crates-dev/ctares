@@ -3982,6 +3982,144 @@ impl JwtService {
         self.validate_tokens_pair_str([tokens[0].as_ref(), tokens[1].as_ref()])
     }
 
+    /// Decodes and validates one pre-verified standard HS256 payload using hoisted Base64URL LUTs, prefix decode caching, and learned standard-claims prefix reuse.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&str, &[u8], bool, bool)` - `(raw_token, payload_b64, sig_ok, known_prefix_64)` tuple.
+    /// - `&mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN]` - Reusable stack decode scratch buffer.
+    /// - `(&Validation, u64, HoistedIss<'_>)` - `(validation, now, hoisted_iss)` validation context.
+    /// - `StdBatchB64Ctx<'_>` - Preloaded Base64URL decode tables, 64-byte prefix decode cache, and learned standard-claims prefix cache.
+    /// - `&mut Vec<Result<JwtExtraJwtClaims, JwtValidationError>>` - Destination output vector.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn push_verified_std_batch(
+        &self,
+        item: (&str, &[u8], bool, bool),
+        stack_buf: &mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN],
+        ctx: (&Validation, u64, HoistedIss<'_>),
+        b64_ctx: StdBatchB64Ctx<'_>,
+        out: &mut Vec<Result<JwtExtraJwtClaims, JwtValidationError>>,
+    ) {
+        let (tok_s, payload_b64, sig_ok, known_prefix_64): (&str, &[u8], bool, bool) = item;
+        let (validation, now, hoisted_iss): (&Validation, u64, HoistedIss<'_>) = ctx;
+        let (b64_luts, b64_prefix_cache, std_cache): StdBatchB64Ctx<'_> = b64_ctx;
+        if sig_ok && payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+            let hit_64: bool = known_prefix_64
+                || (b64_prefix_cache.2
+                    && payload_b64.len() >= 64
+                    && unsafe { eq_64_bytes(payload_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) });
+            let cached_dec: Option<&[u8]> = if hit_64 {
+                Some(&b64_prefix_cache.1[..])
+            } else {
+                None
+            };
+            let skip_copy: bool = hit_64 && b64_prefix_cache.3;
+            // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+            if let Some((decoded_len, plain_ascii)) = unsafe {
+                b64url_decode_raw_plain_prefix_with_luts(
+                    payload_b64,
+                    stack_buf.as_mut_ptr().cast::<u8>(),
+                    b64_luts,
+                    cached_dec,
+                    skip_copy,
+                )
+            } {
+                // SAFETY: `b64url_decode_raw_plain_prefix_with_luts` initialized `decoded_len` bytes at `stack_buf`.
+                let payload_slice: &[u8] =
+                    unsafe { slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len) };
+                if hit_64 {
+                    b64_prefix_cache.3 = true;
+                } else if !b64_prefix_cache.2 && plain_ascii && payload_b64.len() >= 64 {
+                    b64_prefix_cache.0.copy_from_slice(&payload_b64[..64]);
+                    b64_prefix_cache.1.copy_from_slice(&payload_slice[..48]);
+                    b64_prefix_cache.2 = true;
+                    b64_prefix_cache.3 = true;
+                } else {
+                    b64_prefix_cache.3 = false;
+                }
+                let prefix_len: usize = std_cache.3;
+                if std_cache.0
+                    && decoded_len >= prefix_len + 2
+                    && bytes_eq_inline(&payload_slice[..prefix_len], &std_cache.2[..prefix_len])
+                    && let Some((sub, sub_end)) = scan_plain_json_str(payload_slice, prefix_len)
+                    && &payload_slice[sub_end..] == JSON_SUB_LAST_SUFFIX
+                {
+                    let iss_start: usize = JSON_ISS_FIRST_PREFIX.len();
+                    let iss_end: usize = iss_start + std_cache.4;
+                    // SAFETY: Cached `iss` bytes were validated as UTF-8 when learned.
+                    let iss: &str =
+                        unsafe { from_utf8_unchecked(&std_cache.2[iss_start..iss_end]) };
+                    let std_res: Result<(), JwtValidationError> = if std_cache.1 {
+                        Ok(())
+                    } else {
+                        Self::validate_standard_claims_hoisted(
+                            validation,
+                            now,
+                            std_cache.5,
+                            Some(std_cache.7),
+                            sub,
+                            iss,
+                            hoisted_iss,
+                        )
+                    };
+                    let outcome: Result<JwtExtraJwtClaims, JwtValidationError> = match std_res {
+                        Ok(()) => Ok(JwtExtraJwtClaims {
+                            sub: clone_short_str(sub),
+                            iss: clone_short_str(iss),
+                            exp: std_cache.5,
+                            iat: std_cache.6,
+                            nbf: std_cache.7,
+                        }),
+                        Err(err) => Err(err),
+                    };
+                    out.push(outcome);
+                    return;
+                }
+                if let Some((sub, iss, exp, iat, nbf)) = parse_standard_claims_fast(payload_slice) {
+                    let std_res: Result<(), JwtValidationError> =
+                        Self::validate_standard_claims_hoisted(
+                            validation,
+                            now,
+                            exp,
+                            Some(nbf),
+                            sub,
+                            iss,
+                            hoisted_iss,
+                        );
+                    if !std_cache.0
+                        && payload_slice.starts_with(JSON_ISS_FIRST_PREFIX)
+                        && decoded_len - sub.len() - 2 <= std_cache.2.len()
+                    {
+                        let learned_prefix_len: usize = decoded_len - sub.len() - 2;
+                        std_cache.2[..learned_prefix_len]
+                            .copy_from_slice(&payload_slice[..learned_prefix_len]);
+                        std_cache.0 = true;
+                        std_cache.1 = std_res.is_ok() && validation.sub.is_none();
+                        std_cache.3 = learned_prefix_len;
+                        std_cache.4 = iss.len();
+                        std_cache.5 = exp;
+                        std_cache.6 = iat;
+                        std_cache.7 = nbf;
+                    }
+                    let outcome: Result<JwtExtraJwtClaims, JwtValidationError> = match std_res {
+                        Ok(()) => Ok(JwtExtraJwtClaims {
+                            sub: clone_short_str(sub),
+                            iss: clone_short_str(iss),
+                            exp,
+                            iat,
+                            nbf,
+                        }),
+                        Err(err) => Err(err),
+                    };
+                    out.push(outcome);
+                    return;
+                }
+            }
+        }
+        out.push(self.validate_token_str(tok_s));
+    }
+
     /// Validates a slice of JWT tokens in pairs into a reusable `out` buffer using hoisted key midstates and dual-stream SHA-256.
     ///
     /// # Arguments
@@ -4022,9 +4160,37 @@ impl JwtService {
                     (*inner, *outer, scratch.cached_unix_sec())
                 });
             let mut idx: usize = 0;
+            let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+            let b64_luts: NeonB64DecodeLuts = unsafe { load_b64url_decode_plain_luts() };
             let mut cached_p64: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
             let mut cached_st64: [u32; 8] = [0u32; 8];
             let mut has_p64: bool = false;
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_w01: [u8; 32] = [0u8; 32];
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_pre64: Option<Sha256W01Pre> = None;
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_w012: [u8; 48] = [0u8; 48];
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_pre64_w012: Option<Sha256W012Pre> = None;
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_feature = "sha", not(debug_assertions)))]
+            let mut cached_w01_x86: [u8; 32] = [0u8; 32];
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_feature = "sha", not(debug_assertions)))]
+            let mut cached_pre64_x86: Option<Sha256W01PreX86> = None;
+            let mut b64_prefix_cache: ([u8; 64], [u8; 48], bool, bool) =
+                ([0u8; 64], [0u8; 48], false, false);
+            let mut std_cache: StdBatchPrefixCache = (false, false, [0u8; 128], 0, 0, 0, 0, 0);
             while idx + 4 <= len {
                 let s0: &str = tokens[idx].as_ref();
                 let s1: &str = tokens[idx + 1].as_ref();
@@ -4052,6 +4218,7 @@ impl JwtService {
                                 && eq_32_bytes(b0.as_ptr().add(32), b2.as_ptr().add(32))
                                 && eq_32_bytes(b0.as_ptr().add(32), b3.as_ptr().add(32))
                         };
+                    let mut quad_b64_prefix_64: bool = false;
                     let ok_quad: [bool; 4] = if shared_64 {
                         if !(has_p64
                             && unsafe {
@@ -4063,19 +4230,264 @@ impl JwtService {
                                 sha256_absorb_prefix_blocks(&inner_copy, &cached_p64);
                             cached_st64 = st;
                             has_p64 = true;
+                            #[cfg(target_arch = "aarch64")]
+                            #[cfg(target_endian = "little")]
+                            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                            {
+                                cached_pre64 = None;
+                                cached_pre64_w012 = None;
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            #[cfg(any(target_feature = "sha", not(debug_assertions)))]
+                            {
+                                cached_pre64_x86 = None;
+                            }
                         }
-                        hmac_sha256_verify_b64_batch_4_prefixed(
-                            &cached_st64,
-                            &outer_copy,
-                            SHA256_BLOCK_LEN,
-                            [
-                                &b0[SHA256_BLOCK_LEN..d2_0],
-                                &b1[SHA256_BLOCK_LEN..d2_1],
-                                &b2[SHA256_BLOCK_LEN..d2_2],
-                                &b3[SHA256_BLOCK_LEN..d2_3],
-                            ],
-                            [sig0, sig1, sig2, sig3],
-                        )
+                        let shared_96: bool = min_d2 >= SHA256_BLOCK_LEN * 2
+                            && unsafe {
+                                eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                    b1.as_ptr().add(SHA256_BLOCK_LEN),
+                                ) && eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                    b2.as_ptr().add(SHA256_BLOCK_LEN),
+                                ) && eq_32_bytes(
+                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                    b3.as_ptr().add(SHA256_BLOCK_LEN),
+                                )
+                            };
+                        if shared_96
+                            && unsafe {
+                                let m0: bool =
+                                    eq_16_bytes(b0.as_ptr().add(85), b1.as_ptr().add(85))
+                                        & eq_16_bytes(b0.as_ptr().add(85), b2.as_ptr().add(85));
+                                m0 & eq_16_bytes(b0.as_ptr().add(85), b3.as_ptr().add(85))
+                            }
+                        {
+                            quad_b64_prefix_64 = true;
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        #[cfg(target_endian = "little")]
+                        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                        {
+                            if shared_96 {
+                                let shared_112: bool = unsafe {
+                                    eq_16_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                        b1.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                    ) & eq_16_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                        b2.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                    ) & eq_16_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                        b3.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                    )
+                                };
+                                if shared_112 {
+                                    let pre12: Sha256W012Pre = match cached_pre64_w012 {
+                                        Some(p)
+                                            if unsafe {
+                                                eq_32_bytes(
+                                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                                    cached_w012.as_ptr(),
+                                                ) && eq_16_bytes(
+                                                    b0.as_ptr().add(SHA256_BLOCK_LEN + 32),
+                                                    cached_w012.as_ptr().add(32),
+                                                )
+                                            } =>
+                                        {
+                                            p
+                                        }
+                                        _ => {
+                                            cached_w012.copy_from_slice(
+                                                &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 48],
+                                            );
+                                            let p: Sha256W012Pre = unsafe {
+                                                let in_abcd: uint32x4_t =
+                                                    vld1q_u32(cached_st64.as_ptr());
+                                                let in_efgh: uint32x4_t =
+                                                    vld1q_u32(cached_st64.as_ptr().add(4));
+                                                sha256_precompute_w012_aarch64(
+                                                    (in_abcd, in_efgh),
+                                                    cached_w012.as_ptr(),
+                                                    black_box(SHA256_K.as_ptr()),
+                                                )
+                                            };
+                                            cached_pre64_w012 = Some(p);
+                                            p
+                                        }
+                                    };
+                                    unsafe {
+                                        hmac_sha256_verify_b64_batch_4_prefixed_w012_aarch64(
+                                            &cached_st64,
+                                            pre12,
+                                            &outer_copy,
+                                            SHA256_BLOCK_LEN,
+                                            [
+                                                &b0[SHA256_BLOCK_LEN..d2_0],
+                                                &b1[SHA256_BLOCK_LEN..d2_1],
+                                                &b2[SHA256_BLOCK_LEN..d2_2],
+                                                &b3[SHA256_BLOCK_LEN..d2_3],
+                                            ],
+                                            [sig0, sig1, sig2, sig3],
+                                        )
+                                    }
+                                } else {
+                                    let pre: Sha256W01Pre = match cached_pre64 {
+                                        Some(p)
+                                            if unsafe {
+                                                eq_32_bytes(
+                                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                                    cached_w01.as_ptr(),
+                                                )
+                                            } =>
+                                        {
+                                            p
+                                        }
+                                        _ => {
+                                            cached_w01.copy_from_slice(
+                                                &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 32],
+                                            );
+                                            let p: Sha256W01Pre = unsafe {
+                                                let in_abcd: uint32x4_t =
+                                                    vld1q_u32(cached_st64.as_ptr());
+                                                let in_efgh: uint32x4_t =
+                                                    vld1q_u32(cached_st64.as_ptr().add(4));
+                                                sha256_precompute_w01_aarch64(
+                                                    (in_abcd, in_efgh),
+                                                    cached_w01.as_ptr(),
+                                                    black_box(SHA256_K.as_ptr()),
+                                                )
+                                            };
+                                            cached_pre64 = Some(p);
+                                            p
+                                        }
+                                    };
+                                    unsafe {
+                                        hmac_sha256_verify_b64_batch_4_prefixed_w01_aarch64(
+                                            &cached_st64,
+                                            pre,
+                                            &outer_copy,
+                                            SHA256_BLOCK_LEN,
+                                            [
+                                                &b0[SHA256_BLOCK_LEN..d2_0],
+                                                &b1[SHA256_BLOCK_LEN..d2_1],
+                                                &b2[SHA256_BLOCK_LEN..d2_2],
+                                                &b3[SHA256_BLOCK_LEN..d2_3],
+                                            ],
+                                            [sig0, sig1, sig2, sig3],
+                                        )
+                                    }
+                                }
+                            } else {
+                                hmac_sha256_verify_b64_batch_4_prefixed(
+                                    &cached_st64,
+                                    &outer_copy,
+                                    SHA256_BLOCK_LEN,
+                                    [
+                                        &b0[SHA256_BLOCK_LEN..d2_0],
+                                        &b1[SHA256_BLOCK_LEN..d2_1],
+                                        &b2[SHA256_BLOCK_LEN..d2_2],
+                                        &b3[SHA256_BLOCK_LEN..d2_3],
+                                    ],
+                                    [sig0, sig1, sig2, sig3],
+                                )
+                            }
+                        }
+                        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+                        {
+                            #[cfg(target_arch = "x86_64")]
+                            #[cfg(any(target_feature = "sha", not(debug_assertions)))]
+                            {
+                                if shared_96 && x86_sha_available() {
+                                    let pre: Sha256W01PreX86 = match cached_pre64_x86 {
+                                        Some(p)
+                                            if unsafe {
+                                                eq_32_bytes(
+                                                    b0.as_ptr().add(SHA256_BLOCK_LEN),
+                                                    cached_w01_x86.as_ptr(),
+                                                )
+                                            } =>
+                                        {
+                                            p
+                                        }
+                                        _ => {
+                                            cached_w01_x86.copy_from_slice(
+                                                &b0[SHA256_BLOCK_LEN..SHA256_BLOCK_LEN + 32],
+                                            );
+                                            let p: Sha256W01PreX86 = unsafe {
+                                                sha256_precompute_w01_from_state_x86_sha(
+                                                    &cached_st64,
+                                                    cached_w01_x86.as_ptr(),
+                                                )
+                                            };
+                                            cached_pre64_x86 = Some(p);
+                                            p
+                                        }
+                                    };
+                                    unsafe {
+                                        hmac_sha256_verify_b64_batch_4_prefixed_w01_x86_sha(
+                                            &cached_st64,
+                                            pre,
+                                            &outer_copy,
+                                            SHA256_BLOCK_LEN,
+                                            [
+                                                &b0[SHA256_BLOCK_LEN..d2_0],
+                                                &b1[SHA256_BLOCK_LEN..d2_1],
+                                                &b2[SHA256_BLOCK_LEN..d2_2],
+                                                &b3[SHA256_BLOCK_LEN..d2_3],
+                                            ],
+                                            [sig0, sig1, sig2, sig3],
+                                        )
+                                    }
+                                } else {
+                                    hmac_sha256_verify_b64_batch_4_prefixed(
+                                        &cached_st64,
+                                        &outer_copy,
+                                        SHA256_BLOCK_LEN,
+                                        [
+                                            &b0[SHA256_BLOCK_LEN..d2_0],
+                                            &b1[SHA256_BLOCK_LEN..d2_1],
+                                            &b2[SHA256_BLOCK_LEN..d2_2],
+                                            &b3[SHA256_BLOCK_LEN..d2_3],
+                                        ],
+                                        [sig0, sig1, sig2, sig3],
+                                    )
+                                }
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            #[cfg(all(not(target_feature = "sha"), debug_assertions))]
+                            {
+                                hmac_sha256_verify_b64_batch_4_prefixed(
+                                    &cached_st64,
+                                    &outer_copy,
+                                    SHA256_BLOCK_LEN,
+                                    [
+                                        &b0[SHA256_BLOCK_LEN..d2_0],
+                                        &b1[SHA256_BLOCK_LEN..d2_1],
+                                        &b2[SHA256_BLOCK_LEN..d2_2],
+                                        &b3[SHA256_BLOCK_LEN..d2_3],
+                                    ],
+                                    [sig0, sig1, sig2, sig3],
+                                )
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                hmac_sha256_verify_b64_batch_4_prefixed(
+                                    &cached_st64,
+                                    &outer_copy,
+                                    SHA256_BLOCK_LEN,
+                                    [
+                                        &b0[SHA256_BLOCK_LEN..d2_0],
+                                        &b1[SHA256_BLOCK_LEN..d2_1],
+                                        &b2[SHA256_BLOCK_LEN..d2_2],
+                                        &b3[SHA256_BLOCK_LEN..d2_3],
+                                    ],
+                                    [sig0, sig1, sig2, sig3],
+                                )
+                            }
+                        }
                     } else {
                         hmac_sha256_verify_b64_batch_4(
                             &inner_copy,
@@ -4084,25 +4496,24 @@ impl JwtService {
                             [sig0, sig1, sig2, sig3],
                         )
                     };
-                    let items: [(&str, &[u8], bool); 4] = [
-                        (s0, &b0[d1_0 + 1..d2_0], ok_quad[0]),
-                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1]),
-                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2]),
-                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3]),
+                    let p0_b64: &[u8] = &b0[d1_0 + 1..d2_0];
+                    let quad_known_64: bool = quad_b64_prefix_64
+                        && b64_prefix_cache.2
+                        && unsafe { eq_64_bytes(p0_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) };
+                    let items: [(&str, &[u8], bool, bool); 4] = [
+                        (s0, p0_b64, ok_quad[0], quad_known_64),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1], quad_known_64),
+                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2], quad_known_64),
+                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3], quad_known_64),
                     ];
-                    for (tok_s, payload_b64, sig_ok) in items {
-                        let res: Result<JwtExtraJwtClaims, JwtValidationError> = if sig_ok
-                            && let Some(parsed) = Self::decode_standard_claims_stack(
-                                payload_b64,
-                                validation,
-                                now,
-                                hoisted_iss,
-                            ) {
-                            parsed
-                        } else {
-                            self.validate_token_str(tok_s)
-                        };
-                        out.push(res);
+                    for item in items {
+                        self.push_verified_std_batch(
+                            item,
+                            &mut stack_buf,
+                            (validation, now, hoisted_iss),
+                            (b64_luts, &mut b64_prefix_cache, &mut std_cache),
+                            out,
+                        );
                     }
                 } else {
                     out.push(self.validate_token_str(s0));
@@ -4127,30 +4538,19 @@ impl JwtService {
                         [&b0[..d2_0], &b1[..d2_1]],
                         [sig0, sig1],
                     );
-                    let r0: Result<JwtExtraJwtClaims, JwtValidationError> = if ok_pair[0]
-                        && let Some(res) = Self::decode_standard_claims_stack(
-                            &b0[d1_0 + 1..d2_0],
-                            validation,
-                            now,
-                            hoisted_iss,
-                        ) {
-                        res
-                    } else {
-                        self.validate_token_str(s0)
-                    };
-                    let r1: Result<JwtExtraJwtClaims, JwtValidationError> = if ok_pair[1]
-                        && let Some(res) = Self::decode_standard_claims_stack(
-                            &b1[d1_1 + 1..d2_1],
-                            validation,
-                            now,
-                            hoisted_iss,
-                        ) {
-                        res
-                    } else {
-                        self.validate_token_str(s1)
-                    };
-                    out.push(r0);
-                    out.push(r1);
+                    let items: [(&str, &[u8], bool, bool); 2] = [
+                        (s0, &b0[d1_0 + 1..d2_0], ok_pair[0], false),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_pair[1], false),
+                    ];
+                    for item in items {
+                        self.push_verified_std_batch(
+                            item,
+                            &mut stack_buf,
+                            (validation, now, hoisted_iss),
+                            (b64_luts, &mut b64_prefix_cache, &mut std_cache),
+                            out,
+                        );
+                    }
                 } else {
                     out.push(self.validate_token_str(s0));
                     out.push(self.validate_token_str(s1));
@@ -5734,22 +6134,37 @@ impl JwtService {
                                         )
                                     }
                                 }
-                                #[cfg(not(all(
-                                    target_arch = "x86_64",
-                                    any(target_feature = "sha", not(debug_assertions))
-                                )))]
-                                hmac_sha256_verify_b64_batch_4_prefixed(
-                                    &cached_st64,
-                                    &outer_copy,
-                                    SHA256_BLOCK_LEN,
-                                    [
-                                        &b0[SHA256_BLOCK_LEN..d2_0],
-                                        &b1[SHA256_BLOCK_LEN..d2_1],
-                                        &b2[SHA256_BLOCK_LEN..d2_2],
-                                        &b3[SHA256_BLOCK_LEN..d2_3],
-                                    ],
-                                    [sig0, sig1, sig2, sig3],
-                                )
+                                #[cfg(target_arch = "x86_64")]
+                                #[cfg(all(not(target_feature = "sha"), debug_assertions))]
+                                {
+                                    hmac_sha256_verify_b64_batch_4_prefixed(
+                                        &cached_st64,
+                                        &outer_copy,
+                                        SHA256_BLOCK_LEN,
+                                        [
+                                            &b0[SHA256_BLOCK_LEN..d2_0],
+                                            &b1[SHA256_BLOCK_LEN..d2_1],
+                                            &b2[SHA256_BLOCK_LEN..d2_2],
+                                            &b3[SHA256_BLOCK_LEN..d2_3],
+                                        ],
+                                        [sig0, sig1, sig2, sig3],
+                                    )
+                                }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                {
+                                    hmac_sha256_verify_b64_batch_4_prefixed(
+                                        &cached_st64,
+                                        &outer_copy,
+                                        SHA256_BLOCK_LEN,
+                                        [
+                                            &b0[SHA256_BLOCK_LEN..d2_0],
+                                            &b1[SHA256_BLOCK_LEN..d2_1],
+                                            &b2[SHA256_BLOCK_LEN..d2_2],
+                                            &b3[SHA256_BLOCK_LEN..d2_3],
+                                        ],
+                                        [sig0, sig1, sig2, sig3],
+                                    )
+                                }
                             }
                         }
                     } else {

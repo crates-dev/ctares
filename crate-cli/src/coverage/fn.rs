@@ -81,9 +81,7 @@ pub(crate) fn apply_segment_with_lookahead(
     line_counts: &mut Vec<u64>,
 ) {
     if seg.tuple_len >= 5 && seg.has_count && !seg.is_gap {
-        if seg.is_entry {
-            record_line_count(line_counts, seg.line, seg.count);
-        }
+        let cnt: u64 = seg.count as u64;
         if let Some(next_seg) = next
             && next_seg.tuple_len >= 2
         {
@@ -92,11 +90,37 @@ pub(crate) fn apply_segment_with_lookahead(
             } else {
                 next_seg.line.saturating_sub(1)
             };
-            if end_line >= seg.line {
-                for ln in seg.line..=end_line {
-                    record_line_count(line_counts, ln, seg.count);
+            let max_line: usize = if seg.is_entry {
+                seg.line.max(end_line)
+            } else {
+                end_line
+            };
+            if max_line >= line_counts.len() {
+                line_counts.resize(max_line + 1, LINE_COUNT_UNSET);
+            }
+            let ptr: *mut u64 = line_counts.as_mut_ptr();
+            if seg.is_entry {
+                unsafe {
+                    let slot: &mut u64 = &mut *ptr.add(seg.line);
+                    if *slot == LINE_COUNT_UNSET || cnt > *slot {
+                        *slot = cnt;
+                    }
                 }
             }
+            if end_line >= seg.line {
+                let mut ln: usize = seg.line;
+                while ln <= end_line {
+                    unsafe {
+                        let slot: &mut u64 = &mut *ptr.add(ln);
+                        if *slot == LINE_COUNT_UNSET || cnt > *slot {
+                            *slot = cnt;
+                        }
+                    }
+                    ln += 1;
+                }
+            }
+        } else if seg.is_entry {
+            record_line_count(line_counts, seg.line, seg.count);
         }
     }
 }
@@ -267,21 +291,20 @@ pub(crate) fn collect_llvm_export_spans<'a>(
     Ok((file_spans, func_spans))
 }
 
-/// Streams a `files[].segments` JSON array directly into `line_counts` with zero intermediate `Vec` allocation.
+/// Streams a `files[].segments` JSON array directly from `cur` into `line_counts` with zero intermediate scan.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Raw JSON byte slice for the `segments` array (`[...]`).
+/// - `&mut JsonCursor<'_>` - Active JSON byte cursor positioned before `[`.
 /// - `Option<&mut Vec<u64>>` - Optional destination dense line table (`None` validates syntax only).
 ///
 /// # Returns
 ///
 /// - `Result<(), CoverageError>` - `Ok(())` on valid JSON segment rows, or `ReportParseFailed`.
-fn stream_segments_array(
-    seg_bytes: &[u8],
+fn stream_segments_cursor(
+    cur: &mut JsonCursor<'_>,
     mut line_counts: Option<&mut Vec<u64>>,
 ) -> Result<(), CoverageError> {
-    let mut cur: JsonCursor<'_> = JsonCursor::new(seg_bytes);
     cur.expect_byte(JSON_LBRACKET)?;
     let mut prev: Option<LlvmSegmentRow> = None;
     let mut first: bool = true;
@@ -308,21 +331,20 @@ fn stream_segments_array(
     Ok(())
 }
 
-/// Streams a `files[].branches` JSON array directly into `branches` with zero intermediate `Vec` allocation.
+/// Streams a `files[].branches` JSON array directly from `cur` into `branches` with zero intermediate scan.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Raw JSON byte slice for the `branches` array (`[...]`).
+/// - `&mut JsonCursor<'_>` - Active JSON byte cursor positioned before `[`.
 /// - `Option<&mut SpanHashMap<(usize, usize)>>` - Optional destination branch map.
 ///
 /// # Returns
 ///
 /// - `Result<(), CoverageError>` - `Ok(())` on valid JSON branch rows, or `ReportParseFailed`.
-fn stream_branches_array(
-    br_bytes: &[u8],
+fn stream_branches_cursor(
+    cur: &mut JsonCursor<'_>,
     mut branches: Option<&mut SpanHashMap<(usize, usize)>>,
 ) -> Result<(), CoverageError> {
-    let mut cur: JsonCursor<'_> = JsonCursor::new(br_bytes);
     cur.expect_byte(JSON_LBRACKET)?;
     let mut first: bool = true;
     loop {
@@ -345,11 +367,11 @@ fn stream_branches_array(
     Ok(())
 }
 
-/// Streams a `functions[].regions` JSON array directly into per-file region accumulators.
+/// Streams a `functions[].regions` JSON array directly from `cur` into per-file region accumulators.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Raw JSON byte slice for the `regions` array (`[...]`).
+/// - `&mut JsonCursor<'_>` - Active JSON byte cursor positioned before `[`.
 /// - `&[Option<usize>]` - Pre-resolved accumulator slot indices aligned with `functions[].filenames`.
 /// - `bool` - Whether the function's primary file is tracked.
 /// - `&mut [MergedFileAccum]` - Worker-local per-file accumulators.
@@ -357,13 +379,12 @@ fn stream_branches_array(
 /// # Returns
 ///
 /// - `Result<Option<CoverageSpanKey>, CoverageError>` - Primary function span key (if any) or parse error.
-fn stream_regions_array(
-    reg_bytes: &[u8],
+fn stream_regions_cursor(
+    cur: &mut JsonCursor<'_>,
     file_slots: &[Option<usize>],
     track_primary: bool,
     merged_files: &mut [MergedFileAccum],
 ) -> Result<Option<CoverageSpanKey>, CoverageError> {
-    let mut cur: JsonCursor<'_> = JsonCursor::new(reg_bytes);
     cur.expect_byte(JSON_LBRACKET)?;
     let mut fn_span: Option<CoverageSpanKey> = None;
     let mut first: bool = true;
@@ -413,7 +434,8 @@ pub(crate) fn process_file_span(
 ) -> Result<(), CoverageError> {
     let mut cur: JsonCursor<'_> = JsonCursor::new(span);
     cur.expect_byte(JSON_LBRACE)?;
-    let mut filename: Option<Cow<'_, str>> = None;
+    let mut has_filename: bool = false;
+    let mut slot_opt: Option<usize> = None;
     let mut seg_span: Option<&[u8]> = None;
     let mut br_span: Option<&[u8]> = None;
     let mut first: bool = true;
@@ -429,27 +451,43 @@ pub(crate) fn process_file_span(
         let key: Cow<'_, str> = cur.parse_string()?;
         cur.expect_byte(JSON_COLON)?;
         match key.as_ref() {
-            COV_JSON_KEY_FILENAME => filename = Some(cur.parse_string()?),
+            COV_JSON_KEY_FILENAME => {
+                let fname: Cow<'_, str> = cur.parse_string()?;
+                slot_opt = resolve_file_slot(accum, fname, repo_root, excludes);
+                has_filename = true;
+            }
             COV_JSON_KEY_SEGMENTS => {
-                seg_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                if has_filename {
+                    let target: Option<&mut Vec<u64>> =
+                        slot_opt.map(|s: usize| &mut accum.merged_files[s].lines);
+                    stream_segments_cursor(&mut cur, target)?;
+                } else {
+                    seg_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                }
             }
             COV_JSON_KEY_BRANCHES => {
-                br_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                if has_filename {
+                    let target: Option<&mut SpanHashMap<(usize, usize)>> =
+                        slot_opt.map(|s: usize| &mut accum.merged_files[s].branches);
+                    stream_branches_cursor(&mut cur, target)?;
+                } else {
+                    br_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                }
             }
             _ => cur.skip_value()?,
         }
     }
-    let slot_opt: Option<usize> = filename
-        .and_then(|fname: Cow<'_, str>| resolve_file_slot(accum, fname, repo_root, excludes));
     if let Some(seg_bytes) = seg_span {
         let target: Option<&mut Vec<u64>> =
             slot_opt.map(|s: usize| &mut accum.merged_files[s].lines);
-        stream_segments_array(seg_bytes, target)?;
+        let mut seg_cur: JsonCursor<'_> = JsonCursor::new(seg_bytes);
+        stream_segments_cursor(&mut seg_cur, target)?;
     }
     if let Some(br_bytes) = br_span {
         let target: Option<&mut SpanHashMap<(usize, usize)>> =
             slot_opt.map(|s: usize| &mut accum.merged_files[s].branches);
-        stream_branches_array(br_bytes, target)?;
+        let mut br_cur: JsonCursor<'_> = JsonCursor::new(br_bytes);
+        stream_branches_cursor(&mut br_cur, target)?;
     }
     Ok(())
 }
@@ -478,7 +516,9 @@ pub(crate) fn process_func_span(
     cur.expect_byte(JSON_LBRACE)?;
     let mut count: usize = 0;
     let mut reg_span: Option<&[u8]> = None;
-    let mut func_filenames: Vec<Cow<'_, str>> = Vec::new();
+    let mut fn_span: Option<CoverageSpanKey> = None;
+    let mut has_filenames: bool = false;
+    resolved_slots.clear();
     let mut first: bool = true;
     loop {
         cur.skip_ws();
@@ -493,17 +533,39 @@ pub(crate) fn process_func_span(
         cur.expect_byte(JSON_COLON)?;
         match key.as_ref() {
             COV_JSON_KEY_COUNT => count = cur.parse_u64()? as usize,
-            COV_JSON_KEY_FILENAMES => cur.parse_string_array(&mut func_filenames)?,
+            COV_JSON_KEY_FILENAMES => {
+                cur.expect_byte(JSON_LBRACKET)?;
+                let mut first_fn: bool = true;
+                loop {
+                    cur.skip_ws();
+                    if cur.consume_if(JSON_RBRACKET) {
+                        break;
+                    }
+                    if !first_fn {
+                        cur.expect_byte(JSON_COMMA)?;
+                    }
+                    first_fn = false;
+                    let fname: Cow<'_, str> = cur.parse_string()?;
+                    let slot: Option<usize> = resolve_file_slot(accum, fname, repo_root, excludes);
+                    resolved_slots.push(slot);
+                }
+                has_filenames = true;
+            }
             COV_JSON_KEY_REGIONS => {
-                reg_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                if has_filenames {
+                    let track_primary: bool = resolved_slots.first().copied().flatten().is_some();
+                    fn_span = stream_regions_cursor(
+                        &mut cur,
+                        resolved_slots,
+                        track_primary,
+                        &mut accum.merged_files,
+                    )?;
+                } else {
+                    reg_span = Some(cur.capture_bracket_span(JSON_LBRACKET, JSON_RBRACKET)?);
+                }
             }
             _ => cur.skip_value()?,
         }
-    }
-    resolved_slots.clear();
-    for fname in func_filenames.drain(..) {
-        let slot: Option<usize> = resolve_file_slot(accum, fname, repo_root, excludes);
-        resolved_slots.push(slot);
     }
     let primary_slot: Option<usize> = resolved_slots.first().copied().flatten();
     if primary_slot.is_some() {
@@ -512,15 +574,15 @@ pub(crate) fn process_func_span(
             accum.inst_covered += 1;
         }
     }
-    let fn_span: Option<CoverageSpanKey> = match reg_span {
-        Some(reg_bytes) => stream_regions_array(
-            reg_bytes,
+    if let Some(reg_bytes) = reg_span {
+        let mut reg_cur: JsonCursor<'_> = JsonCursor::new(reg_bytes);
+        fn_span = stream_regions_cursor(
+            &mut reg_cur,
             resolved_slots,
             primary_slot.is_some(),
             &mut accum.merged_files,
-        )?,
-        None => None,
-    };
+        )?;
+    }
     if let (Some(p_slot), Some(span_key)) = (primary_slot, fn_span) {
         let f_slot: &mut usize = accum.merged_files[p_slot]
             .functions

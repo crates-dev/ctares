@@ -1180,3 +1180,15 @@ fn check_claim_conflict_margin_boundary_and_punctuation_negation() {
         Some(AbstainReason::NegationMismatch)
     );
 }
+
+#[test]
+fn ground_round86_long_uppercase_ascii_term_coverage() {
+    let long_upper: String = "A".repeat(72);
+    let note_text: String = format!("{long_upper} --- alpha's router");
+    let query_text: String = format!("{long_upper} alpha");
+    let mut brain: EngramBrain = EngramBrain::new();
+    let _: ObservationReport = brain.observe_text(&note_text).unwrap();
+    let strict: GroundedQuery = GroundedQuery::strict();
+    let verdict: GroundVerdict = strict.answer(&brain, &query_text);
+    assert!(verdict.is_grounded());
+}

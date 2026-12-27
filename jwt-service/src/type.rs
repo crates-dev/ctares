@@ -71,5 +71,15 @@ pub(crate) type ExtraBatchB64Ctx<'a> = (
     &'a mut ExtraBatchSchemaCache,
 );
 
+/// Reusable stack-local standard-claims batch prefix cache: `(valid, std_ok, prefix, prefix_len, iss_len, exp, iat, nbf)`.
+pub(crate) type StdBatchPrefixCache = (bool, bool, [u8; 128], usize, usize, usize, usize, usize);
+
+/// Borrowed Base64URL decode tables, 64-byte prefix cache, and learned standard-claims prefix cache.
+pub(crate) type StdBatchB64Ctx<'a> = (
+    NeonB64DecodeLuts,
+    &'a mut ([u8; 64], [u8; 48], bool, bool),
+    &'a mut StdBatchPrefixCache,
+);
+
 /// Pre-extracted issuer validation rule hoisted out of per-token verification loops.
 pub(crate) type HoistedIss<'a> = Option<Result<&'a [u8], &'a HashSet<String>>>;

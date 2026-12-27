@@ -305,3 +305,25 @@ fn sdr_const_len_and_large_width_bundle_blocks_edges() {
     assert_eq!(sdr_len_info(&bundled), (1, false));
     assert_eq!(bundled.get_bits().as_slice(), &[1]);
 }
+
+#[test]
+fn sdr_round86_overlap_simd_and_short_rhs_coverage() {
+    let long_a: Sdr = Sdr::from_bits(
+        128,
+        vec![
+            1, 3, 5, 7, 9, 11, 13, 15, 20, 22, 24, 26, 28, 30, 32, 34, 40, 42, 44, 46,
+        ],
+    )
+    .unwrap();
+    let short_b: Sdr = Sdr::from_bits(128, vec![3, 24, 46]).unwrap();
+    let long_b: Sdr = Sdr::from_bits(
+        128,
+        vec![
+            2, 3, 6, 8, 10, 12, 14, 15, 16, 17, 24, 25, 28, 30, 35, 36, 46, 48,
+        ],
+    )
+    .unwrap();
+    assert_eq!(long_a.overlap(&short_b), 3);
+    assert_eq!(short_b.overlap(&long_a), 3);
+    assert_eq!(long_a.overlap(&long_b), 6);
+}

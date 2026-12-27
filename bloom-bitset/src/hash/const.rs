@@ -88,3 +88,20 @@ pub(crate) const SUB128_ACTIVE_MASK_16: [[u8; 16]; 8] = {
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const CBF_LANE_BASE_16: [u8; 16] =
     [0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const CBF_INSERT_SHIFT_LUT_8: [u8; 8] = [0, 8, 16, 24, 4, 12, 20, 28];
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const CBF_INSERT_ACTIVE_U32: [[u32; 8]; 8] = {
+    let mut table: [[u32; 8]; 8] = [[0u32; 8]; 8];
+    let mut k_idx: usize = 0;
+    while k_idx < 8 {
+        let k: usize = k_idx + 1;
+        let mut lane: usize = 0;
+        while lane < k {
+            table[k_idx][lane] = 1;
+            lane += 1;
+        }
+        k_idx += 1;
+    }
+    table
+};
