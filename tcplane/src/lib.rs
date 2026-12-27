@@ -40,7 +40,7 @@ use std::{
     future::Future,
     io::{self, ErrorKind, IoSlice},
     mem::{ManuallyDrop, MaybeUninit},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,

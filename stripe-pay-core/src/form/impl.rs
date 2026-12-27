@@ -700,43 +700,121 @@ impl FormField {
         (extra, has_space)
     }
 
-    /// Formats an `i64` in ASCII decimal into a caller-provided stack buffer.
+    /// Copies `bytes` directly to `dst` mapping `' ' -> '+'` while verifying no byte requires `%XX` escaping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    /// - `*mut u8` - Destination pointer with at least `bytes.len()` writable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff every byte encoded 1-to-1 into `dst[..bytes.len()]`.
+    #[inline]
+    pub(crate) unsafe fn copy_form_1to1_raw(bytes: &[u8], dst: *mut u8) -> bool {
+        let len: usize = bytes.len();
+        let src: *const u8 = bytes.as_ptr();
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        if len >= 16 {
+            unsafe {
+                let hi_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_HI.as_ptr());
+                let lo_tbl: uint8x16_t = vld1q_u8(FORM_NIBBLE_LO.as_ptr());
+                let mask0f: uint8x16_t = vdupq_n_u8(0x0F);
+                let vspace: uint8x16_t = vdupq_n_u8(SPACE);
+                let vplus: uint8x16_t = vdupq_n_u8(PLUS_BYTE);
+                let mut all_ok: uint8x16_t = vdupq_n_u8(0xFF);
+                let mut idx: usize = 0;
+                while idx + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(src.add(idx));
+                    let ok: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
+                    );
+                    let mapped: uint8x16_t = vbslq_u8(vceqq_u8(v, vspace), vplus, v);
+                    vst1q_u8(dst.add(idx), mapped);
+                    all_ok = vandq_u8(all_ok, ok);
+                    idx += 16;
+                }
+                if idx < len {
+                    let tail: usize = len - 16;
+                    let v: uint8x16_t = vld1q_u8(src.add(tail));
+                    let ok: uint8x16_t = vtstq_u8(
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
+                    );
+                    let mapped: uint8x16_t = vbslq_u8(vceqq_u8(v, vspace), vplus, v);
+                    vst1q_u8(dst.add(tail), mapped);
+                    all_ok = vandq_u8(all_ok, ok);
+                }
+                return vminvq_u8(all_ok) != 0;
+            }
+        }
+        let mut idx: usize = 0;
+        let mut ok_mask: u8 = 1;
+        unsafe {
+            while idx + 4 <= len {
+                let m0: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx) as usize);
+                let m1: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx + 1) as usize);
+                let m2: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx + 2) as usize);
+                let m3: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx + 3) as usize);
+                ok_mask &= u8::from((m0 != 0) & (m1 != 0) & (m2 != 0) & (m3 != 0));
+                write_unaligned(
+                    dst.add(idx).cast::<u32>(),
+                    u32::from_ne_bytes([m0, m1, m2, m3]),
+                );
+                idx += 4;
+            }
+            while idx < len {
+                let m: u8 = *FORM_ENCODE_LUT.get_unchecked(*src.add(idx) as usize);
+                ok_mask &= u8::from(m != 0);
+                *dst.add(idx) = m;
+                idx += 1;
+            }
+        }
+        ok_mask != 0
+    }
+
+    /// Formats an `i64` in ASCII decimal into an uninitialized stack buffer and returns the formatted slice.
     ///
     /// # Arguments
     ///
     /// - `i64` - Signed integer to format.
-    /// - `&mut [u8; 20]` - Stack scratch buffer.
+    /// - `&mut [MaybeUninit<u8>; 20]` - Uninitialized stack scratch buffer.
     ///
     /// # Returns
     ///
     /// - `&[u8]` - Formatted ASCII slice inside `buf`.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn format_i64_stack(value: i64, buf: &mut [u8; 20]) -> &[u8] {
+    #[inline]
+    pub(crate) fn format_i64_uninit(value: i64, buf: &mut [MaybeUninit<u8>; 20]) -> &[u8] {
         let negative: bool = value < 0;
         let mut abs: u64 = value.unsigned_abs();
+        let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
         let mut pos: usize = 20;
-        while abs >= 100 {
-            let rem: usize = (abs % 100) as usize * 2;
-            abs /= 100;
-            pos -= 2;
-            buf[pos] = DIGIT_PAIRS[rem];
-            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+        unsafe {
+            while abs >= 100 {
+                let rem: usize = (abs % 100) as usize * 2;
+                abs /= 100;
+                pos -= 2;
+                *base.add(pos) = *pairs.add(rem);
+                *base.add(pos + 1) = *pairs.add(rem + 1);
+            }
+            if abs >= 10 {
+                let rem: usize = (abs as usize) * 2;
+                pos -= 2;
+                *base.add(pos) = *pairs.add(rem);
+                *base.add(pos + 1) = *pairs.add(rem + 1);
+            } else {
+                pos -= 1;
+                *base.add(pos) = ASCII_ZERO_BYTE + abs as u8;
+            }
+            if negative {
+                pos -= 1;
+                *base.add(pos) = ASCII_MINUS_BYTE;
+            }
+            slice::from_raw_parts(base.add(pos).cast_const(), 20 - pos)
         }
-        if abs >= 10 {
-            let rem: usize = (abs as usize) * 2;
-            pos -= 2;
-            buf[pos] = DIGIT_PAIRS[rem];
-            buf[pos + 1] = DIGIT_PAIRS[rem + 1];
-        } else {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO_BYTE + abs as u8;
-        }
-        if negative {
-            pos -= 1;
-            buf[pos] = ASCII_MINUS_BYTE;
-        }
-        &buf[pos..]
     }
 
     /// Formats a `usize` in ASCII decimal into a caller-provided stack buffer.
@@ -1703,8 +1781,8 @@ impl FormParams {
         out: &mut String,
     ) {
         out.clear();
-        let mut amt_buf: [u8; 20] = [0u8; 20];
-        let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);
+        let mut amt_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+        let amt_bytes: &[u8] = FormField::format_i64_uninit(amount.get_amount(), &mut amt_buf);
         let cur_bytes: &[u8] = amount.currency_code().as_bytes();
         let cust_max: usize = match customer {
             Some(cust) => FORM_AMP_CUSTOMER_EQ.len() + cust.len() * 3,
@@ -1761,18 +1839,16 @@ impl FormParams {
     /// - `String` - the encoded request body.
     #[inline]
     pub fn encode_create_payment_intent(amount: Money, customer: Option<String>) -> String {
-        let mut amt_buf: [u8; 20] = [0u8; 20];
-        let amt_bytes: &[u8] = FormField::format_i64_stack(amount.get_amount(), &mut amt_buf);
+        let mut amt_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+        let amt_bytes: &[u8] = FormField::format_i64_uninit(amount.get_amount(), &mut amt_buf);
         let cur_bytes: &[u8] = amount.currency_code().as_bytes();
+        let base_total: usize =
+            FORM_AMOUNT_EQ.len() + amt_bytes.len() + FORM_AMP_CURRENCY_EQ.len() + cur_bytes.len();
         let Some(cust) = customer.as_deref() else {
-            let total: usize = FORM_AMOUNT_EQ.len()
-                + amt_bytes.len()
-                + FORM_AMP_CURRENCY_EQ.len()
-                + cur_bytes.len();
-            let mut out: Vec<u8> = Vec::with_capacity(total);
+            let mut out: Vec<u8> = Vec::with_capacity(base_total);
             let base: *mut u8 = out.as_mut_ptr();
             let mut pos: usize = 0;
-            // SAFETY: `out` has exact capacity `total` and all written bytes are pure ASCII.
+            // SAFETY: `out` has exact capacity `base_total` and all written bytes are pure ASCII.
             unsafe {
                 copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
                 pos += FORM_AMOUNT_EQ.len();
@@ -1785,51 +1861,45 @@ impl FormParams {
                 );
                 pos += FORM_AMP_CURRENCY_EQ.len();
                 copy_nonoverlapping(cur_bytes.as_ptr(), base.add(pos), cur_bytes.len());
-                out.set_len(total);
+                out.set_len(base_total);
                 return String::from_utf8_unchecked(out);
             }
         };
-        let cust_max: usize = FORM_AMP_CUSTOMER_EQ.len() + cust.len() * 3;
-        let max_total: usize = FORM_AMOUNT_EQ.len()
-            + amt_bytes.len()
-            + FORM_AMP_CURRENCY_EQ.len()
-            + cur_bytes.len()
-            + cust_max;
-        if max_total <= STACK_FORM_ENCODE_BUF {
-            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
-                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
-            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        let cust_bytes: &[u8] = cust.as_bytes();
+        let exact_total: usize = base_total + FORM_AMP_CUSTOMER_EQ.len() + cust_bytes.len();
+        let mut out: Vec<u8> = Vec::with_capacity(exact_total);
+        let base: *mut u8 = out.as_mut_ptr();
+        let clean: bool = unsafe {
             let mut pos: usize = 0;
-            // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
+            copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
+            pos += FORM_AMOUNT_EQ.len();
+            copy_nonoverlapping(amt_bytes.as_ptr(), base.add(pos), amt_bytes.len());
+            pos += amt_bytes.len();
+            copy_nonoverlapping(
+                FORM_AMP_CURRENCY_EQ.as_ptr(),
+                base.add(pos),
+                FORM_AMP_CURRENCY_EQ.len(),
+            );
+            pos += FORM_AMP_CURRENCY_EQ.len();
+            copy_nonoverlapping(cur_bytes.as_ptr(), base.add(pos), cur_bytes.len());
+            pos += cur_bytes.len();
+            copy_nonoverlapping(
+                FORM_AMP_CUSTOMER_EQ.as_ptr(),
+                base.add(pos),
+                FORM_AMP_CUSTOMER_EQ.len(),
+            );
+            pos += FORM_AMP_CUSTOMER_EQ.len();
+            FormField::copy_form_1to1_raw(cust_bytes, base.add(pos))
+        };
+        if clean {
             unsafe {
-                copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
-                pos += FORM_AMOUNT_EQ.len();
-                copy_nonoverlapping(amt_bytes.as_ptr(), base.add(pos), amt_bytes.len());
-                pos += amt_bytes.len();
-                copy_nonoverlapping(
-                    FORM_AMP_CURRENCY_EQ.as_ptr(),
-                    base.add(pos),
-                    FORM_AMP_CURRENCY_EQ.len(),
-                );
-                pos += FORM_AMP_CURRENCY_EQ.len();
-                copy_nonoverlapping(cur_bytes.as_ptr(), base.add(pos), cur_bytes.len());
-                pos += cur_bytes.len();
-                copy_nonoverlapping(
-                    FORM_AMP_CUSTOMER_EQ.as_ptr(),
-                    base.add(pos),
-                    FORM_AMP_CUSTOMER_EQ.len(),
-                );
-                pos += FORM_AMP_CUSTOMER_EQ.len();
-                pos += FormField::percent_encode_raw(cust.as_bytes(), base.add(pos));
-                let mut out: Vec<u8> = Vec::with_capacity(pos);
-                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
-                out.set_len(pos);
+                out.set_len(exact_total);
                 return String::from_utf8_unchecked(out);
             }
         }
-        let mut out: String = String::new();
-        Self::encode_create_payment_intent_into(amount, Some(cust), &mut out);
-        out
+        let mut out_str: String = unsafe { String::from_utf8_unchecked(out) };
+        Self::encode_create_payment_intent_into(amount, Some(cust), &mut out_str);
+        out_str
     }
 
     /// Encodes the request body for refunding part or all of a charge directly into a reusable `String`.
@@ -1850,9 +1920,9 @@ impl FormParams {
         out: &mut String,
     ) {
         out.clear();
-        let mut amt_buf: [u8; 20] = [0u8; 20];
+        let mut amt_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
         let amt_slice: Option<&[u8]> = amount.map(|refund_amount: Money| {
-            FormField::format_i64_stack(refund_amount.get_amount(), &mut amt_buf)
+            FormField::format_i64_uninit(refund_amount.get_amount(), &mut amt_buf)
         });
         let charge_bytes: &[u8] = charge.as_bytes();
         let reason_bytes: &[u8] = reason.as_str().as_bytes();
@@ -1914,9 +1984,9 @@ impl FormParams {
         amount: Option<Money>,
         reason: RefundReason,
     ) -> String {
-        let mut amt_buf: [u8; 20] = [0u8; 20];
+        let mut amt_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
         let amt_slice: Option<&[u8]> = amount.map(|refund_amount: Money| {
-            FormField::format_i64_stack(refund_amount.get_amount(), &mut amt_buf)
+            FormField::format_i64_uninit(refund_amount.get_amount(), &mut amt_buf)
         });
         let charge_bytes: &[u8] = charge.as_bytes();
         let reason_bytes: &[u8] = reason.as_str().as_bytes();
@@ -1924,46 +1994,45 @@ impl FormParams {
             Some(bytes) => FORM_AMOUNT_EQ.len() + bytes.len() + 1,
             None => 0,
         };
-        let max_total: usize = amt_len
+        let exact_total: usize = amt_len
             + FORM_CHARGE_EQ.len()
-            + charge_bytes.len() * 3
+            + charge_bytes.len()
             + FORM_AMP_REASON_EQ.len()
             + reason_bytes.len();
-        if max_total <= STACK_FORM_ENCODE_BUF {
-            let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
-                [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
-            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        let mut out: Vec<u8> = Vec::with_capacity(exact_total);
+        let base: *mut u8 = out.as_mut_ptr();
+        let clean: bool = unsafe {
             let mut pos: usize = 0;
-            // SAFETY: `max_total <= STACK_FORM_ENCODE_BUF` bounds all writes within `stack`.
+            if let Some(bytes) = amt_slice {
+                copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
+                pos += FORM_AMOUNT_EQ.len();
+                copy_nonoverlapping(bytes.as_ptr(), base.add(pos), bytes.len());
+                pos += bytes.len();
+                *base.add(pos) = FORM_PAIR_BYTE;
+                pos += 1;
+            }
+            copy_nonoverlapping(FORM_CHARGE_EQ.as_ptr(), base.add(pos), FORM_CHARGE_EQ.len());
+            pos += FORM_CHARGE_EQ.len();
+            let charge_ok: bool = FormField::copy_form_1to1_raw(charge_bytes, base.add(pos));
+            pos += charge_bytes.len();
+            copy_nonoverlapping(
+                FORM_AMP_REASON_EQ.as_ptr(),
+                base.add(pos),
+                FORM_AMP_REASON_EQ.len(),
+            );
+            pos += FORM_AMP_REASON_EQ.len();
+            copy_nonoverlapping(reason_bytes.as_ptr(), base.add(pos), reason_bytes.len());
+            charge_ok
+        };
+        if clean {
             unsafe {
-                if let Some(bytes) = amt_slice {
-                    copy_nonoverlapping(FORM_AMOUNT_EQ.as_ptr(), base, FORM_AMOUNT_EQ.len());
-                    pos += FORM_AMOUNT_EQ.len();
-                    copy_nonoverlapping(bytes.as_ptr(), base.add(pos), bytes.len());
-                    pos += bytes.len();
-                    *base.add(pos) = FORM_PAIR_BYTE;
-                    pos += 1;
-                }
-                copy_nonoverlapping(FORM_CHARGE_EQ.as_ptr(), base.add(pos), FORM_CHARGE_EQ.len());
-                pos += FORM_CHARGE_EQ.len();
-                pos += FormField::percent_encode_raw(charge_bytes, base.add(pos));
-                copy_nonoverlapping(
-                    FORM_AMP_REASON_EQ.as_ptr(),
-                    base.add(pos),
-                    FORM_AMP_REASON_EQ.len(),
-                );
-                pos += FORM_AMP_REASON_EQ.len();
-                copy_nonoverlapping(reason_bytes.as_ptr(), base.add(pos), reason_bytes.len());
-                pos += reason_bytes.len();
-                let mut out: Vec<u8> = Vec::with_capacity(pos);
-                copy_nonoverlapping(base, out.as_mut_ptr(), pos);
-                out.set_len(pos);
+                out.set_len(exact_total);
                 return String::from_utf8_unchecked(out);
             }
         }
-        let mut out: String = String::new();
-        Self::encode_create_refund_into(charge, amount, reason, &mut out);
-        out
+        let mut out_str: String = unsafe { String::from_utf8_unchecked(out) };
+        Self::encode_create_refund_into(charge, amount, reason, &mut out_str);
+        out_str
     }
 
     /// Encodes the request body for confirming a PaymentIntent directly into a reusable `String`.
@@ -2046,15 +2115,49 @@ impl FormParams {
     ) -> String {
         let pi_bytes: &[u8] = payment_intent.as_bytes();
         let pm_bytes: &[u8] = payment_method.as_bytes();
-        let max_url_len: usize = match return_url {
-            Some(url) => FORM_AMP_RETURN_URL_EQ.len() + url.len() * 3,
-            None => 0,
+        let Some(url) = return_url else {
+            let exact_total: usize = FORM_CONFIRM_PI_PREFIX.len()
+                + pi_bytes.len()
+                + FORM_AMP_PM_EQ.len()
+                + pm_bytes.len();
+            let mut out: Vec<u8> = Vec::with_capacity(exact_total);
+            let base: *mut u8 = out.as_mut_ptr();
+            let clean: bool = unsafe {
+                let mut pos: usize = 0;
+                copy_nonoverlapping(
+                    FORM_CONFIRM_PI_PREFIX.as_ptr(),
+                    base,
+                    FORM_CONFIRM_PI_PREFIX.len(),
+                );
+                pos += FORM_CONFIRM_PI_PREFIX.len();
+                let pi_ok: bool = FormField::copy_form_1to1_raw(pi_bytes, base.add(pos));
+                pos += pi_bytes.len();
+                copy_nonoverlapping(FORM_AMP_PM_EQ.as_ptr(), base.add(pos), FORM_AMP_PM_EQ.len());
+                pos += FORM_AMP_PM_EQ.len();
+                let pm_ok: bool = FormField::copy_form_1to1_raw(pm_bytes, base.add(pos));
+                pi_ok & pm_ok
+            };
+            if clean {
+                unsafe {
+                    out.set_len(exact_total);
+                    return String::from_utf8_unchecked(out);
+                }
+            }
+            let mut out_str: String = unsafe { String::from_utf8_unchecked(out) };
+            Self::encode_confirm_payment_intent_into(
+                payment_intent,
+                payment_method,
+                None,
+                &mut out_str,
+            );
+            return out_str;
         };
         let max_total: usize = FORM_CONFIRM_PI_PREFIX.len()
             + pi_bytes.len() * 3
             + FORM_AMP_PM_EQ.len()
             + pm_bytes.len() * 3
-            + max_url_len;
+            + FORM_AMP_RETURN_URL_EQ.len()
+            + url.len() * 3;
         if max_total <= STACK_FORM_ENCODE_BUF {
             let mut stack: [MaybeUninit<u8>; STACK_FORM_ENCODE_BUF] =
                 [MaybeUninit::uninit(); STACK_FORM_ENCODE_BUF];
@@ -2072,15 +2175,13 @@ impl FormParams {
                 copy_nonoverlapping(FORM_AMP_PM_EQ.as_ptr(), base.add(pos), FORM_AMP_PM_EQ.len());
                 pos += FORM_AMP_PM_EQ.len();
                 pos += FormField::percent_encode_raw(pm_bytes, base.add(pos));
-                if let Some(url) = return_url {
-                    copy_nonoverlapping(
-                        FORM_AMP_RETURN_URL_EQ.as_ptr(),
-                        base.add(pos),
-                        FORM_AMP_RETURN_URL_EQ.len(),
-                    );
-                    pos += FORM_AMP_RETURN_URL_EQ.len();
-                    pos += FormField::percent_encode_raw(url.as_bytes(), base.add(pos));
-                }
+                copy_nonoverlapping(
+                    FORM_AMP_RETURN_URL_EQ.as_ptr(),
+                    base.add(pos),
+                    FORM_AMP_RETURN_URL_EQ.len(),
+                );
+                pos += FORM_AMP_RETURN_URL_EQ.len();
+                pos += FormField::percent_encode_raw(url.as_bytes(), base.add(pos));
                 let mut out: Vec<u8> = Vec::with_capacity(pos);
                 copy_nonoverlapping(base, out.as_mut_ptr(), pos);
                 out.set_len(pos);

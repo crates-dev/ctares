@@ -245,3 +245,30 @@ fn test_build_options_presized_and_empty_r87() {
     ok_cfg.build_options_json_into(&mut fresh_json).unwrap();
     assert_eq!(fresh_json, ok_cfg.build_options_json().unwrap());
 }
+
+#[test]
+fn test_single_pass_copy_if_json_clean_all_tiers_r93() {
+    let cases: [(&str, &str); 10] = [
+        ("a", "en"),
+        ("ab\"", "en"),
+        ("abcd", "auto"),
+        ("abc\\e", "en-US"),
+        ("0123456789", "zh-Hans-CN"),
+        ("01234567\"9", "zh-Hans-CN"),
+        ("0123456789abcdef", "0123456789abcdef"),
+        ("0123456789abcdef0123456789", "en-US"),
+        ("0123456789abcdef\"0123456789", "en-US"),
+        ("0123456789abcdef012345678\n", "en\tUS"),
+    ];
+    let mut out: String = String::new();
+    for (secret, locale) in cases {
+        let cfg: ElementConfig =
+            ElementConfig::new(String::from(secret)).with_locale(String::from(locale));
+        let owned_json: String = cfg.build_options_json().unwrap();
+        cfg.build_options_json_into(&mut out).unwrap();
+        assert_eq!(out, owned_json);
+        let owned_opt: String = cfg.build_options().unwrap();
+        cfg.build_options_into(&mut out).unwrap();
+        assert_eq!(out, owned_opt);
+    }
+}

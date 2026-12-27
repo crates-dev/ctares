@@ -1160,3 +1160,21 @@ fn test_split_chars_c1_hoisted_prefix_and_ascii_bytes_le8_r81() {
         }
     }
 }
+
+#[test]
+fn test_split_by_chars_ascii_16_to_64_and_gt64_r93() {
+    let mut out: Vec<&str> = Vec::new();
+    let ascii: String = "0123456789abcdef".repeat(32);
+    for &max_chars in &[16usize, 24, 32, 64, 80] {
+        Utf8Chunker::split_by_chars_into(&ascii, max_chars, &mut out);
+        assert_eq!(out.concat(), ascii);
+        assert_eq!(out.len(), ascii.len().div_ceil(max_chars));
+    }
+    let mixed_tail: String = format!(
+        "{}{}",
+        "a".repeat(340),
+        "\u{4F60}\u{597D}\u{4E16}\u{754C}".repeat(8)
+    );
+    Utf8Chunker::split_by_chars_into(&mixed_tail, 80, &mut out);
+    assert_eq!(out.concat(), mixed_tail);
+}

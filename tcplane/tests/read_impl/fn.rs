@@ -151,3 +151,91 @@ fn test_simd_trailing_zeros_socket_addr_formats_and_contended_flush_r90() {
         holder.await.unwrap();
     });
 }
+
+#[test]
+fn test_ipv6_socket_addr_rfc5952_and_pair_lut_ascii_r93() {
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 0), "127.0.0.1:0");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 9), "127.0.0.1:9");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 42), "127.0.0.1:42");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 443), "127.0.0.1:443");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 8080), "127.0.0.1:8080");
+    assert_eq!(Server::get_bind_addr("127.0.0.1", 65535), "127.0.0.1:65535");
+    let runtime: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+        let (_server, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+        let cases: [SocketAddr; 11] = [
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0),
+                80,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1),
+                8080,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0xC0A8, 0x0105),
+                443,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0xC000, 0x0201),
+                80,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2),
+                80,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0xff00, 0x0042, 0x8329),
+                44321,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 2, 3, 4, 5),
+                80,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 1, 0, 0, 0),
+                80,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(1, 2, 3, 4, 5, 6, 0, 0),
+                80,
+                0,
+                0,
+            )),
+            SocketAddr::V6(net::SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                80,
+                0,
+                7,
+            )),
+            SocketAddr::from(([1u8, 12, 123, 255], 5)),
+        ];
+        let base_std: net::TcpStream = client.into_std().unwrap();
+        for case in cases {
+            let cloned_std: net::TcpStream = base_std.try_clone().unwrap();
+            let tokio_s: TcpStream = TcpStream::from_std(cloned_std).unwrap();
+            let stream: ArcRwLockStream = ArcRwLockStream::from_stream_with_addr(tokio_s, case);
+            let ctx: Context = Context::from(stream);
+            assert_eq!(ctx.get_socket_addr_string().await, case.to_string());
+        }
+    });
+}

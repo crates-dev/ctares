@@ -1885,6 +1885,137 @@ pub(crate) fn common_log_lines_fixed_width_into_slice(lines: &[&str], out_str: &
         return;
     }
     let width: usize = unsafe { lines.get_unchecked(0) }.len();
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    if width.wrapping_sub(1) <= 6 {
+        let stride: usize = width + 21;
+        let total_out: usize = count * stride;
+        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+        if out.capacity() < total_out {
+            out.reserve(total_out);
+        }
+        let (ts_lo, ts_hi): (u128, u32) = cached_timestamp_parts();
+        let ts_bytes: [u8; 16] = ts_lo.to_ne_bytes();
+        let ts_v: uint8x16_t = unsafe { vld1q_u8(ts_bytes.as_ptr()) };
+        let base_dst: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 = base_dst;
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
+        let nl_off: usize = width + 20;
+        let mut j: usize = 0;
+        while j + 4 <= count {
+            let s0: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            let s1: &[u8] = unsafe { lines.get_unchecked(j + 1) }.as_bytes();
+            let s2: &[u8] = unsafe { lines.get_unchecked(j + 2) }.as_bytes();
+            let s3: &[u8] = unsafe { lines.get_unchecked(j + 3) }.as_bytes();
+            let p0: *const u8 = s0.as_ptr();
+            let p1: *const u8 = s1.as_ptr();
+            let p2: *const u8 = s2.as_ptr();
+            let p3: *const u8 = s3.as_ptr();
+            let same_w: bool = (s0.len() == width)
+                & (s1.len() == width)
+                & (s2.len() == width)
+                & (s3.len() == width);
+            if !same_w
+                || unsafe { *p0.add(width - 1) } == CR_BYTE
+                || unsafe { *p1.add(width - 1) } == CR_BYTE
+                || unsafe { *p2.add(width - 1) } == CR_BYTE
+                || unsafe { *p3.add(width - 1) } == CR_BYTE
+            {
+                common_log_lines_into_slice(lines, out_str);
+                return;
+            }
+            unsafe {
+                let d0: *mut u8 = dst;
+                let d1: *mut u8 = dst.add(stride);
+                let d2: *mut u8 = dst.add(stride2);
+                let d3: *mut u8 = dst.add(stride3);
+                vst1q_u8(d0, ts_v);
+                d0.add(16).cast::<u32>().write_unaligned(ts_hi);
+                vst1q_u8(d1, ts_v);
+                d1.add(16).cast::<u32>().write_unaligned(ts_hi);
+                vst1q_u8(d2, ts_v);
+                d2.add(16).cast::<u32>().write_unaligned(ts_hi);
+                vst1q_u8(d3, ts_v);
+                d3.add(16).cast::<u32>().write_unaligned(ts_hi);
+                if width >= 4 {
+                    let tail: usize = width - 4;
+                    let a0: u32 = p0.cast::<u32>().read_unaligned();
+                    let a1: u32 = p0.add(tail).cast::<u32>().read_unaligned();
+                    let b0: u32 = p1.cast::<u32>().read_unaligned();
+                    let b1: u32 = p1.add(tail).cast::<u32>().read_unaligned();
+                    let c0: u32 = p2.cast::<u32>().read_unaligned();
+                    let c1: u32 = p2.add(tail).cast::<u32>().read_unaligned();
+                    let e0: u32 = p3.cast::<u32>().read_unaligned();
+                    let e1: u32 = p3.add(tail).cast::<u32>().read_unaligned();
+                    d0.add(20).cast::<u32>().write_unaligned(a0);
+                    d0.add(20 + tail).cast::<u32>().write_unaligned(a1);
+                    d1.add(20).cast::<u32>().write_unaligned(b0);
+                    d1.add(20 + tail).cast::<u32>().write_unaligned(b1);
+                    d2.add(20).cast::<u32>().write_unaligned(c0);
+                    d2.add(20 + tail).cast::<u32>().write_unaligned(c1);
+                    d3.add(20).cast::<u32>().write_unaligned(e0);
+                    d3.add(20 + tail).cast::<u32>().write_unaligned(e1);
+                } else {
+                    let mid: usize = width >> 1;
+                    let last: usize = width - 1;
+                    *d0.add(20) = *p0;
+                    *d0.add(20 + mid) = *p0.add(mid);
+                    *d0.add(20 + last) = *p0.add(last);
+                    *d1.add(20) = *p1;
+                    *d1.add(20 + mid) = *p1.add(mid);
+                    *d1.add(20 + last) = *p1.add(last);
+                    *d2.add(20) = *p2;
+                    *d2.add(20 + mid) = *p2.add(mid);
+                    *d2.add(20 + last) = *p2.add(last);
+                    *d3.add(20) = *p3;
+                    *d3.add(20 + mid) = *p3.add(mid);
+                    *d3.add(20 + last) = *p3.add(last);
+                }
+                *d0.add(nl_off) = BR_BYTE;
+                *d1.add(nl_off) = BR_BYTE;
+                *d2.add(nl_off) = BR_BYTE;
+                *d3.add(nl_off) = BR_BYTE;
+                dst = dst.add(stride4);
+            }
+            j += 4;
+        }
+        while j < count {
+            let s: &[u8] = unsafe { lines.get_unchecked(j) }.as_bytes();
+            let p: *const u8 = s.as_ptr();
+            if s.len() != width || unsafe { *p.add(width - 1) } == CR_BYTE {
+                common_log_lines_into_slice(lines, out_str);
+                return;
+            }
+            unsafe {
+                vst1q_u8(dst, ts_v);
+                dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+                if width >= 4 {
+                    let tail: usize = width - 4;
+                    dst.add(20)
+                        .cast::<u32>()
+                        .write_unaligned(p.cast::<u32>().read_unaligned());
+                    dst.add(20 + tail)
+                        .cast::<u32>()
+                        .write_unaligned(p.add(tail).cast::<u32>().read_unaligned());
+                } else {
+                    let mid: usize = width >> 1;
+                    let last: usize = width - 1;
+                    *dst.add(20) = *p;
+                    *dst.add(20 + mid) = *p.add(mid);
+                    *dst.add(20 + last) = *p.add(last);
+                }
+                *dst.add(nl_off) = BR_BYTE;
+                dst = dst.add(stride);
+            }
+            j += 1;
+        }
+        unsafe {
+            out.set_len(total_out);
+        }
+        return;
+    }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if width.wrapping_sub(8) <= 7 {
         let stride: usize = width + 21;

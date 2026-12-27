@@ -315,3 +315,34 @@ fn test_find_esc_simd_64b_all_four_lanes_and_single_pass_into_r81() {
     ColorPrinter::strip_ansi_into("\x1b[31mshort\x1b[0m", &mut buf);
     assert_eq!(buf, "short");
 }
+
+#[test]
+fn test_strip_ansi_short_swar_and_16_to_63_single_pass_r93() {
+    let mut buf: String = String::new();
+    let cases: [(&str, &str); 10] = [
+        ("abc", "abc"),
+        ("0123456789ab", "0123456789ab"),
+        ("a\x1b[31mb\x1b[0m", "ab"),
+        ("12345678\x1b[0mx", "12345678x"),
+        ("ab\x1b[0m", "ab"),
+        ("0123456789abcdef", "0123456789abcdef"),
+        (
+            "INFO: request completed in 14ms ok",
+            "INFO: request completed in 14ms ok",
+        ),
+        (
+            "\x1b[1;31mERROR\x1b[0m: connection reset",
+            "ERROR: connection reset",
+        ),
+        (
+            "prefix \x1b[32mgreen\x1b[0m suffix text",
+            "prefix green suffix text",
+        ),
+        ("0123456789\x1bX", "0123456789\x1bX"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(ColorPrinter::strip_ansi(input), expected);
+        ColorPrinter::strip_ansi_into(input, &mut buf);
+        assert_eq!(buf, expected);
+    }
+}

@@ -1603,3 +1603,22 @@ fn sched_step_check(sched: &CronSchedule, ts: i64, forward: bool) -> i64 {
         sched.prev_before(ts).unwrap()
     }
 }
+
+#[test]
+fn test_utc_datetime_fast_1970_2099_and_packed_display_r93() {
+    let dt_epoch: UtcDateTime = UtcDateTime::from_unix_secs(0);
+    assert_eq!(dt_epoch.to_string(), "1970-01-01T00:00:00Z");
+    assert_eq!(dt_epoch.get_weekday(), 4);
+    let dt_mar: UtcDateTime = UtcDateTime::from_unix_secs(
+        UtcDateTime::days_from_civil(2026, 3, 15) * 86_400 + 13 * 3600 + 45 * 60 + 59,
+    );
+    assert_eq!(dt_mar.to_string(), "2026-03-15T13:45:59Z");
+    let dt_max_fast: UtcDateTime = UtcDateTime::from_unix_secs(4_102_444_799);
+    assert_eq!(dt_max_fast.to_string(), "2099-12-31T23:59:59Z");
+    let dt_after_fast: UtcDateTime = UtcDateTime::from_unix_secs(4_102_444_800);
+    assert_eq!(dt_after_fast.to_string(), "2100-01-01T00:00:00Z");
+    let dt_neg: UtcDateTime = UtcDateTime::from_unix_secs(-86_400);
+    assert_eq!(dt_neg.to_string(), "1969-12-31T00:00:00Z");
+    let dt_far: UtcDateTime = UtcDateTime::from_unix_secs(253_402_300_800);
+    assert_eq!(dt_far.to_string(), "10000-01-01T00:00:00Z");
+}

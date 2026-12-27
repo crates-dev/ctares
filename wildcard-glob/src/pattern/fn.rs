@@ -1,5 +1,118 @@
 use super::*;
 
+/// Compiles a simple non-nested `{a,b,c}` brace pattern directly into branches via a stack buffer without `Vec<String>` allocations.
+///
+/// Returns `Ok(Some(branches))` when the pattern has a single flat `{a,b,...}` group with no
+/// escapes, character classes, or nested braces in its alternatives/suffix and each expanded
+/// branch fits in 256 bytes; returns `Ok(None)` to fall back to [`expand_braces`].
+///
+/// # Arguments
+///
+/// - `&str` - Raw or lowercased glob pattern string.
+/// - `bool` - When `true`, `*` and `?` stop at `/`; `**` crosses `/`.
+///
+/// # Returns
+///
+/// - `Result<Option<Vec<CompiledBranch>>, GlobError>` - Compiled branches on fast-path hit, `None` to fall back, or syntax/limit error.
+pub(crate) fn try_compile_simple_braces(
+    pattern: &str,
+    path_aware: bool,
+) -> Result<Option<Vec<CompiledBranch>>, GlobError> {
+    let bytes: &[u8] = pattern.as_bytes();
+    let len: usize = bytes.len();
+    let mut open_idx: usize = usize::MAX;
+    let mut close_idx: usize = usize::MAX;
+    let mut i: usize = 0;
+    while i < len {
+        let b: u8 = unsafe { *bytes.get_unchecked(i) };
+        if (b == BYTE_BACKSLASH || b == BYTE_OPEN_BRACKET) || b == BYTE_CLOSE_BRACKET {
+            return Ok(None);
+        }
+        if b == BYTE_OPEN_BRACE {
+            if open_idx != usize::MAX {
+                return Ok(None);
+            }
+            open_idx = i;
+        } else if b == BYTE_CLOSE_BRACE {
+            if open_idx == usize::MAX || close_idx != usize::MAX {
+                return Ok(None);
+            }
+            close_idx = i;
+        }
+        i += 1;
+    }
+    if open_idx == usize::MAX || close_idx == usize::MAX {
+        return Ok(None);
+    }
+    let prefix: &[u8] = unsafe { bytes.get_unchecked(..open_idx) };
+    let suffix: &[u8] = unsafe { bytes.get_unchecked(close_idx + 1..) };
+    let fixed_len: usize = prefix.len() + suffix.len();
+    let mut alt_count: usize = 1;
+    let mut max_alt_len: usize = 0;
+    let mut cur_start: usize = open_idx + 1;
+    let mut pos: usize = cur_start;
+    while pos < close_idx {
+        if unsafe { *bytes.get_unchecked(pos) } == BYTE_COMMA {
+            let alt_len: usize = pos - cur_start;
+            if alt_len > max_alt_len {
+                max_alt_len = alt_len;
+            }
+            alt_count += 1;
+            cur_start = pos + 1;
+        }
+        pos += 1;
+    }
+    let last_alt_len: usize = close_idx - cur_start;
+    if last_alt_len > max_alt_len {
+        max_alt_len = last_alt_len;
+    }
+    if alt_count > MAX_BRACE_BRANCHES {
+        return Err(GlobError::ExpansionLimitExceeded);
+    }
+    if fixed_len + max_alt_len > 256 {
+        return Ok(None);
+    }
+    let mut stack: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+    let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+    unsafe {
+        copy_nonoverlapping(prefix.as_ptr(), base, prefix.len());
+    }
+    let mut branches: Vec<CompiledBranch> = Vec::with_capacity(alt_count);
+    let mut alt_start: usize = open_idx + 1;
+    let mut scan: usize = alt_start;
+    loop {
+        if scan == close_idx || unsafe { *bytes.get_unchecked(scan) } == BYTE_COMMA {
+            let alt_len: usize = scan - alt_start;
+            let total_len: usize = fixed_len + alt_len;
+            let branch: CompiledBranch = unsafe {
+                copy_nonoverlapping(
+                    bytes.as_ptr().add(alt_start),
+                    base.add(prefix.len()),
+                    alt_len,
+                );
+                copy_nonoverlapping(
+                    suffix.as_ptr(),
+                    base.add(prefix.len() + alt_len),
+                    suffix.len(),
+                );
+                let raw: &str = from_utf8_unchecked(from_raw_parts(base.cast_const(), total_len));
+                if let Some(simple) = try_compile_simple_branch(raw, path_aware) {
+                    simple
+                } else {
+                    compile_branch(raw, path_aware)?
+                }
+            };
+            branches.push(branch);
+            if scan == close_idx {
+                break;
+            }
+            alt_start = scan + 1;
+        }
+        scan += 1;
+    }
+    Ok(Some(branches))
+}
+
 /// Expands top-level and nested `{a,b}` brace alternations into concrete branch strings.
 ///
 /// # Arguments

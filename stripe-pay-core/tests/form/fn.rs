@@ -1524,3 +1524,93 @@ fn test_encode_create_pi_direct_and_into_capacity_r87() {
     FormParams::encode_confirm_payment_intent_into("pi_1", "pm_1", None, &mut confirm_reused);
     assert_eq!(confirm_fresh, confirm_reused);
 }
+
+#[test]
+fn test_direct_form_encoders_and_card_brand_packed_r93() {
+    let neg_money: Money = Money::from_minor(-42, Currency::Usd);
+    let tiny_money: Money = Money::from_minor(5, Currency::Jpy);
+    assert_eq!(
+        FormParams::encode_create_payment_intent(
+            neg_money,
+            Some(String::from("cus_0123456789abcdef"))
+        ),
+        "amount=-42&currency=USD&customer=cus_0123456789abcdef"
+    );
+    assert_eq!(
+        FormParams::encode_create_payment_intent(
+            tiny_money,
+            Some(String::from("cus/dirty?0123456789abcdef"))
+        ),
+        "amount=5&currency=JPY&customer=cus%2Fdirty%3F0123456789abcdef"
+    );
+    assert_eq!(
+        FormParams::encode_create_payment_intent(
+            tiny_money,
+            Some(String::from("cus 0123456789abcdef0123"))
+        ),
+        "amount=5&currency=JPY&customer=cus+0123456789abcdef0123"
+    );
+    assert_eq!(
+        FormParams::encode_create_payment_intent(
+            tiny_money,
+            Some(String::from("cus_0123456789ab")),
+        ),
+        "amount=5&currency=JPY&customer=cus_0123456789ab"
+    );
+    assert_eq!(
+        FormParams::encode_create_payment_intent(tiny_money, Some(String::from("a/b"))),
+        "amount=5&currency=JPY&customer=a%2Fb"
+    );
+    assert_eq!(
+        FormParams::encode_create_refund(
+            "ch_0123456789abcdef01234567",
+            Some(Money::from_minor(12345, Currency::Usd)),
+            RefundReason::Duplicate,
+        ),
+        "amount=12345&charge=ch_0123456789abcdef01234567&reason=duplicate"
+    );
+    assert_eq!(
+        FormParams::encode_create_refund("ch/bad?1", None, RefundReason::Fraudulent),
+        "charge=ch%2Fbad%3F1&reason=fraudulent"
+    );
+    assert_eq!(
+        FormParams::encode_confirm_payment_intent(
+            "pi_0123456789abcdef0123",
+            "pm_0123456789abcdef0123",
+            None,
+        ),
+        "confirm=true&payment_intent=pi_0123456789abcdef0123&payment_method=pm_0123456789abcdef0123"
+    );
+    assert_eq!(
+        FormParams::encode_confirm_payment_intent("pi/bad", "pm_ok", None),
+        "confirm=true&payment_intent=pi%2Fbad&payment_method=pm_ok"
+    );
+    assert_eq!(
+        FormParams::encode_confirm_payment_intent("pi_ok", "pm/bad", None),
+        "confirm=true&payment_intent=pi_ok&payment_method=pm%2Fbad"
+    );
+    let long_url: String = format!("https://example.com/{}", "a".repeat(220));
+    let slow_confirm: String =
+        FormParams::encode_confirm_payment_intent("pi_ok", "pm_ok", Some(&long_url));
+    assert!(slow_confirm.contains("return_url=https%3A%2F%2Fexample.com%2F"));
+    let brand_cases: [(&str, CardBrand); 15] = [
+        ("jcb", CardBrand::Jcb),
+        ("jcx", CardBrand::Other),
+        ("visa", CardBrand::Visa),
+        ("amex", CardBrand::Amex),
+        ("xxxx", CardBrand::Other),
+        ("diners", CardBrand::Diners),
+        ("dinexx", CardBrand::Other),
+        ("xxxxxx", CardBrand::Other),
+        ("discover", CardBrand::Discover),
+        ("unionpay", CardBrand::Unionpay),
+        ("xxxxxxxx", CardBrand::Other),
+        ("mastercard", CardBrand::Mastercard),
+        ("mastercxxd", CardBrand::Other),
+        ("mastercaxx", CardBrand::Other),
+        ("unknown", CardBrand::Other),
+    ];
+    for (raw, expected) in brand_cases {
+        assert_eq!(raw.parse::<CardBrand>().unwrap(), expected);
+    }
+}

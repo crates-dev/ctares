@@ -964,3 +964,31 @@ fn test_decode_non64_ascii_contig_and_c2_neon_all_lengths_and_errors_r90() {
         }
     }
 }
+
+#[test]
+fn test_decode_non64_c2_and_general_32b_tail_and_errors_r93() {
+    let cs_c2: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_AA";
+    let cs_gen: &str = "AZBYabcdefghijklmnopqrstuvwxyz0123456789CDEFGHIJKLMNOPQRSTUVWX-_AA";
+    let mut enc: String = String::new();
+    let mut dec: String = String::new();
+    for cs in [cs_c2, cs_gen] {
+        for len in [8usize, 12, 16, 24, 32, 40, 56] {
+            let payload: String = (0..len)
+                .map(|i: usize| (b'!' + ((i % 90) as u8)) as char)
+                .collect();
+            Encode::execute_into(cs, &payload, &mut enc).unwrap();
+            Decode::execute_into(cs, &enc, &mut dec).unwrap();
+            assert_eq!(dec, payload);
+        }
+        for bad_len in [8usize, 12, 24, 40] {
+            let payload: String = "A".repeat(bad_len);
+            Encode::execute_into(cs, &payload, &mut enc).unwrap();
+            let mut bad_bytes: Vec<u8> = enc.as_bytes().to_vec();
+            let tail_pos: usize = bad_bytes.len() - 4;
+            bad_bytes[tail_pos] = b'~';
+            let bad_str: String = String::from_utf8(bad_bytes).unwrap();
+            let _: Result<(), DecodeError> = Decode::execute_into(cs, &bad_str, &mut dec);
+            assert_ne!(dec, payload);
+        }
+    }
+}

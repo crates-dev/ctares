@@ -13,10 +13,18 @@ pub(crate) const DAYS_BEFORE_MARCH_MONTH: [u16; 12] =
 /// Maximum days since `1970-01-01` for the fast `1970..=2099` Gregorian path (`2099-12-31`).
 pub(crate) const FAST_MAX_DAYS_2099: i64 = 47_481;
 
-/// Precomputed two-digit ASCII lookup table for `00..=99`.
-pub(crate) const DIGIT_PAIRS: &[u8; 200] = b"\
-0001020304050607080910111213141516171819\
-2021222324252627282930313233343536373839\
-4041424344454647484950515253545556575859\
-6061626364656667686970717273747576777879\
-8081828384858687888990919293949596979899";
+/// Maximum Unix timestamp in seconds for the fast `1970..=2099` Gregorian path (`2099-12-31T23:59:59Z`).
+pub(crate) const FAST_MAX_SECS_2099: u64 = 4_102_444_799;
+
+/// Precomputed two-digit little-endian packed ASCII `u16` lookup table for `00..=99`.
+pub(crate) const DIGIT_PAIRS_U16: [u16; 100] = {
+    let mut table: [u16; 100] = [0u16; 100];
+    let mut i: usize = 0;
+    while i < 100 {
+        let hi: u8 = b'0' + (i / 10) as u8;
+        let lo: u8 = b'0' + (i % 10) as u8;
+        table[i] = u16::from_le_bytes([hi, lo]);
+        i += 1;
+    }
+    table
+};

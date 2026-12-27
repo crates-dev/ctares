@@ -1792,7 +1792,7 @@ impl Utf8Chunker {
         let mut written: usize = 0;
         let mut pos: usize = 0;
         let stride4: usize = max_chars.saturating_mul(4);
-        if max_chars < 16 && len >= 64 && Self::is_all_ascii_simd(bytes) {
+        if max_chars <= 64 && len >= 64 && Self::is_all_ascii_simd(bytes) {
             let step2: usize = max_chars * 2;
             let step3: usize = max_chars * 3;
             while pos + stride4 <= len {
@@ -1822,7 +1822,7 @@ impl Utf8Chunker {
             }
             return;
         }
-        if max_chars >= 16 && stride4 <= len {
+        if max_chars > 64 && stride4 <= len {
             let step2: usize = max_chars * 2;
             let step3: usize = max_chars * 3;
             while pos + stride4 <= len {

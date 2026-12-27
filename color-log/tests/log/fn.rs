@@ -1081,3 +1081,43 @@ fn test_short_fixed_width_and_single_line_fused_neon_r87() {
         assert_eq!(reused.lines().count(), 2);
     }
 }
+
+#[test]
+fn test_common_log_lines_fixed_width_1_to_7_bytes_r93() {
+    for width in 1..=7usize {
+        let base: String = "k".repeat(width);
+        let alt_len: String = "x".repeat(width + 1);
+        let mut cr_line: String = "r".repeat(width - 1);
+        cr_line.push('\r');
+        let five: Vec<&str> = vec![base.as_str(); 5];
+        let mut fresh: String = String::new();
+        FileLogger::common_log_lines_fixed_width_into(&five, &mut fresh);
+        let mut expected: String = String::new();
+        FileLogger::common_log_lines_into(&five, &mut expected);
+        assert_eq!(fresh.len(), expected.len());
+        assert_eq!(fresh.lines().count(), 5);
+        let mut reused: String = String::with_capacity(512);
+        FileLogger::common_log_lines_fixed_width_into(&five, &mut reused);
+        assert_eq!(reused.len(), expected.len());
+        for bad_idx in 0..4usize {
+            let mut bad_len: Vec<&str> = vec![base.as_str(); 4];
+            bad_len[bad_idx] = alt_len.as_str();
+            FileLogger::common_log_lines_fixed_width_into(&bad_len, &mut reused);
+            assert_eq!(reused.lines().count(), 4);
+            let mut bad_cr: Vec<&str> = vec![base.as_str(); 4];
+            bad_cr[bad_idx] = cr_line.as_str();
+            FileLogger::common_log_lines_fixed_width_into(&bad_cr, &mut reused);
+            assert_eq!(reused.lines().count(), 4);
+        }
+        let tail_bad_len: Vec<&str> = vec![base.as_str(), alt_len.as_str()];
+        FileLogger::common_log_lines_fixed_width_into(&tail_bad_len, &mut reused);
+        assert_eq!(reused.lines().count(), 2);
+        let tail_bad_cr: Vec<&str> = vec![base.as_str(), cr_line.as_str()];
+        FileLogger::common_log_lines_fixed_width_into(&tail_bad_cr, &mut reused);
+        assert_eq!(reused.lines().count(), 2);
+    }
+    let empty_lines: [&str; 2] = ["", ""];
+    let mut empty_out: String = String::new();
+    FileLogger::common_log_lines_fixed_width_into(&empty_lines, &mut empty_out);
+    assert_eq!(empty_out.lines().count(), 2);
+}

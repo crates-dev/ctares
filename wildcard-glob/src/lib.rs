@@ -47,7 +47,7 @@ use std::{
     fmt,
     hash::{BuildHasher, Hasher},
     mem::MaybeUninit,
-    ptr::read_unaligned,
+    ptr::{copy_nonoverlapping, read_unaligned},
     slice::from_raw_parts,
     str::{FromStr, from_utf8, from_utf8_unchecked},
 };

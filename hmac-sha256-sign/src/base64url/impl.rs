@@ -60,9 +60,17 @@ impl Base64Url {
     ///
     /// - `Option<Vec<u8>>` - Decoded bytes or `None` on invalid UTF-8 or Base64URL input.
     #[inline]
-    pub fn decode_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
-        let mut out: Vec<u8> = Vec::new();
-        if Self::decode_into(bytes, &mut out) {
+    pub fn decode_bytes(mut bytes: &[u8]) -> Option<Vec<u8>> {
+        while let Some((&b'=', rest)) = bytes.split_last() {
+            bytes = rest;
+        }
+        let rem: usize = bytes.len() & 3;
+        if rem == 1 {
+            return None;
+        }
+        let out_len: usize = (bytes.len() >> 2) * 3 + if rem == 0 { 0 } else { rem - 1 };
+        let mut out: Vec<u8> = Vec::with_capacity(out_len);
+        if Self::decode_stripped_into(bytes, out_len, &mut out) {
             Some(out)
         } else {
             None
@@ -88,10 +96,28 @@ impl Base64Url {
         if rem == 1 {
             return false;
         }
-        let full_groups: usize = bytes.len() >> 2;
-        let out_len: usize = full_groups * 3 + if rem == 0 { 0 } else { rem - 1 };
+        let out_len: usize = (bytes.len() >> 2) * 3 + if rem == 0 { 0 } else { rem - 1 };
+        if out.capacity() - out.len() < out_len {
+            out.reserve(out_len);
+        }
+        Self::decode_stripped_into(bytes, out_len, out)
+    }
+
+    /// Decodes padding-stripped Base64URL bytes directly into pre-reserved `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Padding-stripped Base64URL ASCII bytes (`len % 4 != 1`).
+    /// - `usize` - Exact decoded byte length.
+    /// - `&mut Vec<u8>` - Destination byte buffer with at least `out_len` spare capacity.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` on valid Base64URL input, `false` otherwise.
+    #[inline(always)]
+    fn decode_stripped_into(bytes: &[u8], out_len: usize, out: &mut Vec<u8>) -> bool {
+        let rem: usize = bytes.len() & 3;
         let base_len: usize = out.len();
-        out.reserve(out_len);
         let mut dst: *mut u8 = unsafe { out.as_mut_ptr().add(base_len) };
         let mut bad: u8 = 0;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

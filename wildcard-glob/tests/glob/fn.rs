@@ -2682,3 +2682,45 @@ fn test_glob_set_compile_deferred_wild_masks_and_incremental_r90() {
     assert!(inc.is_match("foo_CI_TAIL_bar"));
     assert!(!inc.is_match("nope"));
 }
+
+#[test]
+fn test_simple_braces_stack_compile_and_fallbacks_r93() {
+    let p_simple: GlobPattern = GlobPattern::compile("src/**/*.{rs,toml,md,json}").unwrap();
+    assert!(p_simple.is_match("src/a/b.rs"));
+    assert!(p_simple.is_match("src/sub/Cargo.toml"));
+    assert!(p_simple.is_match("src/docs/readme.md"));
+    assert!(p_simple.is_match("src/sub/pkg.json"));
+    assert!(!p_simple.is_match("src/sub/main.py"));
+    let p_flat: GlobPattern = GlobPattern::compile_flat("src/*.{rs,toml}").unwrap();
+    assert!(p_flat.is_match("src/Cargo.toml"));
+    let p_complex_alt: GlobPattern = GlobPattern::compile("{a?b*c*d,z}").unwrap();
+    assert!(p_complex_alt.is_match("axb12c34d"));
+    assert!(p_complex_alt.is_match("z"));
+    let p_esc: GlobPattern = GlobPattern::compile(r"a\{b,c\}").unwrap();
+    assert!(p_esc.is_match("a{b,c}"));
+    let p_cls: GlobPattern = GlobPattern::compile("[a-z]{1,2}").unwrap();
+    assert!(p_cls.is_match("k1"));
+    let p_rbracket: GlobPattern = GlobPattern::compile("a]b{c,d}").unwrap();
+    assert!(p_rbracket.is_match("a]bc"));
+    let p_nested: GlobPattern = GlobPattern::compile("{a,{b,c}}").unwrap();
+    assert!(p_nested.is_match("c"));
+    let p_multi: GlobPattern = GlobPattern::compile("{a,b}{1,2}").unwrap();
+    assert!(p_multi.is_match("b2"));
+    assert!(GlobPattern::compile("a}b{c,d}").is_err());
+    assert!(GlobPattern::compile("a{b,c}}").is_err());
+    assert!(GlobPattern::compile("a{b,c").is_err());
+    let long_pat: String = format!("{}{{a,b}}", "x".repeat(260));
+    let p_long: GlobPattern = GlobPattern::compile(&long_pat).unwrap();
+    assert!(p_long.is_match(&format!("{}b", "x".repeat(260))));
+    let many_alts: String = format!(
+        "{{{}}}",
+        (0..260usize)
+            .map(|i: usize| i.to_string())
+            .collect::<Vec<String>>()
+            .join(",")
+    );
+    assert_eq!(
+        GlobPattern::compile(&many_alts).unwrap_err(),
+        GlobError::ExpansionLimitExceeded
+    );
+}
