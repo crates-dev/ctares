@@ -1,5 +1,19 @@
 use super::*;
 
+/// Records a failure if a closed-state `CircuitBreaker::call` closure unwinds before completion.
+impl Drop for ClosedCallGuard<'_> {
+    /// Delegates unwind recording to the closed-state generation-checked failure path.
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        let Self {
+            breaker,
+            closed_word,
+        } = self;
+        breaker.record_failure_for_closed(*closed_word);
+    }
+}
+
 /// Lock-free state machine, sliding-window recording, and RAII call execution for `CircuitBreaker`.
 impl CircuitBreaker {
     /// Creates a new `CircuitBreaker` after validating `config`.
@@ -863,6 +877,44 @@ impl CircuitBreaker {
     where
         F: FnOnce() -> Result<T, E>,
     {
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        if (current >> STATE_SHIFT) == STATE_CLOSED {
+            let guard: ClosedCallGuard<'_> = ClosedCallGuard {
+                breaker: self,
+                closed_word: current,
+            };
+            return match operation() {
+                Ok(value) => {
+                    mem::forget(guard);
+                    self.record_success_for_closed(current);
+                    Ok(value)
+                }
+                Err(err) => {
+                    mem::forget(guard);
+                    self.record_failure_for_closed(current);
+                    Err(CallError::Inner(err))
+                }
+            };
+        }
+        self.call_non_closed(operation)
+    }
+
+    /// Cold non-closed execution path for `CircuitBreaker::call` handling `Open` rejection and `HalfOpen` probes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `F` - Fallible operation closure returning `Result<T, E>`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<T, CallError<E>>` - Operation result or `CallError::Rejected` / `CallError::Inner`.
+    #[cold]
+    #[inline(never)]
+    fn call_non_closed<T, E, F>(&self, operation: F) -> Result<T, CallError<E>>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
         let guard: CircuitGuard<'_> = match self.acquire_guard() {
             Ok(g) => g,
             Err(rejected) => {
@@ -882,6 +934,81 @@ impl CircuitBreaker {
                 Err(CallError::Inner(err))
             }
         }
+    }
+
+    /// Cold fallback for closed-state `call` success recording when outside the epoch-0 window or after state change.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Generation observed when the call was admitted.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn record_success_for_closed_slow(&self, generation: u32) {
+        self.record_success_internal(Some(generation), self.get_clock().now_ns());
+    }
+
+    /// Records a successful outcome for a call admitted in `STATE_CLOSED` with packed word `closed_word`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Packed `STATE_CLOSED` state word observed on call entry.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn record_success_for_closed(&self, closed_word: u64) {
+        let generation: u32 = ((closed_word >> GEN_SHIFT) & GEN_MASK) as u32;
+        #[cfg(target_arch = "aarch64")]
+        {
+            if self.get_state_word().load(Ordering::Relaxed) == closed_word
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+            {
+                self.get_window()
+                    .record_success_epoch0_and_clear_consec(generation);
+                return;
+            }
+            self.record_success_for_closed_slow(generation);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.record_success_internal(Some(generation), self.get_clock().now_ns());
+    }
+
+    /// Cold fallback for closed-state `call` failure recording when outside the zero-trip epoch-0 window.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Generation observed when the call was admitted.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn record_failure_for_closed_slow(&self, generation: u32) {
+        self.record_failure_internal(Some(generation), self.get_clock().now_ns());
+    }
+
+    /// Records a failed outcome for a call admitted in `STATE_CLOSED` with packed word `closed_word`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Packed `STATE_CLOSED` state word observed on call entry.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn record_failure_for_closed(&self, closed_word: u64) {
+        let generation: u32 = ((closed_word >> GEN_SHIFT) & GEN_MASK) as u32;
+        #[cfg(target_arch = "aarch64")]
+        {
+            if self.get_state_word().load(Ordering::Relaxed) == closed_word
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+                && self.get_window().record_failure_single_epoch0_no_trip(
+                    generation,
+                    self.get_fast_no_trip_limit(),
+                    self.get_fast_no_trip_lane_threshold(),
+                )
+            {
+                return;
+            }
+            self.record_failure_for_closed_slow(generation);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.record_failure_internal(Some(generation), self.get_clock().now_ns());
     }
 
     /// Executes an async `operation` protected by the circuit breaker, automatically recording its outcome.
@@ -1020,6 +1147,14 @@ impl CircuitBreaker {
         self.record_success_internal(Some(decision.get_generation()), now_ns);
     }
 
+    /// Cold fallback for [`CircuitBreaker::record_failure`] when outside the zero-trip epoch-0 window.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn record_failure_live_slow(&self) {
+        self.record_failure_at_ns(self.get_clock().now_ns());
+    }
+
     /// Records a failed call outcome using the embedded monotonic clock.
     ///
     /// # Arguments
@@ -1027,6 +1162,24 @@ impl CircuitBreaker {
     /// - `&Self` - The circuit breaker.
     #[inline(always)]
     pub fn record_failure(&self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+            if (current >> STATE_SHIFT) == STATE_CLOSED
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+            {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                if self.get_window().record_failure_single_epoch0_no_trip(
+                    generation,
+                    self.get_fast_no_trip_limit(),
+                    self.get_fast_no_trip_lane_threshold(),
+                ) {
+                    return;
+                }
+            }
+            self.record_failure_live_slow();
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         self.record_failure_at_ns(self.get_clock().now_ns());
     }
 
@@ -1073,10 +1226,10 @@ impl CircuitBreaker {
             }
             if (current >> STATE_SHIFT) == STATE_CLOSED
                 && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
-                && self.get_window().record_failure_batch_epoch0_no_trip(
+                && self.get_window().record_failure_single_epoch0_no_trip(
                     generation,
-                    1,
                     self.get_fast_no_trip_limit(),
+                    self.get_fast_no_trip_lane_threshold(),
                 )
             {
                 return;
@@ -1102,6 +1255,18 @@ impl CircuitBreaker {
         self.record_failure_internal(Some(decision.get_generation()), now_ns);
     }
 
+    /// Cold fallback for [`CircuitBreaker::record_success_batch`] when outside the epoch-0 closed window.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Number of successful calls to record.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn record_success_batch_live_slow(&self, count: u64) {
+        self.record_success_batch_at_ns(count, self.get_clock().now_ns());
+    }
+
     /// Records `count` successful call outcomes using the embedded monotonic clock in one window update.
     ///
     /// # Arguments
@@ -1111,17 +1276,21 @@ impl CircuitBreaker {
     #[inline(always)]
     pub fn record_success_batch(&self, count: u64) {
         #[cfg(target_arch = "aarch64")]
-        if count != 0 {
-            let current: u64 = self.get_state_word().load(Ordering::Relaxed);
-            if (current >> STATE_SHIFT) == STATE_CLOSED
-                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
-            {
-                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-                self.get_window()
-                    .record_success_batch_epoch0_and_clear_consec(generation, count);
-                return;
+        {
+            if count != 0 {
+                let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+                if (current >> STATE_SHIFT) == STATE_CLOSED
+                    && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+                {
+                    let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                    self.get_window()
+                        .record_success_batch_epoch0_and_clear_consec(generation, count);
+                    return;
+                }
             }
+            self.record_success_batch_live_slow(count);
         }
+        #[cfg(not(target_arch = "aarch64"))]
         self.record_success_batch_at_ns(count, self.get_clock().now_ns());
     }
 

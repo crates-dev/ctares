@@ -1484,9 +1484,9 @@ impl SharedQueue {
             return peer.steal_peer_batch(batch);
         }
         let others: usize = len - 1;
-        let r1: usize = (next_steal_rand(rng) as usize) % others;
+        let r1: usize = (((next_steal_rand(rng) as u128) * (others as u128)) >> 64) as usize;
         let p1: usize = if r1 >= worker_idx { r1 + 1 } else { r1 };
-        let r2: usize = (next_steal_rand(rng) as usize) % others;
+        let r2: usize = (((next_steal_rand(rng) as u128) * (others as u128)) >> 64) as usize;
         let p2: usize = if r2 >= worker_idx { r2 + 1 } else { r2 };
         let s1: &WorkerSlot = unsafe { slots.get_unchecked(p1) };
         let s2: &WorkerSlot = unsafe { slots.get_unchecked(p2) };
@@ -1967,6 +1967,14 @@ impl SharedQueue {
         let mut cursor: usize = 0;
         while cursor < count {
             let rem: usize = count - cursor;
+            if rem < 8 {
+                let mut idx: usize = 0;
+                while idx < rem {
+                    self.push_batch_task(tid, idx & 3, InlineTask::new_raw(make_job(cursor + idx)));
+                    idx += 1;
+                }
+                break;
+            }
             let wave: usize = rem.min(PRODUCER_BATCH_DEFAULT_CHUNK * 4);
             let quads: usize = wave >> 2;
             let tail: usize = wave & 3;
@@ -2014,26 +2022,10 @@ impl SharedQueue {
                 b2.set_len(cap2);
                 b3.set_len(quads);
             }
-            if quads >= 2 {
-                self.push_batch_task(tid, 0, InlineTask::new_chunk(b0));
-                self.push_batch_task(tid, 1, InlineTask::new_chunk(b1));
-                self.push_batch_task(tid, 2, InlineTask::new_chunk(b2));
-                self.push_batch_task(tid, 3, InlineTask::new_chunk(b3));
-            } else {
-                for (idx, mut bucket) in [b0, b1, b2, b3].into_iter().enumerate() {
-                    let b_len: usize = bucket.len();
-                    if b_len == 1 {
-                        let single: F = unsafe {
-                            let item: F = ptr::read(bucket.as_ptr());
-                            bucket.set_len(0);
-                            item
-                        };
-                        self.push_batch_task(tid, idx, InlineTask::new_raw(single));
-                    } else {
-                        self.push_batch_task(tid, idx, InlineTask::new_chunk(bucket));
-                    }
-                }
-            }
+            self.push_batch_task(tid, 0, InlineTask::new_chunk(b0));
+            self.push_batch_task(tid, 1, InlineTask::new_chunk(b1));
+            self.push_batch_task(tid, 2, InlineTask::new_chunk(b2));
+            self.push_batch_task(tid, 3, InlineTask::new_chunk(b3));
             cursor += wave;
         }
         count
@@ -2100,12 +2092,31 @@ impl SharedQueue {
     where
         F: Fn(usize),
     {
+        let stride2: usize = stride * 2;
+        let stride3: usize = stride * 3;
+        let stride4: usize = stride * 4;
         let mut i: usize = start;
         loop {
             let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-                let mut cur: usize = i;
+                let start_cur: usize = i;
+                let mut guard: ResumeIndexGuard<'_> = ResumeIndexGuard {
+                    out: &mut i,
+                    cur: start_cur,
+                };
+                let mut cur: usize = start_cur;
+                while cur + stride3 < count {
+                    guard.cur = cur + stride;
+                    f(cur);
+                    guard.cur = cur + stride2;
+                    f(cur + stride);
+                    guard.cur = cur + stride3;
+                    f(cur + stride2);
+                    guard.cur = cur + stride4;
+                    f(cur + stride3);
+                    cur += stride4;
+                }
                 while cur < count {
-                    i = cur + stride;
+                    guard.cur = cur + stride;
                     f(cur);
                     cur += stride;
                 }

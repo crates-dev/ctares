@@ -419,37 +419,44 @@ impl FixedWindowCell {
                 let (ahead_diff, used0): (u64, u64) =
                     Self::resolve_window_at(config, current, cur_win_low);
                 if ahead_diff == 0 {
-                    let mut sim_used: u64 = used0;
+                    let allow_n: usize = (limit.saturating_sub(used0) as usize).min(len);
+                    let sim_used: u64 = used0 + (allow_n as u64);
+                    let win_end_ns: u64 = win_start_ns.wrapping_add(window_ns);
                     let mut prev_ts: u64 = first_ts;
                     let mut monotonic: bool = true;
                     let dst: *mut RateLimitDecision = out.as_mut_ptr();
+                    let mut rem_quota: u64 = limit - used0;
                     let mut i: usize = 0;
-                    while i < len {
+                    while i < allow_n {
                         let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
                         if ts < prev_ts || ts > last_ts {
                             monotonic = false;
                             break;
                         }
                         prev_ts = ts;
-                        let rem_ns: u64 = window_ns - (ts - win_start_ns);
-                        if sim_used < limit {
-                            sim_used += 1;
-                            unsafe {
-                                dst.add(i).write(RateLimitDecision::new(
-                                    true,
-                                    limit - sim_used,
-                                    rem_ns,
-                                    0,
-                                    limit,
-                                ));
+                        rem_quota -= 1;
+                        let rem_ns: u64 = win_end_ns.wrapping_sub(ts);
+                        unsafe {
+                            dst.add(i)
+                                .write(RateLimitDecision::new(true, rem_quota, rem_ns, 0, limit));
+                        }
+                        i += 1;
+                    }
+                    if monotonic {
+                        while i < len {
+                            let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                            if ts < prev_ts || ts > last_ts {
+                                monotonic = false;
+                                break;
                             }
-                        } else {
+                            prev_ts = ts;
+                            let rem_ns: u64 = win_end_ns.wrapping_sub(ts);
                             unsafe {
                                 dst.add(i)
                                     .write(RateLimitDecision::new(false, 0, rem_ns, rem_ns, limit));
                             }
+                            i += 1;
                         }
-                        i += 1;
                     }
                     let next_packed: u64 = (cur_win_low << count_bits) | sim_used;
                     if monotonic

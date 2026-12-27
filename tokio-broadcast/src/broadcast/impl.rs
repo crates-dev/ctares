@@ -56,6 +56,17 @@ impl<T: BroadcastTrait> Drop for BiasedOwnerGuard<'_, T> {
     }
 }
 
+/// Commits the updated ring tail and releases biased ownership when [`BiasedOwnerTailGuard`] leaves scope.
+impl<T: BroadcastTrait> Drop for BiasedOwnerTailGuard<'_, T> {
+    /// Stores `pos` into `inner.tail` and exits the biased owner Dekker section.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { inner, pos } = self;
+        inner.tail.store(*pos, Ordering::Relaxed);
+        inner.exit_biased_owner();
+    }
+}
+
 /// Stack staging helpers for [`StackChunk`].
 impl<T> StackChunk<T> {
     /// Creates an empty stack staging chunk with zero heap allocation.
@@ -1311,6 +1322,82 @@ impl<T: BroadcastTrait> Broadcast<T> {
         inner.tail.store(pos + len as u64, Ordering::Relaxed);
     }
 
+    /// Broadcasts a burst run `(d0, d1, ...)` from `iter` directly into ring slots under one biased owner guard.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - First payload in the burst run.
+    /// - `T` - Second payload in the burst run.
+    /// - `&mut I` - Remaining iterator yielding `(K, T)` pairs.
+    /// - `u64` - Hoisted calling thread token from `current_thread_token()`.
+    /// - `F` - Predicate returning `true` while consecutive keys match the burst run key.
+    ///
+    /// # Returns
+    ///
+    /// - `DirectBurstResult<K, T>` - `Ok((sent, pending))` when handled directly under biased ownership, or `Err((d0, d1))` to fall back to chunk staging.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_send_burst_direct<K, I, F>(
+        &self,
+        d0: T,
+        d1: T,
+        iter: &mut I,
+        tid: u64,
+        mut matches_key: F,
+    ) -> DirectBurstResult<K, T>
+    where
+        I: Iterator<Item = (K, T)>,
+        F: FnMut(&K) -> bool,
+    {
+        if mem::needs_drop::<T>() {
+            return Err((d0, d1));
+        }
+        let inner: &BroadcastInner<T> = self.get_inner();
+        let owner: u64 = inner.owner_tid.load(Ordering::Relaxed);
+        if owner != tid {
+            return Err((d0, d1));
+        }
+        let flags: u32 = inner.enter_biased_owner();
+        if (flags & FAST_BLOCK_MASK) != 0 {
+            inner.exit_biased_owner();
+            return Err((d0, d1));
+        }
+        let mask: usize = inner.mask;
+        let slots_ptr: *mut MaybeUninit<T> =
+            inner.slots.as_ptr().cast::<MaybeUninit<T>>().cast_mut();
+        let mut guard: BiasedOwnerTailGuard<'_, T> = BiasedOwnerTailGuard {
+            inner,
+            pos: inner.tail.load(Ordering::Relaxed),
+        };
+        unsafe {
+            slots_ptr
+                .add((guard.pos as usize) & mask)
+                .write(MaybeUninit::new(d0));
+            guard.pos += 1;
+            slots_ptr
+                .add((guard.pos as usize) & mask)
+                .write(MaybeUninit::new(d1));
+            guard.pos += 1;
+        }
+        let mut sent: usize = 2;
+        let mut pending: Option<(K, T)> = None;
+        for (rk, rd) in iter.by_ref() {
+            if !matches_key(&rk) {
+                pending = Some((rk, rd));
+                break;
+            }
+            unsafe {
+                slots_ptr
+                    .add((guard.pos as usize) & mask)
+                    .write(MaybeUninit::new(rd));
+            }
+            guard.pos += 1;
+            sent += 1;
+        }
+        drop(guard);
+        Ok((sent, pending))
+    }
+
     /// Broadcasts all items in `items` to active receivers, amortizing ring locking across chunks.
     ///
     /// Stages items in a zero-allocation stack chunk outside the lock to preserve full panic and
@@ -1333,6 +1420,41 @@ impl<T: BroadcastTrait> Broadcast<T> {
             return 0;
         }
         let tid: u64 = current_thread_token();
+        if !mem::needs_drop::<T>() {
+            let mut owner: u64 = inner.owner_tid.load(Ordering::Relaxed);
+            if owner == OWNER_UNCLAIMED {
+                inner.claim_or_revoke_owner(owner, tid);
+                owner = inner.owner_tid.load(Ordering::Relaxed);
+            }
+            if owner == tid {
+                let flags: u32 = inner.enter_biased_owner();
+                if (flags & FAST_BLOCK_MASK) == 0 {
+                    let mask: usize = inner.mask;
+                    let slots_ptr: *mut MaybeUninit<T> =
+                        inner.slots.as_ptr().cast::<MaybeUninit<T>>().cast_mut();
+                    let mut guard: BiasedOwnerTailGuard<'_, T> = BiasedOwnerTailGuard {
+                        inner,
+                        pos: inner.tail.load(Ordering::Relaxed),
+                    };
+                    let mut delivered: usize = 0;
+                    for item in items {
+                        if inner.rx_count.load(Ordering::Relaxed) == 0 {
+                            break;
+                        }
+                        unsafe {
+                            slots_ptr
+                                .add((guard.pos as usize) & mask)
+                                .write(MaybeUninit::new(item));
+                        }
+                        guard.pos += 1;
+                        delivered += 1;
+                    }
+                    drop(guard);
+                    return delivered;
+                }
+                inner.exit_biased_owner();
+            }
+        }
         let mut delivered: usize = 0;
         let mut chunk: StackChunk<T> = StackChunk::new();
         if !mem::needs_drop::<T>() {

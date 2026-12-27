@@ -9,6 +9,7 @@ use atomic_circuit_breaker::*;
 use std::{
     future::Future,
     hint::black_box,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     sync::{
         Arc, Barrier,

@@ -185,8 +185,34 @@ impl SystemClock {
     /// # Returns
     ///
     /// - `(u64, u64, u64)` - Tuple containing year, month and day.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn compute_date(days_since_epoch: u64) -> (u64, u64, u64) {
+        if days_since_epoch <= FAST_2100_MAX_DAYS {
+            let d: u32 = (days_since_epoch as u32) + EPOCH_1968_OFFSET;
+            let n2: u32 = (d << 2) | 3;
+            let y: u32 = ((EAF_YEAR_OF_CENTURY_MUL * u64::from(n2)) >> 32) as u32;
+            let doy: u32 = d - ((DAYS_PER_4_YEARS_PLUS_1 * y) >> 2);
+            let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
+            let year: u64 = u64::from(FAST_1968_BASE_YEAR + y + u32::from(md >> 12));
+            let month: u64 = u64::from((md >> 8) & 0x0F);
+            let day: u64 = u64::from(md & 0xFF);
+            return (year, month, day);
+        }
+        Self::compute_date_extended(days_since_epoch)
+    }
+
+    /// Extended civil-date conversion for `days_since_epoch > FAST_2100_MAX_DAYS`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Number of days since Unix epoch (`> 47_540`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64, u64)` - Tuple containing year, month and day.
+    #[cold]
+    #[inline(never)]
+    fn compute_date_extended(days_since_epoch: u64) -> (u64, u64, u64) {
         if days_since_epoch <= EAF_FAST_MAX_DAYS {
             let z: u64 = days_since_epoch + HINNANT_EPOCH_OFFSET;
             let n1: u64 = (z << 2) + 3;
@@ -195,14 +221,11 @@ impl SystemClock {
             let n2: u32 = (day_of_century << 2) + 3;
             let year_of_century: u32 = ((EAF_YEAR_OF_CENTURY_MUL * u64::from(n2)) >> 32) as u32;
             let doy: u32 = day_of_century - ((DAYS_PER_4_YEARS_PLUS_1 * year_of_century) >> 2);
-            let n3: u32 = EAF_MONTH_MUL * doy + EAF_MONTH_BIAS;
-            let raw_month: u32 = n3 >> 16;
-            let day: u64 =
-                u64::from((((n3 & 0xFFFF).wrapping_mul(EAF_DAY_DIV_MUL)) >> EAF_DAY_DIV_SHIFT) + 1);
-            let is_jan_feb: u32 = u32::from(doy >= EAF_JAN_FEB_DOY_THRESHOLD);
-            let month: u64 = u64::from(raw_month - 12 * is_jan_feb);
+            let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
+            let month: u64 = u64::from((md >> 8) & 0x0F);
+            let day: u64 = u64::from(md & 0xFF);
             let year: u64 =
-                century * YEARS_PER_CENTURY + u64::from(year_of_century) + u64::from(is_jan_feb);
+                century * YEARS_PER_CENTURY + u64::from(year_of_century) + u64::from(md >> 12);
             return (year, month, day);
         }
         Self::compute_date_large(days_since_epoch)

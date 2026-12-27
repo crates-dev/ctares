@@ -498,13 +498,72 @@ impl TokenBucketCell {
     ) -> (u64, u64) {
         let token_bits: u32 = config.get_token_bits();
         let step_mask: u64 = config.get_step_mask();
-        let cur_step_low: u64 = config.div_step_ns(now_ns) & step_mask;
+        let cur_step_full: u64 = if config.get_step_ns() == 1 {
+            now_ns
+        } else {
+            config.div_step_ns(now_ns)
+        };
+        let cur_step_low: u64 = cur_step_full & step_mask;
         let atomic: &AtomicU64 = self.get_packed();
         if max_tokens == 0 {
             let state: u64 = atomic.load(Ordering::Relaxed);
             let (_, available): (u64, u64) = Self::resolve_tokens_at(config, state, cur_step_low);
             return (0, available);
         }
+        if config.get_step_tokens() == 1 {
+            let capacity: u64 = config.get_capacity();
+            let token_mask: u64 = config.get_token_mask();
+            let cur_step_shifted: u64 = cur_step_low << token_bits;
+            let current: u64 = atomic.load(Ordering::Relaxed);
+            let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
+            if step_delta >= 0 {
+                let forward_diff: u64 = (step_delta as u64) >> token_bits;
+                let stored_tokens: u64 = current & token_mask;
+                let available: u64 = stored_tokens.saturating_add(forward_diff).min(capacity);
+                if available == 0 {
+                    return (0, 0);
+                }
+                let acquired: u64 = available.min(max_tokens);
+                let remaining: u64 = available - acquired;
+                let next_packed: u64 = cur_step_shifted | remaining;
+                if atomic
+                    .compare_exchange_weak(
+                        current,
+                        next_packed,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return (acquired, remaining);
+                }
+            }
+        }
+        Self::try_acquire_batch_slow(atomic, config, cur_step_low, max_tokens)
+    }
+
+    /// Cold CAS loop for `try_acquire_batch_at_ns` handling contention, rewinds, and multi-token refill steps.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Masked current step index.
+    /// - `u64` - Positive maximum number of tokens to acquire.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Tuple of `(acquired_tokens, remaining_tokens)`.
+    #[cold]
+    #[inline(never)]
+    fn try_acquire_batch_slow(
+        atomic: &AtomicU64,
+        config: &TokenBucketConfig,
+        cur_step_low: u64,
+        max_tokens: u64,
+    ) -> (u64, u64) {
+        let token_bits: u32 = config.get_token_bits();
+        let step_mask: u64 = config.get_step_mask();
         let mut result: (u64, u64) = (0, 0);
         let _: Result<u64, u64> =
             atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
@@ -520,6 +579,135 @@ impl TokenBucketCell {
                 Some((next_step_low << token_bits) | remaining)
             });
         result
+    }
+
+    /// Evaluates `count` simultaneous unit-cost requests at `now_ns` with zero heap allocation and a single atomic CAS.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Monotonic timestamp in nanoseconds shared by all `count` requests.
+    /// - `usize` - Number of unit-cost requests to evaluate.
+    /// - `&mut Vec<RateLimitDecision>` - Reusable output buffer cleared and populated in order.
+    #[inline]
+    pub(crate) fn check_same_ts_batch_at_ns_into(
+        &self,
+        config: &TokenBucketConfig,
+        now_ns: u64,
+        count: usize,
+        out: &mut Vec<RateLimitDecision>,
+    ) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        out.reserve(count);
+        let capacity: u64 = config.get_capacity();
+        let token_bits: u32 = config.get_token_bits();
+        let step_mask: u64 = config.get_step_mask();
+        let step_ns: u64 = config.get_step_ns();
+        let (cur_step_full, base_rem_ns): (u64, u64) = if step_ns == 1 {
+            (now_ns, 1)
+        } else {
+            let q: u64 = config.div_step_ns(now_ns);
+            (q, step_ns - (now_ns - q.wrapping_mul(step_ns)))
+        };
+        let cur_step_low: u64 = cur_step_full & step_mask;
+        let atomic: &AtomicU64 = self.get_packed();
+        let count_u64: u64 = count as u64;
+        let mut ahead_steps: u64 = 0;
+        let mut available: u64 = 0;
+        let mut acquired: u64 = 0;
+        let mut committed: bool = false;
+        if config.get_step_tokens() == 1 {
+            let token_mask: u64 = config.get_token_mask();
+            let cur_step_shifted: u64 = cur_step_low << token_bits;
+            let current: u64 = atomic.load(Ordering::Relaxed);
+            let step_delta: i64 = cur_step_shifted.wrapping_sub(current & !token_mask) as i64;
+            if step_delta >= 0 {
+                let forward_diff: u64 = (step_delta as u64) >> token_bits;
+                let stored_tokens: u64 = current & token_mask;
+                let avail: u64 = stored_tokens.saturating_add(forward_diff).min(capacity);
+                let take: u64 = avail.min(count_u64);
+                let next_packed: u64 = cur_step_shifted | (avail - take);
+                if take == 0
+                    || atomic
+                        .compare_exchange_weak(
+                            current,
+                            next_packed,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    available = avail;
+                    acquired = take;
+                    committed = true;
+                }
+            }
+        }
+        if !committed {
+            let _: Result<u64, u64> =
+                atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |current: u64| {
+                    let (ahead, avail): (u64, u64) =
+                        Self::resolve_tokens_at(config, current, cur_step_low);
+                    let take: u64 = avail.min(count_u64);
+                    ahead_steps = ahead;
+                    available = avail;
+                    acquired = take;
+                    if take == 0 {
+                        return None;
+                    }
+                    let next_step_low: u64 = cur_step_low.wrapping_add(ahead) & step_mask;
+                    Some((next_step_low << token_bits) | (avail - take))
+                });
+        }
+        let admitted: usize = acquired as usize;
+        let dst: *mut RateLimitDecision = out.as_mut_ptr();
+        if admitted > 0 {
+            if config.get_step_tokens() == 1 && ahead_steps == 0 {
+                let mut rem: u64 = available;
+                let mut reset_ns: u64 =
+                    base_rem_ns.saturating_add((capacity - available).saturating_mul(step_ns));
+                let mut i: usize = 0;
+                while i < admitted {
+                    rem -= 1;
+                    unsafe {
+                        dst.add(i)
+                            .write(RateLimitDecision::new(true, rem, reset_ns, 0, capacity));
+                    }
+                    reset_ns = reset_ns.saturating_add(step_ns);
+                    i += 1;
+                }
+            } else {
+                let mut rem: u64 = available;
+                let mut i: usize = 0;
+                while i < admitted {
+                    rem -= 1;
+                    let reset_ns: u64 =
+                        Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, rem, capacity);
+                    unsafe {
+                        dst.add(i)
+                            .write(RateLimitDecision::new(true, rem, reset_ns, 0, capacity));
+                    }
+                    i += 1;
+                }
+            }
+        }
+        let denied: usize = count - admitted;
+        if denied > 0 {
+            let reset_ns: u64 =
+                Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, 0, capacity);
+            let retry_ns: u64 = Self::time_until_tokens_at(config, ahead_steps, base_rem_ns, 0, 1);
+            let denied_dec: RateLimitDecision =
+                RateLimitDecision::new(false, 0, reset_ns, retry_ns, capacity);
+            unsafe {
+                slice::from_raw_parts_mut(dst.add(admitted), denied).fill(denied_dec);
+            }
+        }
+        unsafe {
+            out.set_len(count);
+        }
     }
 
     /// Evaluates a batch of unit-cost requests at `timestamps_ns` into reusable `out`, coalescing monotonic unit-step batches into a single atomic CAS.
@@ -1575,8 +1763,8 @@ impl TokenBucketLimiter {
     #[inline]
     pub fn check_batch_into(&self, count: usize, out: &mut Vec<RateLimitDecision>) {
         let now_ns: u64 = self.get_clock().now_ns();
-        let timestamps: Vec<u64> = vec![now_ns; count];
-        self.check_batch_at_ns_into(&timestamps, out);
+        self.get_cell()
+            .check_same_ts_batch_at_ns_into(self.get_config(), now_ns, count, out);
     }
 
     /// Inspects current availability without consuming tokens.

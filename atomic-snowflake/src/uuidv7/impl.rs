@@ -1154,6 +1154,45 @@ impl UuidV7 {
                     vst1q_u8(dst.add(idx + 3).cast::<u8>(), vsliq_n_u8::<4>(d_ld, d_hd));
                     idx += 4;
                 }
+                while idx + 3 < len {
+                    let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
+                    let bb: &[u8] = inputs.get_unchecked(idx + 1).as_ref().as_bytes();
+                    let bc: &[u8] = inputs.get_unchecked(idx + 2).as_ref().as_bytes();
+                    let bd: &[u8] = inputs.get_unchecked(idx + 3).as_ref().as_bytes();
+                    let mut len_diff: usize = ba.len() ^ 32;
+                    len_diff |= bb.len() ^ 32;
+                    len_diff |= bc.len() ^ 32;
+                    len_diff |= bd.len() ^ 32;
+                    if len_diff != 0 {
+                        break;
+                    }
+                    let pa: uint8x16x2_t = vld2q_u8(ba.as_ptr());
+                    let pb: uint8x16x2_t = vld2q_u8(bb.as_ptr());
+                    let pc: uint8x16x2_t = vld2q_u8(bc.as_ptr());
+                    let pd: uint8x16x2_t = vld2q_u8(bd.as_ptr());
+                    let d_ha: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pa.0, v30));
+                    let d_la: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pa.1, v30));
+                    let d_hb: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pb.0, v30));
+                    let d_lb: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pb.1, v30));
+                    let d_hc: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pc.0, v30));
+                    let d_lc: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pc.1, v30));
+                    let d_hd: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pd.0, v30));
+                    let d_ld: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(pd.1, v30));
+                    let chk_ab: uint8x16_t = vandq_u8(vandq_u8(d_ha, d_la), vandq_u8(d_hb, d_lb));
+                    let chk_cd: uint8x16_t = vandq_u8(vandq_u8(d_hc, d_lc), vandq_u8(d_hd, d_ld));
+                    if vminvq_u8(vandq_u8(chk_ab, chk_cd)) < 0x80 {
+                        return Err(IdError::InvalidUuidFormat);
+                    }
+                    let ra: uint8x16_t = vrev64q_u8(vsliq_n_u8::<4>(d_la, d_ha));
+                    let rb: uint8x16_t = vrev64q_u8(vsliq_n_u8::<4>(d_lb, d_hb));
+                    let rc: uint8x16_t = vrev64q_u8(vsliq_n_u8::<4>(d_lc, d_hc));
+                    let rd: uint8x16_t = vrev64q_u8(vsliq_n_u8::<4>(d_ld, d_hd));
+                    vst1q_u8(dst.add(idx).cast::<u8>(), vextq_u8::<8>(ra, ra));
+                    vst1q_u8(dst.add(idx + 1).cast::<u8>(), vextq_u8::<8>(rb, rb));
+                    vst1q_u8(dst.add(idx + 2).cast::<u8>(), vextq_u8::<8>(rc, rc));
+                    vst1q_u8(dst.add(idx + 3).cast::<u8>(), vextq_u8::<8>(rd, rd));
+                    idx += 4;
+                }
                 while idx < len {
                     let tail: UuidV7 = Self::parse(inputs.get_unchecked(idx).as_ref())?;
                     dst.add(idx).write(tail);

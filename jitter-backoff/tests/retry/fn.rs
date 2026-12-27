@@ -799,6 +799,95 @@ fn test_schedule_delay_batch_modes_parity_and_swar_header_parsing() {
     let mut none_huge_b: RetrySchedule = none_huge_p.start_with_seed(45);
     let none_huge_r: RetrySchedule = none_huge_p.start_with_seed(45);
     none_huge_b.delay_batch_into(12, &mut dur_out);
+    let none_huge_b_out: Vec<Duration> = none_huge_r.take(12).collect();
+    assert_eq!(dur_out, none_huge_b_out);
+}
+
+#[test]
+fn test_wave25_ramp_15x_simd_and_http_date_cache_coverage() {
+    let mut dur_out: Vec<Duration> = Vec::new();
+    let huge_cap: u64 = u64::from(i32::MAX as u32) + 1_000;
+    let none_15x_cap: RetryPolicy = RetryPolicy::new(40, 10, 100_000)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    for count in [3usize, 5, 11, 36] {
+        let mut s_batch: RetrySchedule = none_15x_cap.start_with_seed(51);
+        let s_ref: RetrySchedule = none_15x_cap.start_with_seed(51);
+        s_batch.delay_batch_into(count, &mut dur_out);
+        let expected: Vec<Duration> = s_ref.take(count).collect();
+        assert_eq!(dur_out, expected);
+    }
+    let none_15x_tight: RetryPolicy = RetryPolicy::new(12, 10, 20)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    let mut none_tight_b: RetrySchedule = none_15x_tight.start_with_seed(52);
+    let none_tight_r: RetrySchedule = none_15x_tight.start_with_seed(52);
+    none_tight_b.delay_batch_into(8, &mut dur_out);
+    let expected_none_tight: Vec<Duration> = none_tight_r.take(8).collect();
+    assert_eq!(dur_out, expected_none_tight);
+    let none_15x_long: RetryPolicy = RetryPolicy::new(40, 1, 1_000_000_000)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    let mut none_long_b: RetrySchedule = none_15x_long.start_with_seed(53);
+    let none_long_r: RetrySchedule = none_15x_long.start_with_seed(53);
+    none_long_b.delay_batch_into(36, &mut dur_out);
+    let expected_none_long: Vec<Duration> = none_long_r.take(36).collect();
+    assert_eq!(dur_out, expected_none_long);
+    let none_15x_huge: RetryPolicy = RetryPolicy::new(12, 100, huge_cap)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::None);
+    let mut none_huge_b: RetrySchedule = none_15x_huge.start_with_seed(54);
+    let none_huge_r: RetrySchedule = none_15x_huge.start_with_seed(54);
+    none_huge_b.delay_batch_into(12, &mut dur_out);
     let expected_none_huge: Vec<Duration> = none_huge_r.take(12).collect();
     assert_eq!(dur_out, expected_none_huge);
+    let eq_15x_cap: RetryPolicy = RetryPolicy::new(40, 10, 100_000)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::Equal);
+    for count in [3usize, 5, 11, 36] {
+        let mut s_batch: RetrySchedule = eq_15x_cap.start_with_seed(61);
+        let s_ref: RetrySchedule = eq_15x_cap.start_with_seed(61);
+        s_batch.delay_batch_into(count, &mut dur_out);
+        let expected: Vec<Duration> = s_ref.take(count).collect();
+        assert_eq!(dur_out, expected);
+    }
+    let eq_15x_tight: RetryPolicy = RetryPolicy::new(12, 10, 20)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::Equal);
+    let mut eq_tight_b: RetrySchedule = eq_15x_tight.start_with_seed(62);
+    let eq_tight_r: RetrySchedule = eq_15x_tight.start_with_seed(62);
+    eq_tight_b.delay_batch_into(8, &mut dur_out);
+    let expected_eq_tight: Vec<Duration> = eq_tight_r.take(8).collect();
+    assert_eq!(dur_out, expected_eq_tight);
+    let eq_15x_long: RetryPolicy = RetryPolicy::new(40, 1, 1_000_000_000)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::Equal);
+    let mut eq_long_b: RetrySchedule = eq_15x_long.start_with_seed(63);
+    let eq_long_r: RetrySchedule = eq_15x_long.start_with_seed(63);
+    eq_long_b.delay_batch_into(36, &mut dur_out);
+    let expected_eq_long: Vec<Duration> = eq_long_r.take(36).collect();
+    assert_eq!(dur_out, expected_eq_long);
+    let eq_15x_huge: RetryPolicy = RetryPolicy::new(12, 100, huge_cap)
+        .with_multiplier_tenths(15)
+        .with_jitter(JitterMode::Equal);
+    let mut eq_huge_b: RetrySchedule = eq_15x_huge.start_with_seed(64);
+    let eq_huge_r: RetrySchedule = eq_15x_huge.start_with_seed(64);
+    eq_huge_b.delay_batch_into(12, &mut dur_out);
+    let expected_eq_huge: Vec<Duration> = eq_huge_r.take(12).collect();
+    assert_eq!(dur_out, expected_eq_huge);
+    let first_http: Option<Duration> =
+        RetryAfterHeader::parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT");
+    let second_http: Option<Duration> =
+        RetryAfterHeader::parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT");
+    assert!(first_http.is_some());
+    assert!(second_http.is_some());
+    thread::sleep(Duration::from_millis(2));
+    let third_http: Option<Duration> =
+        RetryAfterHeader::parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT");
+    assert!(third_http.is_some());
+    let policy: RetryPolicy = RetryPolicy::new(4, 10, 100);
+    let mut s1: RetrySchedule = policy.start();
+    let mut s2: RetrySchedule = policy.start();
+    assert!(s1.next_delay().is_some());
+    assert!(s2.next_delay().is_some());
 }

@@ -15,6 +15,7 @@ pub(crate) const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub(crate) const BASE62_STACK_CAP: usize = 11;
 pub(crate) const BASE62_RADIX_SQ: u64 = 3844;
+pub(crate) const BASE62_RADIX_CUBE: u32 = 238_328;
 pub(crate) const BASE62_RADIX_QUAD: u64 = 14_776_336;
 pub(crate) const BASE62_RADIX_SIX: u64 = 56_800_235_584;
 pub(crate) const SNOWFLAKE_OWNER_BATCH: u64 = 4_096;
@@ -70,6 +71,22 @@ pub(crate) const POW10_8: u64 = 100_000_000;
 
 /// Radix multiplier `10^16` for parallel extraction and combination of leading 1..=4 Snowflake decimal digits.
 pub(crate) const POW10_16: u64 = 10_000_000_000_000_000;
+
+/// Maximum lower-16-digit suffix allowed when the leading 4 digits of a 20-digit `u64` equal `1844`.
+pub(crate) const U64_MAX_TAIL16: u64 = 6_744_073_709_551_615;
+
+/// Powers of 10 indexed by overlapping SWAR tail digit count (`0..=8`).
+pub(crate) const POW10_SWAR: [u64; 9] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+];
 
 /// SWAR constant multiplying 8 packed decimal digits into 4 little-endian `u16` pairs (`256 * 10 + 1`).
 pub(crate) const SWAR_PAIR_MUL: u64 = 2_561;

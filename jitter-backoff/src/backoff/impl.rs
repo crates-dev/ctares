@@ -381,20 +381,14 @@ impl RetryPolicy {
         }
     }
 
-    /// Starts a stateful [`RetrySchedule`] seeded from system time.
+    /// Starts a stateful [`RetrySchedule`] seeded from per-thread wall-clock entropy.
     ///
     /// # Returns
     ///
     /// - `RetrySchedule` - Active retry schedule.
     #[inline(always)]
     pub fn start(&self) -> RetrySchedule {
-        let now_nanos: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        let stack_addr: u64 = (&now_nanos as *const u64) as usize as u64;
-        let seed: u64 = splitmix_rand(now_nanos ^ stack_addr.rotate_left(17));
-        self.start_with_seed(seed)
+        self.start_with_seed(next_thread_seed())
     }
 
     /// Starts a deterministic [`RetrySchedule`] with an explicit PRNG `seed`.
@@ -965,6 +959,10 @@ impl RetrySchedule {
                             idx += 4;
                         }
                     }
+                } else if mult == 15 && cap <= (i32::MAX as u64) {
+                    idx = unsafe {
+                        fill_none_ramp_15x_simd(dst, limit, cap, &mut attempt, &mut base_ms)
+                    };
                 }
                 while idx < limit && attempt < 31 && base_ms < cap {
                     let cur_base: u64 = base_ms;
@@ -1086,6 +1084,17 @@ impl RetrySchedule {
                             idx += 4;
                         }
                     }
+                } else if mult == 15 && cap <= (i32::MAX as u64) {
+                    idx = unsafe {
+                        fill_equal_ramp_15x_simd(
+                            dst,
+                            limit,
+                            cap,
+                            &mut attempt,
+                            &mut base_ms,
+                            &mut st,
+                        )
+                    };
                 }
                 while idx < limit && attempt < 31 && base_ms < cap {
                     let cur_base: u64 = base_ms;

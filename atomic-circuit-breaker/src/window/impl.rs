@@ -1111,6 +1111,62 @@ impl SlidingWindow {
         self.clear_closed_consecutive(generation);
     }
 
+    /// Records one epoch-0 failure on the zero-trip owner fast path (both single-lane and multi-lane modes).
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Universal lower bound below which closed-state trip cannot fire.
+    /// - `u64` - Per-lane failure threshold guaranteeing 8-lane sum stays below `fast_no_trip_limit`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when recorded on the zero-trip owner fast path, `false` to run full evaluation.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn record_failure_single_epoch0_no_trip(
+        &self,
+        generation: u32,
+        fast_no_trip_limit: u64,
+        fast_lane_threshold: u64,
+    ) -> bool {
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        let atomic: &AtomicU64 =
+            unsafe { self.get_owner_failures().get_unchecked(0).get_unchecked(0) };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = (generation as u64) << 54;
+        let delta: u64 = prev ^ cur_shifted_tag;
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (owner == tid) & (delta <= BUCKET_COUNT_MASK) {
+            if (flags == FLAG_OWNER_FAILURES_ALL_LANES) & (delta < fast_lane_threshold) {
+                atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+                return true;
+            }
+            if (flags == FLAG_OWNER_FAILURES) & (delta.saturating_add(1) < fast_no_trip_limit) {
+                let next_count: u64 = delta.saturating_add(1).min(BUCKET_COUNT_MASK);
+                atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+                return true;
+            }
+            if (flags & FLAG_EXPLICIT_DIRTY_MASK) == FLAG_EXPLICIT_DIRTY_EXPECTED {
+                let next_count: u64 = delta.saturating_add(1).min(BUCKET_COUNT_MASK);
+                let tag: u64 = self.consec_tag(generation);
+                let tag_prefix: u64 = tag << 32;
+                let owner_consec: &AtomicU64 = self.get_owner_consec();
+                let cw: u64 = owner_consec.load(Ordering::Relaxed);
+                let prev_owner: u32 = Self::extract_tagged_u32(cw, tag);
+                let next_owner: u32 = prev_owner.saturating_add(1).min(u32::from(u16::MAX));
+                if next_count.max(u64::from(next_owner)) < fast_no_trip_limit {
+                    atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+                    owner_consec.store(tag_prefix | u64::from(next_owner), Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Records `count` epoch-0 failures when guaranteed below `fast_no_trip_limit`, returning `true` if handled.
     ///
     /// # Arguments
