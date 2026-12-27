@@ -101,6 +101,8 @@ impl ColorPrinter {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             let v_esc: uint8x16_t = unsafe { vdupq_n_u8(ESC_BYTE) };
+            let v_40: uint8x16_t = unsafe { vdupq_n_u8(0x40) };
+            let v_3e: uint8x16_t = unsafe { vdupq_n_u8(0x3E) };
             let weights: uint8x16_t = unsafe { vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()) };
             while i + 64 <= len {
                 let block_base: usize = i;
@@ -141,11 +143,20 @@ impl ColorPrinter {
                     i = block_end;
                     continue;
                 }
-                let mut rem_esc: u64 = unsafe {
+                let (mut rem_esc, final_mask): (u64, u64) = unsafe {
                     let t0: uint8x16_t = vpaddq_u8(vandq_u8(e0, weights), vandq_u8(e1, weights));
                     let t1: uint8x16_t = vpaddq_u8(vandq_u8(e2, weights), vandq_u8(e3, weights));
                     let t2: uint8x16_t = vpaddq_u8(t0, t1);
-                    vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(t2, t2)))
+                    let esc_m: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(t2, t2)));
+                    let f0: uint8x16_t = vcleq_u8(vsubq_u8(v0, v_40), v_3e);
+                    let f1: uint8x16_t = vcleq_u8(vsubq_u8(v1, v_40), v_3e);
+                    let f2: uint8x16_t = vcleq_u8(vsubq_u8(v2, v_40), v_3e);
+                    let f3: uint8x16_t = vcleq_u8(vsubq_u8(v3, v_40), v_3e);
+                    let p0: uint8x16_t = vpaddq_u8(vandq_u8(f0, weights), vandq_u8(f1, weights));
+                    let p1: uint8x16_t = vpaddq_u8(vandq_u8(f2, weights), vandq_u8(f3, weights));
+                    let p2: uint8x16_t = vpaddq_u8(p0, p1);
+                    let fin_m: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(p2, p2)));
+                    (esc_m, fin_m)
                 };
                 while rem_esc != 0 {
                     let esc_pos: usize = block_base + (rem_esc.trailing_zeros() as usize);
@@ -161,7 +172,20 @@ impl ColorPrinter {
                         written += run_len;
                     }
                     if esc_pos + 1 < len && unsafe { *src.add(esc_pos + 1) } == CSI_LBRACKET_BYTE {
-                        i = esc_pos + 2;
+                        let param_rel: usize = esc_pos + 2 - block_base;
+                        if param_rel < 64 {
+                            let fin_rem: u64 = final_mask & (u64::MAX << param_rel);
+                            if fin_rem != 0 {
+                                i = block_base + (fin_rem.trailing_zeros() as usize) + 1;
+                                if i >= block_end {
+                                    break;
+                                }
+                                continue;
+                            }
+                            i = block_end;
+                        } else {
+                            i = esc_pos + 2;
+                        }
                         while i < len {
                             let c: u8 = unsafe { *src.add(i) };
                             i += 1;
@@ -193,6 +217,8 @@ impl ColorPrinter {
         #[cfg(target_arch = "x86_64")]
         {
             let v_esc: __m128i = unsafe { _mm_set1_epi8(ESC_BYTE as i8) };
+            let v_3f: __m128i = unsafe { _mm_set1_epi8(0x3F) };
+            let v_7f: __m128i = unsafe { _mm_set1_epi8(0x7F) };
             while i + 64 <= len {
                 let block_base: usize = i;
                 let block_end: usize = i + 64;
@@ -205,7 +231,13 @@ impl ColorPrinter {
                     let m1: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v1, v_esc)) as u64;
                     let m2: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v2, v_esc)) as u64;
                     let m3: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v3, v_esc)) as u64;
-                    (v0, v1, v2, v3, m0 | (m1 << 16) | (m2 << 32) | (m3 << 48))
+                    (
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                        (m0 | (m1 << 16)) | ((m2 << 32) | (m3 << 48)),
+                    )
                 };
                 if rem_esc == 0 {
                     unsafe {
@@ -218,6 +250,25 @@ impl ColorPrinter {
                     i = block_end;
                     continue;
                 }
+                let final_mask: u64 = unsafe {
+                    let f0: u64 = _mm_movemask_epi8(_mm_and_si128(
+                        _mm_cmpgt_epi8(v0, v_3f),
+                        _mm_cmpgt_epi8(v_7f, v0),
+                    )) as u64;
+                    let f1: u64 = _mm_movemask_epi8(_mm_and_si128(
+                        _mm_cmpgt_epi8(v1, v_3f),
+                        _mm_cmpgt_epi8(v_7f, v1),
+                    )) as u64;
+                    let f2: u64 = _mm_movemask_epi8(_mm_and_si128(
+                        _mm_cmpgt_epi8(v2, v_3f),
+                        _mm_cmpgt_epi8(v_7f, v2),
+                    )) as u64;
+                    let f3: u64 = _mm_movemask_epi8(_mm_and_si128(
+                        _mm_cmpgt_epi8(v3, v_3f),
+                        _mm_cmpgt_epi8(v_7f, v3),
+                    )) as u64;
+                    (f0 | (f1 << 16)) | ((f2 << 32) | (f3 << 48))
+                };
                 while rem_esc != 0 {
                     let esc_pos: usize = block_base + (rem_esc.trailing_zeros() as usize);
                     rem_esc &= rem_esc - 1;
@@ -232,7 +283,20 @@ impl ColorPrinter {
                         written += run_len;
                     }
                     if esc_pos + 1 < len && unsafe { *src.add(esc_pos + 1) } == CSI_LBRACKET_BYTE {
-                        i = esc_pos + 2;
+                        let param_rel: usize = esc_pos + 2 - block_base;
+                        if param_rel < 64 {
+                            let fin_rem: u64 = final_mask & (u64::MAX << param_rel);
+                            if fin_rem != 0 {
+                                i = block_base + (fin_rem.trailing_zeros() as usize) + 1;
+                                if i >= block_end {
+                                    break;
+                                }
+                                continue;
+                            }
+                            i = block_end;
+                        } else {
+                            i = esc_pos + 2;
+                        }
                         while i < len {
                             let c: u8 = unsafe { *src.add(i) };
                             i += 1;

@@ -868,3 +868,28 @@ fn test_gear_chunker_cdc_and_multi_block_fingerprints() {
         assert_eq!(fp, GearChunker::fingerprint(block));
     }
 }
+
+#[test]
+fn test_utf8_split_by_bytes_4way_ascii_and_multibyte_boundaries_r59() {
+    let ascii_long: String = "0123456789abcdef".repeat(16);
+    let mut out: Vec<&str> = Vec::new();
+    Utf8Chunker::split_by_bytes_into(&ascii_long, 16, &mut out);
+    assert_eq!(out.len(), 16);
+    assert_eq!(out.concat(), ascii_long);
+    let mixed_utf8: String = format!("{}{}{}", "é".repeat(40), "a".repeat(64), "€".repeat(30));
+    Utf8Chunker::split_by_bytes_into(&mixed_utf8, 7, &mut out);
+    assert_eq!(out.concat(), mixed_utf8);
+    let chunker: GearChunker = GearChunker::new(8, 16, 64);
+    let mut raw: Vec<u8> = vec![0u8; 4096];
+    let mut x: u64 = 0xfeed_face_cafe_babe;
+    for b in &mut raw {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x >> 56) as u8;
+    }
+    let mut parts: Vec<&[u8]> = Vec::new();
+    chunker.split_into(&raw, &mut parts);
+    let total: usize = parts.iter().map(|s: &&[u8]| s.len()).sum();
+    assert_eq!(total, raw.len());
+}

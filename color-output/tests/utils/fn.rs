@@ -203,4 +203,29 @@ fn test_strip_ansi_simd_and_into() {
         ColorPrinter::strip_ansi(&post_esc_unterminated_csi),
         "a".repeat(56)
     );
+    let csi_ends_at_63: String = format!("\x1b[1m{}\x1b[0m{}", "a".repeat(56), "z".repeat(8));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&csi_ends_at_63),
+        format!("{}{}", "a".repeat(56), "z".repeat(8))
+    );
+    let esc_at_62_csi: String = format!("\x1b[1m{}\x1b[32mok\x1b[0m", "b".repeat(58));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_at_62_csi),
+        format!("{}ok", "b".repeat(58))
+    );
+    let esc_at_63_csi: String = format!("\x1b[1m{}\x1b[32mok\x1b[0m", "c".repeat(59));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_at_63_csi),
+        format!("{}ok", "c".repeat(59))
+    );
+    let esc_at_62_unterminated: String = format!("\x1b[1m{}\x1b[32", "f".repeat(58));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&esc_at_62_unterminated),
+        "f".repeat(58)
+    );
+    let lone_esc_at_63: String = format!("\x1b[1m{}\x1bZ{}", "d".repeat(59), "e".repeat(10));
+    assert_eq!(
+        ColorPrinter::strip_ansi(&lone_esc_at_63),
+        format!("{}\x1bZ{}", "d".repeat(59), "e".repeat(10))
+    );
 }

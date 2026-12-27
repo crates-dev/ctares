@@ -1045,6 +1045,390 @@ impl CronSchedule {
         written
     }
 
+    /// Fills `dst[1..count]` for calendar-restricted (`day`/`month`) single-HMS schedules using incremental year-day stepping.
+    ///
+    /// # Arguments
+    ///
+    /// - `(i32, u8, i64, u64)` - Initial `(year, month, year_start_days, rem_days)` cursor state.
+    /// - `(u64, u64, u64, bool, bool)` - `(months, days, weekdays, day_restricted, weekday_restricted)`.
+    /// - `i64` - Constant intra-day offset (`sod`) for the sole daily firing time.
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(never)]
+    unsafe fn fill_single_hms_calendar(
+        init: (i32, u8, i64, u64),
+        rules: (u64, u64, u64, bool, bool),
+        first_hms_secs: i64,
+        count: usize,
+        dst: *mut i64,
+    ) {
+        let (mut year, mut month, mut year_start_days, mut rem_days): (i32, u8, i64, u64) = init;
+        let (months, days, weekdays, day_restricted, weekday_restricted): (
+            u64,
+            u64,
+            u64,
+            bool,
+            bool,
+        ) = rules;
+        let first_month: u8 = months.trailing_zeros() as u8;
+        let mut month_start_days: i64 =
+            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        let mut written: usize = 1;
+        loop {
+            while rem_days != 0 && written < count {
+                let next_day: u32 = rem_days.trailing_zeros();
+                rem_days &= rem_days - 1;
+                let ts: i64 =
+                    (month_start_days + i64::from(next_day - 1)) * 86_400 + first_hms_secs;
+                unsafe {
+                    dst.add(written).write(ts);
+                }
+                written += 1;
+            }
+            if written >= count {
+                return;
+            }
+            loop {
+                match next_set_bit(months, month + 1) {
+                    Some(next_m) => month = next_m,
+                    None => {
+                        year_start_days += 365 + i64::from(UtcDateTime::is_leap_year(year));
+                        year += 1;
+                        month = first_month;
+                    }
+                }
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
+                let valid: u64 = if weekday_restricted {
+                    month_start_days =
+                        year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                    month_day_mask_weekday(days, weekdays, day_restricted, first_dow, dim)
+                } else {
+                    days & (((1u64 << dim) - 1) << 1)
+                };
+                if valid != 0 {
+                    if !weekday_restricted {
+                        month_start_days =
+                            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    }
+                    rem_days = valid;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Fills `dst[1..count]` for calendar-restricted multi-HMS schedules (`2..=144` triggers/day) via SIMD day streaming.
+    ///
+    /// # Arguments
+    ///
+    /// - `(i64, i64)` - `(day_base, first_sod)` of the already-written first occurrence.
+    /// - `(i32, u8, i64, u64)` - Initial `(year, month, year_start_days, rem_days)` cursor state.
+    /// - `(u64, u64, u64)` - `(hours, minutes, seconds)` bitmasks.
+    /// - `(u64, u64, u64, bool, bool)` - `(months, days, weekdays, day_restricted, weekday_restricted)`.
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(never)]
+    unsafe fn fill_multi_hms_calendar(
+        first_day: (i64, i64),
+        init: (i32, u8, i64, u64),
+        hms: (u64, u64, u64),
+        rules: (u64, u64, u64, bool, bool),
+        count: usize,
+        dst: *mut i64,
+    ) {
+        let (day_base, first_sod): (i64, i64) = first_day;
+        let (mut year, mut month, mut year_start_days, mut rem_days): (i32, u8, i64, u64) = init;
+        let (hours_mask, minutes_mask, seconds_mask): (u64, u64, u64) = hms;
+        let (months, days, weekdays, day_restricted, weekday_restricted): (
+            u64,
+            u64,
+            u64,
+            bool,
+            bool,
+        ) = rules;
+        let mut day_offsets: [i64; 144] = [0i64; 144];
+        let mut per_day: usize = 0;
+        let mut first_idx: usize = 0;
+        let mut h_bits: u64 = hours_mask;
+        while h_bits != 0 {
+            let h: u32 = h_bits.trailing_zeros();
+            h_bits &= h_bits - 1;
+            let h_sec: i64 = i64::from(h) * 3600;
+            let mut m_bits: u64 = minutes_mask;
+            while m_bits != 0 {
+                let m: u32 = m_bits.trailing_zeros();
+                m_bits &= m_bits - 1;
+                let hm_sec: i64 = h_sec + i64::from(m) * 60;
+                let mut s_bits: u64 = seconds_mask;
+                while s_bits != 0 {
+                    let s: u32 = s_bits.trailing_zeros();
+                    s_bits &= s_bits - 1;
+                    let off: i64 = hm_sec + i64::from(s);
+                    if off == first_sod {
+                        first_idx = per_day;
+                    }
+                    day_offsets[per_day] = off;
+                    per_day += 1;
+                }
+            }
+        }
+        let off_ptr: *const i64 = day_offsets.as_ptr();
+        let mut written: usize = 1;
+        let rem_first: usize = (per_day - (first_idx + 1)).min(count - 1);
+        if rem_first > 0 {
+            unsafe {
+                Self::add_day_offsets_simd(
+                    day_base,
+                    off_ptr.add(first_idx + 1),
+                    rem_first,
+                    dst.add(1),
+                );
+            }
+            written += rem_first;
+            if written >= count {
+                return;
+            }
+        }
+        let first_month: u8 = months.trailing_zeros() as u8;
+        let mut month_start_days: i64 =
+            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        loop {
+            while rem_days != 0 && written < count {
+                let next_day: u32 = rem_days.trailing_zeros();
+                rem_days &= rem_days - 1;
+                let cur_day_base: i64 = (month_start_days + i64::from(next_day - 1)) * 86_400;
+                let take: usize = per_day.min(count - written);
+                unsafe {
+                    Self::add_day_offsets_simd(cur_day_base, off_ptr, take, dst.add(written));
+                }
+                written += take;
+            }
+            if written >= count {
+                return;
+            }
+            loop {
+                match next_set_bit(months, month + 1) {
+                    Some(next_m) => month = next_m,
+                    None => {
+                        year_start_days += 365 + i64::from(UtcDateTime::is_leap_year(year));
+                        year += 1;
+                        month = first_month;
+                    }
+                }
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
+                let valid: u64 = if weekday_restricted {
+                    month_start_days =
+                        year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                    month_day_mask_weekday(days, weekdays, day_restricted, first_dow, dim)
+                } else {
+                    days & (((1u64 << dim) - 1) << 1)
+                };
+                if valid != 0 {
+                    if !weekday_restricted {
+                        month_start_days =
+                            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    }
+                    rem_days = valid;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Fills `dst[1..count]` backwards for calendar-restricted single-HMS schedules using incremental year-day stepping.
+    ///
+    /// # Arguments
+    ///
+    /// - `(i32, u8, i64, u64)` - Initial `(year, month, year_start_days, rem_days)` cursor state.
+    /// - `(u64, u64, u64, bool, bool)` - `(months, days, weekdays, day_restricted, weekday_restricted)`.
+    /// - `i64` - Constant intra-day offset (`sod`) for the sole daily firing time.
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(never)]
+    unsafe fn fill_single_hms_calendar_prev(
+        init: (i32, u8, i64, u64),
+        rules: (u64, u64, u64, bool, bool),
+        first_hms_secs: i64,
+        count: usize,
+        dst: *mut i64,
+    ) {
+        let (mut year, mut month, mut year_start_days, mut rem_days): (i32, u8, i64, u64) = init;
+        let (months, days, weekdays, day_restricted, weekday_restricted): (
+            u64,
+            u64,
+            u64,
+            bool,
+            bool,
+        ) = rules;
+        let last_month: u8 = 63 - months.leading_zeros() as u8;
+        let mut month_start_days: i64 =
+            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        let mut written: usize = 1;
+        loop {
+            while rem_days != 0 && written < count {
+                let prev_day: u32 = 63 - rem_days.leading_zeros();
+                rem_days ^= 1u64 << prev_day;
+                let ts: i64 =
+                    (month_start_days + i64::from(prev_day - 1)) * 86_400 + first_hms_secs;
+                unsafe {
+                    dst.add(written).write(ts);
+                }
+                written += 1;
+            }
+            if written >= count {
+                return;
+            }
+            loop {
+                match prev_set_bit(months, month - 1) {
+                    Some(prev_m) => month = prev_m,
+                    None => {
+                        year -= 1;
+                        year_start_days -= 365 + i64::from(UtcDateTime::is_leap_year(year));
+                        month = last_month;
+                    }
+                }
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
+                let valid: u64 = if weekday_restricted {
+                    month_start_days =
+                        year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                    month_day_mask_weekday(days, weekdays, day_restricted, first_dow, dim)
+                } else {
+                    days & (((1u64 << dim) - 1) << 1)
+                };
+                if valid != 0 {
+                    if !weekday_restricted {
+                        month_start_days =
+                            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    }
+                    rem_days = valid;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Fills `dst[1..count]` backwards for calendar-restricted multi-HMS schedules (`2..=144` triggers/day) via SIMD day streaming.
+    ///
+    /// # Arguments
+    ///
+    /// - `(i64, i64)` - `(day_base, first_sod)` of the already-written first occurrence.
+    /// - `(i32, u8, i64, u64)` - Initial `(year, month, year_start_days, rem_days)` cursor state.
+    /// - `(u64, u64, u64)` - `(hours, minutes, seconds)` bitmasks.
+    /// - `(u64, u64, u64, bool, bool)` - `(months, days, weekdays, day_restricted, weekday_restricted)`.
+    /// - `usize` - Total number of entries to produce (`>= 2`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= count`.
+    #[inline(never)]
+    unsafe fn fill_multi_hms_calendar_prev(
+        first_day: (i64, i64),
+        init: (i32, u8, i64, u64),
+        hms: (u64, u64, u64),
+        rules: (u64, u64, u64, bool, bool),
+        count: usize,
+        dst: *mut i64,
+    ) {
+        let (day_base, first_sod): (i64, i64) = first_day;
+        let (mut year, mut month, mut year_start_days, mut rem_days): (i32, u8, i64, u64) = init;
+        let (hours_mask, minutes_mask, seconds_mask): (u64, u64, u64) = hms;
+        let (months, days, weekdays, day_restricted, weekday_restricted): (
+            u64,
+            u64,
+            u64,
+            bool,
+            bool,
+        ) = rules;
+        let mut day_offsets: [i64; 144] = [0i64; 144];
+        let mut per_day: usize = 0;
+        let mut first_idx: usize = 0;
+        let mut h_bits: u64 = hours_mask;
+        while h_bits != 0 {
+            let h: u32 = 63 - h_bits.leading_zeros();
+            h_bits ^= 1u64 << h;
+            let h_sec: i64 = i64::from(h) * 3600;
+            let mut m_bits: u64 = minutes_mask;
+            while m_bits != 0 {
+                let m: u32 = 63 - m_bits.leading_zeros();
+                m_bits ^= 1u64 << m;
+                let hm_sec: i64 = h_sec + i64::from(m) * 60;
+                let mut s_bits: u64 = seconds_mask;
+                while s_bits != 0 {
+                    let s: u32 = 63 - s_bits.leading_zeros();
+                    s_bits ^= 1u64 << s;
+                    let off: i64 = hm_sec + i64::from(s);
+                    if off == first_sod {
+                        first_idx = per_day;
+                    }
+                    day_offsets[per_day] = off;
+                    per_day += 1;
+                }
+            }
+        }
+        let off_ptr: *const i64 = day_offsets.as_ptr();
+        let mut written: usize = 1;
+        let rem_first: usize = (per_day - (first_idx + 1)).min(count - 1);
+        if rem_first > 0 {
+            unsafe {
+                Self::add_day_offsets_simd(
+                    day_base,
+                    off_ptr.add(first_idx + 1),
+                    rem_first,
+                    dst.add(1),
+                );
+            }
+            written += rem_first;
+            if written >= count {
+                return;
+            }
+        }
+        let last_month: u8 = 63 - months.leading_zeros() as u8;
+        let mut month_start_days: i64 =
+            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        loop {
+            while rem_days != 0 && written < count {
+                let prev_day: u32 = 63 - rem_days.leading_zeros();
+                rem_days ^= 1u64 << prev_day;
+                let cur_day_base: i64 = (month_start_days + i64::from(prev_day - 1)) * 86_400;
+                let take: usize = per_day.min(count - written);
+                unsafe {
+                    Self::add_day_offsets_simd(cur_day_base, off_ptr, take, dst.add(written));
+                }
+                written += take;
+            }
+            if written >= count {
+                return;
+            }
+            loop {
+                match prev_set_bit(months, month - 1) {
+                    Some(prev_m) => month = prev_m,
+                    None => {
+                        year -= 1;
+                        year_start_days -= 365 + i64::from(UtcDateTime::is_leap_year(year));
+                        month = last_month;
+                    }
+                }
+                let dim: u8 = UtcDateTime::days_in_month(year, month);
+                let valid: u64 = if weekday_restricted {
+                    month_start_days =
+                        year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    let first_dow: u8 = UtcDateTime::weekday_from_days(month_start_days);
+                    month_day_mask_weekday(days, weekdays, day_restricted, first_dow, dim)
+                } else {
+                    days & (((1u64 << dim) - 1) << 1)
+                };
+                if valid != 0 {
+                    if !weekday_restricted {
+                        month_start_days =
+                            year_start_days + UtcDateTime::month_offset_in_year(year, month);
+                    }
+                    rem_days = valid;
+                    break;
+                }
+            }
+        }
+    }
+
     /// Fills `dst[1..count]` for multi-trigger weekday schedules (`<= 144` triggers/day, 5- or 6-field) via SIMD offset streaming.
     ///
     /// Precomputes intra-day `hour * 3600 + minute * 60 + second` offsets once on the stack and adds
@@ -1420,6 +1804,50 @@ impl CronSchedule {
                         day_base,
                         (hour, i64::from(rem)),
                         (*hours, *minutes, *seconds, dow, w14),
+                        count,
+                        dst,
+                    );
+                    out.set_len(count);
+                }
+                return;
+            }
+        } else {
+            let per_hour: usize = (minutes.count_ones() as usize) * (seconds.count_ones() as usize);
+            let per_day: usize = (hours.count_ones() as usize) * per_hour;
+            let year_start_days: i64 =
+                month_start_days - UtcDateTime::month_offset_in_year(year, month);
+            if per_day == 1 {
+                unsafe {
+                    Self::fill_single_hms_calendar(
+                        (year, month, year_start_days, rem_days),
+                        (
+                            *months,
+                            *days,
+                            *weekdays,
+                            *day_restricted,
+                            *weekday_restricted,
+                        ),
+                        i64::from(sod),
+                        count,
+                        dst,
+                    );
+                    out.set_len(count);
+                }
+                return;
+            }
+            if count >= 16 && per_day <= 144 {
+                unsafe {
+                    Self::fill_multi_hms_calendar(
+                        (day_base, i64::from(sod)),
+                        (year, month, year_start_days, rem_days),
+                        (*hours, *minutes, *seconds),
+                        (
+                            *months,
+                            *days,
+                            *weekdays,
+                            *day_restricted,
+                            *weekday_restricted,
+                        ),
                         count,
                         dst,
                     );
@@ -2163,6 +2591,50 @@ impl CronSchedule {
                         day_base,
                         (hour, i64::from(rem)),
                         (*hours, *minutes, *seconds, dow, w14),
+                        count,
+                        dst,
+                    );
+                    out.set_len(count);
+                }
+                return;
+            }
+        } else {
+            let per_hour: usize = (minutes.count_ones() as usize) * (seconds.count_ones() as usize);
+            let per_day: usize = (hours.count_ones() as usize) * per_hour;
+            let year_start_days: i64 =
+                month_start_days - UtcDateTime::month_offset_in_year(year, month);
+            if per_day == 1 {
+                unsafe {
+                    Self::fill_single_hms_calendar_prev(
+                        (year, month, year_start_days, rem_days),
+                        (
+                            *months,
+                            *days,
+                            *weekdays,
+                            *day_restricted,
+                            *weekday_restricted,
+                        ),
+                        i64::from(sod),
+                        count,
+                        dst,
+                    );
+                    out.set_len(count);
+                }
+                return;
+            }
+            if count >= 16 && per_day <= 144 {
+                unsafe {
+                    Self::fill_multi_hms_calendar_prev(
+                        (day_base, i64::from(sod)),
+                        (year, month, year_start_days, rem_days),
+                        (*hours, *minutes, *seconds),
+                        (
+                            *months,
+                            *days,
+                            *weekdays,
+                            *day_restricted,
+                            *weekday_restricted,
+                        ),
                         count,
                         dst,
                     );

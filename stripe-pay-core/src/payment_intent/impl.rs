@@ -361,29 +361,176 @@ impl PaymentIntent {
         None
     }
 
-    /// Advances past one arbitrary top-level JSON value starting at `pos`.
+    /// Computes 64-byte `(quote_mask, bslash_mask, brace_mask)` structural bitmasks in one SIMD pass.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 64 readable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64, u64)` - `(quote_mask, bslash_mask, brace_mask)` where `brace_mask` marks `{`, `[`, `}`, `]`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn json_compound_masks_64(ptr: *const u8) -> (u64, u64, u64) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let v0: uint8x16_t = vld1q_u8(ptr);
+            let v1: uint8x16_t = vld1q_u8(ptr.add(16));
+            let v2: uint8x16_t = vld1q_u8(ptr.add(32));
+            let v3: uint8x16_t = vld1q_u8(ptr.add(48));
+            let vq: uint8x16_t = vdupq_n_u8(b'"');
+            let vb: uint8x16_t = vdupq_n_u8(b'\\');
+            let v20: uint8x16_t = vdupq_n_u8(0x20);
+            let v_open: uint8x16_t = vdupq_n_u8(b'{');
+            let v_close: uint8x16_t = vdupq_n_u8(b'}');
+            let bm: uint8x16_t = vld1q_u8(JSON_NEON_BIT_MASK.as_ptr());
+            let q0: uint8x16_t = vceqq_u8(v0, vq);
+            let q1: uint8x16_t = vceqq_u8(v1, vq);
+            let q2: uint8x16_t = vceqq_u8(v2, vq);
+            let q3: uint8x16_t = vceqq_u8(v3, vq);
+            let b0: uint8x16_t = vceqq_u8(v0, vb);
+            let b1: uint8x16_t = vceqq_u8(v1, vb);
+            let b2: uint8x16_t = vceqq_u8(v2, vb);
+            let b3: uint8x16_t = vceqq_u8(v3, vb);
+            let o0: uint8x16_t = vorrq_u8(v0, v20);
+            let o1: uint8x16_t = vorrq_u8(v1, v20);
+            let o2: uint8x16_t = vorrq_u8(v2, v20);
+            let o3: uint8x16_t = vorrq_u8(v3, v20);
+            let br0: uint8x16_t = vorrq_u8(vceqq_u8(o0, v_open), vceqq_u8(o0, v_close));
+            let br1: uint8x16_t = vorrq_u8(vceqq_u8(o1, v_open), vceqq_u8(o1, v_close));
+            let br2: uint8x16_t = vorrq_u8(vceqq_u8(o2, v_open), vceqq_u8(o2, v_close));
+            let br3: uint8x16_t = vorrq_u8(vceqq_u8(o3, v_open), vceqq_u8(o3, v_close));
+            let any_bslash: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(b0, b1), vorrq_u8(b2, b3)));
+            let bs_mask: u64 = if any_bslash == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(b0, b1, b2, b3, bm)
+            };
+            (
+                Self::json_neon_movemask_64(q0, q1, q2, q3, bm),
+                bs_mask,
+                Self::json_neon_movemask_64(br0, br1, br2, br3, bm),
+            )
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let v0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+            let v1: __m128i = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+            let v2: __m128i = _mm_loadu_si128(ptr.add(32).cast::<__m128i>());
+            let v3: __m128i = _mm_loadu_si128(ptr.add(48).cast::<__m128i>());
+            let vq: __m128i = _mm_set1_epi8(b'"' as i8);
+            let vb: __m128i = _mm_set1_epi8(b'\\' as i8);
+            let v20: __m128i = _mm_set1_epi8(0x20);
+            let v_open: __m128i = _mm_set1_epi8(b'{' as i8);
+            let v_close: __m128i = _mm_set1_epi8(b'}' as i8);
+            let q0: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v0, vq)) as u32 as u64;
+            let q1: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v1, vq)) as u32 as u64;
+            let q2: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v2, vq)) as u32 as u64;
+            let q3: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v3, vq)) as u32 as u64;
+            let b0: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v0, vb)) as u32 as u64;
+            let b1: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v1, vb)) as u32 as u64;
+            let b2: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v2, vb)) as u32 as u64;
+            let b3: u64 = _mm_movemask_epi8(_mm_cmpeq_epi8(v3, vb)) as u32 as u64;
+            let o0: __m128i = _mm_or_si128(v0, v20);
+            let o1: __m128i = _mm_or_si128(v1, v20);
+            let o2: __m128i = _mm_or_si128(v2, v20);
+            let o3: __m128i = _mm_or_si128(v3, v20);
+            let br0: u64 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(o0, v_open),
+                _mm_cmpeq_epi8(o0, v_close),
+            )) as u32 as u64;
+            let br1: u64 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(o1, v_open),
+                _mm_cmpeq_epi8(o1, v_close),
+            )) as u32 as u64;
+            let br2: u64 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(o2, v_open),
+                _mm_cmpeq_epi8(o2, v_close),
+            )) as u32 as u64;
+            let br3: u64 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(o3, v_open),
+                _mm_cmpeq_epi8(o3, v_close),
+            )) as u32 as u64;
+            (
+                (q0 | (q1 << 16)) | ((q2 << 32) | (q3 << 48)),
+                (b0 | (b1 << 16)) | ((b2 << 32) | (b3 << 48)),
+                (br0 | (br1 << 16)) | ((br2 << 32) | (br3 << 48)),
+            )
+        }
+    }
+
+    /// Skips a nested JSON object or array starting at `pos` via 64-byte SIMD prefix-XOR string masking.
+    ///
+    /// Computes string interiors across all 64 bytes simultaneously via prefix-XOR on unescaped blocks,
+    /// bypassing every embedded string literal in O(1) and iterating only over braces outside strings.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - JSON input byte slice.
-    /// - `usize` - Starting offset of the JSON value.
+    /// - `usize` - Index of the opening `{` or `[` byte.
+    /// - `&mut (usize, usize, u64)` - Shared 64-byte SIMD quote/backslash mask cache.
     ///
     /// # Returns
     ///
-    /// - `Option<usize>` - Byte offset immediately following the value, or `None` if malformed.
-    #[inline]
-    fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
+    /// - `Option<usize>` - Byte offset immediately past the matching closing brace/bracket, or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn skip_json_compound_cached(
+        bytes: &[u8],
+        pos: usize,
+        win: &mut (usize, usize, u64),
+    ) -> Option<usize> {
         let len: usize = bytes.len();
-        if pos >= len {
-            return None;
-        }
-        match bytes[pos] {
-            b'"' => Self::scan_json_string(bytes, pos).map(|(next, _): (usize, bool)| next),
-            b'{' | b'[' => {
-                let mut depth: usize = 1;
-                let mut i: usize = pos + 1;
-                while i < len && depth > 0 {
-                    match bytes[i] {
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut depth: usize = 1;
+        let mut i: usize = pos + 1;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_endian = "little")]
+        {
+            let mut prev_in_str: u64 = 0;
+            while i + 64 <= len {
+                let (q_mask, bs_mask, br_mask): (u64, u64, u64) =
+                    unsafe { Self::json_compound_masks_64(ptr.add(i)) };
+                if bs_mask == 0 {
+                    let mut p: u64 = q_mask;
+                    p ^= p << 1;
+                    p ^= p << 2;
+                    p ^= p << 4;
+                    p ^= p << 8;
+                    p ^= p << 16;
+                    p ^= p << 32;
+                    let in_str: u64 = p ^ prev_in_str;
+                    prev_in_str = ((in_str as i64) >> 63) as u64;
+                    let mut active: u64 = br_mask & !in_str;
+                    while active != 0 {
+                        let rel: usize = active.trailing_zeros() as usize;
+                        active &= active - 1;
+                        let hit: usize = i + rel;
+                        if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
+                            depth += 1;
+                        } else {
+                            depth -= 1;
+                            if depth == 0 {
+                                *win = (i, i + 64, q_mask);
+                                return Some(hit + 1);
+                            }
+                        }
+                    }
+                    i += 64;
+                    continue;
+                }
+                let block_end: usize = i + 64;
+                if prev_in_str != 0 {
+                    let (next, _): (usize, bool) = Self::scan_json_string(bytes, i - 1)?;
+                    prev_in_str = 0;
+                    i = next;
+                    continue;
+                }
+                while i < block_end {
+                    match unsafe { *ptr.add(i) } {
                         b'"' => {
                             let (next, _): (usize, bool) = Self::scan_json_string(bytes, i)?;
                             i = next;
@@ -395,16 +542,70 @@ impl PaymentIntent {
                         b'}' | b']' => {
                             depth -= 1;
                             i += 1;
+                            if depth == 0 {
+                                return Some(i);
+                            }
                         }
                         _ => i += 1,
                     }
                 }
-                if depth == 0 { Some(i) } else { None }
             }
+            if prev_in_str != 0 {
+                let (next, _): (usize, bool) = Self::scan_json_string(bytes, i - 1)?;
+                i = next;
+            }
+        }
+        while i < len && depth > 0 {
+            match unsafe { *ptr.add(i) } {
+                b'"' => {
+                    let (next, _): (usize, bool) = Self::scan_json_string_cached(bytes, i, win)?;
+                    i = next;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if depth == 0 { Some(i) } else { None }
+    }
+
+    /// Advances past one arbitrary top-level JSON value starting at `pos`, reusing the 64-byte mask cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - JSON input byte slice.
+    /// - `usize` - Starting offset of the JSON value.
+    /// - `&mut (usize, usize, u64)` - Shared 64-byte SIMD quote/backslash mask cache.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Byte offset immediately following the value, or `None` if malformed.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn skip_json_value_cached(
+        bytes: &[u8],
+        pos: usize,
+        win: &mut (usize, usize, u64),
+    ) -> Option<usize> {
+        let len: usize = bytes.len();
+        if pos >= len {
+            return None;
+        }
+        match unsafe { *bytes.get_unchecked(pos) } {
+            b'"' => {
+                Self::scan_json_string_cached(bytes, pos, win).map(|(next, _): (usize, bool)| next)
+            }
+            b'{' | b'[' => Self::skip_json_compound_cached(bytes, pos, win),
             _ => {
                 let mut i: usize = pos;
                 while i < len {
-                    match bytes[i] {
+                    match unsafe { *bytes.get_unchecked(i) } {
                         b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r' => break,
                         _ => i += 1,
                     }
@@ -420,41 +621,47 @@ impl PaymentIntent {
     ///
     /// - `&[u8]` - Raw UTF-8 JSON object bytes.
     /// - `&[u8]` - Target top-level field key bytes.
+    /// - `&mut (usize, usize, u64)` - Shared 64-byte SIMD quote/backslash mask cache.
     ///
     /// # Returns
     ///
     /// - `Option<usize>` - Byte offset of the matching field value, or `None` if not found.
     #[inline]
-    fn find_json_field_value_offset(bytes: &[u8], target_key: &[u8]) -> Option<usize> {
+    fn find_json_field_value_offset_cached(
+        bytes: &[u8],
+        target_key: &[u8],
+        win: &mut (usize, usize, u64),
+    ) -> Option<usize> {
         let len: usize = bytes.len();
         let mut pos: usize = Self::skip_json_ws(bytes, 0);
-        if pos >= len || bytes[pos] != b'{' {
+        if pos >= len || unsafe { *bytes.get_unchecked(pos) } != b'{' {
             return None;
         }
         pos += 1;
         loop {
             pos = Self::skip_json_ws(bytes, pos);
-            if pos >= len || bytes[pos] == b'}' {
+            if pos >= len || unsafe { *bytes.get_unchecked(pos) } == b'}' {
                 return None;
             }
-            if bytes[pos] == b',' {
+            if unsafe { *bytes.get_unchecked(pos) } == b',' {
                 pos = Self::skip_json_ws(bytes, pos + 1);
             }
-            if pos >= len || bytes[pos] != b'"' {
+            if pos >= len || unsafe { *bytes.get_unchecked(pos) } != b'"' {
                 return None;
             }
             let key_start: usize = pos + 1;
-            let (after_key, key_escaped): (usize, bool) = Self::scan_json_string(bytes, pos)?;
-            let key_slice: &[u8] = &bytes[key_start..after_key - 1];
+            let (after_key, key_escaped): (usize, bool) =
+                Self::scan_json_string_cached(bytes, pos, win)?;
+            let key_slice: &[u8] = unsafe { bytes.get_unchecked(key_start..after_key - 1) };
             pos = Self::skip_json_ws(bytes, after_key);
-            if pos >= len || bytes[pos] != b':' {
+            if pos >= len || unsafe { *bytes.get_unchecked(pos) } != b':' {
                 return None;
             }
             let val_start: usize = Self::skip_json_ws(bytes, pos + 1);
             if !key_escaped && Self::key_bytes_eq(key_slice, target_key) {
                 return Some(val_start);
             }
-            pos = Self::skip_json_value(bytes, val_start)?;
+            pos = Self::skip_json_value_cached(bytes, val_start, win)?;
         }
     }
 
@@ -474,15 +681,18 @@ impl PaymentIntent {
     #[inline]
     pub fn extract_json_str_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
         let bytes: &[u8] = json.as_bytes();
-        let val_start: usize = Self::find_json_field_value_offset(bytes, key.as_bytes())?;
-        if val_start >= bytes.len() || bytes[val_start] != b'"' {
+        let mut win: (usize, usize, u64) = (0, 0, 0);
+        let val_start: usize =
+            Self::find_json_field_value_offset_cached(bytes, key.as_bytes(), &mut win)?;
+        if val_start >= bytes.len() || unsafe { *bytes.get_unchecked(val_start) } != b'"' {
             return None;
         }
-        let (after_val, escaped): (usize, bool) = Self::scan_json_string(bytes, val_start)?;
+        let (after_val, escaped): (usize, bool) =
+            Self::scan_json_string_cached(bytes, val_start, &mut win)?;
         if escaped {
             return None;
         }
-        Some(&json[val_start + 1..after_val - 1])
+        Some(unsafe { json.get_unchecked(val_start + 1..after_val - 1) })
     }
 
     /// Extracts a top-level signed 64-bit integer field from a JSON object with zero heap allocations.
@@ -498,34 +708,49 @@ impl PaymentIntent {
     #[inline]
     pub fn extract_json_i64_field(json: &str, key: &str) -> Option<i64> {
         let bytes: &[u8] = json.as_bytes();
-        let mut i: usize = Self::find_json_field_value_offset(bytes, key.as_bytes())?;
+        let mut win: (usize, usize, u64) = (0, 0, 0);
+        let mut i: usize =
+            Self::find_json_field_value_offset_cached(bytes, key.as_bytes(), &mut win)?;
         let len: usize = bytes.len();
         if i >= len {
             return None;
         }
-        let negative: bool = bytes[i] == ASCII_MINUS_BYTE;
+        let negative: bool = unsafe { *bytes.get_unchecked(i) } == ASCII_MINUS_BYTE;
         if negative {
             i += 1;
         }
         let start: usize = i;
+        let fast_limit: usize = len.min(start + 18);
         let mut acc: i64 = 0;
-        while i < len {
-            let d: u8 = bytes[i].wrapping_sub(ASCII_ZERO_BYTE);
+        while i < fast_limit {
+            let d: u8 = unsafe { *bytes.get_unchecked(i) }.wrapping_sub(ASCII_ZERO_BYTE);
             if d > 9 {
                 break;
             }
-            let digit: i64 = i64::from(d);
-            acc = if negative {
-                acc.checked_mul(10)?.checked_sub(digit)?
-            } else {
-                acc.checked_mul(10)?.checked_add(digit)?
-            };
+            acc = acc * 10 + i64::from(d);
             i += 1;
         }
         if i == start {
             return None;
         }
-        Some(acc)
+        if i < len && unsafe { *bytes.get_unchecked(i) }.wrapping_sub(ASCII_ZERO_BYTE) <= 9 {
+            let mut signed_acc: i64 = if negative { -acc } else { acc };
+            while i < len {
+                let d: u8 = unsafe { *bytes.get_unchecked(i) }.wrapping_sub(ASCII_ZERO_BYTE);
+                if d > 9 {
+                    break;
+                }
+                let digit: i64 = i64::from(d);
+                signed_acc = if negative {
+                    signed_acc.checked_mul(10)?.checked_sub(digit)?
+                } else {
+                    signed_acc.checked_mul(10)?.checked_add(digit)?
+                };
+                i += 1;
+            }
+            return Some(signed_acc);
+        }
+        Some(if negative { -acc } else { acc })
     }
 
     /// Packs four 16-byte NEON comparison masks into a 64-bit bitmask.
@@ -693,7 +918,7 @@ impl PaymentIntent {
                 Some((val, after))
             }
             b'{' | b'[' => {
-                let after: usize = Self::skip_json_value(bytes, val_start)?;
+                let after: usize = Self::skip_json_compound_cached(bytes, val_start, win)?;
                 Some((None, after))
             }
             _ => {
@@ -857,7 +1082,8 @@ impl PaymentIntent {
                 };
                 pos = next_pos;
             } else {
-                let Some(next_pos) = Self::skip_json_value(bytes, val_start) else {
+                let Some(next_pos) = Self::skip_json_value_cached(bytes, val_start, &mut win)
+                else {
                     break;
                 };
                 pos = next_pos;
@@ -977,7 +1203,8 @@ impl PaymentIntent {
                 };
                 pos = next_pos;
             } else {
-                let Some(next_pos) = Self::skip_json_value(bytes, val_start) else {
+                let Some(next_pos) = Self::skip_json_value_cached(bytes, val_start, &mut win)
+                else {
                     break;
                 };
                 pos = next_pos;

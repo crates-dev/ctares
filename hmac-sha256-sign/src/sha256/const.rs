@@ -17,6 +17,24 @@ pub(crate) const SHA256_INIT_STATE: [u32; 8] = [
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const HEX_LOWER_ALPHABET: &[u8; 16] = b"0123456789abcdef";
 
+/// 64-byte NEON `vqtbx4q_u8` hex-nibble LUT covering ASCII `'0'..='f'` (`0x30..=0x66`, `0x80` = invalid).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HEX_NEON_DECODE_64: [u8; 64] = {
+    let mut table: [u8; 64] = [0x80; 64];
+    let mut i: usize = 0;
+    while i < 10 {
+        table[i] = i as u8;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 6 {
+        table[17 + j] = (10 + j) as u8;
+        table[49 + j] = (10 + j) as u8;
+        j += 1;
+    }
+    table
+};
+
 /// NEON `vqtbl1q_u8` shuffle tables mapping the last `k` bytes of a 16-byte tail load into big-endian `u32x4` words.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) const SHA256_TAIL_BE_IDX: [[u8; 16]; 16] = {

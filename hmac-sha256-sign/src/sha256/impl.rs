@@ -227,10 +227,29 @@ impl Sha256 {
     ///
     /// - `&[u8]` - Raw input bytes.
     /// - `*mut u8` - Destination pointer with capacity `>= 2 * bytes.len()`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     unsafe fn hex_encode_raw(bytes: &[u8], mut dst: *mut u8) {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let rem: &[u8] = {
+            let len: usize = bytes.len();
+            if len == SHA256_DIGEST_LEN {
+                // SAFETY: `bytes.len() == 32`, `dst` has 64 writable bytes, and NEON is baseline on aarch64.
+                unsafe {
+                    let src: *const u8 = bytes.as_ptr();
+                    let hex_tbl: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+                    let mask_0f: uint8x16_t = vdupq_n_u8(0x0f);
+                    let raw0: uint8x16_t = vld1q_u8(src);
+                    let raw1: uint8x16_t = vld1q_u8(src.add(16));
+                    let hi0: uint8x16_t = vqtbl1q_u8(hex_tbl, vshrq_n_u8(raw0, 4));
+                    let lo0: uint8x16_t = vqtbl1q_u8(hex_tbl, vandq_u8(raw0, mask_0f));
+                    let hi1: uint8x16_t = vqtbl1q_u8(hex_tbl, vshrq_n_u8(raw1, 4));
+                    let lo1: uint8x16_t = vqtbl1q_u8(hex_tbl, vandq_u8(raw1, mask_0f));
+                    vst2q_u8(dst, uint8x16x2_t(hi0, lo0));
+                    vst2q_u8(dst.add(32), uint8x16x2_t(hi1, lo1));
+                }
+                return;
+            }
             let (chunks, tail): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
             if !chunks.is_empty() {
                 // SAFETY: Caller guarantees `2 * bytes.len()` writable bytes at `dst`.
@@ -248,6 +267,40 @@ impl Sha256 {
             }
             tail
         };
+        #[cfg(target_arch = "x86_64")]
+        let rem: &[u8] = {
+            let (chunks, tail): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
+            if !chunks.is_empty() {
+                // SAFETY: Caller guarantees `2 * bytes.len()` writable bytes at `dst` and SSE2 is baseline on x86_64.
+                unsafe {
+                    let mask_0f: __m128i = _mm_set1_epi8(0x0f);
+                    let v_9: __m128i = _mm_set1_epi8(9);
+                    let v_48: __m128i = _mm_set1_epi8(b'0' as i8);
+                    let v_39: __m128i = _mm_set1_epi8(39);
+                    for chunk in chunks {
+                        let raw: __m128i = _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>());
+                        let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
+                        let lo_n: __m128i = _mm_and_si128(raw, mask_0f);
+                        let hi_a: __m128i = _mm_add_epi8(
+                            _mm_add_epi8(hi_n, v_48),
+                            _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_9), v_39),
+                        );
+                        let lo_a: __m128i = _mm_add_epi8(
+                            _mm_add_epi8(lo_n, v_48),
+                            _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_9), v_39),
+                        );
+                        _mm_storeu_si128(dst.cast::<__m128i>(), _mm_unpacklo_epi8(hi_a, lo_a));
+                        _mm_storeu_si128(
+                            dst.add(16).cast::<__m128i>(),
+                            _mm_unpackhi_epi8(hi_a, lo_a),
+                        );
+                        dst = dst.add(32);
+                    }
+                }
+            }
+            tail
+        };
+        #[cfg(not(target_arch = "x86_64"))]
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         let rem: &[u8] = bytes;
         for &b in rem {
@@ -329,95 +382,143 @@ impl Sha256 {
         let mut dst: *mut u8 = out.as_mut_ptr();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let rem: &[u8] = {
-            if bytes.len() == SHA256_DIGEST_LEN * 2 {
+            let len: usize = bytes.len();
+            if len == SHA256_DIGEST_LEN * 2 {
                 // SAFETY: `bytes.len() == 64`, `out` has capacity `>= 32`, and NEON is baseline on aarch64.
                 unsafe {
                     let src: *const u8 = bytes.as_ptr();
+                    let tbl_ptr: *const u8 = HEX_NEON_DECODE_64.as_ptr();
+                    let tbl: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(tbl_ptr),
+                        vld1q_u8(tbl_ptr.add(16)),
+                        vld1q_u8(tbl_ptr.add(32)),
+                        vld1q_u8(tbl_ptr.add(48)),
+                    );
                     let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-                    let v_lower: uint8x16_t = vdupq_n_u8(0x20);
-                    let v_a: uint8x16_t = vdupq_n_u8(b'a');
-                    let v_10: uint8x16_t = vdupq_n_u8(10);
-                    let v_6: uint8x16_t = vdupq_n_u8(6);
+                    let v_bad: uint8x16_t = vdupq_n_u8(0x80);
                     let p0: uint8x16x2_t = vld2q_u8(src);
                     let p1: uint8x16x2_t = vld2q_u8(src.add(32));
-                    let h0_num: uint8x16_t = vsubq_u8(p0.0, v_zero);
-                    let h0_is_num: uint8x16_t = vcltq_u8(h0_num, v_10);
-                    let h0_hex: uint8x16_t = vsubq_u8(vorrq_u8(p0.0, v_lower), v_a);
-                    let h0_is_hex: uint8x16_t = vcltq_u8(h0_hex, v_6);
-                    let h0_nib: uint8x16_t = vbslq_u8(h0_is_num, h0_num, vaddq_u8(h0_hex, v_10));
-                    let l0_num: uint8x16_t = vsubq_u8(p0.1, v_zero);
-                    let l0_is_num: uint8x16_t = vcltq_u8(l0_num, v_10);
-                    let l0_hex: uint8x16_t = vsubq_u8(vorrq_u8(p0.1, v_lower), v_a);
-                    let l0_is_hex: uint8x16_t = vcltq_u8(l0_hex, v_6);
-                    let l0_nib: uint8x16_t = vbslq_u8(l0_is_num, l0_num, vaddq_u8(l0_hex, v_10));
-                    let h1_num: uint8x16_t = vsubq_u8(p1.0, v_zero);
-                    let h1_is_num: uint8x16_t = vcltq_u8(h1_num, v_10);
-                    let h1_hex: uint8x16_t = vsubq_u8(vorrq_u8(p1.0, v_lower), v_a);
-                    let h1_is_hex: uint8x16_t = vcltq_u8(h1_hex, v_6);
-                    let h1_nib: uint8x16_t = vbslq_u8(h1_is_num, h1_num, vaddq_u8(h1_hex, v_10));
-                    let l1_num: uint8x16_t = vsubq_u8(p1.1, v_zero);
-                    let l1_is_num: uint8x16_t = vcltq_u8(l1_num, v_10);
-                    let l1_hex: uint8x16_t = vsubq_u8(vorrq_u8(p1.1, v_lower), v_a);
-                    let l1_is_hex: uint8x16_t = vcltq_u8(l1_hex, v_6);
-                    let l1_nib: uint8x16_t = vbslq_u8(l1_is_num, l1_num, vaddq_u8(l1_hex, v_10));
-                    let ok0: uint8x16_t = vandq_u8(
-                        vorrq_u8(h0_is_num, h0_is_hex),
-                        vorrq_u8(l0_is_num, l0_is_hex),
-                    );
-                    let ok1: uint8x16_t = vandq_u8(
-                        vorrq_u8(h1_is_num, h1_is_hex),
-                        vorrq_u8(l1_is_num, l1_is_hex),
-                    );
-                    if vminvq_u8(vandq_u8(ok0, ok1)) == 0 {
+                    let h0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.0, v_zero));
+                    let l0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.1, v_zero));
+                    let h1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.0, v_zero));
+                    let l1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.1, v_zero));
+                    let err: uint8x16_t = vorrq_u8(vorrq_u8(h0, l0), vorrq_u8(h1, l1));
+                    if vmaxvq_u8(err) >= 0x80 {
                         return false;
                     }
-                    vst1q_u8(dst, vsliq_n_u8(l0_nib, h0_nib, 4));
-                    vst1q_u8(dst.add(16), vsliq_n_u8(l1_nib, h1_nib, 4));
+                    vst1q_u8(dst, vsliq_n_u8(l0, h0, 4));
+                    vst1q_u8(dst.add(16), vsliq_n_u8(l1, h1, 4));
                     out.set_len(SHA256_DIGEST_LEN);
                 }
                 return true;
             }
-            let (chunks, tail): (&[[u8; 32]], &[u8]) = bytes.as_chunks::<32>();
-            if !chunks.is_empty() {
-                // SAFETY: `out` has capacity `out_len >= chunks.len() * 16` and NEON is baseline on aarch64.
+            if len >= 32 {
+                let src: *const u8 = bytes.as_ptr();
+                let mut off: usize = 0;
+                // SAFETY: `out` has capacity `out_len` and NEON is baseline on aarch64.
                 unsafe {
+                    let tbl_ptr: *const u8 = HEX_NEON_DECODE_64.as_ptr();
+                    let tbl: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(tbl_ptr),
+                        vld1q_u8(tbl_ptr.add(16)),
+                        vld1q_u8(tbl_ptr.add(32)),
+                        vld1q_u8(tbl_ptr.add(48)),
+                    );
                     let v_zero: uint8x16_t = vdupq_n_u8(b'0');
-                    let v_lower: uint8x16_t = vdupq_n_u8(0x20);
-                    let v_a: uint8x16_t = vdupq_n_u8(b'a');
-                    let v_10: uint8x16_t = vdupq_n_u8(10);
-                    let v_6: uint8x16_t = vdupq_n_u8(6);
-                    let mut all_valid: uint8x16_t = vdupq_n_u8(0xff);
-                    for chunk in chunks {
-                        let pairs: uint8x16x2_t = vld2q_u8(chunk.as_ptr());
-                        let hi_num: uint8x16_t = vsubq_u8(pairs.0, v_zero);
-                        let hi_is_num: uint8x16_t = vcltq_u8(hi_num, v_10);
-                        let hi_hex: uint8x16_t = vsubq_u8(vorrq_u8(pairs.0, v_lower), v_a);
-                        let hi_is_hex: uint8x16_t = vcltq_u8(hi_hex, v_6);
-                        let hi_nib: uint8x16_t =
-                            vbslq_u8(hi_is_num, hi_num, vaddq_u8(hi_hex, v_10));
-                        let lo_num: uint8x16_t = vsubq_u8(pairs.1, v_zero);
-                        let lo_is_num: uint8x16_t = vcltq_u8(lo_num, v_10);
-                        let lo_hex: uint8x16_t = vsubq_u8(vorrq_u8(pairs.1, v_lower), v_a);
-                        let lo_is_hex: uint8x16_t = vcltq_u8(lo_hex, v_6);
-                        let lo_nib: uint8x16_t =
-                            vbslq_u8(lo_is_num, lo_num, vaddq_u8(lo_hex, v_10));
-                        all_valid = vandq_u8(
-                            all_valid,
-                            vandq_u8(
-                                vorrq_u8(hi_is_num, hi_is_hex),
-                                vorrq_u8(lo_is_num, lo_is_hex),
-                            ),
-                        );
-                        vst1q_u8(dst, vsliq_n_u8(lo_nib, hi_nib, 4));
+                    let v_bad: uint8x16_t = vdupq_n_u8(0x80);
+                    let mut err: uint8x16_t = vdupq_n_u8(0);
+                    while off + 64 <= len {
+                        let p0: uint8x16x2_t = vld2q_u8(src.add(off));
+                        let p1: uint8x16x2_t = vld2q_u8(src.add(off + 32));
+                        let h0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.0, v_zero));
+                        let l0: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p0.1, v_zero));
+                        let h1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.0, v_zero));
+                        let l1: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(p1.1, v_zero));
+                        err = vorrq_u8(err, vorrq_u8(vorrq_u8(h0, l0), vorrq_u8(h1, l1)));
+                        vst1q_u8(dst, vsliq_n_u8(l0, h0, 4));
+                        vst1q_u8(dst.add(16), vsliq_n_u8(l1, h1, 4));
+                        off += 64;
+                        dst = dst.add(32);
+                    }
+                    if off + 32 <= len {
+                        let pairs: uint8x16x2_t = vld2q_u8(src.add(off));
+                        let h: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(pairs.0, v_zero));
+                        let l: uint8x16_t = vqtbx4q_u8(v_bad, tbl, vsubq_u8(pairs.1, v_zero));
+                        err = vorrq_u8(err, vorrq_u8(h, l));
+                        vst1q_u8(dst, vsliq_n_u8(l, h, 4));
+                        off += 32;
                         dst = dst.add(16);
                     }
-                    if vminvq_u8(all_valid) == 0 {
+                    if vmaxvq_u8(err) >= 0x80 {
+                        return false;
+                    }
+                }
+                &bytes[off..]
+            } else {
+                bytes
+            }
+        };
+        #[cfg(target_arch = "x86_64")]
+        let rem: &[u8] = {
+            let (chunks, tail): (&[[u8; 32]], &[u8]) = bytes.as_chunks::<32>();
+            if !chunks.is_empty() {
+                // SAFETY: `out` has capacity `out_len >= chunks.len() * 16` and SSE2 is baseline on x86_64.
+                unsafe {
+                    let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+                    let v_neg1: __m128i = _mm_set1_epi8(-1);
+                    let v_10: __m128i = _mm_set1_epi8(10);
+                    let v_20: __m128i = _mm_set1_epi8(0x20);
+                    let v_a: __m128i = _mm_set1_epi8(b'a' as i8);
+                    let v_6: __m128i = _mm_set1_epi8(6);
+                    let mask_ff: __m128i = _mm_set1_epi16(0x00ff);
+                    let mut all_valid: __m128i = v_neg1;
+                    for chunk in chunks {
+                        let ptr: *const __m128i = chunk.as_ptr().cast::<__m128i>();
+                        let v0: __m128i = _mm_loadu_si128(ptr);
+                        let v1: __m128i = _mm_loadu_si128(ptr.add(1));
+                        let n0: __m128i = _mm_sub_epi8(v0, v_zero);
+                        let in0: __m128i =
+                            _mm_and_si128(_mm_cmpgt_epi8(n0, v_neg1), _mm_cmpgt_epi8(v_10, n0));
+                        let h0: __m128i = _mm_sub_epi8(_mm_or_si128(v0, v_20), v_a);
+                        let ih0: __m128i =
+                            _mm_and_si128(_mm_cmpgt_epi8(h0, v_neg1), _mm_cmpgt_epi8(v_6, h0));
+                        let nib0: __m128i = _mm_or_si128(
+                            _mm_and_si128(in0, n0),
+                            _mm_and_si128(ih0, _mm_add_epi8(h0, v_10)),
+                        );
+                        let n1: __m128i = _mm_sub_epi8(v1, v_zero);
+                        let in1: __m128i =
+                            _mm_and_si128(_mm_cmpgt_epi8(n1, v_neg1), _mm_cmpgt_epi8(v_10, n1));
+                        let h1: __m128i = _mm_sub_epi8(_mm_or_si128(v1, v_20), v_a);
+                        let ih1: __m128i =
+                            _mm_and_si128(_mm_cmpgt_epi8(h1, v_neg1), _mm_cmpgt_epi8(v_6, h1));
+                        let nib1: __m128i = _mm_or_si128(
+                            _mm_and_si128(in1, n1),
+                            _mm_and_si128(ih1, _mm_add_epi8(h1, v_10)),
+                        );
+                        all_valid = _mm_and_si128(
+                            all_valid,
+                            _mm_and_si128(_mm_or_si128(in0, ih0), _mm_or_si128(in1, ih1)),
+                        );
+                        let b0: __m128i = _mm_or_si128(
+                            _mm_slli_epi16(_mm_and_si128(nib0, mask_ff), 4),
+                            _mm_srli_epi16(nib0, 8),
+                        );
+                        let b1: __m128i = _mm_or_si128(
+                            _mm_slli_epi16(_mm_and_si128(nib1, mask_ff), 4),
+                            _mm_srli_epi16(nib1, 8),
+                        );
+                        _mm_storeu_si128(dst.cast::<__m128i>(), _mm_packus_epi16(b0, b1));
+                        dst = dst.add(16);
+                    }
+                    if _mm_movemask_epi8(all_valid) != 0xffff {
                         return false;
                     }
                 }
             }
             tail
         };
+        #[cfg(not(target_arch = "x86_64"))]
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         let rem: &[u8] = bytes;
         let mut i: usize = 0;

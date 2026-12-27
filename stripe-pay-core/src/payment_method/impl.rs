@@ -53,17 +53,38 @@ impl FromStr for CardBrand {
     ///
     /// - `Result<Self, StripeParseError>` - the matching brand, or
     ///   `Other` for a brand this crate does not enumerate.
+    #[inline]
     fn from_str(text: &str) -> Result<Self, StripeParseError> {
-        match text {
-            CARD_BRAND_VISA => Ok(CardBrand::Visa),
-            CARD_BRAND_MASTERCARD => Ok(CardBrand::Mastercard),
-            CARD_BRAND_AMEX => Ok(CardBrand::Amex),
-            CARD_BRAND_DISCOVER => Ok(CardBrand::Discover),
-            CARD_BRAND_JCB => Ok(CardBrand::Jcb),
-            CARD_BRAND_DINERS => Ok(CardBrand::Diners),
-            CARD_BRAND_UNIONPAY => Ok(CardBrand::Unionpay),
-            _ => Ok(CardBrand::Other),
-        }
+        let bytes: &[u8] = text.as_bytes();
+        let brand: CardBrand = match bytes.len() {
+            3 if bytes == CARD_BRAND_JCB.as_bytes() => CardBrand::Jcb,
+            4 => {
+                let w: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if w == CARD_BRAND_VISA_U32 {
+                    CardBrand::Visa
+                } else if w == CARD_BRAND_AMEX_U32 {
+                    CardBrand::Amex
+                } else {
+                    CardBrand::Other
+                }
+            }
+            6 if bytes == CARD_BRAND_DINERS.as_bytes() => CardBrand::Diners,
+            8 => {
+                let w: u64 = u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                if w == CARD_BRAND_DISCOVER_U64 {
+                    CardBrand::Discover
+                } else if w == CARD_BRAND_UNIONPAY_U64 {
+                    CardBrand::Unionpay
+                } else {
+                    CardBrand::Other
+                }
+            }
+            10 if bytes == CARD_BRAND_MASTERCARD.as_bytes() => CardBrand::Mastercard,
+            _ => CardBrand::Other,
+        };
+        Ok(brand)
     }
 }
 

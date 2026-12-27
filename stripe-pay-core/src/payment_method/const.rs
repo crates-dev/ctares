@@ -22,5 +22,17 @@ pub(crate) const CARD_BRAND_UNIONPAY: &str = "unionpay";
 /// Wire string for a brand outside the set this crate enumerates.
 pub(crate) const CARD_BRAND_OTHER: &str = "other";
 
+/// Packed little-endian `u32` wire prefix for `"visa"`.
+pub(crate) const CARD_BRAND_VISA_U32: u32 = u32::from_le_bytes(*b"visa");
+
+/// Packed little-endian `u32` wire prefix for `"amex"`.
+pub(crate) const CARD_BRAND_AMEX_U32: u32 = u32::from_le_bytes(*b"amex");
+
+/// Packed little-endian `u64` wire prefix for `"discover"`.
+pub(crate) const CARD_BRAND_DISCOVER_U64: u64 = u64::from_le_bytes(*b"discover");
+
+/// Packed little-endian `u64` wire prefix for `"unionpay"`.
+pub(crate) const CARD_BRAND_UNIONPAY_U64: u64 = u64::from_le_bytes(*b"unionpay");
+
 /// Number of trailing digits Stripe retains for a card.
 pub(crate) const CARD_LAST4_CHARS: usize = 4;

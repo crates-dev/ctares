@@ -92,6 +92,26 @@ impl UtcDateTime {
         }
     }
 
+    /// Returns the number of days elapsed in `year` before day 1 of `month` (`1..=12`).
+    ///
+    /// # Arguments
+    ///
+    /// - `i32` - Full Gregorian year.
+    /// - `u8` - Month in `1..=12`.
+    ///
+    /// # Returns
+    ///
+    /// - `i64` - Day offset within `year` (`0` for January, `31` for February, etc.).
+    #[inline(always)]
+    pub(crate) const fn month_offset_in_year(year: i32, month: u8) -> i64 {
+        let leap_adj: u16 = if month > 2 && Self::is_leap_year(year) {
+            1
+        } else {
+            0
+        };
+        (DAYS_BEFORE_MONTH_COMMON[month as usize] + leap_adj) as i64
+    }
+
     /// Converts a proleptic Gregorian date to days since `1970-01-01` (Howard Hinnant algorithm).
     ///
     /// # Arguments
