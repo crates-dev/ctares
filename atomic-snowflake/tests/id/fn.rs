@@ -1282,3 +1282,33 @@ fn test_ulid_and_uuidv7_encode_into_and_batch_formatting() {
         assert_eq!(uv_out, expected);
     }
 }
+
+#[test]
+fn test_tls_batch_tail_and_epoch_overflow_coverage() {
+    let sf: SnowflakeGenerator = SnowflakeGenerator::new(5).unwrap();
+    let ts: u64 = DEFAULT_SNOWFLAKE_EPOCH_MS + 10_000;
+    let first_sf: SnowflakeId = sf.next_id_at(ts);
+    let mut sf_tail: Vec<SnowflakeId> = Vec::new();
+    sf.next_batch_at_into(13, ts, &mut sf_tail);
+    assert_eq!(sf_tail.len(), 13);
+    assert!(sf_tail[0] > first_sf);
+    for pair in sf_tail.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+    let sf_ov: SnowflakeGenerator = SnowflakeGenerator::with_epoch(3, u64::MAX).unwrap();
+    let mut prev_ov: SnowflakeId = sf_ov.next_id_at(u64::MAX);
+    for _ in 0..4_100usize {
+        let cur: SnowflakeId = sf_ov.next_id_at(u64::MAX);
+        assert!(cur > prev_ov);
+        prev_ov = cur;
+    }
+    let uv: UuidV7Generator = UuidV7Generator::with_seed(77);
+    let first_uv: UuidV7 = uv.next_uuid_at(1_700_000_050_000);
+    let mut uv_tail: Vec<UuidV7> = Vec::new();
+    uv.next_batch_at_into(7, 1_700_000_050_000, &mut uv_tail);
+    assert_eq!(uv_tail.len(), 7);
+    assert!(uv_tail[0] > first_uv);
+    for pair in uv_tail.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+}

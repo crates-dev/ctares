@@ -41,6 +41,10 @@ pub(crate) const COARSE_DEADLINE_MAX_NS: u64 = COARSE_DEADLINE_MASK << COARSE_DE
 #[cfg(target_arch = "aarch64")]
 pub(crate) const OPEN_TICK_SHIFT: u32 = 4;
 
-/// Bitmask extracting the 32-bit coarse tick deadline inside ARM64 `open_tick_guard`.
-#[cfg(target_arch = "aarch64")]
+/// Right-shift coarsening x86_64 TSC open tick deadlines into 1024-tick (`~340ns` at 3GHz) units.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OPEN_TICK_SHIFT: u32 = 10;
+
+/// Bitmask extracting the 32-bit coarse tick deadline inside hardware `open_tick_guard`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const OPEN_TICK_MASK: u64 = 0xFFFF_FFFF;

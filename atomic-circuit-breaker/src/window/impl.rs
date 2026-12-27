@@ -700,9 +700,43 @@ impl SlidingWindow {
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     #[inline(always)]
     pub(crate) fn record_success_and_clear_consec(&self, generation: u32, now_ns: u64) {
+        if now_ns < self.get_bucket_ns() {
+            let tid: u64 = Self::current_thread_token();
+            let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+            let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
+            let atomic: &AtomicU64 = unsafe {
+                self.get_owner_successes()
+                    .get_unchecked(0)
+                    .get_unchecked(lane)
+            };
+            let prev: u64 = atomic.load(Ordering::Relaxed);
+            let cur_shifted_tag: u64 = (generation as u64) << 54;
+            let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+            if (owner == tid)
+                & ((flags & FLAG_OWNER_SUCCESS_MULTI_CLEAN_MASK) == FLAG_OWNER_SUCCESSES_MULTI_LANE)
+                & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
+            {
+                atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+                return;
+            }
+            self.record_success_general(generation, now_ns, tid, owner, 0, 0);
+            self.clear_closed_consecutive(generation);
+            return;
+        }
+        self.record_success_and_clear_consec_multi_epoch(generation, now_ns);
+    }
+
+    /// Records a single multi-epoch success and clears any active consecutive failure streak.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Current monotonic timestamp in nanoseconds (`>= bucket_ns`).
+    #[inline(never)]
+    fn record_success_and_clear_consec_multi_epoch(&self, generation: u32, now_ns: u64) {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
-        let epoch: u64 = self.epoch_of(now_ns);
+        let epoch: u64 = self.get_fast_div().div(now_ns);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
         let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
@@ -790,6 +824,45 @@ impl SlidingWindow {
         );
     }
 
+    /// Records a single epoch-0 failure with a zero-division 8-lane owner fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Monotonic timestamp in nanoseconds (`< bucket_ns`).
+    /// - `u64` - Precomputed single-comparison per-lane failure threshold.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(u16, Option<u64>)>` - `None` when guaranteed below trip thresholds, or `Some((consec, fast_total))`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn record_failure_epoch0(
+        &self,
+        generation: u32,
+        now_ns: u64,
+        fast_lane_threshold: u64,
+    ) -> Option<(u16, Option<u64>)> {
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
+        let atomic: &AtomicU64 = unsafe {
+            self.get_owner_failures()
+                .get_unchecked(0)
+                .get_unchecked(lane)
+        };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = (generation as u64) << 54;
+        let delta: u64 = prev ^ cur_shifted_tag;
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (owner == tid) & (flags == FLAG_OWNER_FAILURES_ALL_LANES) & (delta < fast_lane_threshold)
+        {
+            atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+            return None;
+        }
+        self.record_failure_at_epoch(generation, 0, now_ns, fast_lane_threshold)
+    }
+
     /// Records a single failure for `(generation, epoch)` with an 8-lane zero-RMW implicit epoch-0 fast path.
     ///
     /// # Arguments
@@ -815,23 +888,8 @@ impl SlidingWindow {
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
         let lane: usize = ((now_ns >> 2) as usize) & OWNER_ILP_MASK;
-        let atomic: &AtomicU64 = unsafe {
-            self.get_owner_failures()
-                .get_unchecked(slot)
-                .get_unchecked(lane)
-        };
-        let prev: u64 = atomic.load(Ordering::Relaxed);
         let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
-        let delta: u64 = prev ^ cur_shifted_tag;
         let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
-        if (owner == tid)
-            & (flags == FLAG_OWNER_FAILURES_ALL_LANES)
-            & (epoch == 0)
-            & (delta < fast_lane_threshold)
-        {
-            atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
-            return None;
-        }
         let lane0: &AtomicU64 = unsafe {
             self.get_owner_failures()
                 .get_unchecked(slot)
@@ -1087,18 +1145,14 @@ impl SlidingWindow {
                 atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
                 return true;
             }
-            let explicit_base: u32 = FLAG_EXPLICIT_OWNER_CONSEC | FLAG_SHARED_FAILURES;
-            let explicit_mask: u32 = explicit_base | FLAG_OWNER_FAILURES_MULTI_LANE;
-            if ((flags & explicit_mask) == FLAG_EXPLICIT_OWNER_CONSEC)
-                & ((flags & FLAG_CONSEC_DIRTY) != 0)
-            {
+            if (flags & FLAG_EXPLICIT_DIRTY_MASK) == FLAG_EXPLICIT_DIRTY_EXPECTED {
                 let next_count: u64 = delta.saturating_add(count).min(BUCKET_COUNT_MASK);
                 let tag: u64 = self.consec_tag(generation);
                 let tag_prefix: u64 = tag << 32;
                 let add_consec: u32 = count.min(u64::from(u16::MAX)) as u32;
                 let owner_consec: &AtomicU64 = self.get_owner_consec();
-                let prev_owner: u32 =
-                    Self::extract_tagged_u32(owner_consec.load(Ordering::Relaxed), tag);
+                let cw: u64 = owner_consec.load(Ordering::Relaxed);
+                let prev_owner: u32 = Self::extract_tagged_u32(cw, tag);
                 let next_owner: u32 = prev_owner
                     .saturating_add(add_consec)
                     .min(u32::from(u16::MAX));

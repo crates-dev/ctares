@@ -1569,21 +1569,18 @@ impl UuidV7Generator {
         }
     }
 
-    /// Formats a packed `(ts_48 << 12) | seq_12` counter slot into a valid RFC 9562 [`UuidV7`].
+    /// Formats a pre-composed 64-bit UUIDv7 upper half into a valid RFC 9562 [`UuidV7`].
     ///
     /// # Arguments
     ///
     /// - `u64` - Generator entropy salt.
-    /// - `u64` - Packed `(ts_48 << 12) | seq_12` value.
+    /// - `u64` - Pre-composed `((ts_48 << 16) | UUID_V7_VERSION_NIBBLE) | seq_12` upper word.
     ///
     /// # Returns
     ///
     /// - `UuidV7` - Composed RFC 9562 UUIDv7.
     #[inline(always)]
-    fn compose_uuid(seed: u64, packed: u64) -> UuidV7 {
-        let final_ts: u64 = (packed >> 12) & ULID_TS_MASK_48;
-        let seq: u64 = packed & UUID_V7_SEQ_MASK;
-        let hi: u64 = ((final_ts << 16) | UUID_V7_VERSION_NIBBLE) | seq;
+    fn compose_uuid_from_hi(seed: u64, hi: u64) -> UuidV7 {
         let entropy: u64 = (seed ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let lo: u64 = UUID_VARIANT_RFC4122_HI | (entropy.rotate_left(29) & ((1u64 << 62) - 1));
         UuidV7::from_u128((u128::from(hi) << 64) | u128::from(lo))
@@ -1621,30 +1618,36 @@ impl UuidV7Generator {
         out_first
     }
 
-    /// Attempts to consume one UUIDv7 sequence slot from a 2-slot per-thread lease cache.
+    /// Attempts to consume one pre-composed UUIDv7 upper half from the per-thread 2-slot lease cache.
     ///
     /// # Arguments
     ///
-    /// - `&mut [(u64, u64, u64); 2]` - Thread-local 2-slot UUIDv7 lease cache.
+    /// - `&mut ThreadIdCache` - Unified thread-local clock and lease cache.
     /// - `u64` - Unique generator instance identity.
-    /// - `u64` - Masked 48-bit Unix millisecond timestamp.
+    /// - `u64` - Current Unix timestamp in milliseconds.
     ///
     /// # Returns
     ///
-    /// - `Option<u64>` - Reserved packed `(ts_48 << 12) | seq_12` slot on hit, or `None` on miss.
+    /// - `Option<u64>` - Pre-composed 64-bit UUIDv7 upper half on hit, or `None` on miss.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    fn take_lease_slot(slots: &mut [(u64, u64, u64); 2], gen_id: u64, ts_48: u64) -> Option<u64> {
-        if slots[0].0 == gen_id && slots[0].1 < slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
-            let cur: u64 = slots[0].1;
-            slots[0].1 = cur + 1;
-            return Some(cur);
+    fn take_lease_slot(cache: &mut ThreadIdCache, gen_id: u64, now_unix_ms: u64) -> Option<u64> {
+        if cache.uv_slot0.0 == gen_id
+            && cache.uv_slot0.1 < cache.uv_slot0.2
+            && now_unix_ms <= cache.uv_slot0.3
+        {
+            let hi: u64 = cache.uv_slot0.1;
+            cache.uv_slot0.1 = hi + 1;
+            return Some(hi);
         }
-        if slots[1].0 == gen_id && slots[1].1 < slots[1].2 && ts_48 <= (slots[1].1 >> 12) {
-            let cur: u64 = slots[1].1;
-            slots[1].1 = cur + 1;
-            slots.swap(0, 1);
-            return Some(cur);
+        if cache.uv_slot1.0 == gen_id
+            && cache.uv_slot1.1 < cache.uv_slot1.2
+            && now_unix_ms <= cache.uv_slot1.3
+        {
+            let hi: u64 = cache.uv_slot1.1;
+            cache.uv_slot1.1 = hi + 1;
+            swap(&mut cache.uv_slot0, &mut cache.uv_slot1);
+            return Some(hi);
         }
         None
     }
@@ -1660,19 +1663,19 @@ impl UuidV7Generator {
             seed, instance_id, ..
         } = self;
         let gen_id: u64 = *instance_id;
-        let (hit, ts_48): (Option<u64>, u64) =
+        let (hit, now_unix_ms): (Option<u64>, u64) =
             THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
                 let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
-                let ts_48: u64 = current_unix_ms_in_cache(cache) & ULID_TS_MASK_48;
+                let now_unix_ms: u64 = current_unix_ms_in_cache(cache);
                 (
-                    Self::take_lease_slot(&mut cache.uv_slots, gen_id, ts_48),
-                    ts_48,
+                    Self::take_lease_slot(cache, gen_id, now_unix_ms),
+                    now_unix_ms,
                 )
             });
-        if let Some(packed) = hit {
-            return Self::compose_uuid(*seed, packed);
+        if let Some(hi) = hit {
+            return Self::compose_uuid_from_hi(*seed, hi);
         }
-        self.next_uuid_at_slow(ts_48, gen_id)
+        self.next_uuid_at_slow(now_unix_ms & ULID_TS_MASK_48, gen_id)
     }
 
     /// Generates `count` strictly monotonic RFC 9562 [`UuidV7`] values using the current wall clock.
@@ -1721,28 +1724,52 @@ impl UuidV7Generator {
         } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
-        let tls_first: Option<u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
-            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).uv_slots };
-            if slots[0].0 == gen_id {
-                let want_end: u64 = slots[0].1.saturating_add(count as u64);
-                if want_end <= slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
-                    let first: u64 = slots[0].1;
-                    slots[0].1 = want_end;
-                    return Some(first);
+        let tls_base_hi: Option<u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+            if cache.uv_slot0.0 == gen_id {
+                let want_end: u64 = cache.uv_slot0.1.saturating_add(count as u64);
+                if want_end <= cache.uv_slot0.2 && now_unix_ms <= cache.uv_slot0.3 {
+                    let first_hi: u64 = cache.uv_slot0.1;
+                    cache.uv_slot0.1 = want_end;
+                    return Some(first_hi);
                 }
-                slots[0].1 = slots[0].2;
-            } else if slots[1].0 == gen_id {
-                slots[1].1 = slots[1].2;
+                cache.uv_slot0.1 = cache.uv_slot0.2;
+            } else if cache.uv_slot1.0 == gen_id {
+                cache.uv_slot1.1 = cache.uv_slot1.2;
             }
             None
         });
-        let first: u64 = match tls_first {
-            Some(v) => v,
-            None => Self::reserve_batch_atomic(&state.inner, ts_48, count as u64),
-        };
         out.reserve(count);
         let dst: *mut UuidV7 = out.as_mut_ptr();
         let salt: u64 = *seed;
+        if let Some(base_hi) = tls_base_hi {
+            let mut k: usize = 0;
+            while k + 3 < count {
+                let h0: u64 = base_hi + (k as u64);
+                let h1: u64 = h0 + 1;
+                let h2: u64 = h0 + 2;
+                let h3: u64 = h0 + 3;
+                unsafe {
+                    dst.add(k).write(Self::compose_uuid_from_hi(salt, h0));
+                    dst.add(k + 1).write(Self::compose_uuid_from_hi(salt, h1));
+                    dst.add(k + 2).write(Self::compose_uuid_from_hi(salt, h2));
+                    dst.add(k + 3).write(Self::compose_uuid_from_hi(salt, h3));
+                }
+                k += 4;
+            }
+            while k < count {
+                unsafe {
+                    dst.add(k)
+                        .write(Self::compose_uuid_from_hi(salt, base_hi + (k as u64)));
+                }
+                k += 1;
+            }
+            unsafe {
+                out.set_len(count);
+            }
+            return;
+        }
+        let first: u64 = Self::reserve_batch_atomic(&state.inner, ts_48, count as u64);
         let mut written: usize = 0;
         let mut cur_slot: u64 = first;
         while written < count {
@@ -1809,16 +1836,15 @@ impl UuidV7Generator {
         let Self {
             seed, instance_id, ..
         } = self;
-        let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
         let hit: Option<u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
-            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).uv_slots };
-            Self::take_lease_slot(slots, gen_id, ts_48)
+            let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+            Self::take_lease_slot(cache, gen_id, now_unix_ms)
         });
-        if let Some(packed) = hit {
-            return Self::compose_uuid(*seed, packed);
+        if let Some(hi) = hit {
+            return Self::compose_uuid_from_hi(*seed, hi);
         }
-        self.next_uuid_at_slow(ts_48, gen_id)
+        self.next_uuid_at_slow(now_unix_ms & ULID_TS_MASK_48, gen_id)
     }
 
     /// Cold CAS path refilling a per-thread UUIDv7 batch lease from the shared atomic state.
@@ -1851,7 +1877,7 @@ impl UuidV7Generator {
                 };
                 let first: u64 = (next_ts << 12) | next_seq;
                 let count: u64 = if next_ts < ULID_TS_MASK_48 - 65_536 {
-                    UUID_V7_LEASE_BATCH
+                    ((UUID_V7_SEQ_MASK + 1) - next_seq).min(UUID_V7_LEASE_BATCH)
                 } else {
                     1
                 };
@@ -1859,14 +1885,20 @@ impl UuidV7Generator {
                 batch_len = count;
                 Some(first + count - 1)
             });
-        THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
-            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).uv_slots };
-            let next_slot: (u64, u64, u64) = (gen_id, out_first + 1, out_first + batch_len);
-            if slots[0].0 != gen_id {
-                slots[1] = slots[0];
-            }
-            slots[0] = next_slot;
-        });
-        Self::compose_uuid(*seed, out_first)
+        let out_ts: u64 = (out_first >> 12) & ULID_TS_MASK_48;
+        let out_seq: u64 = out_first & UUID_V7_SEQ_MASK;
+        let first_hi: u64 = ((out_ts << 16) | UUID_V7_VERSION_NIBBLE) | out_seq;
+        if batch_len > 1 {
+            THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+                let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+                let next_slot: (u64, u64, u64, u64) =
+                    (gen_id, first_hi + 1, first_hi + batch_len, out_ts);
+                if cache.uv_slot0.0 != gen_id {
+                    cache.uv_slot1 = cache.uv_slot0;
+                }
+                cache.uv_slot0 = next_slot;
+            });
+        }
+        Self::compose_uuid_from_hi(*seed, first_hi)
     }
 }

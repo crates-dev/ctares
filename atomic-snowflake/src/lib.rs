@@ -80,7 +80,7 @@ use std::{
     cell::UnsafeCell,
     error::Error,
     fmt,
-    mem::{MaybeUninit, transmute},
+    mem::{MaybeUninit, swap, transmute},
     ptr::copy_nonoverlapping,
     str::{FromStr, from_utf8_unchecked},
     sync::{

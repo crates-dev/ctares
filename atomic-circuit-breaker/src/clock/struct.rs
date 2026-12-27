@@ -14,6 +14,9 @@ pub struct CircuitClock {
     /// Process-relative monotonic nanosecond origin captured from the 1ms-calibrated x86_64 TSC clock.
     #[cfg(target_arch = "x86_64")]
     pub(crate) origin_ns: u64,
+    /// Captured x86_64 TSC tick count at creation time (`0` for `from_instant`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) origin_ticks: u64,
     /// Whether `now_ns` uses the 1ms-calibrated x86_64 TSC clock (`false` for `from_instant`).
     #[cfg(target_arch = "x86_64")]
     pub(crate) use_hw_clock: bool,

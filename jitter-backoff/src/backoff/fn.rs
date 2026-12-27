@@ -509,6 +509,37 @@ pub(crate) unsafe fn write_durations_quad_neon(
     }
 }
 
+/// Computes and writes four `Duration`s from millisecond delays (`<= u32::MAX`) using scalar reciprocal multiply.
+///
+/// # Arguments
+///
+/// - `*mut Duration` - Destination buffer for 4 `Duration` values.
+/// - `(u64, u64, u64, u64)` - Four millisecond delays each in `0..=u32::MAX`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn write_durations_ms_quad_scalar(dst: *mut Duration, ms: (u64, u64, u64, u64)) {
+    let (m0, m1, m2, m3): (u64, u64, u64, u64) = ms;
+    let s0: u64 = (m0.wrapping_mul(274_877_907u64)) >> 38;
+    let s1: u64 = (m1.wrapping_mul(274_877_907u64)) >> 38;
+    let s2: u64 = (m2.wrapping_mul(274_877_907u64)) >> 38;
+    let s3: u64 = (m3.wrapping_mul(274_877_907u64)) >> 38;
+    let n0: u32 = ((m0 - s0 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
+    let n1: u32 = ((m1 - s1 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
+    let n2: u32 = ((m2 - s2 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
+    let n3: u32 = ((m3 - s3 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
+    unsafe {
+        assert_unchecked(n0 < NANOS_PER_SEC_U32);
+        assert_unchecked(n1 < NANOS_PER_SEC_U32);
+        assert_unchecked(n2 < NANOS_PER_SEC_U32);
+        assert_unchecked(n3 < NANOS_PER_SEC_U32);
+        dst.write(Duration::new(s0, n0));
+        dst.add(1).write(Duration::new(s1, n1));
+        dst.add(2).write(Duration::new(s2, n2));
+        dst.add(3).write(Duration::new(s3, n3));
+    }
+}
+
 /// Computes and writes four `Duration`s from millisecond delays (`<= i32::MAX`) on x86_64 SSE2 via `_mm_mul_epu32`.
 ///
 /// # Arguments
