@@ -11432,7 +11432,11 @@ unsafe fn parse_8_digits_swar(ptr: *const u8) -> Option<u64> {
 ///
 /// - `Option<(usize, usize)>` - Parsed integer value and index of `terminator`, or `None`.
 #[inline(always)]
-fn scan_json_usize(bytes: &[u8], start: usize, terminator: u8) -> Option<(usize, usize)> {
+pub(crate) fn scan_json_usize(
+    bytes: &[u8],
+    start: usize,
+    terminator: u8,
+) -> Option<(usize, usize)> {
     let len: usize = bytes.len();
     if start >= len {
         return None;

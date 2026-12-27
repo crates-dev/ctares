@@ -336,3 +336,58 @@ fn test_round83_ipv6_display_and_simd_parse_or_host_coverage() {
         assert_eq!(cidr.to_string(), expected);
     }
 }
+
+#[test]
+fn test_round100_ipv6_trailing_double_colon_swar_and_simd() {
+    let valid_cases: [&str; 13] = [
+        "2001:db8::/32",
+        "1:2:3:4::/64",
+        "2001:0db8:1234::/48",
+        "2001:db8:abcd:1234::/64",
+        "fe80:0:0:0:1234::/80",
+        "2001:0db8:0001:0002:0003:0004::/96",
+        "2001:0db8:0001:0002:0003:0004:5::/112",
+        "2001:0db8:85a3:0000:0000:8a2e:037::/112",
+        "2001:0db8:85a3:0000:0000:8a2e:0370::/112",
+        "abcd:ef01:2345:6789:abcd:ef01:2345::/112",
+        "2001:db8:1:2:3:4::/96",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff::/112",
+        "2001:0db8::0001:0002:0003:0004:0005/128",
+    ];
+    for input in valid_cases {
+        let (addr_str, pfx_str): (&str, &str) = input.split_once('/').unwrap();
+        let std_addr: Ipv6Addr = Ipv6Addr::from_str(addr_str).unwrap();
+        let pfx: u8 = pfx_str.parse().unwrap();
+        let expected: Ipv6Cidr = Ipv6Cidr::new(std_addr, pfx).unwrap();
+        assert_eq!(Ipv6Cidr::parse(input), Ok(expected));
+        assert_eq!(
+            Ipv6Cidr::parse_or_host(addr_str),
+            Ok(Ipv6Cidr::new(std_addr, 128).unwrap())
+        );
+    }
+    let invalid_cases: [&str; 18] = [
+        "2001:db8:/32",
+        "2001:db8:::/32",
+        "2001::db8::/32",
+        "2001:0db8:1234:/48",
+        "2001:db8:abcd:1234:/64",
+        "2001:db8:abcd:1234:::/64",
+        "2001::db8:abcd:1234::/64",
+        "1:2:3:4:5:6:7:8::/128",
+        "2001:0db8:85a3:0000:0000:8a2e:0370:/112",
+        "2001:0db8:85a3:0000:0000:8a2e:0370:::/112",
+        "2001:0db8::85a3:0000:0000:8a2e:0370::/112",
+        "1111:2222:3333:4444:5555:6666:7777:8::/128",
+        "2001:0db8:0001:0002:0003:0004:0005:::/112",
+        "200g:db8::/32",
+        "2001:db8:abcd:123g::/64",
+        ":2001:0db8:0001:0002:0003:0004:0005/64",
+        "0123456789abcdef0123456789abcdef01/64",
+        "2001:0db8::0001:0002::0003:0004:0005/64",
+    ];
+    for bad in invalid_cases {
+        let (addr_str, _): (&str, &str) = bad.split_once('/').unwrap();
+        assert!(Ipv6Addr::from_str(addr_str).is_err());
+        assert_eq!(Ipv6Cidr::parse(bad), Err(IpCidrError::InvalidIpAddress));
+    }
+}

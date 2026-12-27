@@ -123,6 +123,39 @@ impl Neocortex {
         false
     }
 
+    /// Resolves the half-open slice span `(lo, hi)` of active facts for `subject`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Option<Vec<(u32, u32)>>` - Optional dense lookup table indexed by subject id.
+    /// - `&[(u32, u32, u32)]` - Sorted `(subject, lo, hi)` spans fallback.
+    /// - `u32` - Subject identifier to resolve.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize)` - Half-open range into the active facts slice, or `(0, 0)` when absent.
+    fn lookup_subj_span(
+        dense_subj: &Option<Vec<(u32, u32)>>,
+        subj_spans_vec: &[(u32, u32, u32)],
+        subject: u32,
+    ) -> (usize, usize) {
+        match dense_subj {
+            Some(lut) => match lut.get(subject as usize) {
+                Some(&(lo, hi)) => (lo as usize, hi as usize),
+                None => (0, 0),
+            },
+            None => {
+                match subj_spans_vec.binary_search_by_key(&subject, |e: &(u32, u32, u32)| e.0) {
+                    Ok(pos) => (
+                        subj_spans_vec[pos].1 as usize,
+                        subj_spans_vec[pos].2 as usize,
+                    ),
+                    Err(_) => (0, 0),
+                }
+            }
+        }
+    }
+
     /// Computes all qualifying two-hop Horn rules and all derivable `(triple, confidence)` pairs from base facts.
     ///
     /// # Arguments
@@ -137,82 +170,186 @@ impl Neocortex {
         params: RuleInductionParams,
     ) -> (BTreeMap<RuleKey, LearnedRule>, BTreeMap<FactTriple, u16>) {
         let facts: &BTreeMap<FactTriple, SemanticFact> = self.get_facts();
-        let by_sub_obj: &BTreeSet<FactTriple> = self.get_facts_by_sub_obj();
-        let by_rel: &BTreeSet<FactTriple> = self.get_facts_by_rel();
-        let mut two_hop_pairs: RulePairMap = RulePairMap::new();
-        for (&(x, r1, y), first) in facts {
-            if x == y || first.get_status() == FactStatus::Hypothesis {
+        let mut active: Vec<(u32, u32, u32, u16)> = Vec::with_capacity(facts.len());
+        let mut subj_spans_vec: Vec<(u32, u32, u32)> = Vec::new();
+        for (&(s, r, o), fact) in facts {
+            if s == o || fact.get_status() == FactStatus::Hypothesis {
                 continue;
             }
-            for (&(_, r2, z), second) in facts.range((y, 0, 0)..=(y, u32::MAX, u32::MAX)) {
-                if y == z || x == z || second.get_status() == FactStatus::Hypothesis {
-                    continue;
-                }
-                let _: bool = two_hop_pairs.entry((r1, r2)).or_default().insert((x, z));
+            let idx: u32 = active.len() as u32;
+            active.push((s, r, o, fact.get_confidence_bps()));
+            if let Some(last) = subj_spans_vec.last_mut()
+                && last.0 == s
+            {
+                last.2 = idx + 1;
+            } else {
+                subj_spans_vec.push((s, idx, idx + 1));
             }
         }
+        if active.is_empty() {
+            return (BTreeMap::new(), BTreeMap::new());
+        }
+        let max_subj: u32 = subj_spans_vec[subj_spans_vec.len() - 1].0;
+        let dense_subj: Option<Vec<(u32, u32)>> = if (max_subj as usize) < 65_536 {
+            let mut lut: Vec<(u32, u32)> = vec![(0, 0); (max_subj as usize) + 1];
+            for &(s, lo, hi) in &subj_spans_vec {
+                lut[s as usize] = (lo, hi);
+            }
+            Some(lut)
+        } else {
+            None
+        };
+        let mut two_hop_flat: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(active.len() * 4);
+        for &(x, r1, y, _) in &active {
+            let span: (usize, usize) = Self::lookup_subj_span(&dense_subj, &subj_spans_vec, y);
+            for &(_, r2, z, _) in &active[span.0..span.1] {
+                if x != z {
+                    two_hop_flat.push((r1, r2, x, z));
+                }
+            }
+        }
+        if two_hop_flat.is_empty() {
+            return (BTreeMap::new(), BTreeMap::new());
+        }
+        two_hop_flat.sort_unstable();
+        two_hop_flat.dedup();
         let min_support: u32 = params.get_min_support();
         let min_precision: u16 = params.get_min_precision_bps();
+        let mut sub_obj_flat: Vec<(u32, u32, u32)> = Vec::with_capacity(active.len());
+        for &(s, r, o, _) in &active {
+            sub_obj_flat.push((s, o, r));
+        }
+        sub_obj_flat.sort_unstable();
         let mut new_rules: BTreeMap<RuleKey, LearnedRule> = BTreeMap::new();
-        for ((r1, r2), pairs) in &two_hop_pairs {
-            let total: u32 = pairs.len() as u32;
-            if total < min_support {
-                continue;
+        let mut r3_scratch: Vec<u32> = Vec::new();
+        let mut group_start: usize = 0;
+        let flat_len: usize = two_hop_flat.len();
+        while group_start < flat_len {
+            let (r1, r2, _, _): (u32, u32, u32, u32) = two_hop_flat[group_start];
+            let mut group_end: usize = group_start + 1;
+            while group_end < flat_len
+                && two_hop_flat[group_end].0 == r1
+                && two_hop_flat[group_end].1 == r2
+            {
+                group_end += 1;
             }
-            let mut r3_counts: BTreeMap<u32, u32> = BTreeMap::new();
-            for &(x, z) in pairs {
-                for &(_, _, r3) in by_sub_obj.range((x, z, 0)..=(x, z, u32::MAX)) {
-                    if facts[&(x, r3, z)].get_status() != FactStatus::Hypothesis {
-                        let entry: &mut u32 = r3_counts.entry(r3).or_insert(0);
-                        *entry = entry.saturating_add(1);
+            let total: u32 = (group_end - group_start) as u32;
+            if total >= min_support {
+                r3_scratch.clear();
+                let mut p_idx: usize = group_start;
+                let mut so_pos: usize = 0;
+                let so_len: usize = sub_obj_flat.len();
+                while p_idx < group_end && so_pos < so_len {
+                    let (_, _, x, z): (u32, u32, u32, u32) = two_hop_flat[p_idx];
+                    let target: (u32, u32) = (x, z);
+                    let cur: (u32, u32) = (sub_obj_flat[so_pos].0, sub_obj_flat[so_pos].1);
+                    if cur < target {
+                        let offset: usize = sub_obj_flat[so_pos..]
+                            .partition_point(|e: &(u32, u32, u32)| (e.0, e.1) < target);
+                        so_pos += offset;
+                        continue;
+                    }
+                    if cur == target {
+                        while so_pos < so_len
+                            && sub_obj_flat[so_pos].0 == x
+                            && sub_obj_flat[so_pos].1 == z
+                        {
+                            r3_scratch.push(sub_obj_flat[so_pos].2);
+                            so_pos += 1;
+                        }
+                    }
+                    p_idx += 1;
+                }
+                if !r3_scratch.is_empty() {
+                    r3_scratch.sort_unstable();
+                    let mut ri: usize = 0;
+                    let rlen: usize = r3_scratch.len();
+                    while ri < rlen {
+                        let r3: u32 = r3_scratch[ri];
+                        let r_start: usize = ri;
+                        ri += 1;
+                        while ri < rlen && r3_scratch[ri] == r3 {
+                            ri += 1;
+                        }
+                        let support: u32 = (ri - r_start) as u32;
+                        if support < min_support {
+                            continue;
+                        }
+                        let precision_bps: u16 =
+                            ((u64::from(support) * u64::from(BPS_SCALE)) / u64::from(total)) as u16;
+                        if precision_bps < min_precision {
+                            continue;
+                        }
+                        let key: RuleKey = (r1, r2, r3);
+                        let _: Option<LearnedRule> = new_rules
+                            .insert(key, LearnedRule::new(r1, r2, r3, support, precision_bps));
                     }
                 }
             }
-            for (r3, support) in r3_counts {
-                if support < min_support {
-                    continue;
-                }
-                let precision_bps: u16 =
-                    ((u64::from(support) * u64::from(BPS_SCALE)) / u64::from(total)) as u16;
-                if precision_bps < min_precision {
-                    continue;
-                }
-                let key: RuleKey = (*r1, *r2, r3);
-                let _: Option<LearnedRule> =
-                    new_rules.insert(key, LearnedRule::new(*r1, *r2, r3, support, precision_bps));
-            }
+            group_start = group_end;
+        }
+        if new_rules.is_empty() {
+            return (new_rules, BTreeMap::new());
+        }
+        let mut rules_flat: Vec<(u32, u32, u32, u64)> = Vec::with_capacity(new_rules.len());
+        for rule in new_rules.values() {
+            rules_flat.push((
+                rule.get_first_rel(),
+                rule.get_second_rel(),
+                rule.get_inferred_rel(),
+                u64::from(rule.get_confidence_bps()),
+            ));
         }
         let min_hyp: u16 = params.get_min_hypothesis_bps();
-        let mut derived: BTreeMap<FactTriple, u16> = BTreeMap::new();
-        for rule in new_rules.values() {
-            let r1: u32 = rule.get_first_rel();
-            let r2: u32 = rule.get_second_rel();
-            let r3: u32 = rule.get_inferred_rel();
-            let rule_conf: u64 = u64::from(rule.get_confidence_bps());
-            for &(_, x, y) in by_rel.range((r1, 0, 0)..=(r1, u32::MAX, u32::MAX)) {
-                if x == y {
-                    continue;
-                }
-                let first: &SemanticFact = &facts[&(x, r1, y)];
-                if first.get_status() == FactStatus::Hypothesis {
-                    continue;
-                }
-                for (&(_, _, z), second) in facts.range((y, r2, 0)..=(y, r2, u32::MAX)) {
-                    if y == z || x == z || second.get_status() == FactStatus::Hypothesis {
-                        continue;
-                    }
-                    let conf: u16 = ((u64::from(first.get_confidence_bps())
-                        * u64::from(second.get_confidence_bps())
-                        * rule_conf)
-                        / RULE_CONF_DIVISOR)
-                        .min(MAX_HYPOTHESIS_CONF_BPS) as u16;
-                    if conf < min_hyp {
-                        continue;
-                    }
-                    let entry: &mut u16 = derived.entry((x, r3, z)).or_insert(0);
-                    *entry = (*entry).max(conf);
-                }
+        let mut derived_flat: Vec<(u32, u32, u32, u16)> = Vec::new();
+        for &(x, r1, y, conf1) in &active {
+            let r_lo: usize = rules_flat.partition_point(|e: &(u32, u32, u32, u64)| e.0 < r1);
+            if r_lo >= rules_flat.len() || rules_flat[r_lo].0 != r1 {
+                continue;
             }
+            let span: (usize, usize) = Self::lookup_subj_span(&dense_subj, &subj_spans_vec, y);
+            if span.0 == span.1 {
+                continue;
+            }
+            let y_slice: &[(u32, u32, u32, u16)] = &active[span.0..span.1];
+            let c1: u64 = u64::from(conf1);
+            let mut r_idx: usize = r_lo;
+            while r_idx < rules_flat.len() && rules_flat[r_idx].0 == r1 {
+                let (_, r2, r3, rule_conf): (u32, u32, u32, u64) = rules_flat[r_idx];
+                let s2: usize = y_slice.partition_point(|e: &(u32, u32, u32, u16)| e.1 < r2);
+                let base_conf: u64 = c1 * rule_conf;
+                let mut k: usize = s2;
+                while k < y_slice.len() && y_slice[k].1 == r2 {
+                    let (_, _, z, conf2): (u32, u32, u32, u16) = y_slice[k];
+                    if x != z {
+                        let conf: u16 = ((base_conf * u64::from(conf2)) / RULE_CONF_DIVISOR)
+                            .min(MAX_HYPOTHESIS_CONF_BPS)
+                            as u16;
+                        if conf >= min_hyp {
+                            derived_flat.push((x, r3, z, conf));
+                        }
+                    }
+                    k += 1;
+                }
+                r_idx += 1;
+            }
+        }
+        derived_flat.sort_unstable();
+        let mut derived: BTreeMap<FactTriple, u16> = BTreeMap::new();
+        let mut di: usize = 0;
+        let dlen: usize = derived_flat.len();
+        while di < dlen {
+            let (x, r3, z, mut best_conf): (u32, u32, u32, u16) = derived_flat[di];
+            di += 1;
+            while di < dlen
+                && derived_flat[di].0 == x
+                && derived_flat[di].1 == r3
+                && derived_flat[di].2 == z
+            {
+                best_conf = best_conf.max(derived_flat[di].3);
+                di += 1;
+            }
+            let _: Option<u16> = derived.insert((x, r3, z), best_conf);
         }
         (new_rules, derived)
     }

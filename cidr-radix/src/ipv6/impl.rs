@@ -375,9 +375,25 @@ impl Ipv6Cidr {
         let m1: u32 = ((c1 >> 7).wrapping_mul(SWAR_PACK_BITS_MAGIC) >> 56) as u32;
         let overlap: usize = 16 - len;
         let colon_mask: u32 = m0 | ((m1 >> overlap) << 8);
-        if (colon_mask & 1) != 0 || (colon_mask & (1u32 << (len - 1))) != 0 || colon_mask == 0 {
+        if (colon_mask & 1) != 0 || colon_mask == 0 {
             return None;
         }
+        let (eff_len, eff_mask, trailing_compress): (usize, u32, bool) = if (colon_mask
+            & (1u32 << (len - 1)))
+            != 0
+        {
+            if (colon_mask & (1u32 << (len - 2))) == 0 || (colon_mask & (1u32 << (len - 3))) != 0 {
+                return None;
+            }
+            let stripped_len: usize = len - 2;
+            (
+                stripped_len,
+                colon_mask & ((1u32 << stripped_len) - 1),
+                true,
+            )
+        } else {
+            (len, colon_mask, false)
+        };
         let nibs0: u64 = (w0 & SWAR_NIBBLE_MASK) + ((w0 >> 6) & SWAR_ONES).wrapping_mul(9);
         let nibs1: u64 = (w1 & SWAR_NIBBLE_MASK) + ((w1 >> 6) & SWAR_ONES).wrapping_mul(9);
         let nibs: u128 = u128::from(nibs0) | (u128::from(nibs1) << ((len - 8) * 8));
@@ -387,13 +403,13 @@ impl Ipv6Cidr {
         let mut post_count: u32 = 0;
         let mut has_compress: bool = false;
         let mut start: usize = 0;
-        let mut rem: u32 = colon_mask | (1u32 << len);
+        let mut rem: u32 = eff_mask | (1u32 << eff_len);
         while rem != 0 {
             let cpos: usize = rem.trailing_zeros() as usize;
             rem &= rem - 1;
             let gl: usize = cpos - start;
             if gl == 0 {
-                if has_compress {
+                if has_compress || trailing_compress {
                     return None;
                 }
                 has_compress = true;
@@ -416,7 +432,7 @@ impl Ipv6Cidr {
             }
             start = cpos + 1;
         }
-        if has_compress {
+        if has_compress || trailing_compress {
             if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
                 return None;
             }
@@ -521,9 +537,25 @@ impl Ipv6Cidr {
             let (m1, q1_raw): (u16, u64) =
                 unsafe { Self::classify_v6_chunk_16(ptr.add(tail_off))? };
             let colon_mask: u64 = u64::from(m0) | (u64::from(m1) << tail_off);
-            if (colon_mask & 1) != 0 || (colon_mask & (1u64 << (len - 1))) != 0 || colon_mask == 0 {
+            if (colon_mask & 1) != 0 || colon_mask == 0 {
                 return None;
             }
+            let (eff_len, eff_mask, trailing_compress): (usize, u64, bool) =
+                if (colon_mask & (1u64 << (len - 1))) != 0 {
+                    if (colon_mask & (1u64 << (len - 2))) == 0
+                        || (colon_mask & (1u64 << (len - 3))) != 0
+                    {
+                        return None;
+                    }
+                    let stripped_len: usize = len - 2;
+                    (
+                        stripped_len,
+                        colon_mask & ((1u64 << stripped_len) - 1),
+                        true,
+                    )
+                } else {
+                    (len, colon_mask, false)
+                };
             let q1: u64 = q1_raw << ((32 - len) * 4);
             let be_nibs: u128 = (u128::from(q0) << 64) | u128::from(q1);
             let mut pre: u128 = 0;
@@ -532,13 +564,13 @@ impl Ipv6Cidr {
             let mut post_count: u32 = 0;
             let mut has_compress: bool = false;
             let mut start: usize = 0;
-            let mut rem: u64 = colon_mask | (1u64 << len);
+            let mut rem: u64 = eff_mask | (1u64 << eff_len);
             while rem != 0 {
                 let cpos: usize = rem.trailing_zeros() as usize;
                 rem &= rem - 1;
                 let gl: usize = cpos - start;
                 if gl == 0 {
-                    if has_compress {
+                    if has_compress || trailing_compress {
                         return None;
                     }
                     has_compress = true;
@@ -557,7 +589,7 @@ impl Ipv6Cidr {
                 }
                 start = cpos + 1;
             }
-            if has_compress {
+            if has_compress || trailing_compress {
                 if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
                     return None;
                 }
@@ -588,9 +620,25 @@ impl Ipv6Cidr {
                 | ((q2 >> 36) & 0xFFFF);
             return Some((u128::from(hi64) << 64) | u128::from(lo64));
         }
-        if (colon_mask & 1) != 0 || (colon_mask & (1u64 << (len - 1))) != 0 || colon_mask == 0 {
+        if (colon_mask & 1) != 0 || colon_mask == 0 {
             return None;
         }
+        let (eff_len, eff_mask, trailing_compress): (usize, u64, bool) = if (colon_mask
+            & (1u64 << (len - 1)))
+            != 0
+        {
+            if (colon_mask & (1u64 << (len - 2))) == 0 || (colon_mask & (1u64 << (len - 3))) != 0 {
+                return None;
+            }
+            let stripped_len: usize = len - 2;
+            (
+                stripped_len,
+                colon_mask & ((1u64 << stripped_len) - 1),
+                true,
+            )
+        } else {
+            (len, colon_mask, false)
+        };
         let lo_nibs: u128 = (u128::from(q0) << 64) | u128::from(q1);
         let hi_nibs: u128 = (u128::from(q1) << 64) | u128::from(q2);
         let mut pre: u128 = 0;
@@ -599,13 +647,13 @@ impl Ipv6Cidr {
         let mut post_count: u32 = 0;
         let mut has_compress: bool = false;
         let mut start: usize = 0;
-        let mut rem: u64 = colon_mask | (1u64 << len);
+        let mut rem: u64 = eff_mask | (1u64 << eff_len);
         while rem != 0 {
             let cpos: usize = rem.trailing_zeros() as usize;
             rem &= rem - 1;
             let gl: usize = cpos - start;
             if gl == 0 {
-                if has_compress {
+                if has_compress || trailing_compress {
                     return None;
                 }
                 has_compress = true;
@@ -628,7 +676,7 @@ impl Ipv6Cidr {
             }
             start = cpos + 1;
         }
-        if has_compress {
+        if has_compress || trailing_compress {
             if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
                 return None;
             }

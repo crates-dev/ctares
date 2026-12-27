@@ -164,12 +164,60 @@ impl KetamaHasher {
                 return;
             }
         }
-        for v in 0..vcount {
-            let point: u64 = Self::hash_bytes_seeded(bytes, (v as u64).wrapping_add(1));
-            out.push((point, node_u32));
-            unsafe {
-                *counts.get_unchecked_mut((point >> 54) as usize) += 1;
+        let ptr: *const u8 = bytes.as_ptr();
+        let a_last_x: u64 = unsafe { read_u64_le(ptr.add(len - 16)) } ^ WYHASH_S1;
+        let b_last_x: u64 = unsafe { read_u64_le(ptr.add(len - 8)) } ^ WYHASH_S2;
+        let len_x: u64 = WYHASH_S0 ^ (len as u64);
+        let chunk_limit: usize = len - 16;
+        unsafe {
+            let mut dst: *mut (u64, u32) = out.as_mut_ptr().add(out.len());
+            let mut v: usize = 0;
+            while v + 4 <= vcount {
+                let mut st0: u64 = ((v as u64).wrapping_add(1)) ^ WYHASH_S0;
+                let mut st1: u64 = ((v as u64).wrapping_add(2)) ^ WYHASH_S0;
+                let mut st2: u64 = ((v as u64).wrapping_add(3)) ^ WYHASH_S0;
+                let mut st3: u64 = ((v as u64).wrapping_add(4)) ^ WYHASH_S0;
+                let mut off: usize = 0;
+                while off < chunk_limit {
+                    let c0: u64 = read_u64_le(ptr.add(off)) ^ WYHASH_S1;
+                    let c1: u64 = read_u64_le(ptr.add(off + 8));
+                    st0 = wymix(c0, c1 ^ st0);
+                    st1 = wymix(c0, c1 ^ st1);
+                    st2 = wymix(c0, c1 ^ st2);
+                    st3 = wymix(c0, c1 ^ st3);
+                    off += 16;
+                }
+                let h0: u64 = wymix(len_x, wymix(a_last_x, b_last_x ^ st0));
+                let h1: u64 = wymix(len_x, wymix(a_last_x, b_last_x ^ st1));
+                let h2: u64 = wymix(len_x, wymix(a_last_x, b_last_x ^ st2));
+                let h3: u64 = wymix(len_x, wymix(a_last_x, b_last_x ^ st3));
+                dst.write((h0, node_u32));
+                dst.add(1).write((h1, node_u32));
+                dst.add(2).write((h2, node_u32));
+                dst.add(3).write((h3, node_u32));
+                *counts.get_unchecked_mut((h0 >> 54) as usize) += 1;
+                *counts.get_unchecked_mut((h1 >> 54) as usize) += 1;
+                *counts.get_unchecked_mut((h2 >> 54) as usize) += 1;
+                *counts.get_unchecked_mut((h3 >> 54) as usize) += 1;
+                dst = dst.add(4);
+                v += 4;
             }
+            while v < vcount {
+                let mut st: u64 = ((v as u64).wrapping_add(1)) ^ WYHASH_S0;
+                let mut off: usize = 0;
+                while off < chunk_limit {
+                    let c0: u64 = read_u64_le(ptr.add(off)) ^ WYHASH_S1;
+                    let c1: u64 = read_u64_le(ptr.add(off + 8));
+                    st = wymix(c0, c1 ^ st);
+                    off += 16;
+                }
+                let h: u64 = wymix(len_x, wymix(a_last_x, b_last_x ^ st));
+                dst.write((h, node_u32));
+                *counts.get_unchecked_mut((h >> 54) as usize) += 1;
+                dst = dst.add(1);
+                v += 1;
+            }
+            out.set_len(out.len() + vcount);
         }
     }
 
@@ -259,8 +307,53 @@ impl KetamaHasher {
                 return;
             }
         }
-        for v in 0..vcount {
-            out.push(Self::hash_bytes_seeded(bytes, (v as u64).wrapping_add(1)));
+        let ptr: *const u8 = bytes.as_ptr();
+        let a_last_x: u64 = unsafe { read_u64_le(ptr.add(len - 16)) } ^ WYHASH_S1;
+        let b_last_x: u64 = unsafe { read_u64_le(ptr.add(len - 8)) } ^ WYHASH_S2;
+        let len_x: u64 = WYHASH_S0 ^ (len as u64);
+        let chunk_limit: usize = len - 16;
+        unsafe {
+            let mut dst: *mut u64 = out.as_mut_ptr().add(out.len());
+            let mut v: usize = 0;
+            while v + 4 <= vcount {
+                let mut st0: u64 = ((v as u64).wrapping_add(1)) ^ WYHASH_S0;
+                let mut st1: u64 = ((v as u64).wrapping_add(2)) ^ WYHASH_S0;
+                let mut st2: u64 = ((v as u64).wrapping_add(3)) ^ WYHASH_S0;
+                let mut st3: u64 = ((v as u64).wrapping_add(4)) ^ WYHASH_S0;
+                let mut off: usize = 0;
+                while off < chunk_limit {
+                    let c0: u64 = read_u64_le(ptr.add(off)) ^ WYHASH_S1;
+                    let c1: u64 = read_u64_le(ptr.add(off + 8));
+                    st0 = wymix(c0, c1 ^ st0);
+                    st1 = wymix(c0, c1 ^ st1);
+                    st2 = wymix(c0, c1 ^ st2);
+                    st3 = wymix(c0, c1 ^ st3);
+                    off += 16;
+                }
+                dst.write(wymix(len_x, wymix(a_last_x, b_last_x ^ st0)));
+                dst.add(1)
+                    .write(wymix(len_x, wymix(a_last_x, b_last_x ^ st1)));
+                dst.add(2)
+                    .write(wymix(len_x, wymix(a_last_x, b_last_x ^ st2)));
+                dst.add(3)
+                    .write(wymix(len_x, wymix(a_last_x, b_last_x ^ st3)));
+                dst = dst.add(4);
+                v += 4;
+            }
+            while v < vcount {
+                let mut st: u64 = ((v as u64).wrapping_add(1)) ^ WYHASH_S0;
+                let mut off: usize = 0;
+                while off < chunk_limit {
+                    let c0: u64 = read_u64_le(ptr.add(off)) ^ WYHASH_S1;
+                    let c1: u64 = read_u64_le(ptr.add(off + 8));
+                    st = wymix(c0, c1 ^ st);
+                    off += 16;
+                }
+                dst.write(wymix(len_x, wymix(a_last_x, b_last_x ^ st)));
+                dst = dst.add(1);
+                v += 1;
+            }
+            out.set_len(out.len() + vcount);
         }
     }
 

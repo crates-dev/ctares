@@ -3568,3 +3568,64 @@ fn test_round97_ipv6_flat_l48_direct_table_parity_and_edges() {
     }
     assert!(clean_map.is_empty());
 }
+
+#[test]
+fn test_round100_cidr_set_v6_general_two_level_prefetch_ring() {
+    let mut cidrs: Vec<IpCidr> = vec![
+        IpCidr::parse("2000::/16").unwrap(),
+        IpCidr::parse("2001:db8::1/128").unwrap(),
+        IpCidr::parse("2001:db8::9/128").unwrap(),
+        IpCidr::parse("2003:1111:2222:3333::/64").unwrap(),
+        IpCidr::parse("2003:1111:2222:4444::/64").unwrap(),
+    ];
+    for i in 0u32..320 {
+        let hi: u16 = ((i >> 4) & 0x00FF) as u16;
+        let lo: u16 = (i & 0x000F) as u16;
+        let cidr_s: String = format!("2002:{hi:04x}:{lo:04x}::/48");
+        cidrs.push(IpCidr::parse(&cidr_s).unwrap());
+    }
+    let set: IpCidrSet = IpCidrSet::from_cidrs(&cidrs);
+
+    let query_strs: [&str; 24] = [
+        "2000::1234",
+        "2001:db8::1",
+        "2001:db8::2",
+        "2002:0000:0000::1",
+        "2002:0000:00ff::1",
+        "2002:0013:000f::abcd",
+        "2002:ffff:0000::1",
+        "2003:1111:2222:3333::5",
+        "2003:1111:2222:5555::5",
+        "2004::1",
+        "2000:abcd::1",
+        "2001:db8::9",
+        "2001:db8::a",
+        "2002:0005:0007::1",
+        "2002:0005:00ff::1",
+        "2002:0010:0003::99",
+        "2002:0020:0000::1",
+        "2003:1111:2222:4444::1",
+        "2003:9999::1",
+        "2005::1",
+        "2000:ffff::1",
+        "2002:000a:000a::1",
+        "2002:000a:00ff::1",
+        "2006::1",
+    ];
+    let queries: Vec<u128> = query_strs
+        .iter()
+        .map(|s: &&str| u128::from(s.parse::<Ipv6Addr>().unwrap()))
+        .collect();
+    let mut out_short: Vec<bool> = Vec::new();
+    set.contains_v6_u128_batch_into(&queries[..5], &mut out_short);
+    assert_eq!(out_short.len(), 5);
+    for (idx, &q) in queries[..5].iter().enumerate() {
+        assert_eq!(out_short[idx], set.contains_v6(Ipv6Addr::from(q)));
+    }
+    let mut out_full: Vec<bool> = Vec::new();
+    set.contains_v6_u128_batch_into(&queries, &mut out_full);
+    assert_eq!(out_full.len(), queries.len());
+    for (idx, &q) in queries.iter().enumerate() {
+        assert_eq!(out_full[idx], set.contains_v6(Ipv6Addr::from(q)));
+    }
+}

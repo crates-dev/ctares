@@ -2520,3 +2520,247 @@ fn neocortex_top_k_heap_and_pairwise_batch_merge_parity() {
         0
     );
 }
+
+#[test]
+fn test_round100_neocortex_flat_rule_induction_dense_and_sparse_coverage() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let n_cfg: NeocortexConfig = NeocortexConfig::default();
+
+    let mut empty_neo: Neocortex = Neocortex::with_config(sdr_cfg, n_cfg).unwrap();
+    let _: bool = empty_neo.record_fact(FactInput::new(
+        1,
+        10,
+        1,
+        None,
+        None,
+        9_000,
+        FactStatus::Observed,
+    ));
+    let _: bool = empty_neo.record_fact(FactInput::new(
+        1,
+        10,
+        2,
+        None,
+        None,
+        9_000,
+        FactStatus::Hypothesis,
+    ));
+    let rep_empty: InferenceReport = empty_neo
+        .induce_rules_and_hypotheses(RuleInductionParams::new(2, 5_000, 1, 1_000), |_| None);
+    assert_eq!(rep_empty.get_rules_induced(), 0);
+
+    let mut one_hop_neo: Neocortex = Neocortex::with_config(sdr_cfg, n_cfg).unwrap();
+    let _: bool = one_hop_neo.record_fact(FactInput::new(
+        1,
+        10,
+        2,
+        None,
+        None,
+        9_000,
+        FactStatus::Observed,
+    ));
+    let _: bool = one_hop_neo.record_fact(FactInput::new(
+        3,
+        10,
+        4,
+        None,
+        None,
+        9_000,
+        FactStatus::Observed,
+    ));
+    let rep_one_hop: InferenceReport = one_hop_neo
+        .induce_rules_and_hypotheses(RuleInductionParams::new(2, 5_000, 1, 1_000), |_| None);
+    assert_eq!(rep_one_hop.get_rules_induced(), 0);
+
+    let mut no_rule_neo: Neocortex = Neocortex::with_config(sdr_cfg, n_cfg).unwrap();
+    for &(s, r, o) in &[
+        (1u32, 10u32, 2u32),
+        (2, 20, 3),
+        (4, 10, 5),
+        (5, 20, 6),
+        (7, 10, 8),
+        (8, 20, 9),
+        (1, 30, 3),
+        (4, 31, 6),
+        (7, 31, 9),
+    ] {
+        let _: bool = no_rule_neo.record_fact(FactInput::new(
+            s,
+            r,
+            o,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+    }
+    let rep_no_rule: InferenceReport = no_rule_neo
+        .induce_rules_and_hypotheses(RuleInductionParams::new(2, 9_000, 1, 1_000), |_| None);
+    assert_eq!(rep_no_rule.get_rules_induced(), 0);
+
+    let mut dense_neo: Neocortex = Neocortex::with_config(sdr_cfg, n_cfg).unwrap();
+    for base in [10u32, 20u32, 30u32] {
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base,
+            1,
+            base + 1,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base + 1,
+            2,
+            base + 2,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base,
+            3,
+            base + 2,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base,
+            4,
+            base + 2,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base,
+            5,
+            base + 5,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base + 100,
+            11,
+            base + 101,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base + 101,
+            12,
+            base + 102,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            base + 100,
+            13,
+            base + 102,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+    }
+    for &(s, r, o, conf) in &[
+        (40u32, 1u32, 41u32, 9_000u16),
+        (41, 2, 42, 9_000),
+        (41, 2, 46, 9_000),
+        (40, 1, 43, 9_500),
+        (43, 2, 42, 9_500),
+        (40, 1, 44, 2_000),
+        (44, 2, 45, 2_000),
+        (50, 1, 51, 9_000),
+        (51, 2, 50, 9_000),
+        (60, 1, 999, 9_000),
+        (61, 1, 62, 9_000),
+        (62, 99, 63, 9_000),
+        (65, 1, 66, 9_000),
+        (70, 99, 71, 9_000),
+        (900, 1, 1, 9_000),
+        (1, 2, 950, 9_000),
+        (901, 1, 1, 9_000),
+        (901, 3, 950, 9_000),
+        (901, 4, 950, 9_000),
+        (902, 1, 1, 9_000),
+    ] {
+        let _: bool = dense_neo.record_fact(FactInput::new(
+            s,
+            r,
+            o,
+            None,
+            None,
+            conf,
+            FactStatus::Observed,
+        ));
+    }
+    let rep_dense: InferenceReport = dense_neo
+        .induce_rules_and_hypotheses(RuleInductionParams::new(2, 3_000, 1, 2_000), |_| None);
+    assert!(rep_dense.get_rules_induced() >= 1);
+    assert!(rep_dense.get_hypotheses_created() >= 1);
+
+    let mut sparse_neo: Neocortex = Neocortex::with_config(sdr_cfg, n_cfg).unwrap();
+    for idx in 0u32..3 {
+        let base: u32 = 70_000 + idx * 10;
+        let _: bool = sparse_neo.record_fact(FactInput::new(
+            base,
+            1,
+            base + 1,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = sparse_neo.record_fact(FactInput::new(
+            base + 1,
+            2,
+            base + 2,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+        let _: bool = sparse_neo.record_fact(FactInput::new(
+            base,
+            3,
+            base + 2,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+    }
+    for &(s, r, o) in &[
+        (70_100u32, 1u32, 70_101u32),
+        (70_101, 2, 70_102),
+        (70_101, 2, 100_000),
+        (70_200, 1, 99_999),
+        (70_200, 1, 70_101),
+        (70_200, 3, 100_000),
+    ] {
+        let _: bool = sparse_neo.record_fact(FactInput::new(
+            s,
+            r,
+            o,
+            None,
+            None,
+            9_000,
+            FactStatus::Observed,
+        ));
+    }
+    let rep_sparse: InferenceReport = sparse_neo
+        .induce_rules_and_hypotheses(RuleInductionParams::new(2, 5_000, 1, 4_000), |_| None);
+    assert!(rep_sparse.get_rules_induced() >= 1);
+    assert!(rep_sparse.get_hypotheses_created() >= 1);
+}

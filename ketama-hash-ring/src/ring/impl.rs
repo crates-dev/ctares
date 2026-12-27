@@ -3995,11 +3995,36 @@ impl<N> ConsistentHashRing<N> {
             }
             return;
         }
-        let mut seen: HashSet<usize> = HashSet::with_capacity(wanted);
-        let _: bool = seen.insert(first_idx);
+        if node_count <= 4096 {
+            let mut seen: [u64; 64] = [0u64; 64];
+            seen[first_idx >> 6] = 1u64 << (first_idx & 63);
+            while found < wanted {
+                let node_idx: usize = unsafe { *nodes_ptr.add(slot) as usize };
+                let word: &mut u64 = unsafe { seen.get_unchecked_mut(node_idx >> 6) };
+                let bit: u64 = 1u64 << (node_idx & 63);
+                if (*word & bit) == 0 {
+                    *word |= bit;
+                    unsafe {
+                        dst.add(found).write(&*vals_ptr.add(node_idx));
+                    }
+                    found += 1;
+                }
+                let next_slot: usize = slot + 1;
+                slot = if next_slot == ring_len { 0 } else { next_slot };
+            }
+            unsafe {
+                out.set_len(wanted);
+            }
+            return;
+        }
+        let mut seen: Vec<u64> = vec![0u64; (node_count + 63) >> 6];
+        seen[first_idx >> 6] = 1u64 << (first_idx & 63);
         while found < wanted {
             let node_idx: usize = unsafe { *nodes_ptr.add(slot) as usize };
-            if seen.insert(node_idx) {
+            let word: &mut u64 = unsafe { seen.get_unchecked_mut(node_idx >> 6) };
+            let bit: u64 = 1u64 << (node_idx & 63);
+            if (*word & bit) == 0 {
+                *word |= bit;
                 unsafe {
                     dst.add(found).write(&*vals_ptr.add(node_idx));
                 }
