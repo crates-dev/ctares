@@ -1634,6 +1634,59 @@ unsafe fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; SHA256_BLOC
     }
 }
 
+/// Compresses multiple contiguous 64-byte blocks keeping SHA-256 state resident in ARMv8 NEON registers.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Mutable SHA-256 state vector.
+/// - `&[[u8; SHA256_BLOCK_LEN]]` - Contiguous slice of 64-byte message blocks.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+unsafe fn sha256_compress_blocks_aarch64(state: &mut [u32; 8], blocks: &[[u8; SHA256_BLOCK_LEN]]) {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support; `state` has 8 `u32` words and each block has 64 bytes.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let mut abcd: uint32x4_t = vld1q_u32(state.as_ptr());
+        let mut efgh: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        for block in blocks {
+            (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, block.as_ptr(), k_ptr);
+        }
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+}
+
+/// Finalizes a streaming SHA-256 state directly in ARMv8 NEON registers without intermediate stack copies.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Current block-aligned SHA-256 state vector.
+/// - `u64` - Bytes already absorbed into `state` (multiple of 64).
+/// - `&[u8]` - Remaining buffered bytes (`0..64`).
+///
+/// # Returns
+///
+/// - `[u8; SHA256_DIGEST_LEN]` - Final 32-byte big-endian SHA-256 digest.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+pub(crate) unsafe fn sha256_finalize_aarch64(
+    state: &[u32; 8],
+    prefix_bytes: u64,
+    rem: &[u8],
+) -> [u8; SHA256_DIGEST_LEN] {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and `state` has 8 `u32` words.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+            sha256_absorb_final_aarch64(abcd0, efgh0, prefix_bytes, rem, k_ptr);
+        sha256_regs_to_bytes_aarch64(abcd, efgh)
+    }
+}
+
 /// Computes one-shot SHA-256 from a block-aligned state using ARMv8 SHA-2 without state roundtrips.
 ///
 /// # Arguments
@@ -2302,6 +2355,28 @@ unsafe fn sha256_compress_x86_sha(state: &mut [u32; 8], block: &[u8; SHA256_BLOC
     }
 }
 
+/// Compresses multiple contiguous 64-byte blocks keeping SHA-256 state resident in x86_64 XMM registers.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Mutable SHA-256 state vector.
+/// - `&[[u8; SHA256_BLOCK_LEN]]` - Contiguous slice of 64-byte message blocks.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_compress_blocks_x86_sha(state: &mut [u32; 8], blocks: &[[u8; SHA256_BLOCK_LEN]]) {
+    // SAFETY: Caller verified `sha` and `sse4.1` CPU support; pointers cover valid `[u32; 8]` and `[u8; 64]` slices.
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let (mut st0, mut st1): (__m128i, __m128i) = sha256_load_state_x86_sha(state);
+        for block in blocks {
+            (st0, st1) = sha256_block_regs_x86_sha(st0, st1, block.as_ptr(), k_ptr, shuf_mask);
+        }
+        sha256_store_state_x86_sha(st0, st1, state);
+    }
+}
+
 /// Computes one-shot SHA-256 on x86_64 keeping `(st0, st1)` resident in XMM registers across all blocks.
 ///
 /// # Arguments
@@ -2499,6 +2574,89 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; SHA256_BLOCK_LE
     }
 }
 
+/// Compresses multiple contiguous 64-byte blocks into the 8-word SHA-256 state with hoisted hardware state.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Mutable SHA-256 state vector.
+/// - `&[[u8; SHA256_BLOCK_LEN]]` - Non-empty slice of 64-byte input message blocks.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn sha256_compress_blocks(state: &mut [u32; 8], blocks: &[[u8; SHA256_BLOCK_LEN]]) {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    {
+        // SAFETY: ARMv8 `sha2` is guaranteed by `target_feature = "sha2"` or Apple Silicon macOS.
+        unsafe {
+            sha256_compress_blocks_aarch64(state, blocks);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(not(any(target_feature = "sha2", target_os = "macos")))]
+    #[cfg(not(debug_assertions))]
+    {
+        if has_aarch64_sha2() {
+            // SAFETY: Runtime feature check confirmed ARMv8 `sha2` support.
+            unsafe {
+                sha256_compress_blocks_aarch64(state, blocks);
+            }
+            return;
+        }
+        for block in blocks {
+            sha256_compress_scalar(state, block);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(not(any(target_feature = "sha2", target_os = "macos")))]
+    #[cfg(debug_assertions)]
+    {
+        for block in blocks {
+            sha256_compress_scalar(state, block);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_feature = "sha")]
+    {
+        // SAFETY: Compile-time `sha` target feature implies `sse4.1` support.
+        unsafe {
+            sha256_compress_blocks_x86_sha(state, blocks);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "sha"))]
+    #[cfg(not(debug_assertions))]
+    {
+        if has_x86_sha() {
+            // SAFETY: Runtime feature detection confirmed `sha` support.
+            unsafe {
+                sha256_compress_blocks_x86_sha(state, blocks);
+            }
+            return;
+        }
+        for block in blocks {
+            sha256_compress_scalar(state, block);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "sha"))]
+    #[cfg(debug_assertions)]
+    {
+        for block in blocks {
+            sha256_compress_scalar(state, block);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        for block in blocks {
+            sha256_compress_scalar(state, block);
+        }
+    }
+}
+
 /// Serializes an 8-word SHA-256 state vector into a 32-byte big-endian digest array.
 ///
 /// # Arguments
@@ -2508,6 +2666,8 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; SHA256_BLOCK_LE
 /// # Returns
 ///
 /// - `[u8; SHA256_DIGEST_LEN]` - 32-byte big-endian digest.
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
 #[inline(always)]
 pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; SHA256_DIGEST_LEN] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

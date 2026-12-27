@@ -2010,3 +2010,248 @@ fn test_simple_branch_simd_16b_scanner_r73() {
     assert!(q_pat.is_match("long_prefix_0123456z"));
     assert!(GlobPattern::compile("long_prefix_0123456}").is_err());
 }
+
+#[test]
+fn test_match_batch_cs_fast_all_structural_variants_r75() {
+    let mut out: Vec<bool> = Vec::new();
+    let cases: [(&str, [&str; 6], [bool; 6]); 16] = [
+        (
+            "",
+            ["", "a", "ab", "/", "src/a", ""],
+            [true, false, false, false, false, true],
+        ),
+        (
+            "alpha/beta.rs",
+            [
+                "alpha/beta.rs",
+                "alpha/beta.r",
+                "xlpha/beta.rs",
+                "alpha/beta.rx",
+                "alpha/zeta.rs",
+                "",
+            ],
+            [true, false, false, false, false, false],
+        ),
+        (
+            "**",
+            ["", "a", "a/b", "src/main.rs", "x", "y/z"],
+            [true, true, true, true, true, true],
+        ),
+        (
+            "src/core/**",
+            [
+                "src/core/lib.rs",
+                "src/core/",
+                "src/cor",
+                "xrc/core/lib.rs",
+                "src/xxxx/lib.rs",
+                "",
+            ],
+            [true, true, false, false, false, false],
+        ),
+        (
+            "**.rs",
+            ["src/main.rs", ".rs", "rs", "src/main.rx", "src/main.xs", ""],
+            [true, true, false, false, false, false],
+        ),
+        (
+            "*",
+            ["", "main.rs", "a/b", "hello", "x/y/z", "z"],
+            [true, true, false, true, false, true],
+        ),
+        (
+            "src/core/*",
+            [
+                "src/core/lib.rs",
+                "src/core/a/b.rs",
+                "src/cor",
+                "xrc/core/lib.rs",
+                "src/xxxx/lib.rs",
+                "src/core/",
+            ],
+            [true, false, false, false, false, true],
+        ),
+        (
+            "*.rs",
+            ["main.rs", "src/main.rs", "rs", "main.rx", "main.xs", ".rs"],
+            [true, false, false, false, false, true],
+        ),
+        (
+            "**/*",
+            ["", "main.rs", "a/b", "/a", "a/", "x/y/z"],
+            [false, false, true, true, true, true],
+        ),
+        (
+            "**/*.rs",
+            [
+                "src/main.rs",
+                "main.rs",
+                ".rs",
+                "src/main.rx",
+                "src/main.xs",
+                "/.rs",
+            ],
+            [true, false, false, false, false, true],
+        ),
+        (
+            "src/core/*.rs",
+            [
+                "src/core/mod.rs",
+                "src/core/a/mod.rs",
+                "src/core/.r",
+                "xrc/core/mod.rs",
+                "src/core/mod.rx",
+                "src/xxxx/mod.xs",
+            ],
+            [true, false, false, false, false, false],
+        ),
+        (
+            "src/core/*.rs",
+            [
+                "src/core/mod.xs",
+                "src/xxxx/mod.rs",
+                "src/core/.rs",
+                "src/core/a/b.rs",
+                "a",
+                "src/core/lib.rs",
+            ],
+            [false, false, true, false, false, true],
+        ),
+        (
+            "src/core/**.rs",
+            [
+                "src/core/a/mod.rs",
+                "src/core/.rs",
+                "src/core/.r",
+                "xrc/core/mod.rs",
+                "src/core/mod.rx",
+                "src/xxxx/mod.rs",
+            ],
+            [true, true, false, false, false, false],
+        ),
+        (
+            "src/core/**.rs",
+            [
+                "src/core/mod.xs",
+                "src/core/mod.rs",
+                "src/xxxx/mod.xs",
+                "",
+                "src/core/a/b.rs",
+                "src/core/x.rx",
+            ],
+            [false, true, false, false, true, false],
+        ),
+        (
+            "src/core/**/*",
+            [
+                "src/core/a/b",
+                "src/core/a",
+                "src/core/",
+                "xrc/core/a/b",
+                "src/xxxx/a/b",
+                "src/core/a/b/c",
+            ],
+            [true, false, false, false, false, true],
+        ),
+        (
+            "src/core/**/*.rs",
+            [
+                "src/core/a/mod.rs",
+                "src/core/mod.rs",
+                "src/core/.rs",
+                "xrc/core/a/mod.rs",
+                "src/core/a/mod.rx",
+                "src/xxxx/a/mod.rs",
+            ],
+            [true, false, false, false, false, false],
+        ),
+    ];
+    for (pat_str, cands, expected) in cases {
+        let pat: GlobPattern = GlobPattern::compile(pat_str).unwrap();
+        pat.match_batch_into(&cands, &mut out);
+        assert_eq!(out, expected);
+        for (idx, &cand) in cands.iter().enumerate() {
+            assert_eq!(out[idx], pat.is_match(cand));
+        }
+    }
+    let prefix_dstar_edge: GlobPattern = GlobPattern::compile("src/core/**/*.rs").unwrap();
+    prefix_dstar_edge.match_batch_into(
+        &[
+            "src/core/a/mod.xs",
+            "src/core.rs",
+            "src/core",
+            "src/core/x/y/z.rs",
+        ],
+        &mut out,
+    );
+    assert_eq!(out, vec![false, false, false, true]);
+    let prefix_dstar_noslash: GlobPattern = GlobPattern::compile("src/core**/*").unwrap();
+    prefix_dstar_noslash
+        .match_batch_into(&["src/core_no_slash", "src/core/a", "src/core"], &mut out);
+    assert_eq!(out, vec![false, true, false]);
+    let prefix_dstar_suf_noslash: GlobPattern = GlobPattern::compile("src/core**/*.rs").unwrap();
+    prefix_dstar_suf_noslash.match_batch_into(
+        &[
+            "src/core_no_slash.rs",
+            "src/core/a.rs",
+            "src/core/a.xs",
+            "src/xxxx/a.rs",
+        ],
+        &mut out,
+    );
+    assert_eq!(out, vec![false, true, false, false]);
+    let contains_pat: GlobPattern = GlobPattern::compile("**needle**").unwrap();
+    contains_pat.match_batch_into(&["xxneedleyy", "nope"], &mut out);
+    assert_eq!(out, vec![true, false]);
+    let cs_non_struct: GlobPattern = GlobPattern::compile("a?b*z").unwrap();
+    cs_non_struct.match_batch_into(
+        &[
+            "",
+            "a1b",
+            "01b_z",
+            "x1b_z",
+            "é1b_z",
+            "a1b_0",
+            "a1b_y",
+            "a1b_é",
+            "a1b_mid_z",
+            "a1c_mid_z",
+        ],
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        vec![
+            false, false, false, false, false, false, false, false, true, false
+        ]
+    );
+    let cs_digit_anchors: GlobPattern = GlobPattern::compile("0?9*5").unwrap();
+    cs_digit_anchors.match_batch_into(&["0a9x5", "1a9x5", "0a9x6", ""], &mut out);
+    assert_eq!(out, vec![true, false, false, false]);
+    let cs_empty_cand_match: GlobPattern = GlobPattern::compile("?**").unwrap();
+    cs_empty_cand_match.match_batch_into(&["", "a", "é"], &mut out);
+    assert_eq!(out, vec![false, true, true]);
+    let cs_zero_min_non_struct: GlobPattern = GlobPattern::compile("a**b**c").unwrap();
+    cs_zero_min_non_struct.match_batch_into(&["", "abc", "axbxc"], &mut out);
+    assert_eq!(out, vec![false, true, true]);
+    let ci_non_struct: GlobPattern = GlobPattern::compile_case_insensitive("A?B*Z").unwrap();
+    let long_ci_hit: String = format!("a1b{}z", "x".repeat(270));
+    let long_ci_miss: String = format!("a1c{}z", "x".repeat(270));
+    ci_non_struct.match_batch_into(
+        &[
+            "",
+            "a1b_z",
+            "é1b_z",
+            long_ci_hit.as_str(),
+            long_ci_miss.as_str(),
+        ],
+        &mut out,
+    );
+    assert_eq!(out, vec![false, true, false, true, false]);
+    let ci_star_all: GlobPattern = GlobPattern::compile_case_insensitive("**").unwrap();
+    ci_star_all.match_batch_into(&["", "abc"], &mut out);
+    assert_eq!(out, vec![true, true]);
+    let ci_empty_brace: GlobPattern = GlobPattern::compile_case_insensitive("{,A}").unwrap();
+    ci_empty_brace.match_batch_into(&["", "a", "b"], &mut out);
+    assert_eq!(out, vec![true, true, false]);
+}

@@ -1044,3 +1044,48 @@ fn test_gear_tail_64b_and_utf8_cjk_4way_r73() {
         assert!(part.len() <= 50);
     }
 }
+
+#[test]
+fn test_split_by_bytes_unaligned_prealloc_and_chars_ascii_small_r75() {
+    let mut prealloc: Vec<&str> = Vec::with_capacity(256);
+    let two_b: String = "é".repeat(120);
+    Utf8Chunker::split_by_bytes_into(&two_b, 9, &mut prealloc);
+    assert_eq!(prealloc.concat(), two_b);
+    let three_b: String = "汉".repeat(120);
+    Utf8Chunker::split_by_bytes_into(&three_b, 11, &mut prealloc);
+    assert_eq!(prealloc.concat(), three_b);
+    let four_b: String = "🚀".repeat(120);
+    Utf8Chunker::split_by_bytes_into(&four_b, 15, &mut prealloc);
+    assert_eq!(prealloc.concat(), four_b);
+    let mut fresh: Vec<&str> = Vec::new();
+    Utf8Chunker::split_by_bytes_into(&four_b, 15, &mut fresh);
+    assert_eq!(fresh.concat(), four_b);
+    let ascii_exact: String = "a".repeat(128);
+    Utf8Chunker::split_by_chars_into(&ascii_exact, 8, &mut prealloc);
+    assert_eq!(prealloc.len(), 16);
+    assert_eq!(prealloc.concat(), ascii_exact);
+    let ascii_rem: String = "b".repeat(133);
+    Utf8Chunker::split_by_chars_into(&ascii_rem, 8, &mut fresh);
+    assert_eq!(fresh.len(), 17);
+    assert_eq!(fresh.concat(), ascii_rem);
+    let alt_fallback: String = "汉汉汉a".repeat(40);
+    let mut alt_out: Vec<&str> = Vec::new();
+    Utf8Chunker::split_by_bytes_into(&alt_fallback, 5, &mut alt_out);
+    assert_eq!(alt_out.concat(), alt_fallback);
+    let non_ascii_long: String = format!("é{}", "a".repeat(900));
+    for &step in &[300usize, 80, 40, 20, 12] {
+        Utf8Chunker::split_by_chars_into(&non_ascii_long, step, &mut fresh);
+        assert_eq!(fresh.concat(), non_ascii_long);
+    }
+    let non_ascii_lead_only: String = format!("é{}é{}", "b".repeat(300), "c".repeat(100));
+    Utf8Chunker::split_by_chars_into(&non_ascii_lead_only, 260, &mut fresh);
+    assert_eq!(fresh.concat(), non_ascii_lead_only);
+    let all_2b_long: String = "é".repeat(400);
+    for &step in &[300usize, 80, 40, 20, 12] {
+        Utf8Chunker::split_by_chars_into(&all_2b_long, step, &mut fresh);
+        assert_eq!(fresh.concat(), all_2b_long);
+    }
+    let mixed_260_ascii: String = format!("{}é{}", "a".repeat(260), "b".repeat(20));
+    Utf8Chunker::split_by_chars_into(&mixed_260_ascii, 270, &mut fresh);
+    assert_eq!(fresh.concat(), mixed_260_ascii);
+}

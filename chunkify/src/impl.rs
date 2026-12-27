@@ -1554,6 +1554,43 @@ impl Utf8Chunker {
                 while (unsafe { *ptr.add(end) } as i8) < UTF8_LEAD_MIN_I8 {
                     end -= 1;
                 }
+                let step: usize = end - pos;
+                let back: usize = max_bytes - step;
+                if back > 0 {
+                    let min_lead: u8 = match back {
+                        1 => 0xC0,
+                        2 => 0xE0,
+                        _ => 0xF0,
+                    };
+                    let s2: usize = step * 2;
+                    let s3: usize = step * 3;
+                    let s4: usize = step * 4;
+                    if (unsafe { *ptr.add(pos + s2) } >= min_lead)
+                        & (unsafe { *ptr.add(pos + s3) } >= min_lead)
+                        & (unsafe { *ptr.add(pos + s4) } >= min_lead)
+                    {
+                        if written + 4 > cap {
+                            unsafe {
+                                out.set_len(written);
+                            }
+                            out.reserve(written.max(4));
+                            dst = out.as_mut_ptr();
+                            cap = out.capacity();
+                        }
+                        unsafe {
+                            dst.add(written).write(input.get_unchecked(pos..pos + step));
+                            dst.add(written + 1)
+                                .write(input.get_unchecked(pos + step..pos + s2));
+                            dst.add(written + 2)
+                                .write(input.get_unchecked(pos + s2..pos + s3));
+                            dst.add(written + 3)
+                                .write(input.get_unchecked(pos + s3..pos + s4));
+                        }
+                        written += 4;
+                        pos += s4;
+                        continue;
+                    }
+                }
                 if written == cap {
                     unsafe {
                         out.set_len(written);
@@ -1633,6 +1670,36 @@ impl Utf8Chunker {
         let mut written: usize = 0;
         let mut pos: usize = 0;
         let stride4: usize = max_chars.saturating_mul(4);
+        if max_chars < 16 && len >= 64 && Self::is_all_ascii_simd(bytes) {
+            let step2: usize = max_chars * 2;
+            let step3: usize = max_chars * 3;
+            while pos + stride4 <= len {
+                unsafe {
+                    dst.add(written)
+                        .write(input.get_unchecked(pos..pos + max_chars));
+                    dst.add(written + 1)
+                        .write(input.get_unchecked(pos + max_chars..pos + step2));
+                    dst.add(written + 2)
+                        .write(input.get_unchecked(pos + step2..pos + step3));
+                    dst.add(written + 3)
+                        .write(input.get_unchecked(pos + step3..pos + stride4));
+                }
+                written += 4;
+                pos += stride4;
+            }
+            while pos < len {
+                let end: usize = (pos + max_chars).min(len);
+                unsafe {
+                    dst.add(written).write(input.get_unchecked(pos..end));
+                }
+                written += 1;
+                pos = end;
+            }
+            unsafe {
+                out.set_len(written);
+            }
+            return;
+        }
         if max_chars >= 16 && stride4 <= len {
             let step2: usize = max_chars * 2;
             let step3: usize = max_chars * 3;

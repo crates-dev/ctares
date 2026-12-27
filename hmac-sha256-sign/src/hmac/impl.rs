@@ -95,6 +95,8 @@ impl HmacSha256Key {
     /// # Returns
     ///
     /// - `[u8; SHA256_DIGEST_LEN]` - Final 32-byte HMAC-SHA256 authentication tag.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
     #[inline(always)]
     fn finish_outer(
         outer_state: &[u32; 8],
@@ -912,8 +914,54 @@ impl HmacSha256 {
     #[inline]
     pub fn finalize(self) -> [u8; SHA256_DIGEST_LEN] {
         let Self { inner, outer_state } = self;
-        let inner_digest: [u8; SHA256_DIGEST_LEN] = inner.finalize();
-        HmacSha256Key::finish_outer(&outer_state, &inner_digest)
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let Sha256 {
+                state,
+                buffer,
+                buffer_len,
+                total_bytes,
+            } = inner;
+            let prefix_bytes: u64 = total_bytes.wrapping_sub(buffer_len as u64);
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `buffer_len < SHA256_BLOCK_LEN`.
+            unsafe {
+                hmac_finalize_stream_aarch64(
+                    &state,
+                    &outer_state,
+                    prefix_bytes,
+                    &buffer[..buffer_len],
+                )
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                let Sha256 {
+                    state,
+                    buffer,
+                    buffer_len,
+                    total_bytes,
+                } = inner;
+                let prefix_bytes: u64 = total_bytes.wrapping_sub(buffer_len as u64);
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                return unsafe {
+                    hmac_finalize_stream_aarch64(
+                        &state,
+                        &outer_state,
+                        prefix_bytes,
+                        &buffer[..buffer_len],
+                    )
+                };
+            }
+            let inner_digest: [u8; SHA256_DIGEST_LEN] = inner.finalize();
+            HmacSha256Key::finish_outer(&outer_state, &inner_digest)
+        }
     }
 
     /// Finalizes the streaming HMAC and compares it against `expected_tag` in constant time.

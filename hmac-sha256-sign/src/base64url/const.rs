@@ -54,3 +54,15 @@ pub(crate) const B64URL_NEON_HI: [u8; 16] = {
     }
     table
 };
+
+/// CPUID feature information leaf used for runtime x86_64 SSSE3 detection.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "ssse3"))]
+#[cfg(not(debug_assertions))]
+pub(crate) const X86_CPUID_FEATURE_LEAF: u32 = 1;
+
+/// CPUID leaf 1 ECX bit 9 indicating hardware SSSE3 support on x86_64.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "ssse3"))]
+#[cfg(not(debug_assertions))]
+pub(crate) const X86_CPUID_ECX_SSSE3_BIT: u32 = 1u32 << 9;

@@ -384,6 +384,20 @@ impl Encode {
         }
     }
 
+    /// Returns whether runtime CPU detection confirms x86_64 SSSE3 support.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when SSSE3 is available.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(not(target_feature = "ssse3"))]
+    #[cfg(not(debug_assertions))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn has_x86_ssse3() -> bool {
+        is_x86_feature_detected!("ssse3")
+    }
+
     /// Vectorized 16-bytes-in -> 64-bytes-out encoder using x86_64 SSSE3 `pshufb`.
     ///
     /// # Arguments
@@ -392,7 +406,8 @@ impl Encode {
     /// - `*const u8` - Input byte slice pointer.
     /// - `usize` - Input byte length (`>= 16`).
     /// - `*mut u8` - Output buffer pointer with capacity `>= len * 4`.
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_feature = "ssse3", not(debug_assertions)))]
     #[target_feature(enable = "ssse3")]
     unsafe fn encode_ssse3(tbl_ptr: *const u8, in_ptr: *const u8, len: usize, out_ptr: *mut u8) {
         unsafe {
@@ -796,8 +811,18 @@ impl Encode {
             }
             idx = len;
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(target_feature = "ssse3")]
         if idx == 0 && len >= 16 {
+            unsafe {
+                Self::encode_ssse3(cache.charset.as_ptr(), in_ptr, len, out.as_mut_ptr());
+            }
+            idx = len;
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(target_feature = "ssse3"))]
+        #[cfg(not(debug_assertions))]
+        if idx == 0 && len >= 16 && Self::has_x86_ssse3() {
             unsafe {
                 Self::encode_ssse3(cache.charset.as_ptr(), in_ptr, len, out.as_mut_ptr());
             }

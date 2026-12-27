@@ -403,17 +403,25 @@ impl PaymentIntent {
             let br1: uint8x16_t = vorrq_u8(vceqq_u8(o1, v_open), vceqq_u8(o1, v_close));
             let br2: uint8x16_t = vorrq_u8(vceqq_u8(o2, v_open), vceqq_u8(o2, v_close));
             let br3: uint8x16_t = vorrq_u8(vceqq_u8(o3, v_open), vceqq_u8(o3, v_close));
+            let any_q: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(q0, q1), vorrq_u8(q2, q3)));
+            let q_mask: u64 = if any_q == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(q0, q1, q2, q3, bm)
+            };
             let any_bslash: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(b0, b1), vorrq_u8(b2, b3)));
             let bs_mask: u64 = if any_bslash == 0 {
                 0
             } else {
                 Self::json_neon_movemask_64(b0, b1, b2, b3, bm)
             };
-            (
-                Self::json_neon_movemask_64(q0, q1, q2, q3, bm),
-                bs_mask,
-                Self::json_neon_movemask_64(br0, br1, br2, br3, bm),
-            )
+            let any_br: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(br0, br1), vorrq_u8(br2, br3)));
+            let br_mask: u64 = if any_br == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(br0, br1, br2, br3, bm)
+            };
+            (q_mask, bs_mask, br_mask)
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -593,7 +601,11 @@ impl PaymentIntent {
                 } else {
                     q_mask & !Self::json_escaped_mask_64(bs_mask, &mut prev_escaped)
                 };
-                let in_str: u64 = Self::json_prefix_xor(unesc_q) ^ prev_in_str;
+                let in_str: u64 = if unesc_q == 0 {
+                    prev_in_str
+                } else {
+                    Self::json_prefix_xor(unesc_q) ^ prev_in_str
+                };
                 prev_in_str = ((in_str as i64) >> 63) as u64;
                 let mut active: u64 = br_mask & !in_str;
                 while active != 0 {
@@ -704,13 +716,16 @@ impl PaymentIntent {
             let v_open: uint8x16_t = vdupq_n_u8(b'{');
             let v_close: uint8x16_t = vdupq_n_u8(b'}');
             let bm: uint8x16_t = vld1q_u8(JSON_NEON_BIT_MASK.as_ptr());
-            let q_mask: u64 = Self::json_neon_movemask_64(
-                vceqq_u8(v0, vq),
-                vceqq_u8(v1, vq),
-                vceqq_u8(v2, vq),
-                vceqq_u8(v3, vq),
-                bm,
-            );
+            let q0: uint8x16_t = vceqq_u8(v0, vq);
+            let q1: uint8x16_t = vceqq_u8(v1, vq);
+            let q2: uint8x16_t = vceqq_u8(v2, vq);
+            let q3: uint8x16_t = vceqq_u8(v3, vq);
+            let any_q: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(q0, q1), vorrq_u8(q2, q3)));
+            let q_mask: u64 = if any_q == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(q0, q1, q2, q3, bm)
+            };
             let b0: uint8x16_t = vceqq_u8(v0, vb);
             let b1: uint8x16_t = vceqq_u8(v1, vb);
             let b2: uint8x16_t = vceqq_u8(v2, vb);
@@ -725,20 +740,29 @@ impl PaymentIntent {
             let o1: uint8x16_t = vorrq_u8(v1, v20);
             let o2: uint8x16_t = vorrq_u8(v2, v20);
             let o3: uint8x16_t = vorrq_u8(v3, v20);
-            let br_mask: u64 = Self::json_neon_movemask_64(
-                vorrq_u8(vceqq_u8(o0, v_open), vceqq_u8(o0, v_close)),
-                vorrq_u8(vceqq_u8(o1, v_open), vceqq_u8(o1, v_close)),
-                vorrq_u8(vceqq_u8(o2, v_open), vceqq_u8(o2, v_close)),
-                vorrq_u8(vceqq_u8(o3, v_open), vceqq_u8(o3, v_close)),
-                bm,
-            );
-            let k0_mask: u64 = Self::json_neon_movemask_64(
-                vceqq_u8(v0, vk),
-                vceqq_u8(v1, vk),
-                vceqq_u8(v2, vk),
-                vceqq_u8(v3, vk),
-                bm,
-            );
+            let br0: uint8x16_t = vorrq_u8(vceqq_u8(o0, v_open), vceqq_u8(o0, v_close));
+            let br1: uint8x16_t = vorrq_u8(vceqq_u8(o1, v_open), vceqq_u8(o1, v_close));
+            let br2: uint8x16_t = vorrq_u8(vceqq_u8(o2, v_open), vceqq_u8(o2, v_close));
+            let br3: uint8x16_t = vorrq_u8(vceqq_u8(o3, v_open), vceqq_u8(o3, v_close));
+            let any_br: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(br0, br1), vorrq_u8(br2, br3)));
+            let br_mask: u64 = if any_br == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(br0, br1, br2, br3, bm)
+            };
+            let k0_mask: u64 = if q_mask == 0 {
+                0
+            } else {
+                let km0: uint8x16_t = vceqq_u8(v0, vk);
+                let km1: uint8x16_t = vceqq_u8(v1, vk);
+                let km2: uint8x16_t = vceqq_u8(v2, vk);
+                let km3: uint8x16_t = vceqq_u8(v3, vk);
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(km0, km1), vorrq_u8(km2, km3))) == 0 {
+                    0
+                } else {
+                    Self::json_neon_movemask_64(km0, km1, km2, km3, bm)
+                }
+            };
             (q_mask, bs_mask, br_mask, k0_mask)
         }
         #[cfg(target_arch = "x86_64")]
@@ -856,6 +880,62 @@ impl PaymentIntent {
         (None, i)
     }
 
+    /// Advances a 64-byte SIMD JSON scan while nested (`depth > 1`), skipping key matching until returning to top-level depth 1.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base pointer of the JSON input buffer.
+    /// - `usize` - Current 64-byte block offset (`i + 64 <= len`).
+    /// - `&mut usize` - Mutable nesting depth (`> 1` on entry).
+    /// - `&mut u64` - Carry-over in-string bitmask (`0` or `!0`).
+    /// - `&mut u64` - Carry-over escape state (`0` or `1`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Next byte offset (`hit + 1` on returning to depth 1, or `i + 64`).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn skip_nested_json_block_64(
+        ptr: *const u8,
+        i: usize,
+        depth: &mut usize,
+        prev_in_str: &mut u64,
+        prev_escaped: &mut u64,
+    ) -> usize {
+        let (q_mask, bs_mask, br_mask): (u64, u64, u64) =
+            unsafe { Self::json_compound_masks_64(ptr.add(i)) };
+        let unesc_q: u64 = if (bs_mask | *prev_escaped) == 0 {
+            q_mask
+        } else {
+            q_mask & !Self::json_escaped_mask_64(bs_mask, prev_escaped)
+        };
+        let in_str: u64 = if unesc_q == 0 {
+            *prev_in_str
+        } else {
+            Self::json_prefix_xor(unesc_q) ^ *prev_in_str
+        };
+        *prev_in_str = ((in_str as i64) >> 63) as u64;
+        let mut active: u64 = br_mask & !in_str;
+        while active != 0 {
+            let rel: usize = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let hit: usize = i + rel;
+            if (unsafe { *ptr.add(hit) } & 0x04) == 0 {
+                *depth += 1;
+            } else {
+                *depth -= 1;
+                if *depth == 1 {
+                    *prev_in_str = 0;
+                    *prev_escaped = 0;
+                    return hit + 1;
+                }
+            }
+        }
+        i + 64
+    }
+
     /// Locates the raw byte offset of a top-level field value in a JSON object without heap allocation.
     ///
     /// # Arguments
@@ -890,6 +970,18 @@ impl PaymentIntent {
             let mut prev_escaped: u64 = 0;
             let mut i: usize = pos;
             while i + 64 <= len {
+                if depth > 1 {
+                    i = unsafe {
+                        Self::skip_nested_json_block_64(
+                            ptr,
+                            i,
+                            &mut depth,
+                            &mut prev_in_str,
+                            &mut prev_escaped,
+                        )
+                    };
+                    continue;
+                }
                 let (q_mask, bs_mask, br_mask, k0_mask): (u64, u64, u64, u64) =
                     unsafe { Self::json_key_search_masks_64(ptr.add(i), key0) };
                 let unesc_q: u64 = if (bs_mask | prev_escaped) == 0 {
@@ -897,7 +989,11 @@ impl PaymentIntent {
                 } else {
                     q_mask & !Self::json_escaped_mask_64(bs_mask, &mut prev_escaped)
                 };
-                let in_str: u64 = Self::json_prefix_xor(unesc_q) ^ prev_in_str;
+                let in_str: u64 = if unesc_q == 0 {
+                    prev_in_str
+                } else {
+                    Self::json_prefix_xor(unesc_q) ^ prev_in_str
+                };
                 prev_in_str = ((in_str as i64) >> 63) as u64;
                 let open_q: u64 = unesc_q & in_str;
                 let cand_mask: u64 = (open_q & (k0_mask >> 1)) | (open_q & (1u64 << 63));
@@ -1334,13 +1430,16 @@ impl PaymentIntent {
             let v_open: uint8x16_t = vdupq_n_u8(b'{');
             let v_close: uint8x16_t = vdupq_n_u8(b'}');
             let bm: uint8x16_t = vld1q_u8(JSON_NEON_BIT_MASK.as_ptr());
-            let q_mask: u64 = Self::json_neon_movemask_64(
-                vceqq_u8(v0, vq),
-                vceqq_u8(v1, vq),
-                vceqq_u8(v2, vq),
-                vceqq_u8(v3, vq),
-                bm,
-            );
+            let q0: uint8x16_t = vceqq_u8(v0, vq);
+            let q1: uint8x16_t = vceqq_u8(v1, vq);
+            let q2: uint8x16_t = vceqq_u8(v2, vq);
+            let q3: uint8x16_t = vceqq_u8(v3, vq);
+            let any_q: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(q0, q1), vorrq_u8(q2, q3)));
+            let q_mask: u64 = if any_q == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(q0, q1, q2, q3, bm)
+            };
             let b0: uint8x16_t = vceqq_u8(v0, vb);
             let b1: uint8x16_t = vceqq_u8(v1, vb);
             let b2: uint8x16_t = vceqq_u8(v2, vb);
@@ -1355,30 +1454,41 @@ impl PaymentIntent {
             let o1: uint8x16_t = vorrq_u8(v1, v20);
             let o2: uint8x16_t = vorrq_u8(v2, v20);
             let o3: uint8x16_t = vorrq_u8(v3, v20);
-            let br_mask: u64 = Self::json_neon_movemask_64(
-                vorrq_u8(vceqq_u8(o0, v_open), vceqq_u8(o0, v_close)),
-                vorrq_u8(vceqq_u8(o1, v_open), vceqq_u8(o1, v_close)),
-                vorrq_u8(vceqq_u8(o2, v_open), vceqq_u8(o2, v_close)),
-                vorrq_u8(vceqq_u8(o3, v_open), vceqq_u8(o3, v_close)),
-                bm,
-            );
-            let km0: uint8x16_t = vorrq_u8(
-                vorrq_u8(vceqq_u8(v0, vk0), vceqq_u8(v0, vk1)),
-                vceqq_u8(v0, vk2),
-            );
-            let km1: uint8x16_t = vorrq_u8(
-                vorrq_u8(vceqq_u8(v1, vk0), vceqq_u8(v1, vk1)),
-                vceqq_u8(v1, vk2),
-            );
-            let km2: uint8x16_t = vorrq_u8(
-                vorrq_u8(vceqq_u8(v2, vk0), vceqq_u8(v2, vk1)),
-                vceqq_u8(v2, vk2),
-            );
-            let km3: uint8x16_t = vorrq_u8(
-                vorrq_u8(vceqq_u8(v3, vk0), vceqq_u8(v3, vk1)),
-                vceqq_u8(v3, vk2),
-            );
-            let k_mask: u64 = Self::json_neon_movemask_64(km0, km1, km2, km3, bm);
+            let br0: uint8x16_t = vorrq_u8(vceqq_u8(o0, v_open), vceqq_u8(o0, v_close));
+            let br1: uint8x16_t = vorrq_u8(vceqq_u8(o1, v_open), vceqq_u8(o1, v_close));
+            let br2: uint8x16_t = vorrq_u8(vceqq_u8(o2, v_open), vceqq_u8(o2, v_close));
+            let br3: uint8x16_t = vorrq_u8(vceqq_u8(o3, v_open), vceqq_u8(o3, v_close));
+            let any_br: u8 = vmaxvq_u8(vorrq_u8(vorrq_u8(br0, br1), vorrq_u8(br2, br3)));
+            let br_mask: u64 = if any_br == 0 {
+                0
+            } else {
+                Self::json_neon_movemask_64(br0, br1, br2, br3, bm)
+            };
+            let k_mask: u64 = if q_mask == 0 {
+                0
+            } else {
+                let km0: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(v0, vk0), vceqq_u8(v0, vk1)),
+                    vceqq_u8(v0, vk2),
+                );
+                let km1: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(v1, vk0), vceqq_u8(v1, vk1)),
+                    vceqq_u8(v1, vk2),
+                );
+                let km2: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(v2, vk0), vceqq_u8(v2, vk1)),
+                    vceqq_u8(v2, vk2),
+                );
+                let km3: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(v3, vk0), vceqq_u8(v3, vk1)),
+                    vceqq_u8(v3, vk2),
+                );
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(km0, km1), vorrq_u8(km2, km3))) == 0 {
+                    0
+                } else {
+                    Self::json_neon_movemask_64(km0, km1, km2, km3, bm)
+                }
+            };
             (q_mask, bs_mask, br_mask, k_mask)
         }
         #[cfg(target_arch = "x86_64")]
@@ -1634,6 +1744,18 @@ impl PaymentIntent {
         let mut i: usize = pos;
         let mut win: (usize, usize, u64) = (0, 0, 0);
         while i + 64 <= len {
+            if depth > 1 {
+                i = unsafe {
+                    Self::skip_nested_json_block_64(
+                        ptr,
+                        i,
+                        &mut depth,
+                        &mut prev_in_str,
+                        &mut prev_escaped,
+                    )
+                };
+                continue;
+            }
             let (q_mask, bs_mask, br_mask, k_mask): (u64, u64, u64, u64) =
                 unsafe { Self::json_multi_key_masks_64(ptr.add(i), k_bytes) };
             let unesc_q: u64 = if (bs_mask | prev_escaped) == 0 {
@@ -1641,7 +1763,11 @@ impl PaymentIntent {
             } else {
                 q_mask & !Self::json_escaped_mask_64(bs_mask, &mut prev_escaped)
             };
-            let in_str: u64 = Self::json_prefix_xor(unesc_q) ^ prev_in_str;
+            let in_str: u64 = if unesc_q == 0 {
+                prev_in_str
+            } else {
+                Self::json_prefix_xor(unesc_q) ^ prev_in_str
+            };
             prev_in_str = ((in_str as i64) >> 63) as u64;
             let open_q: u64 = unesc_q & in_str;
             let cand_mask: u64 = (open_q & (k_mask >> 1)) | (open_q & (1u64 << 63));

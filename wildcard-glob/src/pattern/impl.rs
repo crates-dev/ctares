@@ -351,6 +351,268 @@ impl GlobPattern {
         }
     }
 
+    /// Evaluates a single-branch case-sensitive batch for structural prefix/suffix/exact branches without per-item enum dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[S]` - Candidate strings to test.
+    /// - `&CompiledBranch` - Single compiled structural branch.
+    /// - `*mut bool` - Destination buffer with capacity `>= candidates.len()`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if handled directly, `false` to fall back to general matching.
+    #[inline]
+    fn try_match_batch_cs_fast<S>(candidates: &[S], branch: &CompiledBranch, dst: *mut bool) -> bool
+    where
+        S: AsRef<str>,
+    {
+        let len: usize = candidates.len();
+        match branch {
+            CompiledBranch::Exact(lit) => {
+                let lb: &[u8] = lit.as_bytes();
+                let l_len: usize = lb.len();
+                let mut i: usize = 0;
+                if l_len == 0 {
+                    while i < len {
+                        let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
+                        unsafe {
+                            *dst.add(i) = s.is_empty();
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let l0: u8 = unsafe { *lb.get_unchecked(0) };
+                    let ll: u8 = unsafe { *lb.get_unchecked(l_len - 1) };
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let hit: bool = b.len() == l_len
+                            && unsafe { *b.get_unchecked(0) } == l0
+                            && unsafe { *b.get_unchecked(l_len - 1) } == ll
+                            && bytes_eq_fast(b, lb);
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                }
+                true
+            }
+            CompiledBranch::Prefix(pre) => {
+                let pb: &[u8] = pre.as_bytes();
+                let p_len: usize = pb.len();
+                let mut i: usize = 0;
+                if p_len == 0 {
+                    while i < len {
+                        unsafe {
+                            *dst.add(i) = true;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let p0: u8 = unsafe { *pb.get_unchecked(0) };
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let hit: bool = b.len() >= p_len
+                            && unsafe { *b.get_unchecked(0) } == p0
+                            && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb);
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                }
+                true
+            }
+            CompiledBranch::Suffix(suf) => {
+                let sb: &[u8] = suf.as_bytes();
+                let s_len: usize = sb.len();
+                let sl: u8 = unsafe { *sb.get_unchecked(s_len - 1) };
+                let mut i: usize = 0;
+                while i < len {
+                    let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                    let blen: usize = b.len();
+                    let hit: bool = blen >= s_len
+                        && unsafe { *b.get_unchecked(blen - 1) } == sl
+                        && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb);
+                    unsafe {
+                        *dst.add(i) = hit;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            CompiledBranch::StarPrefix(pre) => {
+                let pb: &[u8] = pre.as_bytes();
+                let p_len: usize = pb.len();
+                let mut i: usize = 0;
+                if p_len == 0 {
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        unsafe {
+                            *dst.add(i) = !contains_slash(b);
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let p0: u8 = unsafe { *pb.get_unchecked(0) };
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let hit: bool = b.len() >= p_len
+                            && unsafe { *b.get_unchecked(0) } == p0
+                            && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)
+                            && !contains_slash(unsafe { b.get_unchecked(p_len..) });
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                }
+                true
+            }
+            CompiledBranch::StarSuffix(suf) => {
+                let sb: &[u8] = suf.as_bytes();
+                let s_len: usize = sb.len();
+                let sl: u8 = unsafe { *sb.get_unchecked(s_len - 1) };
+                let mut i: usize = 0;
+                while i < len {
+                    let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                    let blen: usize = b.len();
+                    let hit: bool = blen >= s_len
+                        && unsafe { *b.get_unchecked(blen - 1) } == sl
+                        && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb)
+                        && !contains_slash(unsafe { b.get_unchecked(..blen - s_len) });
+                    unsafe {
+                        *dst.add(i) = hit;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            CompiledBranch::DoubleStarSlashStarSuffix(suf) => {
+                let sb: &[u8] = suf.as_bytes();
+                let s_len: usize = sb.len();
+                let min_l: usize = s_len + 1;
+                let mut i: usize = 0;
+                if s_len == 0 {
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let hit: bool = !b.is_empty() && contains_slash(b);
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let sl: u8 = unsafe { *sb.get_unchecked(s_len - 1) };
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let blen: usize = b.len();
+                        let hit: bool = blen >= min_l
+                            && unsafe { *b.get_unchecked(blen - 1) } == sl
+                            && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb)
+                            && contains_slash(unsafe { b.get_unchecked(..blen - s_len) });
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                }
+                true
+            }
+            CompiledBranch::PrefixStarSuffix { prefix, suffix } => {
+                let pb: &[u8] = prefix.as_bytes();
+                let sb: &[u8] = suffix.as_bytes();
+                let p_len: usize = pb.len();
+                let s_len: usize = sb.len();
+                let min_l: usize = p_len + s_len;
+                let p0: u8 = unsafe { *pb.get_unchecked(0) };
+                let sl: u8 = unsafe { *sb.get_unchecked(s_len - 1) };
+                let mut i: usize = 0;
+                while i < len {
+                    let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                    let blen: usize = b.len();
+                    let hit: bool = blen >= min_l
+                        && unsafe { *b.get_unchecked(0) } == p0
+                        && unsafe { *b.get_unchecked(blen - 1) } == sl
+                        && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)
+                        && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb)
+                        && !contains_slash(unsafe { b.get_unchecked(p_len..blen - s_len) });
+                    unsafe {
+                        *dst.add(i) = hit;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => {
+                let pb: &[u8] = prefix.as_bytes();
+                let sb: &[u8] = suffix.as_bytes();
+                let p_len: usize = pb.len();
+                let s_len: usize = sb.len();
+                let min_l: usize = p_len + s_len;
+                let p0: u8 = unsafe { *pb.get_unchecked(0) };
+                let sl: u8 = unsafe { *sb.get_unchecked(s_len - 1) };
+                let mut i: usize = 0;
+                while i < len {
+                    let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                    let blen: usize = b.len();
+                    let hit: bool = blen >= min_l
+                        && unsafe { *b.get_unchecked(0) } == p0
+                        && unsafe { *b.get_unchecked(blen - 1) } == sl
+                        && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)
+                        && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb);
+                    unsafe {
+                        *dst.add(i) = hit;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix } => {
+                let pb: &[u8] = prefix.as_bytes();
+                let sb: &[u8] = suffix.as_bytes();
+                let p_len: usize = pb.len();
+                let s_len: usize = sb.len();
+                let min_l: usize = p_len + s_len + 1;
+                let p0: u8 = unsafe { *pb.get_unchecked(0) };
+                let mut i: usize = 0;
+                if s_len == 0 {
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let blen: usize = b.len();
+                        let hit: bool = blen >= min_l
+                            && unsafe { *b.get_unchecked(0) } == p0
+                            && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)
+                            && contains_slash(unsafe { b.get_unchecked(p_len..) });
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let sl: u8 = unsafe { *sb.get_unchecked(s_len - 1) };
+                    while i < len {
+                        let b: &[u8] = unsafe { candidates.get_unchecked(i) }.as_ref().as_bytes();
+                        let blen: usize = b.len();
+                        let hit: bool = blen >= min_l
+                            && unsafe { *b.get_unchecked(blen - 1) } == sl
+                            && unsafe { *b.get_unchecked(0) } == p0
+                            && bytes_eq_fast(unsafe { b.get_unchecked(blen - s_len..) }, sb)
+                            && bytes_eq_fast(unsafe { b.get_unchecked(..p_len) }, pb)
+                            && contains_slash(unsafe { b.get_unchecked(p_len..blen - s_len) });
+                        unsafe {
+                            *dst.add(i) = hit;
+                        }
+                        i += 1;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluates a slice of candidate strings against this compiled pattern into reusable `out`.
     ///
     /// Hoists pattern metadata, anchor bitmasks, and single-branch dispatch outside the loop
@@ -480,6 +742,12 @@ impl GlobPattern {
         }
         if branches.len() == 1 {
             let branch: &CompiledBranch = unsafe { branches.get_unchecked(0) };
+            if Self::try_match_batch_cs_fast(candidates, branch, dst) {
+                unsafe {
+                    out.set_len(len);
+                }
+                return;
+            }
             let mut i: usize = 0;
             while i < len {
                 let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
@@ -488,21 +756,19 @@ impl GlobPattern {
                 let mut hit: bool = false;
                 if blen >= min_l {
                     let mut anchor_ok: bool = true;
-                    if blen > 0 {
-                        let first: u8 = unsafe { *bytes.get_unchecked(0) };
-                        if first < 128 {
-                            let fw: u64 = if first < 64 { f_lo } else { f_hi };
-                            if ((fw >> (first & 63)) & 1) == 0 {
-                                anchor_ok = false;
-                            }
+                    let first: u8 = unsafe { *bytes.get_unchecked(0) };
+                    if first < 128 {
+                        let fw: u64 = if first < 64 { f_lo } else { f_hi };
+                        if ((fw >> (first & 63)) & 1) == 0 {
+                            anchor_ok = false;
                         }
-                        if anchor_ok {
-                            let last: u8 = unsafe { *bytes.get_unchecked(blen - 1) };
-                            if last < 128 {
-                                let lw: u64 = if last < 64 { l_lo } else { l_hi };
-                                if ((lw >> (last & 63)) & 1) == 0 {
-                                    anchor_ok = false;
-                                }
+                    }
+                    if anchor_ok {
+                        let last: u8 = unsafe { *bytes.get_unchecked(blen - 1) };
+                        if last < 128 {
+                            let lw: u64 = if last < 64 { l_lo } else { l_hi };
+                            if ((lw >> (last & 63)) & 1) == 0 {
+                                anchor_ok = false;
                             }
                         }
                     }

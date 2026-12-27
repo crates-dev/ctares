@@ -246,7 +246,8 @@ impl Base64Url {
         };
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         let rest_after_simd: &[u8] = {
-            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(target_feature = "ssse3")]
             {
                 if bytes.len() >= 24 {
                     let (consumed, ok): (usize, bool) =
@@ -260,7 +261,29 @@ impl Base64Url {
                     bytes
                 }
             }
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(not(target_feature = "ssse3"))]
+            #[cfg(not(debug_assertions))]
+            {
+                if bytes.len() >= 24 && has_x86_ssse3() {
+                    let (consumed, ok): (usize, bool) =
+                        unsafe { base64url_decode_ssse3(bytes, dst) };
+                    if !ok {
+                        bad |= 0x80;
+                    }
+                    dst = unsafe { dst.add((consumed >> 2) * 3) };
+                    &bytes[consumed..]
+                } else {
+                    bytes
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                bytes
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(not(target_feature = "ssse3"))]
+            #[cfg(debug_assertions)]
             {
                 bytes
             }
