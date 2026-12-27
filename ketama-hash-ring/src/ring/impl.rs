@@ -2040,6 +2040,92 @@ impl<N> ConsistentHashRing<N> {
                 let stride3: usize = stride * 3;
                 let stride4: usize = stride * 4;
                 let mut cur_p: *const u8 = unsafe { data_ptr.add(first_start + base * stride) };
+                while k + 8 <= take {
+                    unsafe {
+                        let p0: *const u8 = cur_p;
+                        let p1: *const u8 = cur_p.add(stride);
+                        let p2: *const u8 = cur_p.add(stride2);
+                        let p3: *const u8 = cur_p.add(stride3);
+                        let q0: *const u8 = cur_p.add(stride4);
+                        let q1: *const u8 = q0.add(stride);
+                        let q2: *const u8 = q0.add(stride2);
+                        let q3: *const u8 = q0.add(stride3);
+                        cur_p = q0.add(stride4);
+                        let a0: u64 = wymix(
+                            read_u64_le(p0) ^ WYHASH_S1,
+                            read_u64_le(p0.add(8)) ^ WYHASH_S0,
+                        );
+                        let a1: u64 = wymix(
+                            read_u64_le(p1) ^ WYHASH_S1,
+                            read_u64_le(p1.add(8)) ^ WYHASH_S0,
+                        );
+                        let a2: u64 = wymix(
+                            read_u64_le(p2) ^ WYHASH_S1,
+                            read_u64_le(p2.add(8)) ^ WYHASH_S0,
+                        );
+                        let a3: u64 = wymix(
+                            read_u64_le(p3) ^ WYHASH_S1,
+                            read_u64_le(p3.add(8)) ^ WYHASH_S0,
+                        );
+                        let b0: u64 = wymix(
+                            read_u64_le(p0.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p0.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b1: u64 = wymix(
+                            read_u64_le(p1.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p1.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b2: u64 = wymix(
+                            read_u64_le(p2.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p2.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b3: u64 = wymix(
+                            read_u64_le(p3.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(p3.add(off8)) ^ WYHASH_S2,
+                        );
+                        *chunk_h.get_unchecked_mut(k) = wymix(len_seed, a0 ^ b0);
+                        *chunk_h.get_unchecked_mut(k + 1) = wymix(len_seed, a1 ^ b1);
+                        *chunk_h.get_unchecked_mut(k + 2) = wymix(len_seed, a2 ^ b2);
+                        *chunk_h.get_unchecked_mut(k + 3) = wymix(len_seed, a3 ^ b3);
+                        let a4: u64 = wymix(
+                            read_u64_le(q0) ^ WYHASH_S1,
+                            read_u64_le(q0.add(8)) ^ WYHASH_S0,
+                        );
+                        let a5: u64 = wymix(
+                            read_u64_le(q1) ^ WYHASH_S1,
+                            read_u64_le(q1.add(8)) ^ WYHASH_S0,
+                        );
+                        let a6: u64 = wymix(
+                            read_u64_le(q2) ^ WYHASH_S1,
+                            read_u64_le(q2.add(8)) ^ WYHASH_S0,
+                        );
+                        let a7: u64 = wymix(
+                            read_u64_le(q3) ^ WYHASH_S1,
+                            read_u64_le(q3.add(8)) ^ WYHASH_S0,
+                        );
+                        let b4: u64 = wymix(
+                            read_u64_le(q0.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(q0.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b5: u64 = wymix(
+                            read_u64_le(q1.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(q1.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b6: u64 = wymix(
+                            read_u64_le(q2.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(q2.add(off8)) ^ WYHASH_S2,
+                        );
+                        let b7: u64 = wymix(
+                            read_u64_le(q3.add(off16)) ^ WYHASH_S1,
+                            read_u64_le(q3.add(off8)) ^ WYHASH_S2,
+                        );
+                        *chunk_h.get_unchecked_mut(k + 4) = wymix(len_seed, a4 ^ b4);
+                        *chunk_h.get_unchecked_mut(k + 5) = wymix(len_seed, a5 ^ b5);
+                        *chunk_h.get_unchecked_mut(k + 6) = wymix(len_seed, a6 ^ b6);
+                        *chunk_h.get_unchecked_mut(k + 7) = wymix(len_seed, a7 ^ b7);
+                    }
+                    k += 8;
+                }
                 while k + 4 <= take {
                     unsafe {
                         let p0: *const u8 = cur_p;

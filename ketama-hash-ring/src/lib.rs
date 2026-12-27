@@ -11,10 +11,10 @@ pub use {hash::*, maglev::*, ring::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u64, vaddvq_u8, vaddvq_u16, vandq_u8,
-    vandq_u16, vcltq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u8, vld1q_u16, vld1q_u64,
-    vreinterpretq_u8_u16, vreinterpretq_u16_u32, vreinterpretq_u32_u64, vuzp1q_u8, vuzp1q_u16,
-    vuzp1q_u32,
+    uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u32, vaddq_u64, vaddvq_u8, vaddvq_u16,
+    vandq_u8, vandq_u16, vcltq_u64, vdupq_n_u32, vdupq_n_u64, veorq_u32, vgetq_lane_u64, vld1q_u8,
+    vld1q_u16, vld1q_u32, vld1q_u64, vmaxvq_u32, vorrq_u32, vreinterpretq_u8_u16,
+    vreinterpretq_u16_u32, vreinterpretq_u32_u64, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
@@ -25,8 +25,9 @@ use std::arch::is_x86_feature_detected;
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
 use std::arch::x86_64::{
-    __m256i, _mm256_add_epi64, _mm256_cmpgt_epi64, _mm256_loadu_si256, _mm256_set1_epi64x,
-    _mm256_storeu_si256, _mm256_xor_si256,
+    __m256i, _mm256_add_epi64, _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_cmpgt_epi64,
+    _mm256_loadu_si256, _mm256_min_epu32, _mm256_movemask_epi8, _mm256_set1_epi32,
+    _mm256_set1_epi64x, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_xor_si256,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};

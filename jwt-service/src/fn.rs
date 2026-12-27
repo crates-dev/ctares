@@ -385,6 +385,25 @@ fn has_x86_sha() -> bool {
     is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1")
 }
 
+/// Reports whether Intel SHA-NI + SSE4.1 instructions are available for release/native `x86_64` dispatch.
+///
+/// # Returns
+///
+/// - `bool` - `true` when SHA-NI + SSE4.1 are statically enabled or detected at runtime in release builds.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[inline(always)]
+pub(crate) fn x86_sha_available() -> bool {
+    #[cfg(all(target_feature = "sha", target_feature = "sse4.1"))]
+    {
+        true
+    }
+    #[cfg(not(all(target_feature = "sha", target_feature = "sse4.1")))]
+    {
+        has_x86_sha()
+    }
+}
+
 /// Loads an 8-word SHA-256 state into Intel SHA-NI `(abef, cdgh)` XMM register layout.
 ///
 /// # Arguments
@@ -6017,6 +6036,803 @@ pub(crate) unsafe fn hmac_sha256_sign_b64_batch_4_prefixed_w01_luts_aarch64(
     }
 }
 
+/// Precomputes the x86_64 SHA-NI round-4 prefix state `(s4_abef, s4_cdgh, w0)` for blocks sharing their first 16 bytes.
+///
+/// # Arguments
+///
+/// - `(__m128i, __m128i)` - Initial block-entry `(abef, cdgh)` state.
+/// - `*const __m128i` - Pointer to the shared 16-byte prefix.
+/// - `*const __m128i` - Pointer to `SHA256_K`.
+/// - `__m128i` - Big-endian 32-bit byte-swap shuffle mask.
+///
+/// # Returns
+///
+/// - `Sha256W0PreX86` - `(s4_abef, s4_cdgh, w0)` ready for [`sha256_block_dual_shared_w0_x86_sha`].
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_precompute_w0_x86_sha(
+    init: (__m128i, __m128i),
+    ptr: *const __m128i,
+    k_ptr: *const __m128i,
+    shuf_mask: __m128i,
+) -> Sha256W0PreX86 {
+    let (mut s0, mut s1): (__m128i, __m128i) = init;
+    unsafe {
+        let m0: __m128i = _mm_shuffle_epi8(_mm_loadu_si128(ptr), shuf_mask);
+        let mut msg0: __m128i = _mm_add_epi32(m0, _mm_loadu_si128(k_ptr));
+        s1 = _mm_sha256rnds2_epu32(s1, s0, msg0);
+        msg0 = _mm_shuffle_epi32(msg0, 0x0E);
+        s0 = _mm_sha256rnds2_epu32(s0, s1, msg0);
+        (s0, s1, m0)
+    }
+}
+
+/// Compresses two SHA-256 blocks sharing initial state and first 16 bytes (`w0`) via x86_64 Intel SHA-NI, resuming at round 4.
+///
+/// # Arguments
+///
+/// - `(__m128i, __m128i)` - Original block-entry `(abef, cdgh)` state for feed-forward addition.
+/// - `Sha256W0PreX86` - Precomputed `(s4_abef, s4_cdgh, w0)` from [`sha256_precompute_w0_x86_sha`].
+/// - `[__m128i; 3]` - First stream trailing words `[w1, w2, w3]`.
+/// - `[__m128i; 3]` - Second stream trailing words `[w1, w2, w3]`.
+/// - `*const __m128i` - Pointer to `SHA256_K`.
+///
+/// # Returns
+///
+/// - `((__m128i, __m128i), (__m128i, __m128i))` - Updated `(abef, cdgh)` pairs for both streams.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sha256_block_dual_shared_w0_x86_sha(
+    init: (__m128i, __m128i),
+    pre: Sha256W0PreX86,
+    w123_a: [__m128i; 3],
+    w123_b: [__m128i; 3],
+    k_ptr: *const __m128i,
+) -> ((__m128i, __m128i), (__m128i, __m128i)) {
+    let (save0, save1): (__m128i, __m128i) = init;
+    let (s4_0, s4_1, m0_sh): Sha256W0PreX86 = pre;
+    let [mut ma1, mut ma2, mut ma3]: [__m128i; 3] = w123_a;
+    let [mut mb1, mut mb2, mut mb3]: [__m128i; 3] = w123_b;
+    unsafe {
+        let mut sa0: __m128i = s4_0;
+        let mut sa1: __m128i = s4_1;
+        let mut sb0: __m128i = s4_0;
+        let mut sb1: __m128i = s4_1;
+        let k1: __m128i = _mm_loadu_si128(k_ptr.add(1));
+        let mut msga1: __m128i = _mm_add_epi32(ma1, k1);
+        let mut msgb1: __m128i = _mm_add_epi32(mb1, k1);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga1);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb1);
+        msga1 = _mm_shuffle_epi32(msga1, 0x0E);
+        msgb1 = _mm_shuffle_epi32(msgb1, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga1);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb1);
+        let mut ma0: __m128i = _mm_sha256msg2_epu32(
+            _mm_add_epi32(
+                _mm_sha256msg1_epu32(m0_sh, ma1),
+                _mm_alignr_epi8(ma3, ma2, 4),
+            ),
+            ma3,
+        );
+        let mut mb0: __m128i = _mm_sha256msg2_epu32(
+            _mm_add_epi32(
+                _mm_sha256msg1_epu32(m0_sh, mb1),
+                _mm_alignr_epi8(mb3, mb2, 4),
+            ),
+            mb3,
+        );
+        ma1 = _mm_sha256msg2_epu32(
+            _mm_add_epi32(_mm_sha256msg1_epu32(ma1, ma2), _mm_alignr_epi8(ma0, ma3, 4)),
+            ma0,
+        );
+        mb1 = _mm_sha256msg2_epu32(
+            _mm_add_epi32(_mm_sha256msg1_epu32(mb1, mb2), _mm_alignr_epi8(mb0, mb3, 4)),
+            mb0,
+        );
+        let k2: __m128i = _mm_loadu_si128(k_ptr.add(2));
+        let mut msga2: __m128i = _mm_add_epi32(ma2, k2);
+        let mut msgb2: __m128i = _mm_add_epi32(mb2, k2);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga2);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb2);
+        msga2 = _mm_shuffle_epi32(msga2, 0x0E);
+        msgb2 = _mm_shuffle_epi32(msgb2, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga2);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb2);
+        ma2 = _mm_sha256msg1_epu32(ma2, ma3);
+        mb2 = _mm_sha256msg1_epu32(mb2, mb3);
+        ma2 = _mm_sha256msg2_epu32(_mm_add_epi32(ma2, _mm_alignr_epi8(ma1, ma0, 4)), ma1);
+        mb2 = _mm_sha256msg2_epu32(_mm_add_epi32(mb2, _mm_alignr_epi8(mb1, mb0, 4)), mb1);
+        let k3: __m128i = _mm_loadu_si128(k_ptr.add(3));
+        let mut msga3: __m128i = _mm_add_epi32(ma3, k3);
+        let mut msgb3: __m128i = _mm_add_epi32(mb3, k3);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga3);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb3);
+        msga3 = _mm_shuffle_epi32(msga3, 0x0E);
+        msgb3 = _mm_shuffle_epi32(msgb3, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga3);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb3);
+        ma3 = _mm_sha256msg1_epu32(ma3, ma0);
+        mb3 = _mm_sha256msg1_epu32(mb3, mb0);
+        ma3 = _mm_sha256msg2_epu32(_mm_add_epi32(ma3, _mm_alignr_epi8(ma2, ma1, 4)), ma2);
+        mb3 = _mm_sha256msg2_epu32(_mm_add_epi32(mb3, _mm_alignr_epi8(mb2, mb1, 4)), mb2);
+        let mut rg: usize = 4;
+        while rg < 12 {
+            let kr0: __m128i = _mm_loadu_si128(k_ptr.add(rg));
+            let mut msga0: __m128i = _mm_add_epi32(ma0, kr0);
+            let mut msgb0: __m128i = _mm_add_epi32(mb0, kr0);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga0);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb0);
+            msga0 = _mm_shuffle_epi32(msga0, 0x0E);
+            msgb0 = _mm_shuffle_epi32(msgb0, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga0);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb0);
+            ma0 = _mm_sha256msg1_epu32(ma0, ma1);
+            mb0 = _mm_sha256msg1_epu32(mb0, mb1);
+            ma0 = _mm_sha256msg2_epu32(_mm_add_epi32(ma0, _mm_alignr_epi8(ma3, ma2, 4)), ma3);
+            mb0 = _mm_sha256msg2_epu32(_mm_add_epi32(mb0, _mm_alignr_epi8(mb3, mb2, 4)), mb3);
+            let kr1: __m128i = _mm_loadu_si128(k_ptr.add(rg + 1));
+            let mut msga1r: __m128i = _mm_add_epi32(ma1, kr1);
+            let mut msgb1r: __m128i = _mm_add_epi32(mb1, kr1);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga1r);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb1r);
+            msga1r = _mm_shuffle_epi32(msga1r, 0x0E);
+            msgb1r = _mm_shuffle_epi32(msgb1r, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga1r);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb1r);
+            ma1 = _mm_sha256msg1_epu32(ma1, ma2);
+            mb1 = _mm_sha256msg1_epu32(mb1, mb2);
+            ma1 = _mm_sha256msg2_epu32(_mm_add_epi32(ma1, _mm_alignr_epi8(ma0, ma3, 4)), ma0);
+            mb1 = _mm_sha256msg2_epu32(_mm_add_epi32(mb1, _mm_alignr_epi8(mb0, mb3, 4)), mb0);
+            let kr2: __m128i = _mm_loadu_si128(k_ptr.add(rg + 2));
+            let mut msga2r: __m128i = _mm_add_epi32(ma2, kr2);
+            let mut msgb2r: __m128i = _mm_add_epi32(mb2, kr2);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga2r);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb2r);
+            msga2r = _mm_shuffle_epi32(msga2r, 0x0E);
+            msgb2r = _mm_shuffle_epi32(msgb2r, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga2r);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb2r);
+            ma2 = _mm_sha256msg1_epu32(ma2, ma3);
+            mb2 = _mm_sha256msg1_epu32(mb2, mb3);
+            ma2 = _mm_sha256msg2_epu32(_mm_add_epi32(ma2, _mm_alignr_epi8(ma1, ma0, 4)), ma1);
+            mb2 = _mm_sha256msg2_epu32(_mm_add_epi32(mb2, _mm_alignr_epi8(mb1, mb0, 4)), mb1);
+            let kr3: __m128i = _mm_loadu_si128(k_ptr.add(rg + 3));
+            let mut msga3r: __m128i = _mm_add_epi32(ma3, kr3);
+            let mut msgb3r: __m128i = _mm_add_epi32(mb3, kr3);
+            sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga3r);
+            sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb3r);
+            msga3r = _mm_shuffle_epi32(msga3r, 0x0E);
+            msgb3r = _mm_shuffle_epi32(msgb3r, 0x0E);
+            sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga3r);
+            sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb3r);
+            ma3 = _mm_sha256msg1_epu32(ma3, ma0);
+            mb3 = _mm_sha256msg1_epu32(mb3, mb0);
+            ma3 = _mm_sha256msg2_epu32(_mm_add_epi32(ma3, _mm_alignr_epi8(ma2, ma1, 4)), ma2);
+            mb3 = _mm_sha256msg2_epu32(_mm_add_epi32(mb3, _mm_alignr_epi8(mb2, mb1, 4)), mb2);
+            rg += 4;
+        }
+        let k12: __m128i = _mm_loadu_si128(k_ptr.add(12));
+        let mut msga12: __m128i = _mm_add_epi32(ma0, k12);
+        let mut msgb12: __m128i = _mm_add_epi32(mb0, k12);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga12);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb12);
+        msga12 = _mm_shuffle_epi32(msga12, 0x0E);
+        msgb12 = _mm_shuffle_epi32(msgb12, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga12);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb12);
+        let k13: __m128i = _mm_loadu_si128(k_ptr.add(13));
+        let mut msga13: __m128i = _mm_add_epi32(ma1, k13);
+        let mut msgb13: __m128i = _mm_add_epi32(mb1, k13);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga13);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb13);
+        msga13 = _mm_shuffle_epi32(msga13, 0x0E);
+        msgb13 = _mm_shuffle_epi32(msgb13, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga13);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb13);
+        let k14: __m128i = _mm_loadu_si128(k_ptr.add(14));
+        let mut msga14: __m128i = _mm_add_epi32(ma2, k14);
+        let mut msgb14: __m128i = _mm_add_epi32(mb2, k14);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga14);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb14);
+        msga14 = _mm_shuffle_epi32(msga14, 0x0E);
+        msgb14 = _mm_shuffle_epi32(msgb14, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga14);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb14);
+        let k15: __m128i = _mm_loadu_si128(k_ptr.add(15));
+        let mut msga15: __m128i = _mm_add_epi32(ma3, k15);
+        let mut msgb15: __m128i = _mm_add_epi32(mb3, k15);
+        sa1 = _mm_sha256rnds2_epu32(sa1, sa0, msga15);
+        sb1 = _mm_sha256rnds2_epu32(sb1, sb0, msgb15);
+        msga15 = _mm_shuffle_epi32(msga15, 0x0E);
+        msgb15 = _mm_shuffle_epi32(msgb15, 0x0E);
+        sa0 = _mm_sha256rnds2_epu32(sa0, sa1, msga15);
+        sb0 = _mm_sha256rnds2_epu32(sb0, sb1, msgb15);
+        (
+            (_mm_add_epi32(sa0, save0), _mm_add_epi32(sa1, save1)),
+            (_mm_add_epi32(sb0, save0), _mm_add_epi32(sb1, save1)),
+        )
+    }
+}
+
+/// Precomputes the x86_64 SHA-NI round-8 prefix state directly from an 8-word midstate and 32-byte shared block prefix.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Block-entry SHA-256 midstate.
+/// - `*const u8` - Pointer to the shared 32-byte block prefix (`w0`, `w1`).
+///
+/// # Returns
+///
+/// - `Sha256W01PreX86` - Precomputed `(s8_abef, s8_cdgh, w1, sha256msg1(w0, w1))`.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+pub(crate) unsafe fn sha256_precompute_w01_from_state_x86_sha(
+    inner_state: &[u32; 8],
+    ptr: *const u8,
+) -> Sha256W01PreX86 {
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let init: (__m128i, __m128i) = sha256_load_state_x86_sha(inner_state);
+        sha256_precompute_w01_x86_sha(init, ptr.cast::<__m128i>(), k_ptr, shuf_mask)
+    }
+}
+
+/// Signs four uniform short-tail (`tail_len < 56`, `16 <= prefix_rem < 32`) HS256 messages sharing `w0` via Intel SHA-NI.
+///
+/// # Arguments
+///
+/// - `(__m128i, __m128i)` - Precomputed inner midstate `(abef, cdgh)`.
+/// - `Sha256W0PreX86` - Precomputed round-4 state for the shared 16-byte `w0` prefix.
+/// - `(__m128i, __m128i)` - Precomputed outer midstate `(abef, cdgh)`.
+/// - `[(*const u8, *mut u8); 4]` - Four `(tail_start_ptr, sig_out_ptr)` pairs (`tail_len` bytes readable from `tail_start_ptr`).
+/// - `(usize, u64)` - `(tail_len, total_bits)` for single-block SHA-256 padding.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+unsafe fn sign_quad_uniform_w0_short56_x86_sha(
+    in_state: (__m128i, __m128i),
+    w0_pre: Sha256W0PreX86,
+    outer_state: (__m128i, __m128i),
+    lanes: [(*const u8, *mut u8); 4],
+    tail_bits: (usize, u64),
+) {
+    let (tail_len, total_bits): (usize, u64) = tail_bits;
+    let rem_after_w0: usize = tail_len - 16;
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let m2_out: __m128i = _mm_set_epi32(0, 0, 0, 0x8000_0000u32 as i32);
+        let m3_out: __m128i = _mm_set_epi32(768, 0, 0, 0);
+        let bits_be: u64 = total_bits.to_be();
+        let mut pair: usize = 0;
+        while pair < 4 {
+            let mut ba: [u8; 48] = [0u8; 48];
+            let mut bb: [u8; 48] = [0u8; 48];
+            copy_short_bytes(lanes[pair].0.add(16), ba.as_mut_ptr(), rem_after_w0);
+            ba[rem_after_w0] = 0x80;
+            write_unaligned(ba.as_mut_ptr().add(40).cast::<u64>(), bits_be);
+            copy_short_bytes(lanes[pair + 1].0.add(16), bb.as_mut_ptr(), rem_after_w0);
+            bb[rem_after_w0] = 0x80;
+            write_unaligned(bb.as_mut_ptr().add(40).cast::<u64>(), bits_be);
+            let pa: *const __m128i = ba.as_ptr().cast::<__m128i>();
+            let pb: *const __m128i = bb.as_ptr().cast::<__m128i>();
+            let w123_a: [__m128i; 3] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pa), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(1)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa.add(2)), shuf_mask),
+            ];
+            let w123_b: [__m128i; 3] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pb), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(1)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb.add(2)), shuf_mask),
+            ];
+            let (sa, sb): ((__m128i, __m128i), (__m128i, __m128i)) =
+                sha256_block_dual_shared_w0_x86_sha(in_state, w0_pre, w123_a, w123_b, k_ptr);
+            let ta_tmp: __m128i = _mm_shuffle_epi32(sa.0, 0x1B);
+            let ta_st1: __m128i = _mm_shuffle_epi32(sa.1, 0xB1);
+            let wa: [__m128i; 4] = [
+                _mm_blend_epi16(ta_tmp, ta_st1, 0xF0),
+                _mm_alignr_epi8(ta_st1, ta_tmp, 8),
+                m2_out,
+                m3_out,
+            ];
+            let tb_tmp: __m128i = _mm_shuffle_epi32(sb.0, 0x1B);
+            let tb_st1: __m128i = _mm_shuffle_epi32(sb.1, 0xB1);
+            let wb: [__m128i; 4] = [
+                _mm_blend_epi16(tb_tmp, tb_st1, 0xF0),
+                _mm_alignr_epi8(tb_st1, tb_tmp, 8),
+                m2_out,
+                m3_out,
+            ];
+            let ((fa0, fa1), (fb0, fb1)): ((__m128i, __m128i), (__m128i, __m128i)) =
+                sha256_block_dual_words_x86_sha(outer_state, outer_state, wa, wb, k_ptr);
+            for (sub_lane, (f0, f1)) in [(fa0, fa1), (fb0, fb1)].into_iter().enumerate() {
+                let mut st_words: [u32; 8] = [0u32; 8];
+                sha256_store_state_x86_sha(f0, f1, &mut st_words);
+                let mut raw: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+                let mut wi: usize = 0;
+                while wi < 8 {
+                    let bytes: [u8; 4] = st_words[wi].to_be_bytes();
+                    let off: usize = wi * 4;
+                    raw[off] = bytes[0];
+                    raw[off + 1] = bytes[1];
+                    raw[off + 2] = bytes[2];
+                    raw[off + 3] = bytes[3];
+                    wi += 1;
+                }
+                b64url_encode_raw(&raw, lanes[pair + sub_lane].1);
+            }
+            pair += 2;
+        }
+    }
+}
+
+/// Fused x86_64 Intel SHA-NI `w0`-precomputed encoder for uniform short-tail (`tail_len < 56`) `JwtToken` batches.
+///
+/// # Arguments
+///
+/// - `&[S]` - Subject identifiers.
+/// - `(&[u32; 8], &[u32; 8])` - `(prefix_inner_state, outer_state)` HMAC midstates.
+/// - `FlatUniformPrefixInfo<'_>` - `(b64_prefix, rem_raw, prefix_byte_off, b64_prefix_len, rem_raw_len)`.
+/// - `(usize, u64)` - `(sub_len, expiration_seconds)`.
+/// - `&mut Vec<JwtToken>` - Destination vector receiving encoded tokens.
+///
+/// # Returns
+///
+/// - `usize` - Number of leading subjects encoded and signed in groups of four.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+pub(crate) unsafe fn encode_sign_tokens_uniform_w0_short56_x86_sha<S>(
+    subjects: &[S],
+    hmac_states: (&[u32; 8], &[u32; 8]),
+    prefix_info: FlatUniformPrefixInfo<'_>,
+    sub_exp: (usize, u64),
+    out: &mut Vec<JwtToken>,
+) -> usize
+where
+    S: AsRef<str>,
+{
+    let (prefix_inner_state, outer_state): (&[u32; 8], &[u32; 8]) = hmac_states;
+    let (b64_prefix, rem_raw, prefix_byte_off, b64_prefix_len, rem_raw_len): FlatUniformPrefixInfo<
+        '_,
+    > = prefix_info;
+    let (sub_len, expiration_seconds): (usize, u64) = sub_exp;
+    let raw_l: usize = rem_raw_len + sub_len + JSON_SUB_LAST_SUFFIX.len();
+    let rem3: usize = raw_l % 3;
+    let enc_len: usize = (raw_l / 3) * 4 + if rem3 == 0 { 0 } else { rem3 + 1 };
+    let signed_l: usize = b64_prefix_len + enc_len;
+    let total_l: usize = signed_l + 1 + HS256_SIGNATURE_B64_LEN;
+    let tail_len: usize = signed_l - prefix_byte_off;
+    let total_bits: u64 = ((SHA256_BLOCK_LEN + signed_l) as u64).wrapping_mul(8);
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let in_state: (__m128i, __m128i) = sha256_load_state_x86_sha(prefix_inner_state);
+        let out_state: (__m128i, __m128i) = sha256_load_state_x86_sha(outer_state);
+        let w0_pre: Sha256W0PreX86 = sha256_precompute_w0_x86_sha(
+            in_state,
+            b64_prefix.as_ptr().add(prefix_byte_off).cast::<__m128i>(),
+            k_ptr,
+            shuf_mask,
+        );
+        let mut tail_raw: [u8; 32] = [0u8; 32];
+        let mut r: usize = 0;
+        while r < rem_raw_len {
+            tail_raw[r] = rem_raw[r];
+            r += 1;
+        }
+        let len: usize = subjects.len();
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            let s0: &[u8] = subjects.get_unchecked(i).as_ref().as_bytes();
+            let s1: &[u8] = subjects.get_unchecked(i + 1).as_ref().as_bytes();
+            let s2: &[u8] = subjects.get_unchecked(i + 2).as_ref().as_bytes();
+            let s3: &[u8] = subjects.get_unchecked(i + 3).as_ref().as_bytes();
+            if ((s0.len() ^ sub_len)
+                | (s1.len() ^ sub_len)
+                | (s2.len() ^ sub_len)
+                | (s3.len() ^ sub_len))
+                != 0
+                || JwtTlsScratch::needs_json_escape(s0)
+                || JwtTlsScratch::needs_json_escape(s1)
+                || JwtTlsScratch::needs_json_escape(s2)
+                || JwtTlsScratch::needs_json_escape(s3)
+            {
+                break;
+            }
+            let subs: [&[u8]; 4] = [s0, s1, s2, s3];
+            let mut bufs: [Vec<u8>; 4] = [
+                Vec::with_capacity(total_l),
+                Vec::with_capacity(total_l),
+                Vec::with_capacity(total_l),
+                Vec::with_capacity(total_l),
+            ];
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let dst: *mut u8 = bufs[lane].as_mut_ptr();
+                copy_short_bytes(
+                    subs[lane].as_ptr(),
+                    tail_raw.as_mut_ptr().add(rem_raw_len),
+                    sub_len,
+                );
+                tail_raw[rem_raw_len + sub_len] = JSON_SUB_LAST_SUFFIX[0];
+                tail_raw[rem_raw_len + sub_len + 1] = JSON_SUB_LAST_SUFFIX[1];
+                copy_prefix_bytes_inline(b64_prefix.as_ptr(), dst, b64_prefix_len);
+                b64url_encode_raw(&tail_raw[..raw_l], dst.add(b64_prefix_len));
+                *dst.add(signed_l) = JWT_DOT_BYTE;
+                lane += 1;
+            }
+            let lanes: [(*const u8, *mut u8); 4] = [
+                (
+                    bufs[0].as_ptr().add(prefix_byte_off),
+                    bufs[0].as_mut_ptr().add(signed_l + 1),
+                ),
+                (
+                    bufs[1].as_ptr().add(prefix_byte_off),
+                    bufs[1].as_mut_ptr().add(signed_l + 1),
+                ),
+                (
+                    bufs[2].as_ptr().add(prefix_byte_off),
+                    bufs[2].as_mut_ptr().add(signed_l + 1),
+                ),
+                (
+                    bufs[3].as_ptr().add(prefix_byte_off),
+                    bufs[3].as_mut_ptr().add(signed_l + 1),
+                ),
+            ];
+            sign_quad_uniform_w0_short56_x86_sha(
+                in_state,
+                w0_pre,
+                out_state,
+                lanes,
+                (tail_len, total_bits),
+            );
+            let [mut b0, mut b1, mut b2, mut b3]: [Vec<u8>; 4] = bufs;
+            b0.set_len(total_l);
+            b1.set_len(total_l);
+            b2.set_len(total_l);
+            b3.set_len(total_l);
+            out.push(JwtToken {
+                token: String::from_utf8_unchecked(b0),
+                token_type: clone_short_str(BEARER),
+                expires_in: expiration_seconds,
+            });
+            out.push(JwtToken {
+                token: String::from_utf8_unchecked(b1),
+                token_type: clone_short_str(BEARER),
+                expires_in: expiration_seconds,
+            });
+            out.push(JwtToken {
+                token: String::from_utf8_unchecked(b2),
+                token_type: clone_short_str(BEARER),
+                expires_in: expiration_seconds,
+            });
+            out.push(JwtToken {
+                token: String::from_utf8_unchecked(b3),
+                token_type: clone_short_str(BEARER),
+                expires_in: expiration_seconds,
+            });
+            i += 4;
+        }
+        i
+    }
+}
+
+/// Fused x86_64 Intel SHA-NI `w0`-precomputed encoder for uniform short-tail (`tail_len < 56`) flat token batches.
+///
+/// # Arguments
+///
+/// - `&[S]` - Subject identifiers.
+/// - `(&[u32; 8], &[u32; 8])` - `(prefix_inner_state, outer_state)` HMAC midstates.
+/// - `FlatUniformPrefixInfo<'_>` - `(b64_prefix, rem_raw, prefix_byte_off, b64_prefix_len, rem_raw_len)`.
+/// - `usize` - Uniform subject byte length.
+/// - `&mut Vec<u8>` - Flat output byte buffer.
+/// - `&mut Vec<Range<usize>>` - Per-token byte range vector.
+///
+/// # Returns
+///
+/// - `usize` - Number of leading subjects encoded and signed in groups of four.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+pub(crate) unsafe fn encode_sign_flat_uniform_w0_short56_x86_sha<S>(
+    subjects: &[S],
+    hmac_states: (&[u32; 8], &[u32; 8]),
+    prefix_info: FlatUniformPrefixInfo<'_>,
+    sub_len: usize,
+    out_buf: &mut Vec<u8>,
+    out_ranges: &mut Vec<Range<usize>>,
+) -> usize
+where
+    S: AsRef<str>,
+{
+    let (prefix_inner_state, outer_state): (&[u32; 8], &[u32; 8]) = hmac_states;
+    let (b64_prefix, rem_raw, prefix_byte_off, b64_prefix_len, rem_raw_len): FlatUniformPrefixInfo<
+        '_,
+    > = prefix_info;
+    let raw_l: usize = rem_raw_len + sub_len + JSON_SUB_LAST_SUFFIX.len();
+    let rem3: usize = raw_l % 3;
+    let enc_len: usize = (raw_l / 3) * 4 + if rem3 == 0 { 0 } else { rem3 + 1 };
+    let signed_l: usize = b64_prefix_len + enc_len;
+    let total_l: usize = signed_l + 1 + HS256_SIGNATURE_B64_LEN;
+    let tail_len: usize = signed_l - prefix_byte_off;
+    let total_bits: u64 = ((SHA256_BLOCK_LEN + signed_l) as u64).wrapping_mul(8);
+    let group_bytes: usize = total_l * 4;
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let in_state: (__m128i, __m128i) = sha256_load_state_x86_sha(prefix_inner_state);
+        let out_state: (__m128i, __m128i) = sha256_load_state_x86_sha(outer_state);
+        let w0_pre: Sha256W0PreX86 = sha256_precompute_w0_x86_sha(
+            in_state,
+            b64_prefix.as_ptr().add(prefix_byte_off).cast::<__m128i>(),
+            k_ptr,
+            shuf_mask,
+        );
+        let mut tail_raw: [u8; 32] = [0u8; 32];
+        let mut r: usize = 0;
+        while r < rem_raw_len {
+            tail_raw[r] = rem_raw[r];
+            r += 1;
+        }
+        let len: usize = subjects.len();
+        let mut i: usize = 0;
+        while i + 4 <= len {
+            let s0: &[u8] = subjects.get_unchecked(i).as_ref().as_bytes();
+            let s1: &[u8] = subjects.get_unchecked(i + 1).as_ref().as_bytes();
+            let s2: &[u8] = subjects.get_unchecked(i + 2).as_ref().as_bytes();
+            let s3: &[u8] = subjects.get_unchecked(i + 3).as_ref().as_bytes();
+            if ((s0.len() ^ sub_len)
+                | (s1.len() ^ sub_len)
+                | (s2.len() ^ sub_len)
+                | (s3.len() ^ sub_len))
+                != 0
+                || JwtTlsScratch::needs_json_escape(s0)
+                || JwtTlsScratch::needs_json_escape(s1)
+                || JwtTlsScratch::needs_json_escape(s2)
+                || JwtTlsScratch::needs_json_escape(s3)
+            {
+                break;
+            }
+            let base_off: usize = out_buf.len();
+            if out_buf.capacity() - base_off < group_bytes {
+                out_buf.reserve(group_bytes);
+            }
+            let base_ptr: *mut u8 = out_buf.as_mut_ptr();
+            let offs: [usize; 4] = [
+                base_off,
+                base_off + total_l,
+                base_off + total_l * 2,
+                base_off + total_l * 3,
+            ];
+            let subs: [&[u8]; 4] = [s0, s1, s2, s3];
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let dst: *mut u8 = base_ptr.add(offs[lane]);
+                copy_short_bytes(
+                    subs[lane].as_ptr(),
+                    tail_raw.as_mut_ptr().add(rem_raw_len),
+                    sub_len,
+                );
+                tail_raw[rem_raw_len + sub_len] = JSON_SUB_LAST_SUFFIX[0];
+                tail_raw[rem_raw_len + sub_len + 1] = JSON_SUB_LAST_SUFFIX[1];
+                copy_prefix_bytes_inline(b64_prefix.as_ptr(), dst, b64_prefix_len);
+                b64url_encode_raw(&tail_raw[..raw_l], dst.add(b64_prefix_len));
+                *dst.add(signed_l) = JWT_DOT_BYTE;
+                lane += 1;
+            }
+            let lanes: [(*const u8, *mut u8); 4] = [
+                (
+                    base_ptr.add(offs[0] + prefix_byte_off),
+                    base_ptr.add(offs[0] + signed_l + 1),
+                ),
+                (
+                    base_ptr.add(offs[1] + prefix_byte_off),
+                    base_ptr.add(offs[1] + signed_l + 1),
+                ),
+                (
+                    base_ptr.add(offs[2] + prefix_byte_off),
+                    base_ptr.add(offs[2] + signed_l + 1),
+                ),
+                (
+                    base_ptr.add(offs[3] + prefix_byte_off),
+                    base_ptr.add(offs[3] + signed_l + 1),
+                ),
+            ];
+            sign_quad_uniform_w0_short56_x86_sha(
+                in_state,
+                w0_pre,
+                out_state,
+                lanes,
+                (tail_len, total_bits),
+            );
+            out_buf.set_len(base_off + group_bytes);
+            let r_len: usize = out_ranges.len();
+            let r_ptr: *mut Range<usize> = out_ranges.as_mut_ptr().add(r_len);
+            r_ptr.write(offs[0]..offs[1]);
+            r_ptr.add(1).write(offs[1]..offs[2]);
+            r_ptr.add(2).write(offs[2]..offs[3]);
+            r_ptr.add(3).write(offs[3]..base_off + group_bytes);
+            out_ranges.set_len(r_len + 4);
+            i += 4;
+        }
+        i
+    }
+}
+
+/// Verifies four HS256 signatures sharing `w0` and `w1` of the first tail block via cached x86_64 Intel SHA-NI state.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner midstate after `ipad` and `prefix_bytes`.
+/// - `Sha256W01PreX86` - Cached round-8 state for the shared 32-byte first-block prefix.
+/// - `&[u32; 8]` - Precomputed outer midstate.
+/// - `usize` - Number of shared prefix bytes already absorbed into `inner_state` (multiple of 64).
+/// - `[&[u8]; 4]` - Four signing input tails after `prefix_bytes` (each `>= 64` bytes sharing `0..32`).
+/// - `[&[u8; HS256_SIGNATURE_B64_LEN]; 4]` - Four candidate 43-byte Base64URL signatures.
+///
+/// # Returns
+///
+/// - `[bool; 4]` - Per-token constant-time verification flags.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "sha", not(debug_assertions)))]
+#[target_feature(enable = "sha,sse4.1")]
+pub(crate) unsafe fn hmac_sha256_verify_b64_batch_4_prefixed_w01_x86_sha(
+    inner_state: &[u32; 8],
+    pre: Sha256W01PreX86,
+    outer_state: &[u32; 8],
+    prefix_bytes: usize,
+    messages: [&[u8]; 4],
+    sigs: [&[u8; HS256_SIGNATURE_B64_LEN]; 4],
+) -> [bool; 4] {
+    unsafe {
+        let shuf_mask: __m128i = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let k_ptr: *const __m128i = SHA256_K.as_ptr().cast::<__m128i>();
+        let init: (__m128i, __m128i) = sha256_load_state_x86_sha(inner_state);
+        let outer: (__m128i, __m128i) = sha256_load_state_x86_sha(outer_state);
+        let m2_out: __m128i = _mm_set_epi32(0, 0, 0, 0x8000_0000u32 as i32);
+        let m3_out: __m128i = _mm_set_epi32(768, 0, 0, 0);
+        let base_bytes: usize = SHA256_BLOCK_LEN + prefix_bytes;
+        let mut results: [bool; 4] = [false; 4];
+        let mut pair: usize = 0;
+        while pair < 4 {
+            let ma: &[u8] = messages[pair];
+            let mb: &[u8] = messages[pair + 1];
+            let (ca, ra): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) = ma.as_chunks::<SHA256_BLOCK_LEN>();
+            let (cb, rb): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) = mb.as_chunks::<SHA256_BLOCK_LEN>();
+            let pa0: *const __m128i = ca[0].as_ptr().cast::<__m128i>();
+            let pb0: *const __m128i = cb[0].as_ptr().cast::<__m128i>();
+            let w23_a: [__m128i; 2] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pa0.add(2)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pa0.add(3)), shuf_mask),
+            ];
+            let w23_b: [__m128i; 2] = [
+                _mm_shuffle_epi8(_mm_loadu_si128(pb0.add(2)), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(pb0.add(3)), shuf_mask),
+            ];
+            let (mut sa, mut sb): ((__m128i, __m128i), (__m128i, __m128i)) =
+                sha256_block_dual_shared_w01_x86_sha(init, pre, w23_a, w23_b, k_ptr);
+            let common: usize = ca.len().min(cb.len());
+            let mut idx: usize = 1;
+            while idx < common {
+                let pa: *const __m128i = ca[idx].as_ptr().cast::<__m128i>();
+                let pb: *const __m128i = cb[idx].as_ptr().cast::<__m128i>();
+                let wa: [__m128i; 4] = [
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa.add(1)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa.add(2)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa.add(3)), shuf_mask),
+                ];
+                let wb: [__m128i; 4] = [
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb.add(1)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb.add(2)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb.add(3)), shuf_mask),
+                ];
+                (sa, sb) = sha256_block_dual_words_x86_sha(sa, sb, wa, wb, k_ptr);
+                idx += 1;
+            }
+            let bits_a: u64 = ((base_bytes + ma.len()) as u64).wrapping_mul(8);
+            let bits_b: u64 = ((base_bytes + mb.len()) as u64).wrapping_mul(8);
+            if ca.len() == common && cb.len() == common && ra.len() < 56 && rb.len() < 56 {
+                let mut ba: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+                copy_short_bytes(ra.as_ptr(), ba.as_mut_ptr(), ra.len());
+                ba[ra.len()] = 0x80;
+                write_unaligned(ba.as_mut_ptr().add(56).cast::<u64>(), bits_a.to_be());
+                let mut bb: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+                copy_short_bytes(rb.as_ptr(), bb.as_mut_ptr(), rb.len());
+                bb[rb.len()] = 0x80;
+                write_unaligned(bb.as_mut_ptr().add(56).cast::<u64>(), bits_b.to_be());
+                let pa: *const __m128i = ba.as_ptr().cast::<__m128i>();
+                let pb: *const __m128i = bb.as_ptr().cast::<__m128i>();
+                let wa: [__m128i; 4] = [
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa.add(1)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa.add(2)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pa.add(3)), shuf_mask),
+                ];
+                let wb: [__m128i; 4] = [
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb.add(1)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb.add(2)), shuf_mask),
+                    _mm_shuffle_epi8(_mm_loadu_si128(pb.add(3)), shuf_mask),
+                ];
+                (sa, sb) = sha256_block_dual_words_x86_sha(sa, sb, wa, wb, k_ptr);
+            } else {
+                let tail_off: usize = common * SHA256_BLOCK_LEN;
+                for (st, msg, bits) in [
+                    (&mut sa, &ma[tail_off..], bits_a),
+                    (&mut sb, &mb[tail_off..], bits_b),
+                ] {
+                    let (tc, tr): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+                        msg.as_chunks::<SHA256_BLOCK_LEN>();
+                    for blk in tc {
+                        *st = sha256_block_regs_x86_sha(st.0, st.1, blk.as_ptr(), k_ptr, shuf_mask);
+                    }
+                    let mut buf: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+                    copy_short_bytes(tr.as_ptr(), buf.as_mut_ptr(), tr.len());
+                    buf[tr.len()] = 0x80;
+                    if tr.len() >= 56 {
+                        *st = sha256_block_regs_x86_sha(st.0, st.1, buf.as_ptr(), k_ptr, shuf_mask);
+                        buf = [0u8; SHA256_BLOCK_LEN];
+                    }
+                    write_unaligned(buf.as_mut_ptr().add(56).cast::<u64>(), bits.to_be());
+                    *st = sha256_block_regs_x86_sha(st.0, st.1, buf.as_ptr(), k_ptr, shuf_mask);
+                }
+            }
+            let ta_tmp: __m128i = _mm_shuffle_epi32(sa.0, 0x1B);
+            let ta_st1: __m128i = _mm_shuffle_epi32(sa.1, 0xB1);
+            let wa: [__m128i; 4] = [
+                _mm_blend_epi16(ta_tmp, ta_st1, 0xF0),
+                _mm_alignr_epi8(ta_st1, ta_tmp, 8),
+                m2_out,
+                m3_out,
+            ];
+            let tb_tmp: __m128i = _mm_shuffle_epi32(sb.0, 0x1B);
+            let tb_st1: __m128i = _mm_shuffle_epi32(sb.1, 0xB1);
+            let wb: [__m128i; 4] = [
+                _mm_blend_epi16(tb_tmp, tb_st1, 0xF0),
+                _mm_alignr_epi8(tb_st1, tb_tmp, 8),
+                m2_out,
+                m3_out,
+            ];
+            let ((fa0, fa1), (fb0, fb1)): ((__m128i, __m128i), (__m128i, __m128i)) =
+                sha256_block_dual_words_x86_sha(outer, outer, wa, wb, k_ptr);
+            for (sub_lane, (f0, f1)) in [(fa0, fa1), (fb0, fb1)].into_iter().enumerate() {
+                let mut st_words: [u32; 8] = [0u32; 8];
+                sha256_store_state_x86_sha(f0, f1, &mut st_words);
+                let mut raw: [u8; SHA256_DIGEST_LEN] = [0u8; SHA256_DIGEST_LEN];
+                let mut wi: usize = 0;
+                while wi < 8 {
+                    let bytes: [u8; 4] = st_words[wi].to_be_bytes();
+                    let off: usize = wi * 4;
+                    raw[off] = bytes[0];
+                    raw[off + 1] = bytes[1];
+                    raw[off + 2] = bytes[2];
+                    raw[off + 3] = bytes[3];
+                    wi += 1;
+                }
+                let mut enc: [u8; HS256_SIGNATURE_B64_LEN] = [0u8; HS256_SIGNATURE_B64_LEN];
+                b64url_encode_raw(&raw, enc.as_mut_ptr());
+                let mut diff: u8 = 0;
+                let mut bi: usize = 0;
+                while bi < HS256_SIGNATURE_B64_LEN {
+                    diff |= enc[bi] ^ sigs[pair + sub_lane][bi];
+                    bi += 1;
+                }
+                results[pair + sub_lane] = black_box(diff) == 0;
+            }
+            pair += 2;
+        }
+        results
+    }
+}
+
 /// Precomputes SHA-256 rounds `0..7` and `msg1(w0, w1)` for a shared 32-byte prefix on x86_64 Intel SHA-NI.
 ///
 /// # Arguments
@@ -9581,6 +10397,23 @@ pub(crate) fn scan_extra_claims_borrowed<'a, const PLAIN_ASCII: bool>(
             return None;
         }
         idx = iat_end + 1;
+    } else if PLAIN_ASCII
+        && let Some((s_val, i_val, e_val, iat_val, next_idx)) = try_scan_exp_first_prefix(bytes)
+    {
+        sub = Some(s_val);
+        iss = Some(i_val);
+        exp = e_val;
+        iat = iat_val;
+        has_exp = true;
+        has_iat = true;
+        let sep: u8 = bytes[next_idx];
+        if sep == JSON_CLOSE_BRACE && next_idx + 1 == len {
+            return Some((s_val, i_val, exp, iat, false, 0));
+        }
+        if sep != JSON_COMMA {
+            return None;
+        }
+        idx = next_idx + 1;
     }
     loop {
         if bytes[idx] != JSON_QUOTE {
@@ -9718,6 +10551,256 @@ fn scan_ascii_quote_swar(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
         idx += 1;
     }
     None
+}
+
+/// Compares two byte slices of length `>= 8` inline using unaligned word loads without external `bcmp` calls.
+///
+/// # Arguments
+///
+/// - `*const u8` - First byte pointer with at least `len` readable bytes.
+/// - `*const u8` - Second byte pointer with at least `len` readable bytes.
+/// - `usize` - Byte length to compare (`>= 8`).
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all `len` bytes are identical.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn eq_bytes_ge8(a: *const u8, b: *const u8, len: usize) -> bool {
+    unsafe {
+        let mut i: usize = 0;
+        let mut diff: u64 = 0;
+        while i + 8 <= len {
+            let wa: u64 = read_unaligned(a.add(i).cast::<u64>());
+            let wb: u64 = read_unaligned(b.add(i).cast::<u64>());
+            diff |= wa ^ wb;
+            i += 8;
+        }
+        let tail: usize = len - 8;
+        let wa: u64 = read_unaligned(a.add(tail).cast::<u64>());
+        let wb: u64 = read_unaligned(b.add(tail).cast::<u64>());
+        (diff | (wa ^ wb)) == 0
+    }
+}
+
+/// Attempts direct fixed-order scanning of `{"exp":...,"iat":...,"iss":"...","sub":"..."}` in a plain-ASCII JSON payload.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Pre-validated plain-ASCII JSON payload bytes.
+///
+/// # Returns
+///
+/// - `Option<(&'a str, &'a str, usize, usize, usize)>` - `(sub, iss, exp, iat, next_delimiter_index)` on match.
+#[cold]
+#[inline(never)]
+fn try_scan_exp_first_prefix<'a>(
+    bytes: &'a [u8],
+) -> Option<(&'a str, &'a str, usize, usize, usize)> {
+    if !bytes.starts_with(JSON_EXP_FIRST_PREFIX) {
+        return None;
+    }
+    let (exp_u64, exp_end): (u64, usize) = scan_json_u64_delim(bytes, JSON_EXP_FIRST_PREFIX.len())?;
+    if !bytes[exp_end..].starts_with(JSON_IAT_PREFIX) {
+        return None;
+    }
+    let (iat_u64, iat_end): (u64, usize) =
+        scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())?;
+    if !bytes[iat_end..].starts_with(JSON_ISS_AFTER_NUM_PREFIX) {
+        return None;
+    }
+    let (i_val, iss_end): (&'a str, usize) =
+        scan_ascii_quote_swar(bytes, iat_end + JSON_ISS_AFTER_NUM_PREFIX.len())?;
+    if !bytes[iss_end..].starts_with(JSON_SUB_AFTER_STR_PREFIX) {
+        return None;
+    }
+    let (s_val, sub_end): (&'a str, usize) =
+        scan_ascii_quote_swar(bytes, iss_end + JSON_SUB_AFTER_STR_PREFIX.len())?;
+    Some((
+        s_val,
+        i_val,
+        exp_u64 as usize,
+        iat_u64 as usize,
+        sub_end + 1,
+    ))
+}
+
+/// Scans a plain-ASCII extra-claims JSON payload against a learned [`ExtraBatchSchemaCache`] standard-prefix template.
+///
+/// Matches the shared `{"sub":"...` prefix and `","iss":"...","exp":...,"iat":...` middle directly via inline word loads,
+/// then parses any arbitrary-order trailing extra claims in one pass without re-scanning standard claims.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Pre-validated plain-ASCII JSON payload bytes.
+/// - `bool` - Whether the first 48 decoded bytes matched the batch Base64URL prefix cache.
+/// - `&ExtraBatchSchemaCache` - Valid learned batch schema cache.
+/// - `&mut [MaybeUninit<(&'a str, ExtraClaimValueRef<'a>)>; EXTRA_STACK_SLOTS]` - Stack buffer receiving borrowed extra entries.
+///
+/// # Returns
+///
+/// - `Option<BorrowedExtraScan<'a>>` - `(sub, iss, exp, iat, saw_aud, entry_count)` when the prefix matches, else `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn scan_extra_claims_with_schema<'a>(
+    bytes: &'a [u8],
+    prefix_hit: bool,
+    schema: &ExtraBatchSchemaCache,
+    staged: &mut [MaybeUninit<(&'a str, ExtraClaimValueRef<'a>)>; EXTRA_STACK_SLOTS],
+) -> Option<BorrowedExtraScan<'a>> {
+    let len: usize = bytes.len();
+    let (sub_str, sub_end): (&'a str, usize) = if prefix_hit && schema.sub_ge_48 {
+        let (_, end): (&'a str, usize) = scan_ascii_quote_swar(bytes, 48)?;
+        // SAFETY: Caller guarantees `bytes` is plain printable ASCII and `prefix_hit` matches `JSON_SUB_PREFIX`.
+        (
+            unsafe { from_utf8_unchecked(&bytes[JSON_SUB_PREFIX.len()..end]) },
+            end,
+        )
+    } else {
+        if !bytes.starts_with(JSON_SUB_PREFIX) {
+            return None;
+        }
+        scan_ascii_quote_swar(bytes, JSON_SUB_PREFIX.len())?
+    };
+    let mid_len: usize = schema.mid_len;
+    let mid_end: usize = sub_end + mid_len;
+    // SAFETY: `mid_len >= 26 >= 8` and `mid_end < len` ensures both pointers have `mid_len` readable bytes.
+    if mid_end >= len
+        || !unsafe { eq_bytes_ge8(bytes.as_ptr().add(sub_end), schema.mid.as_ptr(), mid_len) }
+    {
+        return None;
+    }
+    let iss_start: usize = sub_end + JSON_ISS_PREFIX.len();
+    // SAFETY: Caller guarantees plain ASCII; `mid` starts with `JSON_ISS_PREFIX` followed by `schema.iss_len` bytes.
+    let iss_str: &'a str =
+        unsafe { from_utf8_unchecked(&bytes[iss_start..iss_start + schema.iss_len]) };
+    let first_sep: u8 = bytes[mid_end];
+    if first_sep == JSON_CLOSE_BRACE && mid_end + 1 == len {
+        return Some((sub_str, iss_str, schema.exp, schema.iat, false, 0));
+    }
+    if first_sep != JSON_COMMA {
+        return None;
+    }
+    let mut idx: usize = mid_end + 1;
+    let mut saw_aud: bool = false;
+    let mut staged_len: usize = 0;
+    loop {
+        if bytes[idx] != JSON_QUOTE {
+            return None;
+        }
+        let (key_str, key_end): (&'a str, usize) = scan_ascii_quote_swar(bytes, idx + 1)?;
+        idx = key_end + 1;
+        if bytes[idx] != JSON_COLON {
+            return None;
+        }
+        idx += 1;
+        if key_str.len() == 3 {
+            let kb: &[u8] = key_str.as_bytes();
+            let k3: u32 = u32::from_le_bytes([kb[0], kb[1], kb[2], 0]);
+            if k3 == CLAIM_SUB_U32
+                || k3 == CLAIM_ISS_U32
+                || k3 == CLAIM_EXP_U32
+                || k3 == CLAIM_IAT_U32
+            {
+                return None;
+            }
+            if k3 == CLAIM_AUD_U32 {
+                saw_aud = true;
+            }
+        }
+        let vb: u8 = bytes[idx];
+        let val_ref: ExtraClaimValueRef<'a> = if vb == JSON_QUOTE {
+            let (s, s_end): (&'a str, usize) = scan_ascii_quote_swar(bytes, idx + 1)?;
+            idx = s_end + 1;
+            ExtraClaimValueRef::Str(s)
+        } else if vb.is_ascii_digit() {
+            let (acc, end_idx): (u64, usize) = scan_json_u64_delim(bytes, idx)?;
+            idx = end_idx;
+            ExtraClaimValueRef::U64(acc)
+        } else if bytes[idx..].starts_with(JSON_TRUE_BYTES) {
+            idx += 4;
+            ExtraClaimValueRef::Bool(true)
+        } else if bytes[idx..].starts_with(JSON_FALSE_BYTES) {
+            idx += 5;
+            ExtraClaimValueRef::Bool(false)
+        } else if bytes[idx..].starts_with(JSON_NULL_BYTES) {
+            idx += 4;
+            ExtraClaimValueRef::Null
+        } else {
+            return None;
+        };
+        if staged_len >= EXTRA_STACK_SLOTS {
+            return None;
+        }
+        let _: &mut (&'a str, ExtraClaimValueRef<'a>) =
+            staged[staged_len].write((key_str, val_ref));
+        staged_len += 1;
+        let sep: u8 = bytes[idx];
+        if sep == JSON_COMMA {
+            idx += 1;
+            continue;
+        }
+        if sep == JSON_CLOSE_BRACE && idx + 1 == len {
+            break;
+        }
+        return None;
+    }
+    Some((
+        sub_str, iss_str, schema.exp, schema.iat, saw_aud, staged_len,
+    ))
+}
+
+/// Learns a reusable [`ExtraBatchSchemaCache`] standard-prefix template from the first plain-ASCII token scanned in a batch.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Pre-validated plain-ASCII JSON payload bytes.
+/// - `&BorrowedExtraScan<'_>` - Successfully scanned standard and extra claim metadata.
+/// - `bool` - Whether standard claims (`exp`, `iss`) already passed validation with no `sub` constraint.
+/// - `&mut ExtraBatchSchemaCache` - Destination schema cache populated when eligible.
+#[cold]
+#[inline(never)]
+pub(crate) fn learn_extra_batch_schema(
+    bytes: &[u8],
+    scanned: &BorrowedExtraScan<'_>,
+    std_claims_ok: bool,
+    schema: &mut ExtraBatchSchemaCache,
+) {
+    let (sub, iss, exp, iat, _, _): BorrowedExtraScan<'_> = *scanned;
+    if !bytes.starts_with(JSON_SUB_PREFIX) {
+        return;
+    }
+    let sub_end: usize = JSON_SUB_PREFIX.len() + sub.len();
+    if !bytes[sub_end..].starts_with(JSON_ISS_PREFIX) {
+        return;
+    }
+    let iss_end: usize = sub_end + JSON_ISS_PREFIX.len() + iss.len();
+    if !bytes[iss_end..].starts_with(JSON_EXP_PREFIX) {
+        return;
+    }
+    let mut exp_end: usize = iss_end + JSON_EXP_PREFIX.len();
+    while bytes[exp_end].is_ascii_digit() {
+        exp_end += 1;
+    }
+    if !bytes[exp_end..].starts_with(JSON_IAT_PREFIX) {
+        return;
+    }
+    let mut iat_end: usize = exp_end + JSON_IAT_PREFIX.len();
+    while bytes[iat_end].is_ascii_digit() {
+        iat_end += 1;
+    }
+    let mid_len: usize = iat_end - sub_end;
+    if mid_len > EXTRA_SCHEMA_MID_CAP {
+        return;
+    }
+    schema.mid[..mid_len].copy_from_slice(&bytes[sub_end..iat_end]);
+    schema.mid_len = mid_len;
+    schema.iss_len = iss.len();
+    schema.exp = exp;
+    schema.iat = iat;
+    schema.sub_ge_48 = sub_end >= 48;
+    schema.std_claims_ok = std_claims_ok;
+    schema.valid = true;
 }
 
 #[cfg(test)]

@@ -1076,3 +1076,12 @@ fn test_flat_batch_rejects_out_of_bounds_offsets() {
     let ring: ConsistentHashRing<usize> = ConsistentHashRing::new(4);
     let _: Vec<Option<&usize>> = ring.get_nodes_flat_batch(b"abcd", &[0, 2, 9]);
 }
+
+#[test]
+#[should_panic(expected = "non-decreasing")]
+fn test_flat_batch_large_non_monotonic_overflow_span_panics() {
+    let ring: ConsistentHashRing<usize> = ConsistentHashRing::new(4);
+    let mut offs: Vec<u32> = vec![10, 0];
+    offs.resize(20, 0);
+    let _: Vec<Option<&usize>> = ring.get_nodes_flat_batch(b"0123456789abcdef", &offs);
+}

@@ -273,3 +273,23 @@ pub(crate) struct JwtTlsScratch {
     /// Reusable base64url-decoded payload scratch buffer.
     pub(crate) payload_buf: Vec<u8>,
 }
+
+/// Learned per-batch standard-prefix layout cache for zero-scan extra-claims validation.
+pub(crate) struct ExtraBatchSchemaCache {
+    /// Whether a valid standard-prefix template has been learned from the current batch.
+    pub(crate) valid: bool,
+    /// Whether the opening `{"sub":"...` runs at least 48 decoded bytes without closing `"`.
+    pub(crate) sub_ge_48: bool,
+    /// Whether standard claims (`exp`, `iss`) already passed validation with no `sub` constraint.
+    pub(crate) std_claims_ok: bool,
+    /// Cached `","iss":"...","exp":...,"iat":...` byte sequence following the `sub` closing quote.
+    pub(crate) mid: [u8; EXTRA_SCHEMA_MID_CAP],
+    /// Valid byte length inside `mid`.
+    pub(crate) mid_len: usize,
+    /// Byte length of the cached `iss` value inside `mid`.
+    pub(crate) iss_len: usize,
+    /// Cached numeric `exp` claim value.
+    pub(crate) exp: usize,
+    /// Cached numeric `iat` claim value.
+    pub(crate) iat: usize,
+}

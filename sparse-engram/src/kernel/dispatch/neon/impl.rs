@@ -1327,7 +1327,7 @@ impl BitPlaneMatrix {
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Half-block base pointer inside a `32B`-per-plane L1D sub-tile.
+    /// - `*const u8` - Half-block base pointer inside a `16B`-striped L1D sub-tile.
     /// - `(usize, usize)` - `(base_doc, item_capacity)` for this 128-doc half-block.
     /// - `&[u16]` - Complete query bit-plane slice.
     /// - `uint64x2_t` - Exact threshold hit mask `ge` from the saturating 4-plane pass.
@@ -1965,6 +1965,11 @@ impl BitPlaneMatrix {
                         let g_take: usize = (g_cnt - g_base).min(32);
                         let mut k: usize = 0;
                         while k + 2 <= g_take {
+                            if pf_off + 256 <= half_bytes {
+                                Self::neon_prefetch_l2(pf_base.add(pf_off));
+                                Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                                pf_off += 256;
+                            }
                             let (g0_off, g0_len, _, _): JaccardGroupDesc =
                                 *fast_groups.get_unchecked(g_base + k);
                             let (g1_off, g1_len, _, _): JaccardGroupDesc =
@@ -3053,9 +3058,9 @@ impl BitPlaneMatrix {
                 for &(_, _, m_start, m_len) in &sub_groups {
                     let members: &[JaccardPairDesc] = &group_members[m_start..m_start + m_len];
                     let all_uniform8: bool = (m_len & 1) == 0
-                        && members
-                            .iter()
-                            .all(|m: &JaccardPairDesc| m.3 == 0 && m.5 == 8 && m.7 == 8);
+                        && members.iter().all(|m: &JaccardPairDesc| {
+                            m.3 <= 2 && m.3 + m.5 == 8 && m.3 + m.7 == 8
+                        });
                     if all_uniform8 {
                         let q_start: usize = sg_quad_bits.len();
                         let mut mi: usize = 0;
@@ -3063,10 +3068,14 @@ impl BitPlaneMatrix {
                             let m0: JaccardPairDesc = members[mi];
                             let m1: JaccardPairDesc = members[mi + 1];
                             let mut blk32: [u16; 32] = [0u16; 32];
-                            blk32[..8].copy_from_slice(&pair_bits[m0.4..m0.4 + 8]);
-                            blk32[8..16].copy_from_slice(&pair_bits[m0.6..m0.6 + 8]);
-                            blk32[16..24].copy_from_slice(&pair_bits[m1.4..m1.4 + 8]);
-                            blk32[24..32].copy_from_slice(&pair_bits[m1.6..m1.6 + 8]);
+                            blk32[..m0.3].copy_from_slice(&group_bits[m0.2..m0.2 + m0.3]);
+                            blk32[m0.3..8].copy_from_slice(&pair_bits[m0.4..m0.4 + m0.5]);
+                            blk32[8..8 + m0.3].copy_from_slice(&group_bits[m0.2..m0.2 + m0.3]);
+                            blk32[8 + m0.3..16].copy_from_slice(&pair_bits[m0.6..m0.6 + m0.7]);
+                            blk32[16..16 + m1.3].copy_from_slice(&group_bits[m1.2..m1.2 + m1.3]);
+                            blk32[16 + m1.3..24].copy_from_slice(&pair_bits[m1.4..m1.4 + m1.5]);
+                            blk32[24..24 + m1.3].copy_from_slice(&group_bits[m1.2..m1.2 + m1.3]);
+                            blk32[24 + m1.3..32].copy_from_slice(&pair_bits[m1.6..m1.6 + m1.7]);
                             sg_quad_bits.push(blk32);
                             sg_quad_slots.push([m0.0, m0.1, m1.0, m1.1]);
                             mi += 2;

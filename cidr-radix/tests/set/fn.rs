@@ -2745,3 +2745,78 @@ fn test_round41_hot_v4_batch_and_full128_v6_side_leaf_and_2stage_batch() {
         Some(&1)
     );
 }
+
+#[test]
+fn test_round45_v4_hot_oct_and_v6_hot_l32_tail_coverage() {
+    let mut sparse_v4: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = sparse_v4.insert(IpCidr::parse("0.0.0.0/0").unwrap(), 1);
+    let _: Option<u32> = sparse_v4.insert(IpCidr::parse("10.1.0.0/16").unwrap(), 11);
+    let _: Option<u32> = sparse_v4.insert(IpCidr::parse("10.2.0.0/20").unwrap(), 12);
+    let _: Option<u32> = sparse_v4.insert(IpCidr::parse("10.2.16.0/20").unwrap(), 13);
+    for sub in 0..6u8 {
+        let _: Option<u32> = sparse_v4.insert(
+            IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 4, sub, 0), 24).unwrap()),
+            40 + u32::from(sub),
+        );
+    }
+    let direct_q: u32 = u32::from(Ipv4Addr::new(192, 168, 1, 1));
+    let inline_q: u32 = u32::from(Ipv4Addr::new(10, 2, 1, 1));
+    let slow_q: u32 = u32::from(Ipv4Addr::new(10, 4, 2, 7));
+    let mut tail_direct: Vec<u32> = vec![direct_q; 20];
+    let got_td: Vec<Option<&u32>> = sparse_v4.lookup_v4_u32_batch(&tail_direct);
+    assert!(got_td.iter().all(|v: &Option<&u32>| *v == Some(&1)));
+    tail_direct[0] = inline_q;
+    tail_direct[1] = slow_q;
+    let got_tm: Vec<Option<&u32>> = sparse_v4.lookup_v4_u32_batch(&tail_direct);
+    for (idx, &raw) in tail_direct.iter().enumerate() {
+        assert_eq!(got_tm[idx], sparse_v4.get_v4(Ipv4Addr::from(raw)));
+    }
+    let mut oct_mixed: Vec<u32> = vec![direct_q; 28];
+    oct_mixed[2] = inline_q;
+    oct_mixed[5] = slow_q;
+    oct_mixed[10] = slow_q;
+    let got_om: Vec<Option<&u32>> = sparse_v4.lookup_v4_u32_batch(&oct_mixed);
+    for (idx, &raw) in oct_mixed.iter().enumerate() {
+        assert_eq!(got_om[idx], sparse_v4.get_v4(Ipv4Addr::from(raw)));
+    }
+    let mut v6_flat: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = v6_flat.insert(IpCidr::parse("::/0").unwrap(), 1);
+    for b2 in 0..20u16 {
+        let _: Option<u32> = v6_flat.insert(
+            IpCidr::V6(
+                Ipv6Cidr::new(Ipv6Addr::new(0x2001, b2 << 8, 1, 0, 0, 0, 0, 0), 48).unwrap(),
+            ),
+            100 + u32::from(b2),
+        );
+        let _: Option<u32> = v6_flat.insert(
+            IpCidr::V6(
+                Ipv6Cidr::new(Ipv6Addr::new(0x2001, (b2 << 8) | 1, 1, 0, 0, 0, 0, 0), 48).unwrap(),
+            ),
+            200 + u32::from(b2),
+        );
+        let _: Option<u32> = v6_flat.insert(
+            IpCidr::V6(
+                Ipv6Cidr::new(Ipv6Addr::new(0x2001, (b2 << 8) | 2, 1, 0, 0, 0, 0, 0), 48).unwrap(),
+            ),
+            300 + u32::from(b2),
+        );
+    }
+    let mut flat_qs: Vec<u128> = Vec::with_capacity(64);
+    for idx in 0..64u16 {
+        let s0: u16 = if idx % 17 == 0 { 0x2400 } else { 0x2001 };
+        flat_qs.push(u128::from(Ipv6Addr::new(
+            s0,
+            (idx % 20) << 8,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+        )));
+    }
+    let got_v6: Vec<Option<&u32>> = v6_flat.lookup_v6_u128_batch(&flat_qs);
+    for (idx, &raw) in flat_qs.iter().enumerate() {
+        assert_eq!(got_v6[idx], v6_flat.get_v6(Ipv6Addr::from(raw)));
+    }
+}

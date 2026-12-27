@@ -3563,6 +3563,258 @@ impl BlockedBloomFilter {
         }
     }
 
+    /// Computes four x86_64 AES-NI hash pairs from four contiguous runtime-stride keys (`17 <= stride <= 32`).
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to the first of four contiguous keys.
+    /// - `usize` - Runtime byte stride per key (`17 <= stride <= 32`).
+    /// - `__m128i` - Length-salted first-half AES round key.
+    /// - `__m128i` - Second-half AES round key.
+    ///
+    /// # Returns
+    ///
+    /// - `[__m128i; 4]` - Four `(h1, h2)` hash pairs packed in 128-bit XMM registers.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "aes,sse4.1")]
+    #[inline]
+    unsafe fn hash_stride_4_regs_x86_aes(
+        kp0: *const u8,
+        stride: usize,
+        spec_rk: __m128i,
+        key1: __m128i,
+    ) -> [__m128i; 4] {
+        let tail_off: usize = stride - 16;
+        unsafe {
+            let zero: __m128i = _mm_setzero_si128();
+            let kp1: *const u8 = kp0.add(stride);
+            let kp2: *const u8 = kp0.add(stride * 2);
+            let kp3: *const u8 = kp0.add(stride * 3);
+            let a0: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp0.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b0: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp0.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            let a1: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp1.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b1: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp1.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            let a2: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp2.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b2: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp2.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            let a3: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp3.cast::<__m128i>()), spec_rk),
+                zero,
+            );
+            let b3: __m128i = _mm_aesenc_si128(
+                _mm_xor_si128(_mm_loadu_si128(kp3.add(tail_off).cast::<__m128i>()), key1),
+                zero,
+            );
+            [
+                _mm_aesenc_si128(_mm_xor_si128(a0, b0), zero),
+                _mm_aesenc_si128(_mm_xor_si128(a1, b1), zero),
+                _mm_aesenc_si128(_mm_xor_si128(a2, b2), zero),
+                _mm_aesenc_si128(_mm_xor_si128(a3, b3), zero),
+            ]
+        }
+    }
+
+    /// Evaluates a contiguous runtime-stride `17..=32`-byte membership batch on x86_64 release builds using 8-way register-pipelined AES-NI + AVX2.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u32` - Base pointer to the Bloom block words.
+    /// - `usize` - Total 256-bit half-block count (`bit_len >> 8`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `*const u8` - Pointer to the first byte of the contiguous uniform-stride key buffer.
+    /// - `usize` - Runtime byte stride per key (`17..=32`).
+    /// - `usize` - Number of keys (`>= 16`).
+    /// - `*mut bool` - Destination buffer with capacity `>= len`.
+    #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+    #[target_feature(enable = "avx2,aes,sse4.1")]
+    unsafe fn contains_batch_stride_x86_aes_avx2_l2<const ALL_8: bool>(
+        base_ptr: *const u32,
+        units: usize,
+        k: u32,
+        items_base: *const u8,
+        stride: usize,
+        len: usize,
+        dst: *mut bool,
+    ) {
+        let units_u128: u128 = units as u128;
+        let stride4: usize = stride * 4;
+        let stride8: usize = stride * 8;
+        unsafe {
+            let key0: __m128i = _mm_loadu_si128(AES_KEY0.as_ptr().cast::<__m128i>());
+            let key1: __m128i = _mm_loadu_si128(AES_KEY1.as_ptr().cast::<__m128i>());
+            let spec_rk: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(stride as i64));
+            let consts: (__m256i, __m256i, __m256i) = (
+                _mm256_set1_epi32(0x18),
+                _mm256_set1_epi32(7),
+                _mm256_set1_epi32(1),
+            );
+            let k_table: &[[u32; 8]; 8] = ACTIVE_ONE_8.get_unchecked((k - 1) as usize);
+            let init_lo: [__m128i; 4] =
+                Self::hash_stride_4_regs_x86_aes(items_base, stride, spec_rk, key1);
+            let mut h2_01: __m128i = _mm_unpackhi_epi64(init_lo[0], init_lo[1]);
+            let mut h2_23: __m128i = _mm_unpackhi_epi64(init_lo[2], init_lo[3]);
+            let mut p0: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_lo[0]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let mut p1: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_lo[1]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let mut p2: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_lo[2]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let mut p3: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_lo[3]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let init_hi: [__m128i; 4] =
+                Self::hash_stride_4_regs_x86_aes(items_base.add(stride4), stride, spec_rk, key1);
+            let mut h2_45: __m128i = _mm_unpackhi_epi64(init_hi[0], init_hi[1]);
+            let mut h2_67: __m128i = _mm_unpackhi_epi64(init_hi[2], init_hi[3]);
+            let mut p4: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_hi[0]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let mut p5: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_hi[1]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let mut p6: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_hi[2]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let mut p7: *const u32 = base_ptr.add(
+                ((((_mm_cvtsi128_si64(init_hi[3]) as u64 as u128).wrapping_mul(units_u128)) >> 64)
+                    as usize)
+                    << 3,
+            );
+            let mut i: usize = 0;
+            let mut cur_kp: *const u8 = items_base.add(stride8);
+            let mut cur_dst: *mut u64 = dst.cast::<u64>();
+            while i + 16 <= len {
+                let h01: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                    p0, p1, h2_01, consts, k_table,
+                ));
+                let h23: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                    p2, p3, h2_23, consts, k_table,
+                ));
+                let nxt_lo: [__m128i; 4] =
+                    Self::hash_stride_4_regs_x86_aes(cur_kp, stride, spec_rk, key1);
+                h2_01 = _mm_unpackhi_epi64(nxt_lo[0], nxt_lo[1]);
+                h2_23 = _mm_unpackhi_epi64(nxt_lo[2], nxt_lo[3]);
+                p0 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_lo[0]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                p1 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_lo[1]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                p2 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_lo[2]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                p3 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_lo[3]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                let h45: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                    p4, p5, h2_45, consts, k_table,
+                ));
+                let h67: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                    p6, p7, h2_67, consts, k_table,
+                ));
+                cur_dst.write_unaligned(h01 | (h23 << 16) | (h45 << 32) | (h67 << 48));
+                let nxt_hi: [__m128i; 4] =
+                    Self::hash_stride_4_regs_x86_aes(cur_kp.add(stride4), stride, spec_rk, key1);
+                cur_kp = cur_kp.add(stride8);
+                cur_dst = cur_dst.add(1);
+                h2_45 = _mm_unpackhi_epi64(nxt_hi[0], nxt_hi[1]);
+                h2_67 = _mm_unpackhi_epi64(nxt_hi[2], nxt_hi[3]);
+                p4 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_hi[0]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                p5 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_hi[1]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                p6 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_hi[2]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                p7 = base_ptr.add(
+                    ((((_mm_cvtsi128_si64(nxt_hi[3]) as u64 as u128).wrapping_mul(units_u128))
+                        >> 64) as usize)
+                        << 3,
+                );
+                i += 8;
+            }
+            let h01: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                p0, p1, h2_01, consts, k_table,
+            ));
+            let h23: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                p2, p3, h2_23, consts, k_table,
+            ));
+            let h45: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                p4, p5, h2_45, consts, k_table,
+            ));
+            let h67: u64 = u64::from(Self::probe_half_pair_avx2::<ALL_8>(
+                p6, p7, h2_67, consts, k_table,
+            ));
+            cur_dst.write_unaligned(h01 | (h23 << 16) | (h45 << 32) | (h67 << 48));
+            i += 8;
+            while i < len {
+                let item: &[u8] = slice::from_raw_parts(items_base.add(i * stride), stride);
+                let (h1, h2): (u64, u64) = hash_pair(item);
+                let ptr: *const u32 =
+                    base_ptr.add(((((h1 as u128).wrapping_mul(units_u128)) >> 64) as usize) << 3);
+                let pair: u16 = Self::probe_half_pair_avx2::<ALL_8>(
+                    ptr,
+                    ptr,
+                    _mm_cvtsi64_si128(h2 as i64),
+                    consts,
+                    k_table,
+                );
+                dst.add(i).write((pair & 1) != 0);
+                i += 1;
+            }
+        }
+    }
+
     /// Inserts a contiguous flat-buffer batch of elements described by prefix-sum `offsets` (`offsets.len() == count + 1`).
     ///
     /// Eliminates scattered `&[&[u8]]` pointer chasing by slicing directly from `data` with 4-way hashing and write prefetching.
@@ -3742,18 +3994,52 @@ impl BlockedBloomFilter {
                 let Self { blocks, .. } = self;
                 let base_ptr: *const u32 = blocks.as_ptr().cast::<u32>();
                 unsafe {
-                    if k == 8 {
+                    let start_ptr: *const u8 = data_ptr.add(first_start);
+                    if stride == 28 && k == 7 {
+                        let fixed: &[[u8; 28]] =
+                            slice::from_raw_parts(start_ptr.cast::<[u8; 28]>(), len);
+                        Self::contains_batch_fixed_neon_aes_l2::<28, 7>(
+                            base_ptr, units, k, fixed, dst,
+                        );
+                    } else if stride == 32 && k == 7 {
+                        let fixed: &[[u8; 32]] =
+                            slice::from_raw_parts(start_ptr.cast::<[u8; 32]>(), len);
+                        Self::contains_batch_fixed_neon_aes_l2::<32, 7>(
+                            base_ptr, units, k, fixed, dst,
+                        );
+                    } else if k == 8 {
                         Self::contains_batch_stride_neon_aes_l2::<8>(
-                            base_ptr,
-                            units,
-                            k,
-                            data_ptr.add(first_start),
-                            stride,
-                            len,
-                            dst,
+                            base_ptr, units, k, start_ptr, stride, len, dst,
                         );
                     } else if k == 7 {
                         Self::contains_batch_stride_neon_aes_l2::<7>(
+                            base_ptr, units, k, start_ptr, stride, len, dst,
+                        );
+                    } else {
+                        Self::contains_batch_stride_neon_aes_l2::<0>(
+                            base_ptr, units, k, start_ptr, stride, len, dst,
+                        );
+                    }
+                    out.set_len(len);
+                }
+                return;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+        if let Some((first_start, stride)) = uniform_info {
+            let k: u32 = self.hash_count();
+            let units: usize = self.bit_len() >> 8;
+            if k <= 8
+                && len >= 16
+                && (17..=32).contains(&stride)
+                && units <= 16_384
+                && has_x86_aes_avx2()
+            {
+                let Self { blocks, .. } = self;
+                let base_ptr: *const u32 = blocks.as_ptr().cast::<u32>();
+                unsafe {
+                    if k == 8 {
+                        Self::contains_batch_stride_x86_aes_avx2_l2::<true>(
                             base_ptr,
                             units,
                             k,
@@ -3763,7 +4049,7 @@ impl BlockedBloomFilter {
                             dst,
                         );
                     } else {
-                        Self::contains_batch_stride_neon_aes_l2::<0>(
+                        Self::contains_batch_stride_x86_aes_avx2_l2::<false>(
                             base_ptr,
                             units,
                             k,
@@ -3778,9 +4064,12 @@ impl BlockedBloomFilter {
                 return;
             }
         }
-        #[cfg(not(all(
-            target_arch = "aarch64",
-            any(target_feature = "aes", target_os = "macos")
+        #[cfg(not(any(
+            all(
+                target_arch = "aarch64",
+                any(target_feature = "aes", target_os = "macos")
+            ),
+            all(target_arch = "x86_64", not(debug_assertions))
         )))]
         let _: Option<(usize, usize)> = uniform_info;
         if len < BLOOM_BATCH_PREFETCH {
