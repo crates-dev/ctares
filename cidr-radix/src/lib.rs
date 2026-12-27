@@ -27,7 +27,7 @@ use std::arch::{
     aarch64::{
         uint16x4_t, uint16x8_t, uint32x4_t, vand_u16, vandq_u32, vbslq_u32, vceq_u16, vceqq_u32,
         vceqzq_u32, vdup_n_u16, vdupq_n_u32, vget_high_u16, vget_low_u16, vgetq_lane_u32,
-        vld1q_u16, vld1q_u32, vmaxvq_u32, vmovl_s16, vpmaxq_u32, vreinterpret_s16_u16,
+        vld1q_u16, vld1q_u32, vmaxvq_u16, vmaxvq_u32, vmovl_s16, vpmaxq_u32, vreinterpret_s16_u16,
         vreinterpretq_u32_s32, vsetq_lane_u32,
     },
     asm,

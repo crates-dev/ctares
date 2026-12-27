@@ -26,8 +26,9 @@ pub use {
 use std::arch::aarch64::{__crc32b, __crc32d};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint64x2_t, vandq_u64, vbslq_u64, vdupq_n_u64, veorq_u64, vgetq_lane_u64, vld1q_u32,
-    vmaxvq_u32, vorrq_u64, vreinterpretq_u32_u64, vreinterpretq_u64_u32,
+    uint8x16_t, uint64x2_t, vandq_u8, vandq_u64, vbslq_u64, vdupq_n_u8, vdupq_n_u64, veorq_u64,
+    vgetq_lane_u64, vld1q_u8, vld1q_u32, vmaxvq_u8, vmaxvq_u32, vorrq_u64, vreinterpretq_u32_u64,
+    vreinterpretq_u64_u32, vst1q_u8,
 };
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::asm;
@@ -45,6 +46,14 @@ use std::arch::x86_64::{
 };
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
 use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::mem::MaybeUninit;
+#[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+use std::mem::MaybeUninit;
+#[cfg(target_endian = "little")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
+use std::ptr::copy_nonoverlapping;
 use std::{
     borrow::Cow,
     cell::{RefCell, RefMut},
@@ -73,10 +82,6 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize},
     thread::{self, Builder, JoinHandle, Scope, ScopedJoinHandle, Thread, park, yield_now},
 };
-#[cfg(target_endian = "little")]
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
-use std::{mem::MaybeUninit, ptr::copy_nonoverlapping};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::{
     mem::size_of_val,

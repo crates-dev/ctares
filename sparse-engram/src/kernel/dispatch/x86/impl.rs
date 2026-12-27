@@ -2171,6 +2171,7 @@ impl BitPlaneMatrix {
     ///
     /// # Arguments
     ///
+    /// - `&[u32]` - Pre-scaled group byte offsets.
     /// - `&[u32]` - Pre-scaled pair byte offsets.
     /// - `&[JaccardSubGroupDesc]` - Sub-group descriptors.
     /// - `&[JaccardPairDesc]` - Grouped pair members.
@@ -2183,6 +2184,7 @@ impl BitPlaneMatrix {
     /// - `X86PackedSoaPlan` - Packed subgroup quads, packed 32-bit pairs, remaining pairs, packed 32-bit singles, and remaining singles.
     #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
     fn build_x86_packed_soa_u32(
+        g_offs: &[u32],
         pair_offs: &[u32],
         sub_groups: &[JaccardSubGroupDesc],
         group_members: &[JaccardPairDesc],
@@ -2198,7 +2200,7 @@ impl BitPlaneMatrix {
             let all_uniform8: bool = (m_len & 1) == 0
                 && members
                     .iter()
-                    .all(|m: &JaccardPairDesc| m.3 == 0 && m.5 == 8 && m.7 == 8);
+                    .all(|m: &JaccardPairDesc| m.3 <= 2 && m.3 + m.5 == 8 && m.3 + m.7 == 8);
             if all_uniform8 {
                 let q_start: usize = sg_quad_bits.len();
                 let mut mi: usize = 0;
@@ -2206,10 +2208,14 @@ impl BitPlaneMatrix {
                     let m0: JaccardPairDesc = members[mi];
                     let m1: JaccardPairDesc = members[mi + 1];
                     let mut blk32: [u32; 32] = [0u32; 32];
-                    blk32[..8].copy_from_slice(&pair_offs[m0.4..m0.4 + 8]);
-                    blk32[8..16].copy_from_slice(&pair_offs[m0.6..m0.6 + 8]);
-                    blk32[16..24].copy_from_slice(&pair_offs[m1.4..m1.4 + 8]);
-                    blk32[24..32].copy_from_slice(&pair_offs[m1.6..m1.6 + 8]);
+                    blk32[..m0.3].copy_from_slice(&g_offs[m0.2..m0.2 + m0.3]);
+                    blk32[m0.3..8].copy_from_slice(&pair_offs[m0.4..m0.4 + m0.5]);
+                    blk32[8..8 + m0.3].copy_from_slice(&g_offs[m0.2..m0.2 + m0.3]);
+                    blk32[8 + m0.3..16].copy_from_slice(&pair_offs[m0.6..m0.6 + m0.7]);
+                    blk32[16..16 + m1.3].copy_from_slice(&g_offs[m1.2..m1.2 + m1.3]);
+                    blk32[16 + m1.3..24].copy_from_slice(&pair_offs[m1.4..m1.4 + m1.5]);
+                    blk32[24..24 + m1.3].copy_from_slice(&g_offs[m1.2..m1.2 + m1.3]);
+                    blk32[24 + m1.3..32].copy_from_slice(&pair_offs[m1.6..m1.6 + m1.7]);
                     sg_quad_bits.push(blk32);
                     sg_quad_slots.push([m0.0, m0.1, m1.0, m1.1]);
                     mi += 2;
@@ -2865,7 +2871,55 @@ impl BitPlaneMatrix {
                 }
                 let s32_cnt: usize = singles32_pairs.len();
                 let mut s32_i: usize = 0;
-                while s32_i < s32_cnt {
+                while s32_i + 2 <= s32_cnt {
+                    if pf_off + 256 <= tile_bytes {
+                        _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 128), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 192), _MM_HINT_T1);
+                        pf_off += 256;
+                    }
+                    let (a0, b0): ([__m512i; 4], [__m512i; 4]) =
+                        Self::avx512_init_sat4_2q_packed64_64(
+                            base,
+                            singles32_pairs.get_unchecked(s32_i),
+                            zero,
+                        );
+                    let ge_a0: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a0);
+                    let ge_b0: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b0);
+                    let (a1, b1): ([__m512i; 4], [__m512i; 4]) =
+                        Self::avx512_init_sat4_2q_packed64_64(
+                            base,
+                            singles32_pairs.get_unchecked(s32_i + 1),
+                            zero,
+                        );
+                    let ge_a1: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&a1);
+                    let ge_b1: __m512i = Self::avx512_threshold_ge_sat4::<THR>(&b1);
+                    let any4: __m512i = _mm512_or_si512(
+                        _mm512_or_si512(ge_a0, ge_b0),
+                        _mm512_or_si512(ge_a1, ge_b1),
+                    );
+                    if _mm512_test_epi64_mask(any4, any4) != 0 {
+                        let (sa0, sb0): (usize, usize) = *singles32_slots.get_unchecked(s32_i);
+                        let (sa1, sb1): (usize, usize) = *singles32_slots.get_unchecked(s32_i + 1);
+                        for (slot, ge) in [(sa0, ge_a0), (sb0, ge_b0), (sa1, ge_a1), (sb1, ge_b1)] {
+                            if _mm512_test_epi64_mask(ge, ge) != 0 {
+                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot);
+                                Self::avx512_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_remapped.get_unchecked(rs..re),
+                                    ge,
+                                    &mut *out_ptr.add(q_idx),
+                                    &mut *max_ptr.add(slot),
+                                );
+                            }
+                        }
+                    }
+                    s32_i += 2;
+                }
+                if s32_i < s32_cnt {
                     if pf_off + 128 <= tile_bytes {
                         _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
                         _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
@@ -2898,7 +2952,6 @@ impl BitPlaneMatrix {
                             }
                         }
                     }
-                    s32_i += 1;
                 }
                 let mut si: usize = 0;
                 let s_cnt: usize = fast_singles.len();
@@ -3918,7 +3971,55 @@ impl BitPlaneMatrix {
                 }
                 let s32_cnt: usize = singles32_pairs.len();
                 let mut s32_i: usize = 0;
-                while s32_i < s32_cnt {
+                while s32_i + 2 <= s32_cnt {
+                    if pf_off + 256 <= tile_bytes {
+                        _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 128), _MM_HINT_T1);
+                        _mm_prefetch(pf_base.add(pf_off + 192), _MM_HINT_T1);
+                        pf_off += 256;
+                    }
+                    let (a0, b0): ([__m256i; 4], [__m256i; 4]) =
+                        Self::avx2_init_sat4_2q_packed32_64(
+                            base,
+                            singles32_pairs.get_unchecked(s32_i),
+                            zero,
+                        );
+                    let ge_a0: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a0);
+                    let ge_b0: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b0);
+                    let (a1, b1): ([__m256i; 4], [__m256i; 4]) =
+                        Self::avx2_init_sat4_2q_packed32_64(
+                            base,
+                            singles32_pairs.get_unchecked(s32_i + 1),
+                            zero,
+                        );
+                    let ge_a1: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&a1);
+                    let ge_b1: __m256i = Self::avx2_threshold_ge_sat4::<THR>(&b1);
+                    let any4: __m256i = _mm256_or_si256(
+                        _mm256_or_si256(ge_a0, ge_b0),
+                        _mm256_or_si256(ge_a1, ge_b1),
+                    );
+                    if _mm256_testz_si256(any4, any4) == 0 {
+                        let (sa0, sb0): (usize, usize) = *singles32_slots.get_unchecked(s32_i);
+                        let (sa1, sb1): (usize, usize) = *singles32_slots.get_unchecked(s32_i + 1);
+                        for (slot, ge) in [(sa0, ge_a0), (sb0, ge_b0), (sa1, ge_a1), (sb1, ge_b1)] {
+                            if _mm256_testz_si256(ge, ge) == 0 {
+                                let q_idx: usize = *q_indices.get_unchecked(slot);
+                                let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot);
+                                Self::avx2_recompute_emit_hits_cold(
+                                    base,
+                                    (base_doc, cap),
+                                    q_offs32.get_unchecked(rs..re),
+                                    ge,
+                                    &mut *out_ptr.add(q_idx),
+                                    &mut *max_ptr.add(slot),
+                                );
+                            }
+                        }
+                    }
+                    s32_i += 2;
+                }
+                if s32_i < s32_cnt {
                     if pf_off + 128 <= tile_bytes {
                         _mm_prefetch(pf_base.add(pf_off), _MM_HINT_T1);
                         _mm_prefetch(pf_base.add(pf_off + 64), _MM_HINT_T1);
@@ -3950,7 +4051,6 @@ impl BitPlaneMatrix {
                             }
                         }
                     }
-                    s32_i += 1;
                 }
                 let mut si: usize = 0;
                 let s_cnt: usize = fast_singles.len();
@@ -4201,6 +4301,7 @@ impl BitPlaneMatrix {
                     singles32_slots,
                     rem_singles,
                 ): X86PackedSoaPlan = Self::build_x86_packed_soa_u32(
+                    &g_offs64,
                     &pair_offs64,
                     &sub_groups,
                     &group_members,
@@ -4564,6 +4665,7 @@ impl BitPlaneMatrix {
                         d_singles32_slots,
                         d_rem_singles,
                     ): X86PackedSoaPlan = Self::build_x86_packed_soa_u32(
+                        &d_g_offs32,
                         &d_pair_offs32,
                         &d_sub_groups,
                         &d_group_members,

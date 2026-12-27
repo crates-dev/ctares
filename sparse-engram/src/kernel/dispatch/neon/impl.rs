@@ -339,7 +339,8 @@ impl BitPlaneMatrix {
     ///
     /// - `(uint64x2_t, uint64x2_t)` - `(a ^ b ^ c, majority(a, b, c))`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[cfg(target_feature = "sha3")]
+    #[cfg(any(target_os = "macos", target_feature = "sha3"))]
+    #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
     #[inline]
     unsafe fn neon_csa3_eor3(
         a: uint64x2_t,
@@ -557,16 +558,24 @@ impl BitPlaneMatrix {
     ///
     /// - `(uint64x2_t, uint64x2_t)` - `(a ^ b ^ c, majority(a, b, c))`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
+    #[cfg_attr(target_os = "macos", target_feature(enable = "sha3"))]
+    #[inline]
     unsafe fn neon_csa3_sat4(
         a: uint64x2_t,
         b: uint64x2_t,
         c: uint64x2_t,
     ) -> (uint64x2_t, uint64x2_t) {
-        // SAFETY: Pure NEON register arithmetic on little-endian aarch64.
+        // SAFETY: ARMv8.2 `sha3` (`eor3`) is enabled on all macOS saturating callers and `sha3`-enabled targets.
         unsafe {
-            let ab: uint64x2_t = veorq_u64(a, b);
-            (veorq_u64(ab, c), vbslq_u64(ab, c, a))
+            #[cfg(any(target_os = "macos", target_feature = "sha3"))]
+            {
+                Self::neon_csa3_eor3(a, b, c)
+            }
+            #[cfg(not(any(target_os = "macos", target_feature = "sha3")))]
+            {
+                let ab: uint64x2_t = veorq_u64(a, b);
+                (veorq_u64(ab, c), vbslq_u64(ab, c, a))
+            }
         }
     }
 
@@ -1327,7 +1336,7 @@ impl BitPlaneMatrix {
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Half-block base pointer inside a `32B`-per-plane L1D sub-tile.
+    /// - `*const u8` - Half-block base pointer inside a `16B`-striped L1D sub-tile.
     /// - `(usize, usize)` - `(base_doc, item_capacity)` for this 128-doc half-block.
     /// - `&[u16]` - Complete query bit-plane slice.
     /// - `uint64x2_t` - Exact threshold hit mask `ge` from the saturating 4-plane pass.
@@ -1878,18 +1887,19 @@ impl BitPlaneMatrix {
         }
     }
 
-    /// Issues a non-faulting L2 read prefetch hint for `ptr` on ARM64.
+    /// Issues an ARM64 L1D prefetch (`prfm pldl1keep`) for an upcoming cache line in a `16B`-striped half-tile.
     ///
     /// # Arguments
     ///
-    /// - `*const u8` - Address of the future cache line to prefetch into L2.
+    /// - `*const u8` - Target byte pointer inside the next half-block.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[inline(always)]
-    unsafe fn neon_prefetch_l2(ptr: *const u8) {
-        // SAFETY: `prfm pldl2keep` is a non-faulting architectural prefetch hint on ARMv8.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn neon_prefetch_l1(ptr: *const u8) {
+        // SAFETY: `prfm pldl1keep` is a non-faulting architectural prefetch hint on ARMv8.
         unsafe {
             asm!(
-                "prfm pldl2keep, [{ptr}]",
+                "prfm pldl1keep, [{ptr}]",
                 ptr = in(reg) ptr,
                 options(nostack, preserves_flags, readonly),
             );
@@ -1965,6 +1975,11 @@ impl BitPlaneMatrix {
                         let g_take: usize = (g_cnt - g_base).min(32);
                         let mut k: usize = 0;
                         while k + 2 <= g_take {
+                            if pf_off + 256 <= half_bytes {
+                                Self::neon_prefetch_l1(pf_base.add(pf_off));
+                                Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
+                                pf_off += 256;
+                            }
                             let (g0_off, g0_len, _, _): JaccardGroupDesc =
                                 *fast_groups.get_unchecked(g_base + k);
                             let (g1_off, g1_len, _, _): JaccardGroupDesc =
@@ -2014,8 +2029,8 @@ impl BitPlaneMatrix {
                                     let mut qi: usize = q_start;
                                     while qi < q_end {
                                         if pf_off + 256 <= half_bytes {
-                                            Self::neon_prefetch_l2(pf_base.add(pf_off));
-                                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                                             pf_off += 256;
                                         }
                                         let q32: &[u16; 32] = sg_quad_bits.get_unchecked(qi);
@@ -2084,8 +2099,8 @@ impl BitPlaneMatrix {
                                 let mut mi: usize = 0;
                                 while mi + 2 <= m_len {
                                     if pf_off + 256 <= half_bytes {
-                                        Self::neon_prefetch_l2(pf_base.add(pf_off));
-                                        Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                                        Self::neon_prefetch_l1(pf_base.add(pf_off));
+                                        Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                                         pf_off += 256;
                                     }
                                     let (sa0, sb0, se0_o, se0_l, ua0_o, ua0_l, ub0_o, ub0_l):
@@ -2207,8 +2222,8 @@ impl BitPlaneMatrix {
                     let mut pp_i: usize = 0;
                     while pp_i + 2 <= pp_cnt {
                         if pf_off + 256 <= half_bytes {
-                            Self::neon_prefetch_l2(pf_base.add(pf_off));
-                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                             pf_off += 256;
                         }
                         let p0: &[u16; 64] = pair32_bits.get_unchecked(pp_i);
@@ -2256,8 +2271,8 @@ impl BitPlaneMatrix {
                     }
                     if pp_i < pp_cnt {
                         if pf_off + 256 <= half_bytes {
-                            Self::neon_prefetch_l2(pf_base.add(pf_off));
-                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                             pf_off += 256;
                         }
                         let p0: &[u16; 64] = pair32_bits.get_unchecked(pp_i);
@@ -2293,8 +2308,8 @@ impl BitPlaneMatrix {
                     let p_cnt: usize = fast_pairs.len();
                     while pi + 2 <= p_cnt {
                         if pf_off + 256 <= half_bytes {
-                            Self::neon_prefetch_l2(pf_base.add(pf_off));
-                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                             pf_off += 256;
                         }
                         let (sa0, sb0, s0_o, s0_l, ua0_o, ua0_l, ub0_o, ub0_l): JaccardPairDesc =
@@ -2350,8 +2365,8 @@ impl BitPlaneMatrix {
                     }
                     if pi < p_cnt {
                         if pf_off + 256 <= half_bytes {
-                            Self::neon_prefetch_l2(pf_base.add(pf_off));
-                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                             pf_off += 256;
                         }
                         let (slot_a, slot_b, s_off, s_len, ua_off, ua_len, ub_off, ub_len): JaccardPairDesc =
@@ -2384,10 +2399,57 @@ impl BitPlaneMatrix {
                     }
                     let p32_cnt: usize = singles32_pairs.len();
                     let mut p32_i: usize = 0;
-                    while p32_i < p32_cnt {
+                    while p32_i + 2 <= p32_cnt {
+                        if pf_off + 512 <= half_bytes {
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 256));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 384));
+                            pf_off += 512;
+                        }
+                        let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                            Self::neon_init_sat4_2q_packed64_128(
+                                blk_base,
+                                singles32_pairs.get_unchecked(p32_i),
+                            );
+                        let ge_a0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a0);
+                        let ge_b0: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b0);
+                        let (a1, b1): ([uint64x2_t; 4], [uint64x2_t; 4]) =
+                            Self::neon_init_sat4_2q_packed64_128(
+                                blk_base,
+                                singles32_pairs.get_unchecked(p32_i + 1),
+                            );
+                        let ge_a1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&a1);
+                        let ge_b1: uint64x2_t = Self::neon_threshold_ge_sat4::<THR>(&b1);
+                        let any4: uint64x2_t =
+                            vorrq_u64(vorrq_u64(ge_a0, ge_b0), vorrq_u64(ge_a1, ge_b1));
+                        if vmaxvq_u32(vreinterpretq_u32_u64(any4)) != 0 {
+                            let (sa0, sb0): (usize, usize) = *singles32_slots.get_unchecked(p32_i);
+                            let (sa1, sb1): (usize, usize) =
+                                *singles32_slots.get_unchecked(p32_i + 1);
+                            for (slot, ge) in
+                                [(sa0, ge_a0), (sb0, ge_b0), (sa1, ge_a1), (sb1, ge_b1)]
+                            {
+                                if vmaxvq_u32(vreinterpretq_u32_u64(ge)) != 0 {
+                                    let q_idx: usize = *q_indices.get_unchecked(slot);
+                                    let (rs, re): (usize, usize) = *q_ranges.get_unchecked(slot);
+                                    Self::neon_recompute_emit_half_hits_cold(
+                                        blk_base,
+                                        (blk_doc, cap),
+                                        q_flat.get_unchecked(rs..re),
+                                        ge,
+                                        &mut *out_ptr.add(q_idx),
+                                        &mut *max_ptr.add(slot),
+                                    );
+                                }
+                            }
+                        }
+                        p32_i += 2;
+                    }
+                    if p32_i < p32_cnt {
                         if pf_off + 256 <= half_bytes {
-                            Self::neon_prefetch_l2(pf_base.add(pf_off));
-                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                             pf_off += 256;
                         }
                         let (a0, b0): ([uint64x2_t; 4], [uint64x2_t; 4]) =
@@ -2414,14 +2476,13 @@ impl BitPlaneMatrix {
                                 }
                             }
                         }
-                        p32_i += 1;
                     }
                     let mut si: usize = 0;
                     let s_cnt: usize = fast_singles.len();
                     while si + 2 <= s_cnt {
                         if pf_off + 256 <= half_bytes {
-                            Self::neon_prefetch_l2(pf_base.add(pf_off));
-                            Self::neon_prefetch_l2(pf_base.add(pf_off + 128));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off + 128));
                             pf_off += 256;
                         }
                         let (slot_a, ra_s, ra_e): (usize, usize, usize) =
@@ -2454,7 +2515,7 @@ impl BitPlaneMatrix {
                     }
                     if si < s_cnt {
                         if pf_off + 128 <= half_bytes {
-                            Self::neon_prefetch_l2(pf_base.add(pf_off));
+                            Self::neon_prefetch_l1(pf_base.add(pf_off));
                         }
                         let (slot_a, r_start, r_end): (usize, usize, usize) =
                             *fast_singles.get_unchecked(si);
@@ -3053,9 +3114,9 @@ impl BitPlaneMatrix {
                 for &(_, _, m_start, m_len) in &sub_groups {
                     let members: &[JaccardPairDesc] = &group_members[m_start..m_start + m_len];
                     let all_uniform8: bool = (m_len & 1) == 0
-                        && members
-                            .iter()
-                            .all(|m: &JaccardPairDesc| m.3 == 0 && m.5 == 8 && m.7 == 8);
+                        && members.iter().all(|m: &JaccardPairDesc| {
+                            m.3 <= 2 && m.3 + m.5 == 8 && m.3 + m.7 == 8
+                        });
                     if all_uniform8 {
                         let q_start: usize = sg_quad_bits.len();
                         let mut mi: usize = 0;
@@ -3063,10 +3124,14 @@ impl BitPlaneMatrix {
                             let m0: JaccardPairDesc = members[mi];
                             let m1: JaccardPairDesc = members[mi + 1];
                             let mut blk32: [u16; 32] = [0u16; 32];
-                            blk32[..8].copy_from_slice(&pair_bits[m0.4..m0.4 + 8]);
-                            blk32[8..16].copy_from_slice(&pair_bits[m0.6..m0.6 + 8]);
-                            blk32[16..24].copy_from_slice(&pair_bits[m1.4..m1.4 + 8]);
-                            blk32[24..32].copy_from_slice(&pair_bits[m1.6..m1.6 + 8]);
+                            blk32[..m0.3].copy_from_slice(&group_bits[m0.2..m0.2 + m0.3]);
+                            blk32[m0.3..8].copy_from_slice(&pair_bits[m0.4..m0.4 + m0.5]);
+                            blk32[8..8 + m0.3].copy_from_slice(&group_bits[m0.2..m0.2 + m0.3]);
+                            blk32[8 + m0.3..16].copy_from_slice(&pair_bits[m0.6..m0.6 + m0.7]);
+                            blk32[16..16 + m1.3].copy_from_slice(&group_bits[m1.2..m1.2 + m1.3]);
+                            blk32[16 + m1.3..24].copy_from_slice(&pair_bits[m1.4..m1.4 + m1.5]);
+                            blk32[24..24 + m1.3].copy_from_slice(&group_bits[m1.2..m1.2 + m1.3]);
+                            blk32[24 + m1.3..32].copy_from_slice(&pair_bits[m1.6..m1.6 + m1.7]);
                             sg_quad_bits.push(blk32);
                             sg_quad_slots.push([m0.0, m0.1, m1.0, m1.1]);
                             mi += 2;
@@ -3129,7 +3194,7 @@ impl BitPlaneMatrix {
                     }
                 }
                 let tiles_256: usize = wpp / SWAR_PACK_TILE_WORDS;
-                let tile_stride: usize = planes * SWAR_PACK_TILE_WORDS;
+                let tile_stride: usize = (planes * 4 + 32) * 2;
                 let packed_ptr: *const u32 = packed32.as_ptr();
                 let mut tile_idx: usize = 0;
                 while tile_idx < tiles_256 {

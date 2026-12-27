@@ -3449,3 +3449,389 @@ fn test_round41_w01_flat_and_tokens_reuse_coverage() {
         );
     }
 }
+
+#[test]
+fn test_round45_schema_cache_and_exp_first_prefix_coverage() {
+    let svc: JwtService = create_test_jwt_service();
+    let secret: &[u8] = svc.get_config().get_secret().as_bytes();
+    let iss: &str = svc.get_config().get_issuer().as_str();
+    let now: usize = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as usize;
+    let exp: usize = now + 3600;
+    let exp_only: String = sign_raw_hs256_payload(
+        &format!("{{\"exp\":{exp},\"iat\":{now},\"iss\":\"{iss}\",\"sub\":\"exp_only\"}}"),
+        secret,
+    );
+    let (sub_v, cnt_v): (String, usize) = svc
+        .validate_token_extra_borrowed(&exp_only, |c: &ExtraClaimsRef<'_>| {
+            (c.get_sub().to_owned(), c.len())
+        })
+        .unwrap();
+    assert_eq!(sub_v, "exp_only");
+    assert_eq!(cnt_v, 0);
+    let exp_with_extra: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"exp\":{exp},\"iat\":{now},\"iss\":\"{iss}\",\"sub\":\"exp_extra\",\"role\":\"ops\",\"uid\":7}}"
+        ),
+        secret,
+    );
+    let role_v: String = svc
+        .validate_token_extra_borrowed(&exp_with_extra, |c: &ExtraClaimsRef<'_>| {
+            c.get("role")
+                .and_then(ExtraClaimValueRef::as_str)
+                .unwrap()
+                .to_owned()
+        })
+        .unwrap();
+    assert_eq!(role_v, "ops");
+    for payload in [
+        format!("{{\"exp\":\"bad\",\"iat\":{now},\"iss\":\"{iss}\",\"sub\":\"u\"}}"),
+        format!("{{\"exp\":{exp},\"sub\":\"u\",\"iss\":\"{iss}\",\"iat\":{now}}}"),
+        format!("{{\"exp\":{exp},\"iat\":\"bad\",\"iss\":\"{iss}\",\"sub\":\"u\"}}"),
+        format!("{{\"exp\":{exp},\"iat\":{now},\"sub\":\"u\",\"iss\":\"{iss}\"}}"),
+        format!("{{\"exp\":{exp},\"iat\":{now},\"iss\":\"unterminated}}"),
+        format!("{{\"exp\":{exp},\"iat\":{now},\"iss\":\"{iss}\",\"role\":\"a\",\"sub\":\"u\"}}"),
+        format!("{{\"exp\":{exp},\"iat\":{now},\"iss\":\"{iss}\",\"sub\":\"unterminated}}"),
+        format!("{{\"exp\":{exp},\"iat\":{now},\"iss\":\"{iss}\",\"sub\":\"u\" }}"),
+    ] {
+        let tok: String = sign_raw_hs256_payload(&payload, secret);
+        let _: Result<usize, JwtValidationError> =
+            svc.validate_token_extra_borrowed(&tok, |c: &ExtraClaimsRef<'_>| c.len());
+    }
+    let long_sub: &str = "user_round45_prefix_shared_subject_0123456789";
+    let t_seed: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_0\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"s\":\"ok\",\"n\":9,\"t\":true,\"f\":false,\"z\":null}}"
+        ),
+        secret,
+    );
+    let t_hit_prefix: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_1\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"z\":null,\"f\":false,\"t\":true,\"n\":10,\"s\":\"yes\"}}"
+        ),
+        secret,
+    );
+    let t_hit_no_prefix: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"short_sub\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"k\":\"v\"}}"
+        ),
+        secret,
+    );
+    let t_no_extra: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"{long_sub}_2\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now}}}"),
+        secret,
+    );
+    let t_non_sub_start: String = sign_raw_hs256_payload(
+        &format!("{{\"iss\":\"{iss}\",\"sub\":\"u\",\"exp\":{exp},\"iat\":{now}}}"),
+        secret,
+    );
+    let t_mid_mismatch: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_3\",\"iss\":\"{iss}\",\"exp\":{},\"iat\":{now}}}",
+            exp + 1
+        ),
+        secret,
+    );
+    let t_mid_oob: String =
+        sign_raw_hs256_payload(&format!("{{\"sub\":\"{long_sub}_4\"}}"), secret);
+    let t_bad_first_sep: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"{long_sub}_5\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now} }}"),
+        secret,
+    );
+    let t_bad_key_quote: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_6\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now}, \"k\":1}}"
+        ),
+        secret,
+    );
+    let t_bad_key_colon: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_7\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"k\" :1}}"
+        ),
+        secret,
+    );
+    let t_dup_sub: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_8\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"sub\":\"x\"}}"
+        ),
+        secret,
+    );
+    let t_dup_iss: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_9\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"iss\":\"x\"}}"
+        ),
+        secret,
+    );
+    let t_dup_exp: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_a\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"exp\":1}}"
+        ),
+        secret,
+    );
+    let t_dup_iat: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_b\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"iat\":1}}"
+        ),
+        secret,
+    );
+    let t_aud: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_c\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"aud\":\"a\"}}"
+        ),
+        secret,
+    );
+    let t_nested_val: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_d\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"arr\":[1]}}"
+        ),
+        secret,
+    );
+    let t_bad_sep: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_e\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"k\":1 }}"
+        ),
+        secret,
+    );
+    let t_unterm_prefix: String =
+        sign_raw_hs256_payload(&format!("{{\"sub\":\"{long_sub}_unterminated}}"), secret);
+    let t_unterm_short: String = sign_raw_hs256_payload("{\"sub\":\"unterminated}", secret);
+    let t_unterm_key: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"{long_sub}_f\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"k}}"),
+        secret,
+    );
+    let t_unterm_str: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_g\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"k\":\"v}}"
+        ),
+        secret,
+    );
+    let t_overflow_num: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"{long_sub}_h\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"k\":99999999999999999999999999}}"
+        ),
+        secret,
+    );
+    let mut many_pairs: String =
+        format!("{{\"sub\":\"{long_sub}_i\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now}");
+    let mut ki: usize = 0;
+    while ki < 17 {
+        many_pairs.push_str(&format!(",\"k{ki}\":{ki}"));
+        ki += 1;
+    }
+    many_pairs.push('}');
+    let t_17_extras: String = sign_raw_hs256_payload(&many_pairs, secret);
+    let exp_trailing_brace: String = sign_raw_hs256_payload(
+        &format!("{{\"exp\":{exp},\"iat\":{now},\"iss\":\"{iss}\",\"sub\":\"u\"}}}}"),
+        secret,
+    );
+    let t_no_extra_trailing_brace: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now}}}}}"),
+        secret,
+    );
+    let t_extra_bad_sep_space: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"a\":\"x\" }}"),
+        secret,
+    );
+    let t_extra_trailing_brace: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"a\":1}}}}"),
+        secret,
+    );
+    let batch: Vec<String> = vec![
+        t_seed,
+        t_hit_prefix,
+        t_hit_no_prefix,
+        t_no_extra,
+        t_non_sub_start,
+        t_mid_mismatch,
+        t_mid_oob,
+        t_bad_first_sep,
+        t_bad_key_quote,
+        t_bad_key_colon,
+        t_dup_sub,
+        t_dup_iss,
+        t_dup_exp,
+        t_dup_iat,
+        t_aud,
+        t_nested_val,
+        t_bad_sep,
+        t_unterm_prefix,
+        t_unterm_short,
+        t_unterm_key,
+        t_unterm_str,
+        t_overflow_num,
+        t_17_extras,
+        exp_only,
+        exp_trailing_brace,
+        t_no_extra_trailing_brace,
+        t_extra_bad_sep_space,
+        t_extra_trailing_brace,
+    ];
+    let mut out: Vec<Result<usize, JwtValidationError>> = Vec::new();
+    svc.validate_tokens_extra_borrowed_batch_into(&batch, &mut out, |c: &ExtraClaimsRef<'_>| {
+        c.len()
+    });
+    assert_eq!(out.len(), batch.len());
+    assert_eq!(out[0].as_ref().unwrap(), &5);
+    assert_eq!(out[1].as_ref().unwrap(), &5);
+    assert_eq!(out[2].as_ref().unwrap(), &1);
+    assert_eq!(out[3].as_ref().unwrap(), &0);
+    assert_eq!(out[4].as_ref().unwrap(), &0);
+    assert_eq!(out[5].as_ref().unwrap(), &0);
+    assert_eq!(out[22].as_ref().unwrap(), &17);
+    assert_eq!(out[23].as_ref().unwrap(), &0);
+    assert!(out[24].is_err());
+    assert!(out[25].is_err());
+    assert_eq!(out[26].as_ref().unwrap(), &1);
+    assert!(out[27].is_err());
+    let mut sub_svc: JwtService = create_test_jwt_service();
+    let mut sub_val: Validation = Validation::new(Algorithm::HS256);
+    sub_val.set_issuer(&[iss]);
+    sub_val.sub = Some("u_sub_match".to_string());
+    sub_svc.set_validation(sub_val);
+    let t_sub_ok: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"u_sub_match\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"a\":1}}"
+        ),
+        secret,
+    );
+    let t_sub_bad: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"sub\":\"u_sub_other\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"a\":1}}"
+        ),
+        secret,
+    );
+    let sub_pair: [String; 2] = [t_sub_ok, t_sub_bad];
+    sub_svc.validate_tokens_extra_borrowed_batch_into(
+        &sub_pair,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert_eq!(out[0].as_ref().unwrap(), &1);
+    assert!(out[1].is_err());
+    let t_expired_first: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u_exp\",\"iss\":\"{iss}\",\"exp\":1,\"iat\":1,\"a\":1}}"),
+        secret,
+    );
+    let exp_pair: [String; 2] = [t_expired_first.clone(), t_expired_first];
+    svc.validate_tokens_extra_borrowed_batch_into(&exp_pair, &mut out, |c: &ExtraClaimsRef<'_>| {
+        c.len()
+    });
+    assert!(out[0].is_err());
+    assert!(out[1].is_err());
+    for first_payload in [
+        format!("{{\"iss\":\"{iss}\",\"sub\":\"u\",\"exp\":{exp},\"iat\":{now}}}"),
+        format!("{{\"sub\":\"u\",\"exp\":{exp},\"iss\":\"{iss}\",\"iat\":{now}}}"),
+        format!("{{\"sub\":\"u\",\"iss\":\"{iss}\",\"iat\":{now},\"exp\":{exp}}}"),
+        format!("{{\"sub\":\"u\",\"iss\":\"{iss}\",\"exp\":{exp},\"k\":1,\"iat\":{now}}}"),
+    ] {
+        let tok0: String = sign_raw_hs256_payload(&first_payload, secret);
+        let pair: [String; 2] = [tok0.clone(), tok0];
+        svc.validate_tokens_extra_borrowed_batch_into(&pair, &mut out, |c: &ExtraClaimsRef<'_>| {
+            c.len()
+        });
+        assert!(out[0].is_ok());
+    }
+    let long_iss: String = "i".repeat(80);
+    let mut cfg_long_iss: JwtConfig = JwtConfig::default();
+    let _: &mut JwtConfig = cfg_long_iss.set_secret(svc.get_config().get_secret().clone());
+    let _: &mut JwtConfig = cfg_long_iss.set_issuer(long_iss.clone());
+    let _: &mut JwtConfig = cfg_long_iss.set_expiration_seconds(3600);
+    let svc_long_iss: JwtService = JwtService::from(cfg_long_iss);
+    let t_long_mid: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u\",\"iss\":\"{long_iss}\",\"exp\":{exp},\"iat\":{now}}}"),
+        secret,
+    );
+    let pair_long: [String; 2] = [t_long_mid.clone(), t_long_mid];
+    svc_long_iss.validate_tokens_extra_borrowed_batch_into(
+        &pair_long,
+        &mut out,
+        |c: &ExtraClaimsRef<'_>| c.len(),
+    );
+    assert!(out[0].is_ok());
+    assert!(out[1].is_ok());
+}
+
+#[test]
+fn test_round48_w01_escape_reuse_and_scan_u64_coverage() {
+    let mut cfg: JwtConfig = JwtConfig::default();
+    let _: &mut JwtConfig = cfg.set_secret("round48_w01_secret_key_012345678".to_string());
+    let _: &mut JwtConfig = cfg.set_issuer("issuer_w0_l13".to_string());
+    let _: &mut JwtConfig = cfg.set_expiration_seconds(3600);
+    let svc: JwtService = JwtService::from(cfg);
+    let subs_shared_esc: [&str; 8] = [
+        "shared_prefix_16_1",
+        "shared_prefix_16_2",
+        "shared_prefix_16_3",
+        "shared_prefix_16_4",
+        "shared_prefix_16_5",
+        "shared_prefix_16_6",
+        "shared_prefix_16_\"",
+        "shared_prefix_16_8",
+    ];
+    let mut tok_out: Vec<JwtToken> = Vec::new();
+    svc.generate_tokens_batch_into(&subs_shared_esc, &mut tok_out)
+        .unwrap();
+    assert_eq!(tok_out.len(), 8);
+    for (idx, tok) in tok_out.iter().enumerate() {
+        assert_eq!(
+            svc.validate_token(tok.get_token()).unwrap().get_sub(),
+            subs_shared_esc[idx]
+        );
+    }
+    let _: &mut JwtToken = tok_out[0].set_token_type("BearXX".to_string());
+    let _: &mut JwtToken = tok_out[1].set_token_type("Tok".to_string());
+    let subs_ok: [&str; 4] = [
+        "shared_prefix_16_a",
+        "shared_prefix_16_b",
+        "shared_prefix_16_c",
+        "shared_prefix_16_d",
+    ];
+    svc.generate_tokens_batch_into(&subs_ok, &mut tok_out)
+        .unwrap();
+    assert_eq!(tok_out[0].get_token_type(), "Bearer");
+    assert_eq!(tok_out[1].get_token_type(), "Bearer");
+    let mut flat_buf: Vec<u8> = Vec::new();
+    let mut flat_ranges: Vec<Range<usize>> = Vec::new();
+    svc.generate_token_strings_batch_into(&subs_shared_esc, &mut flat_buf, &mut flat_ranges)
+        .unwrap();
+    assert_eq!(flat_ranges.len(), 8);
+    for (idx, r) in flat_ranges.iter().enumerate() {
+        let tok_s: &str = from_utf8(&flat_buf[r.clone()]).unwrap();
+        assert_eq!(
+            svc.validate_token(tok_s).unwrap().get_sub(),
+            subs_shared_esc[idx]
+        );
+    }
+    let svc_ex: JwtService = create_test_jwt_service();
+    let secret: &[u8] = svc_ex.get_config().get_secret().as_bytes();
+    let iss: &str = svc_ex.get_config().get_issuer().as_str();
+    let now: usize = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as usize;
+    let exp: usize = now + 3600;
+    let t_seed: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u_r48_0\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"n\":9}}"),
+        secret,
+    );
+    let t_zero_ok: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u_r48_1\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"n\":0}}"),
+        secret,
+    );
+    let t_zero_bad: String = sign_raw_hs256_payload(
+        &format!("{{\"sub\":\"u_r48_2\",\"iss\":\"{iss}\",\"exp\":{exp},\"iat\":{now},\"n\":01}}"),
+        secret,
+    );
+    let t_zero_ok2: String = t_zero_ok.clone();
+    let batch: [String; 4] = [t_seed, t_zero_ok, t_zero_bad, t_zero_ok2];
+    let mut res: Vec<Result<usize, JwtValidationError>> = Vec::new();
+    svc_ex.validate_tokens_extra_borrowed_batch_into(&batch, &mut res, |c: &ExtraClaimsRef<'_>| {
+        c.len()
+    });
+    assert_eq!(res[0].as_ref().unwrap(), &1);
+    assert_eq!(res[1].as_ref().unwrap(), &1);
+    assert!(res[2].is_err());
+    assert_eq!(res[3].as_ref().unwrap(), &1);
+}

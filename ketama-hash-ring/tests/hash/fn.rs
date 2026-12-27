@@ -1076,3 +1076,49 @@ fn test_flat_batch_rejects_out_of_bounds_offsets() {
     let ring: ConsistentHashRing<usize> = ConsistentHashRing::new(4);
     let _: Vec<Option<&usize>> = ring.get_nodes_flat_batch(b"abcd", &[0, 2, 9]);
 }
+
+#[test]
+#[should_panic(expected = "non-decreasing")]
+fn test_flat_batch_large_non_monotonic_overflow_span_panics() {
+    let ring: ConsistentHashRing<usize> = ConsistentHashRing::new(4);
+    let mut offs: Vec<u32> = vec![10, 0];
+    offs.resize(20, 0);
+    let _: Vec<Option<&usize>> = ring.get_nodes_flat_batch(b"0123456789abcdef", &offs);
+}
+
+#[test]
+fn test_round48_maglev_u8_256_and_uniform_aes_mismatch_coverage() {
+    for node_count in [255usize, 256usize] {
+        let nodes: Vec<(String, usize)> = (0..node_count)
+            .map(|i: usize| (format!("n-{i:03}"), i))
+            .collect();
+        let mag: MaglevHash<usize> = MaglevHash::with_table_size(nodes, 1_009);
+        assert_eq!(mag.len(), node_count);
+        for i in 0..32usize {
+            let k: String = format!("maglev-u8-256-key-{i:04}");
+            let got: Option<&usize> = mag.get(k.as_bytes());
+            assert!(got.is_some());
+            assert!(*got.unwrap() < node_count);
+        }
+    }
+    let nodes16: Vec<(String, usize)> = (0..16usize)
+        .map(|i: usize| (format!("m-{i:02}"), i))
+        .collect();
+    let mag16: MaglevHash<usize> = MaglevHash::with_table_size(nodes16, 4_099);
+    let mut keys_early_mismatch: Vec<Vec<u8>> = (0..20usize)
+        .map(|i: usize| format!("uniform-len20-k-{i:04}").into_bytes())
+        .collect();
+    keys_early_mismatch[3] = b"short".to_vec();
+    let early_res: Vec<Option<&usize>> = mag16.get_batch(&keys_early_mismatch);
+    for (idx, k) in keys_early_mismatch.iter().enumerate() {
+        assert_eq!(early_res[idx], mag16.get(k));
+    }
+    let mut keys_loop_mismatch: Vec<Vec<u8>> = (0..20usize)
+        .map(|i: usize| format!("uniform-len20-k-{i:04}").into_bytes())
+        .collect();
+    keys_loop_mismatch[10] = b"short".to_vec();
+    let loop_res: Vec<Option<&usize>> = mag16.get_batch(&keys_loop_mismatch);
+    for (idx, k) in keys_loop_mismatch.iter().enumerate() {
+        assert_eq!(loop_res[idx], mag16.get(k));
+    }
+}

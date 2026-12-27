@@ -897,3 +897,59 @@ fn flat_batch_rejects_out_of_bounds_offsets() {
     let bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(8, 5);
     let _: Vec<bool> = bf.contains_flat_batch(b"abcd", &[0, 2, 6]);
 }
+
+#[test]
+fn flat_batch_stride32_and_stride20_neon_and_validate_edges() {
+    let mut bf7: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let mut flat32: Vec<u8> = Vec::with_capacity(32 * 35);
+    let mut offs32: Vec<u32> = vec![0];
+    for idx in 0..35usize {
+        let s: String = format!("bloom-key-32-byte-fixed-id-{idx:05}");
+        assert_eq!(s.len(), 32);
+        flat32.extend_from_slice(s.as_bytes());
+        offs32.push(flat32.len() as u32);
+    }
+    assert_eq!(bf7.insert_flat_batch(&flat32, &offs32), 35);
+    assert_eq!(bf7.contains_flat_batch(&flat32, &offs32), vec![true; 35]);
+    let mut flat20: Vec<u8> = Vec::with_capacity(20 * 35);
+    let mut offs20: Vec<u32> = vec![0];
+    for idx in 0..35usize {
+        let s: String = format!("bloom-key-20b-{idx:06}");
+        assert_eq!(s.len(), 20);
+        flat20.extend_from_slice(s.as_bytes());
+        offs20.push(flat20.len() as u32);
+    }
+    assert_eq!(bf7.insert_flat_batch(&flat20, &offs20), 35);
+    assert_eq!(bf7.contains_flat_batch(&flat20, &offs20), vec![true; 35]);
+    let mut bf5: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 5);
+    let mut flat28: Vec<u8> = Vec::with_capacity(24 * 28);
+    let mut offs28: Vec<u32> = Vec::with_capacity(25);
+    offs28.push(0);
+    for i in 0..24_u32 {
+        flat28.extend_from_slice(format!("bf5-k28-payload-item-{i:07}").as_bytes());
+        offs28.push(flat28.len() as u32);
+    }
+    assert_eq!(bf5.insert_flat_batch(&flat28, &offs28), 24);
+    assert_eq!(bf5.contains_flat_batch(&flat28, &offs28), vec![true; 24]);
+    let mut flat32_k5: Vec<u8> = Vec::with_capacity(24 * 32);
+    let mut offs32_k5: Vec<u32> = Vec::with_capacity(25);
+    offs32_k5.push(0);
+    for i in 0..24_u32 {
+        flat32_k5.extend_from_slice(format!("bf5-k32-payload-long-item-{i:06}").as_bytes());
+        offs32_k5.push(flat32_k5.len() as u32);
+    }
+    assert_eq!(bf5.insert_flat_batch(&flat32_k5, &offs32_k5), 24);
+    assert_eq!(
+        bf5.contains_flat_batch(&flat32_k5, &offs32_k5),
+        vec![true; 24]
+    );
+}
+
+#[test]
+#[should_panic(expected = "non-decreasing")]
+fn flat_batch_large_non_monotonic_overflow_span_panics() {
+    let bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(8, 5);
+    let mut offs: Vec<u32> = vec![10, 0];
+    offs.resize(20, 0);
+    let _: Vec<bool> = bf.contains_flat_batch(b"0123456789abcdef", &offs);
+}
