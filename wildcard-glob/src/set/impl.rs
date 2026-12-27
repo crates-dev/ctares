@@ -117,6 +117,8 @@ impl DirPrefixIndex {
             table: Vec::new(),
             first_bits: [0u64; 4],
             second_bits: [0u64; 4],
+            all_last_mask: 0,
+            all_penult_mask: 0,
             key_count: 0,
             min_key_len: usize::MAX,
             max_key_len: 0,
@@ -149,6 +151,8 @@ impl DirPrefixIndex {
             key_len: 0,
             head: u32::MAX,
             tail: u32::MAX,
+            last_mask: 0,
+            penult_mask: 0,
         };
         let mut next: Vec<DirPrefixSlot> = vec![empty_slot; new_cap];
         let mask: usize = new_cap - 1;
@@ -179,12 +183,32 @@ impl DirPrefixIndex {
             table,
             first_bits,
             second_bits,
+            all_last_mask,
+            all_penult_mask,
             key_count,
             min_key_len,
             max_key_len,
             branches,
         } = self;
         let (branch, path_aware, pat_idx): (CompiledBranch, bool, usize) = item;
+        let (_, _, req_penult, req_last, _, _): (
+            Option<u8>,
+            Option<u8>,
+            Option<u8>,
+            Option<u8>,
+            bool,
+            bool,
+        ) = branch_anchor_profile(&branch);
+        let b_last: u64 = match req_last {
+            Some(byte) => 1u64 << (byte & 63),
+            None => u64::MAX,
+        };
+        let b_penult: u64 = match req_penult {
+            Some(byte) => 1u64 << (byte & 63),
+            None => u64::MAX,
+        };
+        *all_last_mask |= b_last;
+        *all_penult_mask |= b_penult;
         let key_len: usize = key_slice.len();
         let b0: usize = key_slice[0] as usize;
         first_bits[b0 >> 6] |= 1u64 << (b0 & 63);
@@ -209,6 +233,8 @@ impl DirPrefixIndex {
                     key_len: key_len as u32,
                     head: branch_idx,
                     tail: branch_idx,
+                    last_mask: b_last,
+                    penult_mask: b_penult,
                 };
                 *key_count += 1;
                 if key_len < *min_key_len {
@@ -225,6 +251,8 @@ impl DirPrefixIndex {
                 if &keys[ks..ks + key_len] == key_slice {
                     branches[slot.tail as usize].3 = branch_idx;
                     table[slot_idx].tail = branch_idx;
+                    table[slot_idx].last_mask |= b_last;
+                    table[slot_idx].penult_mask |= b_penult;
                     branches.push((branch, path_aware, pat_idx, u32::MAX));
                     return;
                 }
@@ -235,6 +263,8 @@ impl DirPrefixIndex {
 
     /// Looks up the head `branches` chain index matching `bytes`'s 1-segment or 2-segment prefix in O(1).
     ///
+    /// Applies both table-wide and per-slot trailing/penultimate byte bitmasks before traversing chains.
+    ///
     /// # Arguments
     ///
     /// - `&[u8]` - Candidate UTF-8 bytes.
@@ -242,14 +272,17 @@ impl DirPrefixIndex {
     ///
     /// # Returns
     ///
-    /// - `Option<u32>` - Head index into `self.branches` if the prefix is indexed.
-    #[inline(always)]
+    /// - `Option<u32>` - Head index into `self.branches` if the prefix and trailing bytes are compatible.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn lookup_head(&self, bytes: &[u8], two_seg: bool) -> Option<u32> {
         let Self {
             keys,
             table,
             first_bits,
             second_bits,
+            all_last_mask,
+            all_penult_mask,
             min_key_len,
             max_key_len,
             ..
@@ -261,7 +294,12 @@ impl DirPrefixIndex {
         }
         let b0: usize = unsafe { *bytes.get_unchecked(0) } as usize;
         let b1: usize = unsafe { *bytes.get_unchecked(1) } as usize;
-        if (((first_bits[b0 >> 6] >> (b0 & 63)) & (second_bits[b1 >> 6] >> (b1 & 63))) & 1) == 0 {
+        let last_b: u8 = unsafe { *bytes.get_unchecked(len - 1) };
+        let penult_b: u8 = unsafe { *bytes.get_unchecked(len - 2) };
+        let head_ok: u64 = (first_bits[b0 >> 6] >> (b0 & 63)) & (second_bits[b1 >> 6] >> (b1 & 63));
+        let tail_ok: u64 =
+            (*all_last_mask >> (last_b & 63)) & (*all_penult_mask >> (penult_b & 63));
+        if ((head_ok & tail_ok) & 1) == 0 {
             return None;
         }
         let max_kl: usize = *max_key_len;
@@ -301,7 +339,13 @@ impl DirPrefixIndex {
             }
             if (slot.key_len as usize) == key_len {
                 let ks: usize = slot.key_start as usize;
-                if unsafe { keys.get_unchecked(ks..ks + key_len) } == key {
+                if bytes_eq_fast(unsafe { keys.get_unchecked(ks..ks + key_len) }, key) {
+                    if (((slot.last_mask >> (last_b & 63)) & (slot.penult_mask >> (penult_b & 63)))
+                        & 1)
+                        == 0
+                    {
+                        return None;
+                    }
                     return Some(slot.head);
                 }
             }
@@ -1997,6 +2041,44 @@ impl GlobSet {
         false
     }
 
+    /// Evaluates one candidate against exact, 2-segment dir, and 1-segment dir tables when no general branches exist.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate path string.
+    /// - `bool` - Whether `exact` contains entries.
+    /// - `bool` - Whether `dir2` contains entries.
+    /// - `bool` - Whether `dir1` contains entries.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any exact or directory-prefix pattern matches.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn match_dir_or_exact(
+        &self,
+        candidate: &str,
+        has_exact: bool,
+        has_dir2: bool,
+        has_dir1: bool,
+    ) -> bool {
+        let Self {
+            exact,
+            min_exact_len,
+            max_exact_len,
+            dir1,
+            dir2,
+            ..
+        } = self;
+        let len: usize = candidate.len();
+        (has_exact
+            && len >= *min_exact_len
+            && len <= *max_exact_len
+            && exact.contains_key(candidate))
+            || (has_dir2 && dir2.is_match(candidate, true))
+            || (has_dir1 && dir1.is_match(candidate, false))
+    }
+
     /// Tests a batch of `candidates` for membership against the set into reusable `out` using hoisted SIMD Teddy and 4-way prefetched anchor filtering.
     ///
     /// Hoists folded 8-bucket Teddy SIMD tables once across the entire batch and software-prefetches
@@ -2041,7 +2123,50 @@ impl GlobSet {
             extra_masks,
             ..
         } = self;
-        if extra_masks.is_empty() && !branches.is_empty() {
+        if branches.is_empty() {
+            let has_exact: bool = !exact.is_empty();
+            let has_dir1: bool = !dir1.is_empty();
+            let has_dir2: bool = !dir2.is_empty();
+            let mut i: usize = 0;
+            while i + 4 <= len {
+                if i + 8 <= len {
+                    unsafe {
+                        Self::prefetch_l1(candidates.get_unchecked(i + 4).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 5).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 6).as_ref().as_ptr());
+                        Self::prefetch_l1(candidates.get_unchecked(i + 7).as_ref().as_ptr());
+                    }
+                }
+                let s0: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
+                let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
+                let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
+                let r0: bool = self.match_dir_or_exact(s0, has_exact, has_dir2, has_dir1);
+                let r1: bool = self.match_dir_or_exact(s1, has_exact, has_dir2, has_dir1);
+                let r2: bool = self.match_dir_or_exact(s2, has_exact, has_dir2, has_dir1);
+                let r3: bool = self.match_dir_or_exact(s3, has_exact, has_dir2, has_dir1);
+                unsafe {
+                    dst.add(i).write(r0);
+                    dst.add(i + 1).write(r1);
+                    dst.add(i + 2).write(r2);
+                    dst.add(i + 3).write(r3);
+                }
+                i += 4;
+            }
+            while i < len {
+                let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
+                let r: bool = self.match_dir_or_exact(s, has_exact, has_dir2, has_dir1);
+                unsafe {
+                    dst.add(i).write(r);
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        if extra_masks.is_empty() {
             let has_exact: bool = !exact.is_empty();
             let has_dir1: bool = !dir1.is_empty();
             let has_dir2: bool = !dir2.is_empty();

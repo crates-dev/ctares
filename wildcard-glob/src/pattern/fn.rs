@@ -1397,6 +1397,124 @@ pub(crate) fn branch_anchor_bytes(branch: &CompiledBranch) -> (Option<u8>, Optio
     }
 }
 
+/// Compares two equally-sized byte slices inline using 16-byte SIMD or unaligned word loads without PLT calls.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First byte slice.
+/// - `&[u8]` - Second byte slice of identical length.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all bytes match.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn bytes_eq_fast(left: &[u8], right: &[u8]) -> bool {
+    let len: usize = left.len();
+    let lp: *const u8 = left.as_ptr();
+    let rp: *const u8 = right.as_ptr();
+    if len >= 16 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let mut acc: uint8x16_t =
+                veorq_u8(vld1q_u8(lp.add(len - 16)), vld1q_u8(rp.add(len - 16)));
+            let mut off: usize = 0;
+            while off + 16 < len {
+                acc = vorrq_u8(acc, veorq_u8(vld1q_u8(lp.add(off)), vld1q_u8(rp.add(off))));
+                off += 16;
+            }
+            return vmaxvq_u8(acc) == 0;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(lp.add(len - 16).cast::<__m128i>()),
+                _mm_loadu_si128(rp.add(len - 16).cast::<__m128i>()),
+            )) != 0xFFFF
+            {
+                return false;
+            }
+            let mut off: usize = 0;
+            while off + 16 < len {
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(lp.add(off).cast::<__m128i>()),
+                    _mm_loadu_si128(rp.add(off).cast::<__m128i>()),
+                )) != 0xFFFF
+                {
+                    return false;
+                }
+                off += 16;
+            }
+            return true;
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        return left == right;
+    }
+    if len >= 8 {
+        unsafe {
+            let d0: u64 = read_unaligned(lp.cast::<u64>()) ^ read_unaligned(rp.cast::<u64>());
+            let d1: u64 = read_unaligned(lp.add(len - 8).cast::<u64>())
+                ^ read_unaligned(rp.add(len - 8).cast::<u64>());
+            return (d0 | d1) == 0;
+        }
+    }
+    if len >= 4 {
+        unsafe {
+            let d0: u32 = read_unaligned(lp.cast::<u32>()) ^ read_unaligned(rp.cast::<u32>());
+            let d1: u32 = read_unaligned(lp.add(len - 4).cast::<u32>())
+                ^ read_unaligned(rp.add(len - 4).cast::<u32>());
+            return (d0 | d1) == 0;
+        }
+    }
+    if len >= 2 {
+        unsafe {
+            let d0: u16 = read_unaligned(lp.cast::<u16>()) ^ read_unaligned(rp.cast::<u16>());
+            let d1: u16 = read_unaligned(lp.add(len - 2).cast::<u16>())
+                ^ read_unaligned(rp.add(len - 2).cast::<u16>());
+            return (d0 | d1) == 0;
+        }
+    }
+    len == 0 || unsafe { *lp == *rp }
+}
+
+/// Tests whether `hay` starts with `pre` using inline SIMD / word comparison without PLT calls.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate byte slice.
+/// - `&[u8]` - Required prefix byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `hay` begins with `pre`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn starts_with_fast(hay: &[u8], pre: &[u8]) -> bool {
+    let plen: usize = pre.len();
+    hay.len() >= plen && bytes_eq_fast(unsafe { hay.get_unchecked(..plen) }, pre)
+}
+
+/// Tests whether `hay` ends with `suf` using inline SIMD / word comparison without PLT calls.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate byte slice.
+/// - `&[u8]` - Required suffix byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `hay` ends with `suf`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn ends_with_fast(hay: &[u8], suf: &[u8]) -> bool {
+    let hlen: usize = hay.len();
+    let slen: usize = suf.len();
+    hlen >= slen && bytes_eq_fast(unsafe { hay.get_unchecked(hlen - slen..) }, suf)
+}
+
 /// Evaluates whether a compiled [`CompiledBranch`] matches `candidate`.
 ///
 /// # Arguments
@@ -1410,56 +1528,77 @@ pub(crate) fn branch_anchor_bytes(branch: &CompiledBranch) -> (Option<u8>, Optio
 /// - `bool` - `true` if `candidate` matches `branch`.
 #[inline(always)]
 pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware: bool) -> bool {
+    let cbytes: &[u8] = candidate.as_bytes();
     match branch {
-        CompiledBranch::Exact(lit) => candidate == lit.as_str(),
-        CompiledBranch::Prefix(pre) => candidate.starts_with(pre.as_str()),
-        CompiledBranch::Suffix(suf) => candidate.ends_with(suf.as_str()),
+        CompiledBranch::Exact(lit) => {
+            let lb: &[u8] = lit.as_bytes();
+            cbytes.len() == lb.len() && bytes_eq_fast(cbytes, lb)
+        }
+        CompiledBranch::Prefix(pre) => starts_with_fast(cbytes, pre.as_bytes()),
+        CompiledBranch::Suffix(suf) => ends_with_fast(cbytes, suf.as_bytes()),
         CompiledBranch::StarPrefix(pre) => {
-            candidate.starts_with(pre.as_str())
-                && !contains_slash(&candidate.as_bytes()[pre.len()..])
+            let pb: &[u8] = pre.as_bytes();
+            starts_with_fast(cbytes, pb)
+                && !contains_slash(unsafe { cbytes.get_unchecked(pb.len()..) })
         }
         CompiledBranch::StarSuffix(suf) => {
-            candidate.ends_with(suf.as_str())
-                && !contains_slash(&candidate.as_bytes()[..candidate.len() - suf.len()])
+            let sb: &[u8] = suf.as_bytes();
+            ends_with_fast(cbytes, sb)
+                && !contains_slash(unsafe { cbytes.get_unchecked(..cbytes.len() - sb.len()) })
         }
         CompiledBranch::PrefixStarSuffix { prefix, suffix } => {
-            let min_len: usize = prefix.len() + suffix.len();
-            candidate.len() >= min_len
-                && candidate.starts_with(prefix.as_str())
-                && candidate.ends_with(suffix.as_str())
-                && !contains_slash(
-                    &candidate.as_bytes()[prefix.len()..candidate.len() - suffix.len()],
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            let min_len: usize = pb.len() + sb.len();
+            cbytes.len() >= min_len
+                && bytes_eq_fast(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                && bytes_eq_fast(
+                    unsafe { cbytes.get_unchecked(cbytes.len() - sb.len()..) },
+                    sb,
                 )
+                && !contains_slash(unsafe {
+                    cbytes.get_unchecked(pb.len()..cbytes.len() - sb.len())
+                })
         }
         CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix } => {
-            candidate.len() >= prefix.len() + suffix.len()
-                && candidate.starts_with(prefix.as_str())
-                && candidate.ends_with(suffix.as_str())
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            cbytes.len() >= pb.len() + sb.len()
+                && bytes_eq_fast(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                && bytes_eq_fast(
+                    unsafe { cbytes.get_unchecked(cbytes.len() - sb.len()..) },
+                    sb,
+                )
         }
         CompiledBranch::Contains(sub) => {
             let needle: &[u8] = sub.as_bytes();
-            let haystack: &[u8] = candidate.as_bytes();
-            haystack.len() >= needle.len() && find_bytes(haystack, needle).is_some()
+            cbytes.len() >= needle.len() && find_bytes(cbytes, needle).is_some()
         }
         CompiledBranch::DoubleStarSlashStarSuffix(suf) => {
-            candidate.ends_with(suf.as_str())
-                && contains_slash(&candidate.as_bytes()[..candidate.len() - suf.len()])
+            let sb: &[u8] = suf.as_bytes();
+            ends_with_fast(cbytes, sb)
+                && contains_slash(unsafe { cbytes.get_unchecked(..cbytes.len() - sb.len()) })
         }
         CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix } => {
-            let p_len: usize = prefix.len();
-            let s_len: usize = suffix.len();
-            candidate.len() > p_len + s_len
-                && candidate.starts_with(prefix.as_str())
-                && candidate.ends_with(suffix.as_str())
-                && contains_slash(&candidate.as_bytes()[p_len..candidate.len() - s_len])
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            let p_len: usize = pb.len();
+            let s_len: usize = sb.len();
+            cbytes.len() > p_len + s_len
+                && bytes_eq_fast(unsafe { cbytes.get_unchecked(cbytes.len() - s_len..) }, sb)
+                && bytes_eq_fast(unsafe { cbytes.get_unchecked(..p_len) }, pb)
+                && contains_slash(unsafe { cbytes.get_unchecked(p_len..cbytes.len() - s_len) })
         }
         CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix { mid, suffix } => {
-            let s_len: usize = suffix.len();
+            let sb: &[u8] = suffix.as_bytes();
+            let s_len: usize = sb.len();
             let m_len: usize = mid.len();
-            if candidate.len() <= m_len + s_len || !candidate.ends_with(suffix.as_str()) {
+            if cbytes.len() <= m_len + s_len
+                || !bytes_eq_fast(unsafe { cbytes.get_unchecked(cbytes.len() - s_len..) }, sb)
+            {
                 return false;
             }
-            let head: &[u8] = &candidate.as_bytes()[..candidate.len() - s_len];
+            let head: &[u8] = unsafe { cbytes.get_unchecked(..cbytes.len() - s_len) };
             let Some(pos) = find_bytes(head, mid.as_bytes()) else {
                 return false;
             };
@@ -1471,16 +1610,18 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
             slash_offset,
             suffix,
         } => {
-            let p_len: usize = prefix.len();
-            let s_len: usize = suffix.len();
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            let p_len: usize = pb.len();
+            let s_len: usize = sb.len();
             let m_len: usize = mid.len();
-            if candidate.len() < p_len + m_len + s_len
-                || !candidate.starts_with(prefix.as_str())
-                || !candidate.ends_with(suffix.as_str())
+            if cbytes.len() < p_len + m_len + s_len
+                || !bytes_eq_fast(unsafe { cbytes.get_unchecked(..p_len) }, pb)
+                || !bytes_eq_fast(unsafe { cbytes.get_unchecked(cbytes.len() - s_len..) }, sb)
             {
                 return false;
             }
-            let body: &[u8] = &candidate.as_bytes()[p_len..candidate.len() - s_len];
+            let body: &[u8] = unsafe { cbytes.get_unchecked(p_len..cbytes.len() - s_len) };
             let Some(fs) = find_slash(body) else {
                 return false;
             };
@@ -1489,7 +1630,7 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
             }
             let pos: usize = fs - *slash_offset;
             pos + m_len <= body.len()
-                && &body[pos..pos + m_len] == mid.as_bytes()
+                && bytes_eq_fast(&body[pos..pos + m_len], mid.as_bytes())
                 && !contains_slash(&body[pos + m_len..])
         }
         CompiledBranch::WildAnchors {
@@ -1500,13 +1641,18 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
             tail_dstar,
             tail_split_idx,
         } => {
-            if candidate.len() < *min_len
-                || !candidate.starts_with(prefix.as_str())
-                || !candidate.ends_with(suffix.as_str())
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            if cbytes.len() < *min_len
+                || !bytes_eq_fast(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                || !bytes_eq_fast(
+                    unsafe { cbytes.get_unchecked(cbytes.len() - sb.len()..) },
+                    sb,
+                )
             {
                 return false;
             }
-            let body: &[u8] = &candidate.as_bytes()[prefix.len()..candidate.len() - suffix.len()];
+            let body: &[u8] = unsafe { cbytes.get_unchecked(pb.len()..cbytes.len() - sb.len()) };
             match_wild_anchors(steps, *tail_dstar, *tail_split_idx, body)
         }
         CompiledBranch::Tokens {
@@ -1516,9 +1662,14 @@ pub(crate) fn match_branch(branch: &CompiledBranch, candidate: &str, path_aware:
             tokens,
             classes,
         } => {
-            if candidate.len() < *min_len
-                || !candidate.starts_with(prefix.as_str())
-                || !candidate.ends_with(suffix.as_str())
+            let pb: &[u8] = prefix.as_bytes();
+            let sb: &[u8] = suffix.as_bytes();
+            if cbytes.len() < *min_len
+                || !bytes_eq_fast(unsafe { cbytes.get_unchecked(..pb.len()) }, pb)
+                || !bytes_eq_fast(
+                    unsafe { cbytes.get_unchecked(cbytes.len() - sb.len()..) },
+                    sb,
+                )
             {
                 return false;
             }

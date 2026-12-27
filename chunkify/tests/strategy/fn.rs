@@ -751,6 +751,9 @@ fn test_utf8_chunker_count_boundary_and_splits() {
     Utf8Chunker::split_by_chars_into(&ascii_long, 37, &mut char_chunks);
     assert_eq!(char_chunks.concat(), ascii_long);
     assert_eq!(char_chunks[0].len(), 37);
+    let two_byte_120: String = "é".repeat(60);
+    Utf8Chunker::split_by_chars_into(&two_byte_120, 97, &mut char_chunks);
+    assert_eq!(char_chunks, vec![two_byte_120.as_str()]);
 }
 
 #[test]

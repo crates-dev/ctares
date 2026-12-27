@@ -115,6 +115,31 @@ pub(crate) const NEON_CLEAN_LO: [u8; 16] = {
     lut
 };
 
+/// Low-nibble bitset LUT matching plain unquoted `.env` bytes (`\n` or `0x21..=0x7E` excluding `"`, `'`, `#`, `$`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_PLAIN_LO: [u8; 16] = {
+    let mut lut: [u8; 16] = [0u8; 16];
+    let mut b: usize = 0;
+    while b < 128 {
+        let ch: u8 = b as u8;
+        if ch == b'\n'
+            || (matches!(ch, 0x21..=0x7E) && ch != b'"' && ch != b'\'' && ch != b'#' && ch != b'$')
+        {
+            lut[b & 0x0F] |= 1u8 << (b >> 4);
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// Signed `i8` threshold immediately below `'!'` (`0x20`) for SSE2 printable-ASCII checks.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SSE2_ASCII_SPACE: i8 = 0x20;
+
+/// Signed `i8` threshold immediately above `'~'` (`0x7F`) for SSE2 printable-ASCII checks.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SSE2_ASCII_DEL: i8 = 0x7F;
+
 /// Minimum non-ASCII UTF-8 leading byte (`0x80`).
 pub(crate) const BYTE_UTF8_MIN: u8 = 0x80;
 

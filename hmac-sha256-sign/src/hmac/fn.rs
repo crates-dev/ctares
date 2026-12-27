@@ -353,6 +353,62 @@ unsafe fn hmac_load_words_aarch64(ptr: *const u8) -> [uint32x4_t; 4] {
     }
 }
 
+/// Builds a register-resident big-endian padded SHA-256 tail block (`rem < 56`) from `msg` (`msg.len() >= 16`) with zero stack staging.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full message slice (`len >= 16`).
+/// - `usize` - Starting byte offset of the tail inside `msg`.
+/// - `usize` - Tail byte length (`< 56`).
+/// - `u64` - Total inner message bit length (`(64 + msg.len()) * 8`).
+///
+/// # Returns
+///
+/// - `[uint32x4_t; 4]` - Complete padded 16-word big-endian SHA-256 tail block.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn hmac_load_tail_be_aarch64(
+    msg: &[u8],
+    tail_off: usize,
+    rem: usize,
+    bits: u64,
+) -> [uint32x4_t; 4] {
+    unsafe {
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let len_v: uint32x4_t =
+            vreinterpretq_u32_u64(vsetq_lane_u64::<1>(bits.rotate_right(32), vdupq_n_u64(0)));
+        let base_ptr: *const u8 = msg.as_ptr();
+        let tail_ptr: *const u8 = base_ptr.add(tail_off);
+        let k: usize = rem & 15;
+        let last16: uint8x16_t = vld1q_u8(base_ptr.add(msg.len() - 16));
+        let idx: uint8x16_t = vld1q_u8(SHA256_TAIL_BE_IDX.get_unchecked(k).as_ptr());
+        let pad80: uint8x16_t = vld1q_u8(SHA256_TAIL_0X80_BE.get_unchecked(k).as_ptr());
+        let partial: uint32x4_t = vreinterpretq_u32_u8(vorrq_u8(vqtbl1q_u8(last16, idx), pad80));
+        match rem >> 4 {
+            0 => [partial, zero, zero, len_v],
+            1 => [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tail_ptr))),
+                partial,
+                zero,
+                len_v,
+            ],
+            2 => [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tail_ptr))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tail_ptr.add(16)))),
+                partial,
+                len_v,
+            ],
+            _ => [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tail_ptr))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tail_ptr.add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tail_ptr.add(32)))),
+                vorrq_u32(partial, len_v),
+            ],
+        }
+    }
+}
+
 /// Computes four HMAC-SHA256 digests directly in NEON registers from hoisted key midstates.
 ///
 /// # Arguments
@@ -501,29 +557,69 @@ unsafe fn hmac_sha256_sign_quad_regs_aarch64(
             && r2.len() < 56
             && r3.len() < 56
         {
-            let mut bufs: [[u8; SHA256_BLOCK_LEN]; 4] = [[0u8; SHA256_BLOCK_LEN]; 4];
-            let rems: [&[u8]; 4] = [r0, r1, r2, r3];
-            let mut lane: usize = 0;
-            while lane < 4 {
-                let rem_s: &[u8] = rems[lane];
-                copy_short_le64_aarch64(rem_s.as_ptr(), bufs[lane].as_mut_ptr(), rem_s.len());
-                bufs[lane][rem_s.len()] = 0x80;
-                let bits: u64 = prefix_common
-                    .wrapping_add(rem_s.len() as u64)
-                    .wrapping_mul(8);
-                write_unaligned(bufs[lane].as_mut_ptr().add(56).cast::<u64>(), bits.to_be());
-                lane += 1;
-            }
-            let tail_words: [[uint32x4_t; 4]; 4] = [
-                hmac_load_words_aarch64(bufs[0].as_ptr()),
-                hmac_load_words_aarch64(bufs[1].as_ptr()),
-                hmac_load_words_aarch64(bufs[2].as_ptr()),
-                hmac_load_words_aarch64(bufs[3].as_ptr()),
-            ];
-            if common == 0 {
-                states = sha256_block_quad_shared_regs_aarch64(inner, tail_words, k_ptr);
+            if common > 0 && (r0.len() | r1.len() | r2.len() | r3.len()) == 0 {
+                let zero: uint32x4_t = vdupq_n_u32(0);
+                let pad0: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+                let bits: u64 = prefix_common.wrapping_mul(8);
+                let len_v: uint32x4_t = vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                    bits.rotate_right(32),
+                    vdupq_n_u64(0),
+                ));
+                sha256_block_quad_shared_msg_aarch64(&mut states, [pad0, zero, zero, len_v], k_ptr);
+            } else if l0.min(l1).min(l2.min(l3)) >= 16 {
+                let tail_off: usize = common * SHA256_BLOCK_LEN;
+                let tail_words: [[uint32x4_t; 4]; 4] = [
+                    hmac_load_tail_be_aarch64(
+                        messages[0],
+                        tail_off,
+                        r0.len(),
+                        prefix_common.wrapping_add(r0.len() as u64).wrapping_mul(8),
+                    ),
+                    hmac_load_tail_be_aarch64(
+                        messages[1],
+                        tail_off,
+                        r1.len(),
+                        prefix_common.wrapping_add(r1.len() as u64).wrapping_mul(8),
+                    ),
+                    hmac_load_tail_be_aarch64(
+                        messages[2],
+                        tail_off,
+                        r2.len(),
+                        prefix_common.wrapping_add(r2.len() as u64).wrapping_mul(8),
+                    ),
+                    hmac_load_tail_be_aarch64(
+                        messages[3],
+                        tail_off,
+                        r3.len(),
+                        prefix_common.wrapping_add(r3.len() as u64).wrapping_mul(8),
+                    ),
+                ];
+                if common == 0 {
+                    states = sha256_block_quad_shared_regs_aarch64(inner, tail_words, k_ptr);
+                } else {
+                    sha256_block_quad_distinct_regs_aarch64(&mut states, tail_words, k_ptr);
+                }
             } else {
-                sha256_block_quad_distinct_regs_aarch64(&mut states, tail_words, k_ptr);
+                let mut bufs: [[u8; SHA256_BLOCK_LEN]; 4] = [[0u8; SHA256_BLOCK_LEN]; 4];
+                let rems: [&[u8]; 4] = [r0, r1, r2, r3];
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let rem_s: &[u8] = rems[lane];
+                    copy_short_le64_aarch64(rem_s.as_ptr(), bufs[lane].as_mut_ptr(), rem_s.len());
+                    bufs[lane][rem_s.len()] = 0x80;
+                    let bits: u64 = prefix_common
+                        .wrapping_add(rem_s.len() as u64)
+                        .wrapping_mul(8);
+                    write_unaligned(bufs[lane].as_mut_ptr().add(56).cast::<u64>(), bits.to_be());
+                    lane += 1;
+                }
+                let tail_words: [[uint32x4_t; 4]; 4] = [
+                    hmac_load_words_aarch64(bufs[0].as_ptr()),
+                    hmac_load_words_aarch64(bufs[1].as_ptr()),
+                    hmac_load_words_aarch64(bufs[2].as_ptr()),
+                    hmac_load_words_aarch64(bufs[3].as_ptr()),
+                ];
+                states = sha256_block_quad_shared_regs_aarch64(inner, tail_words, k_ptr);
             }
         } else {
             let tail_off: usize = common * SHA256_BLOCK_LEN;

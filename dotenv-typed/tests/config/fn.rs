@@ -935,4 +935,44 @@ fn test_parse_bytes_into_simd_and_all_edge_cases() {
     let dirty_carry_no_eq: String = format!("# c\n{}=1\n", "K".repeat(62));
     DotenvParser::parse_bytes_into(dirty_carry_no_eq.as_bytes(), &mut pairs).unwrap();
     assert_eq!(pairs.len(), 1);
+    let url_doc: String = concat!(
+        "DATABASE_URL=postgres://user:pass@db.internal:5432/prod?sslmode=require\n",
+        "API_ENDPOINT=https://api.example.com/v1/users?page=1&limit=100\n",
+        "REDIS_URL=redis://:secret@cache.local:6379/0\n",
+    )
+    .to_owned();
+    DotenvParser::parse_bytes_into(url_doc.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 3);
+    let url_view: EnvView<'_> = EnvView::parse(&url_doc).unwrap();
+    assert_eq!(
+        url_view.get("REDIS_URL"),
+        Some("redis://:secret@cache.local:6379/0")
+    );
+    let bad_key_plain: String = format!(
+        "GOOD_URL=https://a.b/c\nBAD-KEY=https://a.b/d\n{}",
+        "K=1\n".repeat(16)
+    );
+    assert!(EnvView::parse(&bad_key_plain).is_err());
+    assert!(DotenvParser::parse_bytes_into(bad_key_plain.as_bytes(), &mut pairs).is_err());
+    let dirty_then_clean_block: String =
+        format!("# c\n{}={}\nA=1\n", "K".repeat(62), "v".repeat(70));
+    DotenvParser::parse_bytes_into(dirty_then_clean_block.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let dirty_val_span_two: String =
+        format!("# c\nK={} {}\n# end\n", "v".repeat(70), "w".repeat(10));
+    DotenvParser::parse_bytes_into(dirty_val_span_two.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 1);
+    let dirty_key_span_two: String = format!("# c\n{}=1\n# end\n", "K".repeat(140));
+    DotenvParser::parse_bytes_into(dirty_key_span_two.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 1);
+    let dirty_carry_into_clean: String =
+        format!("A=1\n{}= {}\nB=2\n", "K".repeat(55), "v".repeat(75));
+    DotenvParser::parse_bytes_into(dirty_carry_into_clean.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 3);
+    let dirty_exact_end_64: String = format!("# {}\nA=1\n", "c".repeat(61));
+    DotenvParser::parse_bytes_into(dirty_exact_end_64.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 1);
+    let dirty_tail_has_eq: String = format!("# c\n{}={}v\n", "K".repeat(55), "v".repeat(20));
+    DotenvParser::parse_bytes_into(dirty_tail_has_eq.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 1);
 }

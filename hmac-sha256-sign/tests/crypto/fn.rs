@@ -673,3 +673,35 @@ fn test_zero_alloc_hex_base64_token_into_and_aligned_quad_batches() {
         2
     ));
 }
+
+#[test]
+fn test_hmac_batch_all_tail_buckets_and_shared_padding() {
+    let key: &[u8] = b"wave11-hmac-tail-test-secret-key";
+    let signer: HmacSha256Key = HmacSha256Key::new(key);
+    let mut tags: Vec<[u8; SHA256_DIGEST_LEN]> = Vec::new();
+    let mut verified: Vec<bool> = Vec::new();
+    for msg_len in [5usize, 20, 48, 64, 69, 85, 100, 116, 128] {
+        let owned: Vec<Vec<u8>> = (0..4usize)
+            .map(|k: usize| {
+                let mut v: Vec<u8> = vec![b'a' + k as u8; msg_len];
+                if !v.is_empty() {
+                    v[0] = b'0' + k as u8;
+                }
+                v
+            })
+            .collect();
+        let slices: Vec<&[u8]> = owned.iter().map(|v: &Vec<u8>| v.as_slice()).collect();
+        signer.sign_batch_into(&slices, &mut tags);
+        assert_eq!(tags.len(), 4);
+        let items: Vec<(&[u8], &[u8])> = slices
+            .iter()
+            .zip(tags.iter())
+            .map(|(m, t): (&&[u8], &[u8; SHA256_DIGEST_LEN])| (*m, t.as_slice()))
+            .collect();
+        signer.verify_batch_into(&items, &mut verified);
+        assert_eq!(verified, vec![true, true, true, true]);
+        for (idx, m) in slices.iter().enumerate() {
+            assert_eq!(tags[idx], signer.sign(m));
+        }
+    }
+}

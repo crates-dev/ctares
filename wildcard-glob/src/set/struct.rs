@@ -58,6 +58,10 @@ pub(crate) struct DirPrefixSlot {
     pub(crate) head: u32,
     /// Tail index into `DirPrefixIndex::branches` for O(1) ascending-`pat_idx` append.
     pub(crate) tail: u32,
+    /// 64-bit folded bitmask (`byte & 63`) of allowed trailing bytes across branches in this slot.
+    pub(crate) last_mask: u64,
+    /// 64-bit folded bitmask (`byte & 63`) of allowed penultimate bytes across branches in this slot.
+    pub(crate) penult_mask: u64,
 }
 
 /// Reusable O(1) open-addressed static directory-prefix dispatch table (1-segment or 2-segment).
@@ -71,6 +75,10 @@ pub(crate) struct DirPrefixIndex {
     pub(crate) first_bits: [u64; 4],
     /// 256-bit prefilter of second bytes present among keys in `table`.
     pub(crate) second_bits: [u64; 4],
+    /// Union 64-bit folded bitmask (`byte & 63`) of allowed trailing bytes across all branches in `table`.
+    pub(crate) all_last_mask: u64,
+    /// Union 64-bit folded bitmask (`byte & 63`) of allowed penultimate bytes across all branches in `table`.
+    pub(crate) all_penult_mask: u64,
     /// Number of distinct directory-prefix keys stored in `table`.
     pub(crate) key_count: usize,
     /// Minimum byte length among keys in `table` (`usize::MAX` when empty).

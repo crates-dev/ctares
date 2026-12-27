@@ -89,14 +89,3 @@ pub(crate) const GEAR_TABLE: [u64; 256] = {
     }
     table
 };
-
-/// Pre-shifted Gear table (`GEAR_TABLE[b] << 1`) enabling algebraic 2-byte pair-sum unrolling.
-pub(crate) const GEAR_TABLE_SHIFT1: [u64; 256] = {
-    let mut table: [u64; 256] = [0u64; 256];
-    let mut idx: usize = 0;
-    while idx < 256 {
-        table[idx] = GEAR_TABLE[idx].wrapping_shl(1);
-        idx += 1;
-    }
-    table
-};
