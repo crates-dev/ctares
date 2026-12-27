@@ -638,7 +638,25 @@ impl Ulid {
         _mm256_or_si256(_mm256_or_si256(d0, d1), d2)
     }
 
-    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` directly on NEON vector pipes.
+    /// Packs 8 little-endian tagged 5-bit ULID bytes (`0x80 | val`) into a 40-bit big-endian integer using branchless SWAR.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Eight packed tagged 5-bit symbol bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - 40-bit big-endian concatenated symbol bits.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn pack_8_symbols_swar(x: u64) -> u64 {
+        let p: u64 = ((x & 0x001f_001f_001f_001f) << 5) | ((x >> 8) & 0x001f_001f_001f_001f);
+        let q: u64 = ((p & 0x0000_03ff_0000_03ff) << 10) | ((p >> 16) & 0x0000_03ff_0000_03ff);
+        ((q & 0x000f_ffff) << 20) | (q >> 32)
+    }
+
+    /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on 64-bit ALU pipes.
     ///
     /// # Arguments
     ///
@@ -653,30 +671,14 @@ impl Ulid {
     #[cfg_attr(debug_assertions, inline)]
     unsafe fn pack_ulid_neon_swar(d0: uint8x16_t, d1: uint8x16_t) -> (u64, u64) {
         unsafe {
-            let v1f: uint8x16_t = vdupq_n_u8(0x1f);
-            let v03ff: uint16x8_t = vdupq_n_u16(0x03ff);
-            let v0fffff: uint32x4_t = vdupq_n_u32(0x000f_ffff);
-            let v40bit: uint64x2_t = vdupq_n_u64(0x0000_00ff_ffff_ffff);
-            let m0: uint16x8_t = vreinterpretq_u16_u8(vandq_u8(d0, v1f));
-            let m1: uint16x8_t = vreinterpretq_u16_u8(vandq_u8(d1, v1f));
-            let p0: uint16x8_t = vandq_u16(vsliq_n_u16::<5>(vshrq_n_u16::<8>(m0), m0), v03ff);
-            let p1: uint16x8_t = vandq_u16(vsliq_n_u16::<5>(vshrq_n_u16::<8>(m1), m1), v03ff);
-            let q0_in: uint32x4_t = vreinterpretq_u32_u16(p0);
-            let q1_in: uint32x4_t = vreinterpretq_u32_u16(p1);
-            let q0: uint32x4_t =
-                vandq_u32(vsliq_n_u32::<10>(vshrq_n_u32::<16>(q0_in), q0_in), v0fffff);
-            let q1: uint32x4_t =
-                vandq_u32(vsliq_n_u32::<10>(vshrq_n_u32::<16>(q1_in), q1_in), v0fffff);
-            let w0_in: uint64x2_t = vreinterpretq_u64_u32(q0);
-            let w1_in: uint64x2_t = vreinterpretq_u64_u32(q1);
-            let w01: uint64x2_t =
-                vandq_u64(vsliq_n_u64::<20>(vshrq_n_u64::<32>(w0_in), w0_in), v40bit);
-            let w2_vec: uint64x2_t =
-                vandq_u64(vsliq_n_u64::<20>(vshrq_n_u64::<32>(w1_in), w1_in), v40bit);
-            let w0: u64 = vgetq_lane_u64::<0>(w01);
-            let w1: u64 = vgetq_lane_u64::<1>(w01);
-            let mid10: u64 = u64::from(vgetq_lane_u16::<3>(p1));
-            let w2: u64 = vgetq_lane_u64::<1>(w2_vec);
+            let x0: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(d0));
+            let x1: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d0));
+            let mid: u16 = vgetq_lane_u16::<3>(vreinterpretq_u16_u8(d1));
+            let x2: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(d1));
+            let w0: u64 = Self::pack_8_symbols_swar(x0);
+            let w1: u64 = Self::pack_8_symbols_swar(x1);
+            let mid10: u64 = (u64::from(mid & 0x1f) << 5) | u64::from((mid >> 8) & 0x1f);
+            let w2: u64 = Self::pack_8_symbols_swar(x2);
             ((w0 << 26) | (w1 >> 14), (w1 << 50) | (mid10 << 40) | w2)
         }
     }

@@ -645,16 +645,32 @@ impl RetrySchedule {
         let mut idx: usize = 0;
         match policy.jitter {
             JitterMode::Full => {
-                while idx < limit && attempt < 31 && base_ms < cap {
-                    let cur_base: u64 = base_ms;
-                    base_ms = advance_delay_ms(cur_base, mult, cap);
-                    attempt += 1;
-                    st = st.wrapping_add(JITTER_MIX_INC);
-                    let ms: u64 = rand_inclusive(splitmix_rand(st), cur_base);
-                    unsafe {
-                        dst.add(idx).write(Duration::from_millis(ms));
+                if mult == 20 && cap < u64::MAX {
+                    while idx < limit && attempt < 31 && base_ms < cap {
+                        let cur_base: u64 = base_ms;
+                        base_ms = cur_base.saturating_add(cur_base).min(cap);
+                        attempt += 1;
+                        st = st.wrapping_add(JITTER_MIX_INC);
+                        let ms: u64 = (u128::from(splitmix_rand(st))
+                            .wrapping_mul(u128::from(cur_base + 1))
+                            >> 64) as u64;
+                        unsafe {
+                            dst.add(idx).write(Duration::from_millis(ms));
+                        }
+                        idx += 1;
                     }
-                    idx += 1;
+                } else {
+                    while idx < limit && attempt < 31 && base_ms < cap {
+                        let cur_base: u64 = base_ms;
+                        base_ms = advance_delay_ms(cur_base, mult, cap);
+                        attempt += 1;
+                        st = st.wrapping_add(JITTER_MIX_INC);
+                        let ms: u64 = rand_inclusive(splitmix_rand(st), cur_base);
+                        unsafe {
+                            dst.add(idx).write(Duration::from_millis(ms));
+                        }
+                        idx += 1;
+                    }
                 }
                 if idx < limit {
                     let plateau: u64 = base_ms;

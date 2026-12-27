@@ -140,24 +140,29 @@ where
     let mut idx: usize = 0;
     loop {
         let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-            let mut cur: usize = idx;
+            let start_cur: usize = idx;
+            let mut guard: ResumeIndexGuard<'_> = ResumeIndexGuard {
+                out: &mut idx,
+                cur: start_cur,
+            };
+            let mut cur: usize = start_cur;
             while cur + 3 < len {
-                idx = cur + 1;
+                guard.cur = cur + 1;
                 let j0: F = unsafe { ptr::read(base.add(cur)) };
                 j0();
-                idx = cur + 2;
+                guard.cur = cur + 2;
                 let j1: F = unsafe { ptr::read(base.add(cur + 1)) };
                 j1();
-                idx = cur + 3;
+                guard.cur = cur + 3;
                 let j2: F = unsafe { ptr::read(base.add(cur + 2)) };
                 j2();
-                idx = cur + 4;
+                guard.cur = cur + 4;
                 let j3: F = unsafe { ptr::read(base.add(cur + 3)) };
                 j3();
                 cur += 4;
             }
             while cur < len {
-                idx = cur + 1;
+                guard.cur = cur + 1;
                 let job: F = unsafe { ptr::read(base.add(cur)) };
                 job();
                 cur += 1;

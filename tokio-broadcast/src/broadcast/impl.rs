@@ -215,14 +215,15 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
-            i0.owner_active.store(1, Ordering::SeqCst);
-            i1.owner_active.store(1, Ordering::SeqCst);
-            i2.owner_active.store(1, Ordering::SeqCst);
-            i3.owner_active.store(1, Ordering::SeqCst);
-            i0.lock_flags.load(Ordering::SeqCst)
-                | i1.lock_flags.load(Ordering::SeqCst)
-                | i2.lock_flags.load(Ordering::SeqCst)
-                | i3.lock_flags.load(Ordering::SeqCst)
+            i0.owner_active.store(1, Ordering::Relaxed);
+            i1.owner_active.store(1, Ordering::Relaxed);
+            i2.owner_active.store(1, Ordering::Relaxed);
+            i3.owner_active.store(1, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::Relaxed)
+                | i1.lock_flags.load(Ordering::Relaxed)
+                | i2.lock_flags.load(Ordering::Relaxed)
+                | i3.lock_flags.load(Ordering::Relaxed)
         }
     }
 
@@ -295,9 +296,10 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
-            i0.owner_active.store(1, Ordering::SeqCst);
-            i1.owner_active.store(1, Ordering::SeqCst);
-            i0.lock_flags.load(Ordering::SeqCst) | i1.lock_flags.load(Ordering::SeqCst)
+            i0.owner_active.store(1, Ordering::Relaxed);
+            i1.owner_active.store(1, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            i0.lock_flags.load(Ordering::Relaxed) | i1.lock_flags.load(Ordering::Relaxed)
         }
     }
 
@@ -779,10 +781,11 @@ impl<T: BroadcastTrait> Broadcast<T> {
         let i1: &BroadcastInner<T> = c1.get_inner();
         let i2: &BroadcastInner<T> = c2.get_inner();
         let i3: &BroadcastInner<T> = c3.get_inner();
-        let all_owned: bool = (i0.owner_tid.load(Ordering::Relaxed) == tid)
-            & (i1.owner_tid.load(Ordering::Relaxed) == tid)
-            & (i2.owner_tid.load(Ordering::Relaxed) == tid)
-            & (i3.owner_tid.load(Ordering::Relaxed) == tid);
+        let all_owned: bool = ((i0.owner_tid.load(Ordering::Relaxed) ^ tid)
+            | (i1.owner_tid.load(Ordering::Relaxed) ^ tid)
+            | (i2.owner_tid.load(Ordering::Relaxed) ^ tid)
+            | (i3.owner_tid.load(Ordering::Relaxed) ^ tid))
+            == 0;
         let all_rx: bool = (i0.rx_count.load(Ordering::Relaxed) != 0)
             & (i1.rx_count.load(Ordering::Relaxed) != 0)
             & (i2.rx_count.load(Ordering::Relaxed) != 0)
@@ -831,8 +834,9 @@ impl<T: BroadcastTrait> Broadcast<T> {
     ) -> usize {
         let i0: &BroadcastInner<T> = c0.get_inner();
         let i1: &BroadcastInner<T> = c1.get_inner();
-        let both_owned: bool = (i0.owner_tid.load(Ordering::Relaxed) == tid)
-            & (i1.owner_tid.load(Ordering::Relaxed) == tid);
+        let both_owned: bool = ((i0.owner_tid.load(Ordering::Relaxed) ^ tid)
+            | (i1.owner_tid.load(Ordering::Relaxed) ^ tid))
+            == 0;
         let both_rx: bool =
             (i0.rx_count.load(Ordering::Relaxed) != 0) & (i1.rx_count.load(Ordering::Relaxed) != 0);
         if both_owned & both_rx {

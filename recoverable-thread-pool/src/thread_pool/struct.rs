@@ -109,12 +109,20 @@ pub(crate) struct WorkerSlot {
     pub(crate) parker: UnsafeCell<Option<Thread>>,
 }
 
+/// Panic-safe drop guard keeping a loop resume cursor in a register until closure exit or unwind.
+pub(crate) struct ResumeIndexGuard<'a> {
+    /// Destination cursor updated once when the guarded closure returns or unwinds.
+    pub(crate) out: &'a mut usize,
+    /// Next element index to resume from if the current invocation unwinds.
+    pub(crate) cur: usize,
+}
+
 /// Cache-line-isolated external single-producer dispatch lane.
 #[repr(align(128))]
 pub(crate) struct SingleProducerLane {
-    /// Non-zero odd thread token of the unique external producer (`0` unclaimed, `2` disabled).
-    pub(crate) owner_tid: AtomicUsize,
-    /// Producer-exclusive monotonic task dispatch cursor avoiding TLS calls on `execute`.
+    /// Read-mostly odd thread token of the unique external producer (`0` unclaimed, `2` disabled).
+    pub(crate) owner_tid: CachePadded<AtomicUsize>,
+    /// Producer-exclusive monotonic task dispatch cursor isolated from `owner_tid` to avoid false sharing.
     pub(crate) cursor: UnsafeCell<usize>,
     /// Producer-exclusive home worker slot index matching `THREAD_DISPATCH` on claim.
     pub(crate) home: UnsafeCell<usize>,

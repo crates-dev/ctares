@@ -82,9 +82,16 @@ pub(crate) const FLAG_CONSEC_DIRTY: u32 = 1 << 5;
 /// Window activity bit indicating the owner recorded a success into a non-zero ILP lane (`1..8`).
 pub(crate) const FLAG_OWNER_SUCCESSES_MULTI_LANE: u32 = 1 << 6;
 
+/// Window activity bit indicating the owner recorded a failure into a non-zero ILP lane (`1..8`).
+pub(crate) const FLAG_OWNER_FAILURES_MULTI_LANE: u32 = 1 << 7;
+
 /// Combined mask indicating both owner successes and multi-lane owner ILP lanes are active.
 pub(crate) const FLAG_OWNER_SUCCESSES_ALL_LANES: u32 =
     FLAG_OWNER_SUCCESSES | FLAG_OWNER_SUCCESSES_MULTI_LANE;
+
+/// Combined mask indicating both owner failures and multi-lane owner ILP lanes are active.
+pub(crate) const FLAG_OWNER_FAILURES_ALL_LANES: u32 =
+    FLAG_OWNER_FAILURES | FLAG_OWNER_FAILURES_MULTI_LANE;
 
 /// Combined mask testing whether any success (owner or shared) has been recorded since last clear.
 pub(crate) const FLAG_ANY_SUCCESS: u32 = FLAG_OWNER_SUCCESSES | FLAG_SHARED_SUCCESSES;

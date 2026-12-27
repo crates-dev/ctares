@@ -203,20 +203,71 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
         let (mut a0, mut a1, mut a2, mut a3): (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) =
             init_xoshiro_bank_neon(lo_v, hi_v, one_v, &NEON_SEED_OFF_A, &NEON_SEED_SALT_A);
         let lo_m1: u64 = lo.wrapping_sub(1);
+        let lo_q32: u64 = lo << 32;
+        let cap_q32: u64 = cap << 32;
         let mut idx: usize = 0;
-        while idx + 3 < count {
-            let r: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
-            let r0: u64 = u64::from(vgetq_lane_u32::<0>(r));
-            let r1: u64 = u64::from(vgetq_lane_u32::<1>(r));
-            let r2: u64 = u64::from(vgetq_lane_u32::<2>(r));
-            let r3: u64 = u64::from(vgetq_lane_u32::<3>(r));
-            prev = (lo + ((r0 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+        if count >= 4 {
+            let mut r_cur: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
+            while idx + 7 < count {
+                let r_next: uint32x4_t = xoshiro128pp_step_neon(&mut a0, &mut a1, &mut a2, &mut a3);
+                let r0: u64 = u64::from(vgetq_lane_u32::<0>(r_cur));
+                let r1: u64 = u64::from(vgetq_lane_u32::<1>(r_cur));
+                let r2: u64 = u64::from(vgetq_lane_u32::<2>(r_cur));
+                let r3: u64 = u64::from(vgetq_lane_u32::<3>(r_cur));
+                let k0: u64 = r0 + (r0 << 1);
+                let k1: u64 = r1 + (r1 << 1);
+                let k2: u64 = r2 + (r2 << 1);
+                let k3: u64 = r3 + (r3 << 1);
+                let b0: u64 = lo_q32.wrapping_sub(r0.wrapping_mul(lo_m1));
+                let b1: u64 = lo_q32.wrapping_sub(r1.wrapping_mul(lo_m1));
+                let b2: u64 = lo_q32.wrapping_sub(r2.wrapping_mul(lo_m1));
+                let b3: u64 = lo_q32.wrapping_sub(r3.wrapping_mul(lo_m1));
+                let t0: u64 = k0.wrapping_mul(prev).wrapping_add(b0);
+                let v0: u64 = t0 >> 32;
+                prev = if t0 < cap_q32 { v0 } else { cap };
+                dst.add(idx).write(prev);
+                let t1: u64 = k1.wrapping_mul(prev).wrapping_add(b1);
+                let v1: u64 = t1 >> 32;
+                prev = if t1 < cap_q32 { v1 } else { cap };
+                dst.add(idx + 1).write(prev);
+                let t2: u64 = k2.wrapping_mul(prev).wrapping_add(b2);
+                let v2: u64 = t2 >> 32;
+                prev = if t2 < cap_q32 { v2 } else { cap };
+                dst.add(idx + 2).write(prev);
+                let t3: u64 = k3.wrapping_mul(prev).wrapping_add(b3);
+                let v3: u64 = t3 >> 32;
+                prev = if t3 < cap_q32 { v3 } else { cap };
+                dst.add(idx + 3).write(prev);
+                r_cur = r_next;
+                idx += 4;
+            }
+            let r0: u64 = u64::from(vgetq_lane_u32::<0>(r_cur));
+            let r1: u64 = u64::from(vgetq_lane_u32::<1>(r_cur));
+            let r2: u64 = u64::from(vgetq_lane_u32::<2>(r_cur));
+            let r3: u64 = u64::from(vgetq_lane_u32::<3>(r_cur));
+            let k0: u64 = r0 + (r0 << 1);
+            let k1: u64 = r1 + (r1 << 1);
+            let k2: u64 = r2 + (r2 << 1);
+            let k3: u64 = r3 + (r3 << 1);
+            let b0: u64 = lo_q32.wrapping_sub(r0.wrapping_mul(lo_m1));
+            let b1: u64 = lo_q32.wrapping_sub(r1.wrapping_mul(lo_m1));
+            let b2: u64 = lo_q32.wrapping_sub(r2.wrapping_mul(lo_m1));
+            let b3: u64 = lo_q32.wrapping_sub(r3.wrapping_mul(lo_m1));
+            let t0: u64 = k0.wrapping_mul(prev).wrapping_add(b0);
+            let v0: u64 = t0 >> 32;
+            prev = if t0 < cap_q32 { v0 } else { cap };
             dst.add(idx).write(prev);
-            prev = (lo + ((r1 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            let t1: u64 = k1.wrapping_mul(prev).wrapping_add(b1);
+            let v1: u64 = t1 >> 32;
+            prev = if t1 < cap_q32 { v1 } else { cap };
             dst.add(idx + 1).write(prev);
-            prev = (lo + ((r2 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            let t2: u64 = k2.wrapping_mul(prev).wrapping_add(b2);
+            let v2: u64 = t2 >> 32;
+            prev = if t2 < cap_q32 { v2 } else { cap };
             dst.add(idx + 2).write(prev);
-            prev = (lo + ((r3 * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            let t3: u64 = k3.wrapping_mul(prev).wrapping_add(b3);
+            let v3: u64 = t3 >> 32;
+            prev = if t3 < cap_q32 { v3 } else { cap };
             dst.add(idx + 3).write(prev);
             idx += 4;
         }
@@ -231,7 +282,11 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
             let mut k: usize = 0;
             while idx < count {
                 let rv: u64 = u64::from(*lanes.get_unchecked(k));
-                prev = (lo + ((rv * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+                let kv: u64 = rv + (rv << 1);
+                let bv: u64 = lo_q32.wrapping_sub(rv.wrapping_mul(lo_m1));
+                let tv: u64 = kv.wrapping_mul(prev).wrapping_add(bv);
+                let vv: u64 = tv >> 32;
+                prev = if tv < cap_q32 { vv } else { cap };
                 dst.add(idx).write(prev);
                 idx += 1;
                 k += 1;
@@ -427,6 +482,8 @@ pub(crate) unsafe fn fill_decorrelated_avx2_u32(
     s2 = _mm256_xor_si256(s2, warm_t);
     s3 = _mm256_or_si256(_mm256_slli_epi32::<11>(s3), _mm256_srli_epi32::<21>(s3));
     let lo_m1: u64 = lo.wrapping_sub(1);
+    let lo_q32: u64 = lo << 32;
+    let cap_q32: u64 = cap << 32;
     let mut buf: [u32; 8] = [0u32; 8];
     let mut idx: usize = 0;
     while idx < count {
@@ -448,7 +505,10 @@ pub(crate) unsafe fn fill_decorrelated_avx2_u32(
         let mut k: usize = 0;
         while k < take {
             let rv: u64 = u64::from(unsafe { *buf.get_unchecked(k) });
-            prev = (lo + ((rv * (prev * 3).wrapping_sub(lo_m1)) >> 32)).min(cap);
+            let kv: u64 = rv + (rv << 1);
+            let bv: u64 = lo_q32.wrapping_sub(rv.wrapping_mul(lo_m1));
+            let tv: u64 = kv.wrapping_mul(prev).wrapping_add(bv);
+            prev = if tv < cap_q32 { tv >> 32 } else { cap };
             unsafe {
                 dst.add(idx + k).write(prev);
             }

@@ -436,32 +436,58 @@ impl SnowflakeId {
         Ok(Self::from_u64(acc))
     }
 
-    /// Packs 16 validated NEON decimal digits (`0..=9`) into a 64-bit integer using 6 single-vector NEON ops.
+    /// Packs four validated 16-digit NEON decimal vectors (`0..=9`) simultaneously into two `uint64x2_t` pairs.
     ///
     /// # Arguments
     ///
-    /// - `uint8x16_t` - Validated 16-digit vector (`0..=9`).
-    /// - `uint8x16_t` - Alternating `[10, 1, ...]` byte weight vector.
-    /// - `uint16x8_t` - Alternating `[100, 1, ...]` `u16` weight vector.
-    /// - `uint32x4_t` - Alternating `[10_000, 1, ...]` `u32` weight vector.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Four validated 16-digit vectors (`0..=9`).
+    /// - `uint8x16_t` - Broadcast `10`.
+    /// - `uint8x16_t` - Broadcast `100`.
+    /// - `uint16x8_t` - Broadcast `10_000`.
+    /// - `uint32x4_t` - Broadcast `100_000_000`.
     ///
     /// # Returns
     ///
-    /// - `u64` - Parsed 16-digit unsigned integer (`0..10^16`).
+    /// - `(uint64x2_t, uint64x2_t)` - Parsed 16-digit unsigned integers `([lo_a, lo_b], [lo_c, lo_d])`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn pack_16_digits_neon(
-        digits: uint8x16_t,
-        m10: uint8x16_t,
-        m100: uint16x8_t,
-        m10000: uint32x4_t,
-    ) -> u64 {
+    unsafe fn pack_4x16_digits_neon(
+        digits: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+        v10: uint8x16_t,
+        v100: uint8x16_t,
+        v10000: uint16x8_t,
+        v10_8: uint32x4_t,
+    ) -> (uint64x2_t, uint64x2_t) {
+        let (da, db, dc, dd): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) = digits;
         unsafe {
-            let pairs: uint16x8_t = vpaddlq_u8(vmulq_u8(digits, m10));
-            let quads: uint32x4_t = vpaddlq_u16(vmulq_u16(pairs, m100));
-            let octs: uint64x2_t = vpaddlq_u32(vmulq_u32(quads, m10000));
-            vgetq_lane_u64::<0>(octs) * POW10_8 + vgetq_lane_u64::<1>(octs)
+            let p_ab: uint8x16_t = vmlaq_u8(vuzp2q_u8(da, db), vuzp1q_u8(da, db), v10);
+            let p_cd: uint8x16_t = vmlaq_u8(vuzp2q_u8(dc, dd), vuzp1q_u8(dc, dd), v10);
+            let pe: uint8x16_t = vuzp1q_u8(p_ab, p_cd);
+            let po: uint8x16_t = vuzp2q_u8(p_ab, p_cd);
+            let quad_ab: uint16x8_t = vmlal_u8(
+                vmovl_u8(vget_low_u8(po)),
+                vget_low_u8(pe),
+                vget_low_u8(v100),
+            );
+            let quad_cd: uint16x8_t = vmlal_high_u8(vmovl_high_u8(po), pe, v100);
+            let qe: uint16x8_t = vuzp1q_u16(quad_ab, quad_cd);
+            let qo: uint16x8_t = vuzp2q_u16(quad_ab, quad_cd);
+            let oct_ab: uint32x4_t = vmlal_u16(
+                vmovl_u16(vget_low_u16(qo)),
+                vget_low_u16(qe),
+                vget_low_u16(v10000),
+            );
+            let oct_cd: uint32x4_t = vmlal_high_u16(vmovl_high_u16(qo), qe, v10000);
+            let oe: uint32x4_t = vuzp1q_u32(oct_ab, oct_cd);
+            let oo: uint32x4_t = vuzp2q_u32(oct_ab, oct_cd);
+            let lo_ab: uint64x2_t = vmlal_u32(
+                vmovl_u32(vget_low_u32(oo)),
+                vget_low_u32(oe),
+                vget_low_u32(v10_8),
+            );
+            let lo_cd: uint64x2_t = vmlal_high_u32(vmovl_high_u32(oo), oe, v10_8);
+            (lo_ab, lo_cd)
         }
     }
 
@@ -1160,9 +1186,10 @@ impl SnowflakeId {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         unsafe {
             let v30: uint8x16_t = vdupq_n_u8(ASCII_ZERO_BYTE);
-            let m10: uint8x16_t = vld1q_u8(NEON_MUL_10_1.as_ptr());
-            let m100: uint16x8_t = vld1q_u16(NEON_MUL_100_1.as_ptr());
-            let m10000: uint32x4_t = vld1q_u32(NEON_MUL_10000_1.as_ptr());
+            let v10: uint8x16_t = vdupq_n_u8(10);
+            let v100: uint8x16_t = vdupq_n_u8(100);
+            let v10000: uint16x8_t = vdupq_n_u16(10_000);
+            let v10_8: uint32x4_t = vdupq_n_u32(POW10_8 as u32);
             while idx + 3 < len {
                 let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
                 let bb: &[u8] = inputs.get_unchecked(idx + 1).as_ref().as_bytes();
@@ -1199,14 +1226,16 @@ impl SnowflakeId {
                 if vmaxvq_u8(vmaxq_u8(vmaxq_u8(vmaxq_u8(da, db), vmaxq_u8(dc, dd)), dh)) > 9 {
                     break;
                 }
-                let lo_a: u64 = Self::pack_16_digits_neon(da, m10, m100, m10000);
-                let lo_b: u64 = Self::pack_16_digits_neon(db, m10, m100, m10000);
-                let lo_c: u64 = Self::pack_16_digits_neon(dc, m10, m100, m10000);
-                let lo_d: u64 = Self::pack_16_digits_neon(dd, m10, m100, m10000);
-                let va: u64 = Self::parse_prefix_0_to_3(ha, la) * POW10_16 + lo_a;
-                let vb: u64 = Self::parse_prefix_0_to_3(hb, lb) * POW10_16 + lo_b;
-                let vc: u64 = Self::parse_prefix_0_to_3(hc, lc) * POW10_16 + lo_c;
-                let vd: u64 = Self::parse_prefix_0_to_3(hd, ld) * POW10_16 + lo_d;
+                let (lo_ab, lo_cd): (uint64x2_t, uint64x2_t) =
+                    Self::pack_4x16_digits_neon((da, db, dc, dd), v10, v100, v10000, v10_8);
+                let va: u64 =
+                    Self::parse_prefix_0_to_3(ha, la) * POW10_16 + vgetq_lane_u64::<0>(lo_ab);
+                let vb: u64 =
+                    Self::parse_prefix_0_to_3(hb, lb) * POW10_16 + vgetq_lane_u64::<1>(lo_ab);
+                let vc: u64 =
+                    Self::parse_prefix_0_to_3(hc, lc) * POW10_16 + vgetq_lane_u64::<0>(lo_cd);
+                let vd: u64 =
+                    Self::parse_prefix_0_to_3(hd, ld) * POW10_16 + vgetq_lane_u64::<1>(lo_cd);
                 dst.add(idx).write(Self::from_u64(va));
                 dst.add(idx + 1).write(Self::from_u64(vb));
                 dst.add(idx + 2).write(Self::from_u64(vc));

@@ -44,8 +44,8 @@ pub(crate) struct SlidingWindow {
     pub(crate) successes: [CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES],
     /// Cache-line-isolated owner-exclusive consecutive failure counter isolated from read-mostly header flags.
     pub(crate) owner_consec: CachePadded<AtomicU64>,
-    /// Cache-line-isolated failure ring counters exclusively written by `owner_tid`.
-    pub(crate) owner_failures: CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>,
+    /// Cache-line-isolated 8-lane ILP failure ring counters exclusively written by `owner_tid`.
+    pub(crate) owner_failures: CachePadded<[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]>,
     /// Cache-line-isolated shared failure ring counters (`16` slots) for concurrent and batch writers.
     pub(crate) failures: CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>,
 }

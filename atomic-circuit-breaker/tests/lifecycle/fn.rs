@@ -534,4 +534,56 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     rate_cb.record_failure_at_ns(1_000);
     rate_cb.record_failure_at_ns(1_000);
     assert_eq!(rate_cb.state(), CircuitState::Open);
+    let instant_cb: CircuitBreaker = CircuitBreaker::with_clock(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(32))
+            .with_window_ns(1_000_000_000)
+            .with_cooldown_ns(1_000_000),
+        CircuitClock::from_instant(Instant::now()),
+    )
+    .unwrap();
+    instant_cb.record_success();
+    instant_cb.force_open();
+    instant_cb.record_success();
+    let live_clear_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(32))
+            .with_window_ns(1_000_000_000)
+            .with_cooldown_ns(1_000_000),
+    )
+    .unwrap();
+    live_clear_cb.record_success();
+    live_clear_cb.record_failure_at_ns(0);
+    live_clear_cb.record_success();
+    assert_eq!(
+        live_clear_cb.snapshot_at_ns(0).get_consecutive_failures(),
+        0
+    );
+    let multi_lane_cb: Arc<CircuitBreaker> = Arc::new(
+        CircuitBreaker::new(
+            CircuitBreakerConfig::new()
+                .with_consecutive_failure_threshold(Some(32))
+                .with_failure_threshold(Some(32))
+                .with_failure_rate_bps(None)
+                .with_window_ns(1_600)
+                .with_cooldown_ns(1_000),
+        )
+        .unwrap(),
+    );
+    multi_lane_cb.record_failure_at_ns(0);
+    multi_lane_cb.record_failure_at_ns(4);
+    multi_lane_cb.reset();
+    multi_lane_cb.record_failure_at_ns(0);
+    let shared_peer: Arc<CircuitBreaker> = Arc::clone(&multi_lane_cb);
+    thread::spawn(move || {
+        shared_peer.record_failure_at_ns(0);
+    })
+    .join()
+    .unwrap();
+    for _ in 0..5usize {
+        multi_lane_cb.record_failure_at_ns(0);
+    }
+    assert_eq!(multi_lane_cb.snapshot_at_ns(1_700).get_window_failures(), 0);
+    multi_lane_cb.record_failure_at_ns(1_700);
+    assert_eq!(multi_lane_cb.snapshot_at_ns(1_700).get_window_failures(), 1);
 }

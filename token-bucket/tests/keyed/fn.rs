@@ -1480,6 +1480,15 @@ fn test_keyed_padded_batch_prefetch_and_low_limit_contention_coverage() {
     for h in h2 {
         h.join().unwrap();
     }
+    let small_keys: Vec<String> = (0..48usize)
+        .map(|i: usize| format!("tiny-pad-{i:02}"))
+        .collect();
+    let small_refs: Vec<&str> = small_keys.iter().map(String::as_str).collect();
+    for &k in &small_refs {
+        let _: RateLimitDecision = small_lim.check_str_at_ns(k, 0);
+    }
+    small_lim.check_str_batch_at_ns_into(&small_refs, 50_000, &mut out);
+    assert_eq!(out.len(), 48);
     let large_shard_lim: KeyedRateLimiter<CollidingKey> = KeyedRateLimiter::new(
         RateLimitPolicy::Gcra(GcraConfig::from_emission_interval_ns(1, 1_000_000).unwrap()),
         4_096,

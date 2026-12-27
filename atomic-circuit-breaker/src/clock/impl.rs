@@ -123,7 +123,7 @@ impl CircuitClock {
     /// - `u64` - Current hardware virtual counter tick value.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn read_cntvct() -> u64 {
+    pub(crate) fn read_cntvct() -> u64 {
         let ticks: u64;
         unsafe {
             asm!(
@@ -339,7 +339,7 @@ impl CircuitClock {
     /// - `u64` - Origin hardware tick count.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn get_origin_ticks(&self) -> u64 {
+    pub(crate) fn get_origin_ticks(&self) -> u64 {
         self.origin_ticks
     }
 
@@ -350,7 +350,7 @@ impl CircuitClock {
     /// - `u64` - Q32 multiplier.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn get_scale_q32(&self) -> u64 {
+    pub(crate) fn get_scale_q32(&self) -> u64 {
         self.scale_q32
     }
 
