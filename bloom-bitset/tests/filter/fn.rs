@@ -1217,3 +1217,85 @@ fn test_round94_blocked_flat_batch_stride_and_var_neon_aes_coverage() {
     assert_eq!(bf_var.to_bytes(), bf_var_ref.to_bytes());
     assert_eq!(bf_var.insert_flat_batch(&var_data, &var_offs), 0);
 }
+
+#[test]
+fn test_round97_contains_flat_batch_neon_aes_and_large_parity() {
+    fn make_fixed(n: usize, stride: usize, seed: u8) -> (Vec<u8>, Vec<u32>, Vec<Vec<u8>>) {
+        let mut data: Vec<u8> = Vec::with_capacity(n * stride);
+        let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut items: Vec<Vec<u8>> = Vec::with_capacity(n);
+        offs.push(0);
+        for i in 0..n {
+            let item: Vec<u8> = (0..stride)
+                .map(|b: usize| seed.wrapping_add(((i * 13 + b * 7) & 0xFF) as u8))
+                .collect();
+            data.extend_from_slice(&item);
+            offs.push(data.len() as u32);
+            items.push(item);
+        }
+        (data, offs, items)
+    }
+    let mut out: Vec<bool> = Vec::new();
+    for k in [7u32, 8u32, 9u32] {
+        for stride in [4usize, 8usize, 16usize, 24usize, 28usize, 32usize, 40usize] {
+            let (data, offs, items): (Vec<u8>, Vec<u32>, Vec<Vec<u8>>) =
+                make_fixed(37, stride, (k as u8).wrapping_mul(17));
+            let mut bf: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, k);
+            let _: usize = bf.insert_flat_batch(&data, &offs[..19]);
+            bf.contains_flat_batch_into(&data, &offs, &mut out);
+            assert_eq!(out.len(), items.len());
+            for (idx, item) in items.iter().enumerate() {
+                assert_eq!(out[idx], bf.contains(item));
+            }
+            bf.contains_flat_batch_into(&data, &offs[..4], &mut out);
+            assert_eq!(out.len(), 3);
+            for (idx, item) in items[..3].iter().enumerate() {
+                assert_eq!(out[idx], bf.contains(item));
+            }
+        }
+    }
+    let mut bf_large: BlockedBloomFilter = BlockedBloomFilter::with_blocks(80_000, 7);
+    for stride in [8usize, 16usize, 24usize, 32usize] {
+        let (data, offs, items): (Vec<u8>, Vec<u32>, Vec<Vec<u8>>) =
+            make_fixed(37, stride, (stride as u8).wrapping_mul(3));
+        let _: usize = bf_large.insert_flat_batch(&data, &offs[..19]);
+        bf_large.contains_flat_batch_into(&data, &offs, &mut out);
+        assert_eq!(out.len(), items.len());
+        for (idx, item) in items.iter().enumerate() {
+            assert_eq!(out[idx], bf_large.contains(item));
+        }
+    }
+    let mut var_data: Vec<u8> = Vec::new();
+    let mut var_offs: Vec<u32> = vec![0];
+    let mut var_items: Vec<Vec<u8>> = Vec::new();
+    for i in 0..37usize {
+        let len: usize = 5 + (i % 31);
+        let item: Vec<u8> = (0..len)
+            .map(|b: usize| ((i * 19 + b * 3) & 0xFF) as u8)
+            .collect();
+        var_data.extend_from_slice(&item);
+        var_offs.push(var_data.len() as u32);
+        var_items.push(item);
+    }
+    let mut bf_var: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let _: usize = bf_var.insert_flat_batch(&var_data, &var_offs[..19]);
+    bf_var.contains_flat_batch_into(&var_data, &var_offs, &mut out);
+    assert_eq!(out.len(), var_items.len());
+    for (idx, item) in var_items.iter().enumerate() {
+        assert_eq!(out[idx], bf_var.contains(item));
+    }
+    let (d16, o16, _): (Vec<u8>, Vec<u32>, Vec<Vec<u8>>) = make_fixed(37, 16, 99);
+    let owned: Vec<Vec<u8>> = (0..37usize)
+        .map(|i: usize| d16[o16[i] as usize..o16[i + 1] as usize].to_vec())
+        .collect();
+    let mut bf_half: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let mut bf_half_ref: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let refs: Vec<&[u8]> = owned.iter().map(|v: &Vec<u8>| v.as_slice()).collect();
+    let added: usize = bf_half.insert_batch(&refs);
+    let mut ref_added: usize = 0;
+    for s in &refs {
+        ref_added += usize::from(bf_half_ref.insert(s));
+    }
+    assert_eq!(added, ref_added);
+    assert_eq!(bf_half.to_bytes(), bf_half_ref.to_bytes());
+}

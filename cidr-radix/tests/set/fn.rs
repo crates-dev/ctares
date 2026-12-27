@@ -3344,3 +3344,227 @@ fn test_round94_overlaps_cidr_v6_fast_table_and_buckets_coverage() {
     assert!(tiny_v6.overlaps_cidr(IpCidr::parse("2001:db8::/64").unwrap()));
     assert!(!tiny_v6.overlaps_cidr(IpCidr::parse("2500::/64").unwrap()));
 }
+
+#[test]
+fn test_round97_ipv6_flat_l48_direct_table_parity_and_edges() {
+    fn add_route(m: &mut IpCidrMap<u32>, rs: &mut Vec<(Ipv6Cidr, u32)>, s: &str, v: u32) {
+        let c: Ipv6Cidr = Ipv6Cidr::parse(s).unwrap();
+        let _: Option<u32> = m.insert(IpCidr::V6(c), v);
+        rs.push((c, v));
+    }
+    fn brute_lpm(rs: &[(Ipv6Cidr, u32)], addr: Ipv6Addr) -> Option<u32> {
+        let mut best: Option<(u8, u32)> = None;
+        for &(c, v) in rs {
+            if c.contains(addr) {
+                let p: u8 = c.get_prefix_len();
+                if best.is_none_or(|(bp, _): (u8, u32)| p >= bp) {
+                    best = Some((p, v));
+                }
+            }
+        }
+        best.map(|(_, v): (u8, u32)| v)
+    }
+    let mut map: IpCidrMap<u32> = IpCidrMap::new();
+    let mut routes: Vec<(Ipv6Cidr, u32)> = Vec::new();
+    add_route(&mut map, &mut routes, "2001:db8::/32", 1);
+    for nib in 0u16..10 {
+        let pfx: u8 = if nib < 3 {
+            40
+        } else if nib < 6 {
+            44
+        } else {
+            48
+        };
+        let s: String = format!("2001:db8:{:x}000::/{pfx}", nib);
+        add_route(&mut map, &mut routes, &s, 10 + u32::from(nib));
+    }
+    add_route(&mut map, &mut routes, "2001:db8:1234:8000::/52", 101);
+    add_route(&mut map, &mut routes, "2001:db8:2345:1000::/52", 102);
+    add_route(&mut map, &mut routes, "2001:db8:2345:2000::/52", 103);
+    add_route(&mut map, &mut routes, "2001:db8:2345:3000::/52", 104);
+    for sub in 0u16..6 {
+        let s: String = format!("2001:db8:3456:{:x}000::/52", sub);
+        add_route(&mut map, &mut routes, &s, 200 + u32::from(sub));
+    }
+    add_route(&mut map, &mut routes, "2001:db8:4567:0:1:2::/96", 301);
+    add_route(&mut map, &mut routes, "2001:db8:5678:1::/64", 302);
+    add_route(&mut map, &mut routes, "2001:db8:5678::/48", 303);
+    let mut queries: Vec<Ipv6Addr> = Vec::new();
+    for nib in 0u16..12 {
+        queries.push(format!("2001:db8:{:x}000::1", nib).parse().unwrap());
+        queries.push(format!("2001:db8:{:x}001::1", nib).parse().unwrap());
+    }
+    for addr_s in [
+        "2001:db8:1234:8000::1",
+        "2001:db8:1234:9000::1",
+        "2001:db8:2345:1000::1",
+        "2001:db8:2345:2000::1",
+        "2001:db8:2345:3000::1",
+        "2001:db8:2345:9000::1",
+        "2001:db8:3456:0::1",
+        "2001:db8:3456:5000::1",
+        "2001:db8:3456:f000::1",
+        "2001:db8:4567:0:1:2::5",
+        "2001:db8:4567:0:1:3::5",
+        "2001:db8:5678:1::9",
+        "2001:db8:5678:2::9",
+        "2001:db9::1",
+        "2002::1",
+        "fe80::1",
+    ] {
+        queries.push(addr_s.parse().unwrap());
+    }
+    while queries.len() < 72 {
+        let idx: usize = queries.len();
+        queries.push(
+            format!("2001:db8:{:04x}:{:04x}::1", (idx * 37) & 0xFFFF, idx)
+                .parse()
+                .unwrap(),
+        );
+    }
+    let mut batch_out: Vec<Option<&u32>> = Vec::new();
+    map.lookup_v6_batch_into(&queries, &mut batch_out);
+    assert_eq!(batch_out.len(), queries.len());
+    for (idx, &q) in queries.iter().enumerate() {
+        let exp: Option<u32> = brute_lpm(&routes, q);
+        assert_eq!(map.get_v6(q).copied(), exp);
+        assert_eq!(batch_out[idx].copied(), exp);
+    }
+    let mut inline_batch: Vec<Ipv6Addr> = Vec::with_capacity(44);
+    for i in 0..44usize {
+        let s: &str = if i & 1 == 0 {
+            "2001:db8:1234:8000::1"
+        } else {
+            "2001:db8:5678:1::9"
+        };
+        inline_batch.push(s.parse().unwrap());
+    }
+    map.lookup_v6_batch_into(&inline_batch, &mut batch_out);
+    for (idx, &q) in inline_batch.iter().enumerate() {
+        assert_eq!(batch_out[idx].copied(), brute_lpm(&routes, q));
+    }
+    let mut leaf_batch: Vec<Ipv6Addr> = Vec::with_capacity(44);
+    for i in 0..44usize {
+        let s: &str = match i % 4 {
+            0 => "2001:db8:2345:1000::1",
+            1 => "2001:db8:3456:2000::1",
+            2 => "2001:db8:1234:8000::1",
+            _ => "2001:db8:6000::1",
+        };
+        leaf_batch.push(s.parse().unwrap());
+    }
+    map.lookup_v6_batch_into(&leaf_batch, &mut batch_out);
+    for (idx, &q) in leaf_batch.iter().enumerate() {
+        assert_eq!(batch_out[idx].copied(), brute_lpm(&routes, q));
+    }
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:db8:1234:8000::/52").unwrap()),
+        Some(101)
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:db8:2345:1000::/52").unwrap()),
+        Some(102)
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:db8:5678:1::/64").unwrap()),
+        Some(302)
+    );
+    assert_eq!(
+        map.remove(IpCidr::parse("2001:db8:5678::/48").unwrap()),
+        Some(303)
+    );
+    for nib in 0u16..10 {
+        let pfx: u8 = if nib < 3 {
+            40
+        } else if nib < 6 {
+            44
+        } else {
+            48
+        };
+        let s: String = format!("2001:db8:{:x}000::/{pfx}", nib);
+        assert!(map.remove(IpCidr::parse(&s).unwrap()).is_some());
+    }
+    for nib in 0u16..6 {
+        let s: String = format!("2001:db8:{:x}000::/48", nib);
+        let _: Option<u32> = map.insert(IpCidr::parse(&s).unwrap(), 400 + u32::from(nib));
+    }
+    assert_eq!(map.get_v6("2001:db8:0::1".parse().unwrap()), Some(&400));
+    let mut flat32_map: IpCidrMap<u32> = IpCidrMap::new();
+    for b2 in 0u16..18 {
+        for b3_idx in 0u16..5 {
+            let b3: u16 = b3_idx * 0x10;
+            let s: String = format!("2001:{:02x}{:02x}::/32", b2, b3);
+            let _: Option<u32> = flat32_map.insert(
+                IpCidr::parse(&s).unwrap(),
+                1000 + u32::from(b2) * 8 + u32::from(b3_idx),
+            );
+        }
+    }
+    for nib in 0u16..6 {
+        let s: String = format!("2001:0000:{:x}000::/48", nib);
+        let _: Option<u32> = flat32_map.insert(IpCidr::parse(&s).unwrap(), 2000 + u32::from(nib));
+    }
+    let _: Option<u32> = flat32_map.insert(IpCidr::parse("2001:0000:6000::/48").unwrap(), 2006);
+    let _: Option<u32> =
+        flat32_map.insert(IpCidr::parse("2001:0000:0001:8000::/52").unwrap(), 2100);
+    let _: Option<u32> =
+        flat32_map.insert(IpCidr::parse("2001:0000:0002:1000::/52").unwrap(), 2101);
+    let _: Option<u32> =
+        flat32_map.insert(IpCidr::parse("2001:0000:0002:2000::/52").unwrap(), 2102);
+    let _: Option<u32> =
+        flat32_map.insert(IpCidr::parse("2001:0000:0002:3000::/52").unwrap(), 2103);
+    let mut flat32_q: Vec<Ipv6Addr> = Vec::with_capacity(48);
+    for i in 0..48usize {
+        let s: &str = match i % 5 {
+            0 => "2001:0000:0000::1",
+            1 => "2001:0000:0001:8000::1",
+            2 => "2001:0000:0002:2000::1",
+            3 => "2001:0000:9999::1",
+            _ => "2001:0100::1",
+        };
+        flat32_q.push(s.parse().unwrap());
+    }
+    let mut flat32_out: Vec<Option<&u32>> = Vec::new();
+    flat32_map.lookup_v6_batch_into(&flat32_q, &mut flat32_out);
+    for (idx, &q) in flat32_q.iter().enumerate() {
+        assert_eq!(flat32_out[idx], flat32_map.get_v6(q));
+    }
+    assert_eq!(
+        flat32_map.get_v6("2001:0000:0000::1".parse().unwrap()),
+        Some(&2000)
+    );
+    assert_eq!(
+        flat32_map.get_v6("2001:0000:0001:8000::1".parse().unwrap()),
+        Some(&2100)
+    );
+    assert_eq!(
+        flat32_map.get_v6("2001:0000:0002:2000::1".parse().unwrap()),
+        Some(&2102)
+    );
+    let mut l3_map: IpCidrMap<u32> = IpCidrMap::new();
+    let _: Option<u32> = l3_map.insert(IpCidr::parse("2002:1000::/32").unwrap(), 2);
+    for b3_idx in 0u16..5 {
+        let b3: u16 = b3_idx * 0x10;
+        let s: String = format!("2002:01{:02x}::/32", b3);
+        let _: Option<u32> = l3_map.insert(IpCidr::parse(&s).unwrap(), 10 + u32::from(b3_idx));
+    }
+    for nib in 0u16..6 {
+        let s: String = format!("2002:0100:{:x}000::/48", nib);
+        let _: Option<u32> = l3_map.insert(IpCidr::parse(&s).unwrap(), 50 + u32::from(nib));
+    }
+    let _: Option<u32> = l3_map.insert(IpCidr::parse("2002:0100:6000::/48").unwrap(), 56);
+    assert_eq!(
+        l3_map.get_v6("2002:0100:6000::1".parse().unwrap()),
+        Some(&56)
+    );
+    let mut clean_map: IpCidrMap<u32> = IpCidrMap::new();
+    for nib in 0u16..5 {
+        let s: String = format!("2003:db8:{:x}000::/48", nib);
+        let _: Option<u32> = clean_map.insert(IpCidr::parse(&s).unwrap(), u32::from(nib) + 1);
+    }
+    for nib in 0u16..5 {
+        let s: String = format!("2003:db8:{:x}000::/48", nib);
+        assert!(clean_map.remove(IpCidr::parse(&s).unwrap()).is_some());
+    }
+    assert!(clean_map.is_empty());
+}

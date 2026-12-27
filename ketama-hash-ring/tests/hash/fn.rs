@@ -1329,3 +1329,70 @@ fn test_round94_remove_node_simd_compact_and_packed32_coverage() {
     assert_eq!(big_ring.remove_node("big-r94-05"), Some(5));
     assert_eq!(big_ring.virtual_len(), 1100);
 }
+
+#[test]
+fn test_round97_flat_batch_wyhash_and_maglev_large_aes_parity() {
+    let nodes64: Vec<(String, usize, usize)> = (0..64usize)
+        .map(|i: usize| (format!("r97-node-{i:03}"), i, 1))
+        .collect();
+    let ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(160, nodes64);
+    let m_small_nodes: Vec<(String, usize)> = (0..64usize)
+        .map(|i: usize| (format!("r97-m-{i:03}"), i))
+        .collect();
+    let maglev_small: MaglevHash<usize> = MaglevHash::new(m_small_nodes);
+    let m_large_nodes: Vec<(String, usize)> = (0..260usize)
+        .map(|i: usize| (format!("r97-lg-{i:04}"), i))
+        .collect();
+    let maglev_large: MaglevHash<usize> = MaglevHash::with_table_size(m_large_nodes, 262_147);
+    let mut out: Vec<Option<&usize>> = Vec::new();
+    for stride in [4usize, 8usize, 16usize, 20usize, 24usize, 32usize, 40usize] {
+        for count in [3usize, 18usize, 70usize] {
+            let mut data: Vec<u8> = Vec::with_capacity(count * stride);
+            let mut offs: Vec<u32> = Vec::with_capacity(count + 1);
+            offs.push(0);
+            for i in 0..count {
+                for b in 0..stride {
+                    data.push(((i * 31 + b * 17 + stride) & 0xFF) as u8);
+                }
+                offs.push(data.len() as u32);
+            }
+            ring.get_nodes_flat_batch_into(&data, &offs, &mut out);
+            assert_eq!(out.len(), count);
+            for i in 0..count {
+                let k: &[u8] = &data[offs[i] as usize..offs[i + 1] as usize];
+                assert_eq!(out[i], ring.get(k));
+            }
+            maglev_small.get_nodes_flat_batch_into(&data, &offs, &mut out);
+            assert_eq!(out.len(), count);
+            for i in 0..count {
+                let k: &[u8] = &data[offs[i] as usize..offs[i + 1] as usize];
+                assert_eq!(out[i], maglev_small.get(k));
+            }
+            maglev_large.get_nodes_flat_batch_into(&data, &offs, &mut out);
+            assert_eq!(out.len(), count);
+            for i in 0..count {
+                let k: &[u8] = &data[offs[i] as usize..offs[i + 1] as usize];
+                assert_eq!(out[i], maglev_large.get(k));
+            }
+        }
+    }
+    let mut var_data: Vec<u8> = Vec::new();
+    let mut var_offs: Vec<u32> = vec![0];
+    for i in 0..42usize {
+        let len: usize = 6 + (i % 27);
+        for b in 0..len {
+            var_data.push(((i * 11 + b * 7) & 0xFF) as u8);
+        }
+        var_offs.push(var_data.len() as u32);
+    }
+    ring.get_nodes_flat_batch_into(&var_data, &var_offs, &mut out);
+    for i in 0..42usize {
+        let k: &[u8] = &var_data[var_offs[i] as usize..var_offs[i + 1] as usize];
+        assert_eq!(out[i], ring.get(k));
+    }
+    maglev_large.get_nodes_flat_batch_into(&var_data, &var_offs, &mut out);
+    for i in 0..42usize {
+        let k: &[u8] = &var_data[var_offs[i] as usize..var_offs[i + 1] as usize];
+        assert_eq!(out[i], maglev_large.get(k));
+    }
+}

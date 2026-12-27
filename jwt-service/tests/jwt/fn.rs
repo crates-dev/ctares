@@ -5067,3 +5067,125 @@ fn test_round94_get_from_token_plain_ascii_and_prefix_paths() {
         JwtValidationError::Expired
     );
 }
+
+#[test]
+fn test_round97_batch_reuse_w01_w012_and_custom_claims_prefix_coverage() {
+    for iss in [
+        "auth.example.com",
+        "service-issuer-medium-012345678",
+        "identity-platform.prod.internal.example.com",
+    ] {
+        let svc: JwtService = JwtService::from(JwtConfig::new(
+            "round97_batch_secret_key_0123456".to_string(),
+            3_600,
+            iss.to_string(),
+        ));
+        let mut out: Vec<JwtToken> = Vec::new();
+        let subs9: Vec<String> = (0..9usize).map(|i: usize| format!("u{i:03}")).collect();
+        svc.generate_tokens_batch_into(&subs9, &mut out).unwrap();
+        assert_eq!(out.len(), 9);
+        for (i, tok) in out.iter().enumerate() {
+            assert_eq!(
+                svc.validate_token(tok.get_token()).unwrap().get_sub(),
+                &subs9[i]
+            );
+        }
+        let subs_long9: Vec<String> = (0..9usize)
+            .map(|i: usize| format!("long_subject_payload_over_36_bytes_0123456789_{i:02}"))
+            .collect();
+        svc.generate_tokens_batch_into(&subs_long9, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 9);
+        for (i, tok) in out.iter().enumerate() {
+            assert_eq!(
+                svc.validate_token(tok.get_token()).unwrap().get_sub(),
+                &subs_long9[i]
+            );
+        }
+        let subs_esc5: [&str; 5] = ["u\"0", "u1", "u2", "u3", "tail_sub"];
+        svc.generate_tokens_batch_into(&subs_esc5, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 5);
+        for (i, tok) in out.iter().enumerate() {
+            assert_eq!(
+                svc.validate_token(tok.get_token()).unwrap().get_sub(),
+                subs_esc5[i]
+            );
+        }
+        let mut fresh_out: Vec<JwtToken> = Vec::new();
+        svc.generate_tokens_batch_into(&subs_esc5, &mut fresh_out)
+            .unwrap();
+        assert_eq!(fresh_out.len(), 5);
+        let empty_obj: HashMap<String, Value> = HashMap::new();
+        let t_empty1: JwtToken = svc
+            .generate_token_with_claims("sub_e1", empty_obj.clone())
+            .unwrap();
+        let t_empty2: JwtToken = svc.generate_token_with_claims("sub_e2", empty_obj).unwrap();
+        assert_eq!(
+            svc.validate_token_with_claims::<HashMap<String, Value>, _>(t_empty1.get_token())
+                .unwrap()
+                .get_sub(),
+            "sub_e1"
+        );
+        assert_eq!(
+            svc.validate_token_with_claims::<HashMap<String, Value>, _>(t_empty2.get_token())
+                .unwrap()
+                .get_sub(),
+            "sub_e2"
+        );
+        let t_custom: JwtToken = svc
+            .generate_token_with_claims("sub_c1", TestCustomClaims::default())
+            .unwrap();
+        assert_eq!(
+            svc.validate_token_with_claims::<TestCustomClaims, _>(t_custom.get_token())
+                .unwrap()
+                .get_sub(),
+            "sub_c1"
+        );
+        assert!(
+            svc.generate_token_with_claims("sub_non_obj", 42u32)
+                .is_err()
+        );
+    }
+    let long_iss: String = "i".repeat(72);
+    let svc_long: JwtService = JwtService::from(JwtConfig::new(
+        "round97_batch_secret_key_0123456".to_string(),
+        3_600,
+        long_iss,
+    ));
+    let t_long_empty: JwtToken = svc_long
+        .generate_token_with_claims("sub_le", HashMap::<String, Value>::new())
+        .unwrap();
+    assert_eq!(
+        svc_long
+            .validate_token_with_claims::<HashMap<String, Value>, _>(t_long_empty.get_token())
+            .unwrap()
+            .get_sub(),
+        "sub_le"
+    );
+    let t_long_custom: JwtToken = svc_long
+        .generate_token_with_claims("sub_lc", TestCustomClaims::default())
+        .unwrap();
+    assert_eq!(
+        svc_long
+            .validate_token_with_claims::<TestCustomClaims, _>(t_long_custom.get_token())
+            .unwrap()
+            .get_sub(),
+        "sub_lc"
+    );
+    let svc_esc: JwtService = JwtService::from(JwtConfig::new(
+        "round97_batch_secret_key_0123456".to_string(),
+        3_600,
+        "iss\"escaped".to_string(),
+    ));
+    let t_esc: JwtToken = svc_esc
+        .generate_token_with_claims("sub_esc", TestCustomClaims::default())
+        .unwrap();
+    assert_eq!(
+        svc_esc
+            .validate_token_with_claims::<TestCustomClaims, _>(t_esc.get_token())
+            .unwrap()
+            .get_sub(),
+        "sub_esc"
+    );
+}

@@ -84,6 +84,7 @@ impl Hippocampus {
             next_id: 0,
             max_timestamp: 0,
             episodes: BTreeMap::new(),
+            episode_meta: Vec::new(),
             young_heap: BinaryHeap::new(),
             aged_heap: BinaryHeap::new(),
             age_queue: BinaryHeap::new(),
@@ -114,6 +115,7 @@ impl Hippocampus {
         let width: u16 = sdr_config.get_width();
         let next_id: u32 = state.get_next_id();
         let mut episodes: BTreeMap<u32, Episode> = BTreeMap::new();
+        let mut episode_meta: Vec<u32> = Vec::new();
         let mut index: InvertedBitIndex = InvertedBitIndex::with_width(width);
         let mut max_timestamp: u64 = 0;
         for episode in raw_episodes {
@@ -145,6 +147,12 @@ impl Hippocampus {
             }
             max_timestamp = max_timestamp.max(episode.get_timestamp());
             index.insert(id, episode.get_pattern());
+            Self::set_episode_meta_entry(
+                &mut episode_meta,
+                id,
+                episode.get_pattern().len(),
+                episode.get_context().is_some(),
+            );
             let _: Option<Episode> = episodes.insert(id, episode);
         }
         Self::validate_links(&episodes)?;
@@ -154,6 +162,7 @@ impl Hippocampus {
             next_id,
             max_timestamp,
             episodes,
+            episode_meta,
             index,
             young_heap: BinaryHeap::new(),
             aged_heap: BinaryHeap::new(),
@@ -264,6 +273,8 @@ impl Hippocampus {
             self.attach_chain_link(prev_id, id);
         }
         self.get_mut_index().insert(id, &pattern);
+        let pat_len: usize = pattern.len();
+        let has_ctx: bool = context.is_some();
         let mut episode: Episode = Episode::default();
         episode
             .set_id(id)
@@ -273,6 +284,7 @@ impl Hippocampus {
             .set_payload(payload)
             .set_prev_episode(prev_episode)
             .set_salience_bps(salience_bps);
+        Self::set_episode_meta_entry(self.get_mut_episode_meta(), id, pat_len, has_ctx);
         let _: Option<Episode> = self.get_mut_episodes().insert(id, episode);
         self.push_evict_entry(id, true);
         Ok((
@@ -453,6 +465,41 @@ impl Hippocampus {
         min_overlap
     }
 
+    /// Records packed pattern-length and context-presence metadata for live episode `id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u32>` - Dense metadata vector indexed by episode identifier.
+    /// - `u32` - Episode identifier.
+    /// - `usize` - Active-bit count of the episode pattern.
+    /// - `bool` - Whether the episode stores a context SDR.
+    fn set_episode_meta_entry(meta: &mut Vec<u32>, id: u32, pat_len: usize, has_ctx: bool) {
+        let idx: usize = id as usize;
+        if idx >= EPISODE_META_MAX_ID {
+            return;
+        }
+        if idx >= meta.len() {
+            meta.resize(idx + 1, 0);
+        }
+        let packed: u32 = EPISODE_LIVE_FLAG
+            | ((pat_len as u32) & EPISODE_PAT_LEN_MASK)
+            | if has_ctx { EPISODE_HAS_CTX_FLAG } else { 0 };
+        meta[idx] = packed;
+    }
+
+    /// Clears packed metadata for removed episode `id` if present in `episode_meta`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u32]` - Dense metadata slice indexed by episode identifier.
+    /// - `u32` - Removed episode identifier.
+    fn clear_episode_meta_entry(meta: &mut [u32], id: u32) {
+        let idx: usize = id as usize;
+        if idx < meta.len() {
+            meta[idx] = 0;
+        }
+    }
+
     /// Scores and ranks raw inverted-index overlap hits for a single recall cue into top-`k` [`EpisodeMatch`] items.
     ///
     /// # Arguments
@@ -479,12 +526,25 @@ impl Hippocampus {
         let cue_weight: u32 = u32::from(self.get_config().get_cue_weight_bps());
         let ctx_weight: u32 = u32::from(self.get_config().get_context_weight_bps());
         let episodes: &BTreeMap<u32, Episode> = self.get_episodes();
+        let meta: &[u32] = self.get_episode_meta().as_slice();
         let mut matches: Vec<EpisodeMatch> = Vec::with_capacity(overlaps.len());
         for hit in overlaps {
             if hit.get_overlap() < min_overlap {
                 continue;
             }
-            let ep: &Episode = &episodes[&hit.get_id()];
+            let id: u32 = hit.get_id();
+            let packed: u32 = meta.get(id as usize).copied().unwrap_or(0);
+            if packed != 0 && (context.is_none() || (packed & EPISODE_HAS_CTX_FLAG) == 0) {
+                let pat_len: usize = (packed & EPISODE_PAT_LEN_MASK) as usize;
+                let denom: u64 = cue_len.max(pat_len) as u64;
+                let cue_bps: u16 =
+                    ((u64::from(hit.get_overlap()) * u64::from(BPS_SCALE)) / denom) as u16;
+                if cue_bps >= min_score_bps {
+                    matches.push(EpisodeMatch::new(id, cue_bps, cue_bps, 0));
+                }
+                continue;
+            }
+            let ep: &Episode = &episodes[&id];
             let denom: u64 = cue_len.max(ep.get_pattern().len()) as u64;
             let cue_bps: u16 =
                 ((u64::from(hit.get_overlap()) * u64::from(BPS_SCALE)) / denom) as u16;
@@ -499,7 +559,7 @@ impl Hippocampus {
                 _ => (cue_bps, 0),
             };
             if score_bps >= min_score_bps {
-                matches.push(EpisodeMatch::new(ep.get_id(), score_bps, cue_bps, ctx_bps));
+                matches.push(EpisodeMatch::new(id, score_bps, cue_bps, ctx_bps));
             }
         }
         if matches.len() > top_k {
@@ -811,6 +871,9 @@ impl Hippocampus {
             for (prev, next) in neighbors {
                 self.unlink_neighbors(prev, next);
             }
+            for &id in &id_set {
+                Self::clear_episode_meta_entry(self.get_mut_episode_meta(), id);
+            }
             self.get_mut_index().remove_batch(&id_set);
             self.maybe_compact_evict_heaps();
         } else {
@@ -1107,13 +1170,25 @@ impl Hippocampus {
         let needed_ov: usize = ((u64::from(best_sim) * pattern_denom) / bps) as usize + 1;
         if needed_ov <= cap_ov {
             let tier: Vec<BitOverlap> = self.get_index().query_overlaps_min(pattern, cap_ov as u32);
-            Self::update_best_sim(&tier, episodes, pattern_len, &mut best_sim);
+            Self::update_best_sim(
+                &tier,
+                episodes,
+                self.get_episode_meta().as_slice(),
+                pattern_len,
+                &mut best_sim,
+            );
             let next_needed: usize = ((u64::from(best_sim) * pattern_denom) / bps) as usize + 1;
             if next_needed < cap_ov {
                 let lower: Vec<BitOverlap> = self
                     .get_index()
                     .query_overlaps_min(pattern, next_needed as u32);
-                Self::update_best_sim(&lower, episodes, pattern_len, &mut best_sim);
+                Self::update_best_sim(
+                    &lower,
+                    episodes,
+                    self.get_episode_meta().as_slice(),
+                    pattern_len,
+                    &mut best_sim,
+                );
             }
         }
         (
@@ -1128,11 +1203,13 @@ impl Hippocampus {
     ///
     /// - `&[BitOverlap]` - Overlap hits sorted by descending shared bit count.
     /// - `&BTreeMap<u32, Episode>` - Live episode storage keyed by episode identifier.
+    /// - `&[u32]` - Compact dense episode metadata table indexed by episode identifier.
     /// - `usize` - Active bit count of the non-empty query pattern.
     /// - `&mut u16` - Running maximum exact similarity in basis points.
     fn update_best_sim(
         hits: &[BitOverlap],
         episodes: &BTreeMap<u32, Episode>,
+        episode_meta: &[u32],
         pattern_len: usize,
         best_sim: &mut u16,
     ) {
@@ -1144,7 +1221,13 @@ impl Hippocampus {
             if upper <= *best_sim {
                 break;
             }
-            let ep_len: usize = episodes[&hit.get_id()].get_pattern().len();
+            let id: u32 = hit.get_id();
+            let packed: u32 = episode_meta.get(id as usize).copied().unwrap_or(0);
+            let ep_len: usize = if packed != 0 {
+                (packed & EPISODE_PAT_LEN_MASK) as usize
+            } else {
+                episodes[&id].get_pattern().len()
+            };
             let sim: u16 = ((shared * bps) / (pattern_len.max(ep_len) as u64)) as u16;
             if sim > *best_sim {
                 *best_sim = sim;
@@ -1474,6 +1557,7 @@ impl Hippocampus {
         let Some(ep) = self.get_mut_episodes().remove(&id) else {
             return false;
         };
+        Self::clear_episode_meta_entry(self.get_mut_episode_meta(), id);
         self.get_mut_index().remove(id, ep.get_pattern());
         self.unlink_neighbors(ep.try_get_prev_episode(), ep.try_get_next_episode());
         self.maybe_compact_evict_heaps();

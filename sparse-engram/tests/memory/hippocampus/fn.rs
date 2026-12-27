@@ -1370,3 +1370,54 @@ fn hippocampus_draft_context_and_stale_lazy_heap_edges() {
     ));
     assert_eq!(ovf_hip, before);
 }
+
+#[test]
+fn hippocampus_episode_meta_high_id_fallback_and_recall_parity() {
+    let sdr_cfg: SdrConfig = SdrConfig::new(64, 8, 8);
+    let mut h_cfg: HippocampusConfig = HippocampusConfig::default();
+    h_cfg.set_reconsolidate_similarity_bps(9_500);
+    let p_hi: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 40, 48, 56]).unwrap();
+    let p_lo: Sdr = Sdr::from_bits(64, vec![1, 9, 17, 25, 33, 41, 49, 57]).unwrap();
+    let ctx: Sdr = Sdr::from_bits(64, vec![2, 10, 18, 26, 34, 42, 50, 58]).unwrap();
+    let mut ep_hi: Episode = Episode::default();
+    ep_hi
+        .set_id(300_000)
+        .set_timestamp(10)
+        .set_pattern(p_hi.clone())
+        .set_payload(EpisodePayload::Symbol(7));
+    let mut ep_lo: Episode = Episode::default();
+    ep_lo
+        .set_id(1)
+        .set_timestamp(11)
+        .set_pattern(p_lo.clone())
+        .set_context(Some(ctx.clone()))
+        .set_payload(EpisodePayload::Symbol(8));
+    let mut hip: Hippocampus = Hippocampus::from_state(
+        sdr_cfg,
+        h_cfg,
+        HippocampusState::new(300_001, vec![ep_lo, ep_hi]),
+    )
+    .unwrap();
+    let hits_no_ctx: Vec<EpisodeMatch> = hip.recall(&p_hi, None, 4, 5_000);
+    assert_eq!(hits_no_ctx.len(), 1);
+    assert_eq!(hits_no_ctx[0].get_episode_id(), 300_000);
+    let hits_with_ctx: Vec<EpisodeMatch> = hip.recall(&p_lo, Some(&ctx), 4, 5_000);
+    assert_eq!(hits_with_ctx.len(), 1);
+    assert_eq!(hits_with_ctx[0].get_episode_id(), 1);
+    let p_near: Sdr = Sdr::from_bits(64, vec![0, 8, 16, 24, 32, 40, 48, 57]).unwrap();
+    let rec: RecordOutcome = hip
+        .record(EpisodeDraft::new(
+            20,
+            p_near,
+            None,
+            EpisodePayload::Symbol(9),
+            None,
+            5_000,
+        ))
+        .unwrap();
+    assert!(!rec.get_reconsolidated());
+    assert_eq!(rec.get_episode_id(), 300_001);
+    assert!(hip.remove(300_000));
+    assert!(hip.remove(300_001));
+    assert_eq!(hip.stats().get_episode_count(), 1);
+}

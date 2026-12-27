@@ -3353,3 +3353,90 @@ async fn test_round94_jsonc_fast_path_and_string_simd_coverage() {
     assert_eq!(check_ok.get_files_formatted(), 0);
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[test]
+fn test_round97_toml_multiline_array_fast_path_parity_and_edges() {
+    let mut tidy_opts: tidy::Options = tidy::Options::default();
+    let shared: Shared = Shared {
+        width: Some(80),
+        indent: Some(2),
+        tabs: Some(false),
+        eol: Some(Eol::Lf),
+        whitespace: Some(Whitespace::Auto),
+        single_quote: Some(true),
+        trailing_comma: Some(true),
+        bracket_spacing: Some(true),
+        bracket_same_line: Some(false),
+        single_attribute_per_line: Some(false),
+        format_embedded: Some(true),
+        ..Shared::default()
+    };
+    tidy_opts.share(&shared);
+    tidy_opts.toml.column_width = 80;
+    tidy_opts.toml.tab_width = 4;
+    tidy_opts.toml.tabs = false;
+    tidy_opts.toml.eol = Eol::Lf;
+    tidy_opts.toml.align_entries = false;
+    tidy_opts.toml.align_comments = true;
+    tidy_opts.toml.align_single_comments = true;
+    tidy_opts.toml.array_trailing_comma = true;
+    tidy_opts.toml.array_auto_expand = true;
+    tidy_opts.toml.array_auto_collapse = true;
+    tidy_opts.toml.inline_table_expand = true;
+    tidy_opts.toml.compact_arrays = true;
+    tidy_opts.toml.compact_inline_tables = false;
+    tidy_opts.toml.compact_entries = false;
+    tidy_opts.toml.indent_tables = false;
+    tidy_opts.toml.indent_entries = false;
+    tidy_opts.toml.trailing_newline = true;
+    tidy_opts.toml.reorder_keys = false;
+    tidy_opts.toml.reorder_arrays = false;
+    tidy_opts.toml.reorder_inline_tables = false;
+    tidy_opts.toml.allowed_blank_lines = 2;
+    let mut overflow_canon: String = String::from("[workspace]\nmembers = [\n");
+    let mut overflow_dirty: String = String::from("[workspace]\nmembers=[\n");
+    for i in 0..68usize {
+        overflow_canon.push_str(&format!("    \"member-crate-{i:03}\",\n"));
+        if i + 1 == 68 {
+            overflow_dirty.push_str(&format!("  \"member-crate-{i:03}\"\n"));
+        } else {
+            overflow_dirty.push_str(&format!("  \"member-crate-{i:03}\" ,\n"));
+        }
+    }
+    overflow_canon.push_str("]\n");
+    overflow_dirty.push_str("]\n");
+    let long_single_item: String = format!("items = [\n    \"{}\",\n]\n", "a".repeat(78));
+    let cases: Vec<&str> = vec![
+        "[workspace]\nmembers = [\n    \"alpha-service-one\",\n    \"bravo-service-two\",\n    \"charlie-service-three\",\n    \"delta-service-four\",\n]\n",
+        "members=[\n  \"alpha-service-one\",\n  \"bravo-service-two\",\n  \"charlie-service-three\",\n  \"delta-service-four\"\n]\n",
+        "[workspace]\nmembers = [\n  \"alpha-service-one\" ,\n    \"bravo-service-two\", \n  \"charlie-service-three\",\n  \"delta-service-four\",\n]",
+        "a=1\nmembers = [\n  \"alpha-service-one\",\n  \"bravo-service-two\",\n  \"charlie-service-three\",\n  \"delta-service-four\",\n]\n",
+        "short = [\n    \"x\",\n    \"y\",\n]\n",
+        "[pkg]\nshort = [\n    \"x\",\n    \"y\",\n]\n",
+        "a=1\nshort = [\n    \"x\",\n    \"y\",\n]\n",
+        overflow_canon.as_str(),
+        overflow_dirty.as_str(),
+        long_single_item.as_str(),
+        "empty = [\n]\n",
+        "blank = [\n    \"a\",\n\n    \"b\",\n]\n",
+        "no_comma = [\n    \"a\"\n    \"b\",\n]\n",
+        "bad_prim = [\n    invalid_ident,\n]\n",
+        "two_on_line = [\n    \"a\", \"b\",\n]\n",
+        "unclosed = [\n    \"a\",\n",
+        "unclosed_no_lf = [\n    \"a\",",
+        "key = [  \n    \"alpha-service-one\",\n    \"bravo-service-two\",\n    \"charlie-service-three\",\n    \"delta-service-four\",\n]\n",
+        "key  =[\n    \"alpha-service-one\",\n    \"bravo-service-two\",\n    \"charlie-service-three\",\n    \"delta-service-four\",\n]\n",
+        "key=  [\n    \"alpha-service-one\",\n    \"bravo-service-two\",\n    \"charlie-service-three\",\n    \"delta-service-four\",\n]\n",
+        "members = [\n    \"alpha-service-one\",\n    \"bravo-service-two\",\n    \"charlie-service-three\",\n    \"delta-service-four\",\n  ]\n",
+        "members = [\n    \"alpha-service-one\",\n    \"bravo-service-two\",\n    \"charlie-service-three\",\n    \"delta-service-four\",\n]  \n",
+        "nums = [\n    1,\n    2\n]\n",
+        "bad_trail = [\n    \"a\"x\n]\n",
+    ];
+    for case in cases {
+        let actual: String = TomlFormatter::format_toml(case);
+        let expected: String = tidy::toml::format(case, &tidy_opts.toml)
+            .unwrap_or_else(|_: tidy::Error| case.to_owned());
+        assert_eq!(actual, expected, "TOML parity mismatch for: {case:?}");
+        assert_eq!(TomlFormatter::format_toml(&actual), actual);
+    }
+}

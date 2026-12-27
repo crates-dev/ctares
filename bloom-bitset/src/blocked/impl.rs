@@ -1012,6 +1012,7 @@ impl BlockedBloomFilter {
         let mut added: usize = 0;
         let mut i: usize = 0;
         unsafe {
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
             while i + 4 <= main_end {
                 let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
                 let (idx0, h2_0): (usize, u64) = ring[s0];
@@ -1042,9 +1043,8 @@ impl BlockedBloomFilter {
                 Self::prefetch_write(base_u8.add(nidx1).cast::<u64>());
                 Self::prefetch_write(base_u8.add(nidx2).cast::<u64>());
                 Self::prefetch_write(base_u8.add(nidx3).cast::<u64>());
-                for (idx, h2) in [(idx0, h2_0), (idx1, h2_1), (idx2, h2_2), (idx3, h2_3)] {
-                    added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
-                }
+                added += Self::insert_2_sub64_neon(base_u8, idx0, idx1, h2_0, h2_1, &consts);
+                added += Self::insert_2_sub64_neon(base_u8, idx2, idx3, h2_2, h2_3, &consts);
                 i += 4;
             }
             while i < main_end {
@@ -3448,6 +3448,302 @@ impl BlockedBloomFilter {
         added
     }
 
+    /// Probes four fixed-lane 8-byte sub-windows using paired NEON `vqtbl1q_u8` masks and packs four booleans into a little-endian `u32`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `[usize; 4]` - Four byte offsets into `base_u8`.
+    /// - `[u64; 4]` - Four secondary 64-bit hash words.
+    /// - `&[uint8x16_t; 3]` - Preloaded NEON constants from [`Self::sub64_neon_consts`].
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Four little-endian boolean bytes (`0` or `1`) ready for a single unaligned `u32` store.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn probe_4_sub64_neon(
+        base_u8: *const u8,
+        idxs: [usize; 4],
+        h2s: [u64; 4],
+        consts: &[uint8x16_t; 3],
+    ) -> u32 {
+        unsafe {
+            let h2_01: uint64x2_t = vsetq_lane_u64(h2s[1], vdupq_n_u64(h2s[0]), 1);
+            let h2_23: uint64x2_t = vsetq_lane_u64(h2s[3], vdupq_n_u64(h2s[2]), 1);
+            let nib01: uint8x16_t = vandq_u8(vreinterpretq_u8_u64(h2_01), consts[1]);
+            let nib23: uint8x16_t = vandq_u8(vreinterpretq_u8_u64(h2_23), consts[1]);
+            let masks01: uint64x2_t =
+                vreinterpretq_u64_u8(vbicq_u8(vqtbl1q_u8(consts[0], nib01), consts[2]));
+            let masks23: uint64x2_t =
+                vreinterpretq_u64_u8(vbicq_u8(vqtbl1q_u8(consts[0], nib23), consts[2]));
+            let m0: u64 = vgetq_lane_u64(masks01, 0);
+            let m1: u64 = vgetq_lane_u64(masks01, 1);
+            let m2: u64 = vgetq_lane_u64(masks23, 0);
+            let m3: u64 = vgetq_lane_u64(masks23, 1);
+            let w0: u64 = u64::from_le(base_u8.add(idxs[0]).cast::<u64>().read_unaligned());
+            let w1: u64 = u64::from_le(base_u8.add(idxs[1]).cast::<u64>().read_unaligned());
+            let w2: u64 = u64::from_le(base_u8.add(idxs[2]).cast::<u64>().read_unaligned());
+            let w3: u64 = u64::from_le(base_u8.add(idxs[3]).cast::<u64>().read_unaligned());
+            let b0: u32 = u32::from((m0 & !w0) == 0);
+            let b1: u32 = u32::from((m1 & !w1) == 0);
+            let b2: u32 = u32::from((m2 & !w2) == 0);
+            let b3: u32 = u32::from((m3 & !w3) == 0);
+            (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_le()
+        }
+    }
+
+    /// Probes a uniform-stride flat batch (`8..=32` bytes) against byte-offset sub-windows using hoisted ARMv8 `aes` and NEON `vqtbl1q_u8` masks.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `*const u8` - Pointer to the first key (`len * stride` readable bytes).
+    /// - `usize` - Uniform key stride in `8..=32`.
+    /// - `usize` - Number of items (`>= BLOOM_BATCH_PREFETCH`).
+    /// - `*mut bool` - Destination buffer with capacity `>= len`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn contains_flat_batch_stride_neon_aes(
+        base_u8: *const u8,
+        units: usize,
+        k: u32,
+        start_ptr: *const u8,
+        stride: usize,
+        len: usize,
+        dst: *mut bool,
+    ) {
+        let units_u64: u64 = units as u64;
+        let is_long: bool = stride >= 17;
+        let step4: usize = stride * 4;
+        unsafe {
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
+            let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+            let spec_rk: uint8x16_t = vreinterpretq_u8_u64(veorq_u64(
+                key0,
+                vsetq_lane_u64(stride as u64, vdupq_n_u64(0), 0),
+            ));
+            let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+            let mut cur_ptr: *const u8 = start_ptr;
+            let mut init: usize = 0;
+            while init < BLOOM_BATCH_PREFETCH {
+                let regs: [uint64x2_t; 4] = if is_long {
+                    hash_pair_4_stride_17_32_aarch64(cur_ptr, stride, spec_rk, key1)
+                } else {
+                    hash_pair_4_stride_8_16_aarch64(cur_ptr, stride, spec_rk, key1)
+                };
+                cur_ptr = cur_ptr.add(step4);
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let h1: u64 = vgetq_lane_u64(regs[lane], 0);
+                    let h2: u64 = vgetq_lane_u64(regs[lane], 1);
+                    let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                    ring[init + lane] = (idx, h2);
+                    Self::prefetch_read(base_u8.add(idx).cast::<u64>());
+                    lane += 1;
+                }
+                init += 4;
+            }
+            let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx0, h2_0): (usize, u64) = ring[s0];
+                let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
+                let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
+                let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
+                let regs: [uint64x2_t; 4] = if is_long {
+                    hash_pair_4_stride_17_32_aarch64(cur_ptr, stride, spec_rk, key1)
+                } else {
+                    hash_pair_4_stride_8_16_aarch64(cur_ptr, stride, spec_rk, key1)
+                };
+                cur_ptr = cur_ptr.add(step4);
+                let nh1_0: u64 = vgetq_lane_u64(regs[0], 0);
+                let nh2_0: u64 = vgetq_lane_u64(regs[0], 1);
+                let nh1_1: u64 = vgetq_lane_u64(regs[1], 0);
+                let nh2_1: u64 = vgetq_lane_u64(regs[1], 1);
+                let nh1_2: u64 = vgetq_lane_u64(regs[2], 0);
+                let nh2_2: u64 = vgetq_lane_u64(regs[2], 1);
+                let nh1_3: u64 = vgetq_lane_u64(regs[3], 0);
+                let nh2_3: u64 = vgetq_lane_u64(regs[3], 1);
+                let nidx0: usize = (((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx1: usize = (((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx2: usize = (((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx3: usize = (((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[s0] = (nidx0, nh2_0);
+                ring[s0 + 1] = (nidx1, nh2_1);
+                ring[s0 + 2] = (nidx2, nh2_2);
+                ring[s0 + 3] = (nidx3, nh2_3);
+                Self::prefetch_read(base_u8.add(nidx0).cast::<u64>());
+                Self::prefetch_read(base_u8.add(nidx1).cast::<u64>());
+                Self::prefetch_read(base_u8.add(nidx2).cast::<u64>());
+                Self::prefetch_read(base_u8.add(nidx3).cast::<u64>());
+                dst.add(i)
+                    .cast::<u32>()
+                    .write_unaligned(Self::probe_4_sub64_neon(
+                        base_u8,
+                        [idx0, idx1, idx2, idx3],
+                        [h2_0, h2_1, h2_2, h2_3],
+                        &consts,
+                    ));
+                i += 4;
+            }
+            while i < main_end {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let (nh1, nh2): (u64, u64) = hash_pair(slice::from_raw_parts(cur_ptr, stride));
+                cur_ptr = cur_ptr.add(stride);
+                let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[slot] = (nidx, nh2);
+                Self::prefetch_read(base_u8.add(nidx).cast::<u64>());
+                let mask: u64 = Self::mask_sub64(k, h2);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
+                i += 1;
+            }
+            while i < len {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let mask: u64 = Self::mask_sub64(k, h2);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
+                i += 1;
+            }
+        }
+    }
+
+    /// Probes a variable-length flat batch against byte-offset sub-windows using 4-way ARMv8 `aes` and NEON `vqtbl1q_u8` masks.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
+    /// - `u32` - Configured hash count (`1..=8`).
+    /// - `*const u8` - Base pointer of the contiguous key buffer.
+    /// - `*const u32` - Base pointer of validated monotonic offsets (`len + 1` entries).
+    /// - `usize` - Number of items (`>= BLOOM_BATCH_PREFETCH`).
+    /// - `*mut bool` - Destination buffer with capacity `>= len`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_feature = "aes", target_os = "macos"))]
+    #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+    #[inline(never)]
+    unsafe fn contains_flat_batch_var_neon_aes(
+        base_u8: *const u8,
+        units: usize,
+        k: u32,
+        data_ptr: *const u8,
+        off_ptr: *const u32,
+        len: usize,
+        dst: *mut bool,
+    ) {
+        let units_u64: u64 = units as u64;
+        unsafe {
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
+            let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
+            let mut init: usize = 0;
+            while init < BLOOM_BATCH_PREFETCH {
+                let o0: usize = *off_ptr.add(init) as usize;
+                let o1: usize = *off_ptr.add(init + 1) as usize;
+                let o2: usize = *off_ptr.add(init + 2) as usize;
+                let o3: usize = *off_ptr.add(init + 3) as usize;
+                let o4: usize = *off_ptr.add(init + 4) as usize;
+                let hashes: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                );
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let (h1, h2): (u64, u64) = hashes[lane];
+                    let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                    ring[init + lane] = (idx, h2);
+                    Self::prefetch_read(base_u8.add(idx).cast::<u64>());
+                    lane += 1;
+                }
+                init += 4;
+            }
+            let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+            let mut i: usize = 0;
+            while i + 4 <= main_end {
+                let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx0, h2_0): (usize, u64) = ring[s0];
+                let (idx1, h2_1): (usize, u64) = ring[s0 + 1];
+                let (idx2, h2_2): (usize, u64) = ring[s0 + 2];
+                let (idx3, h2_3): (usize, u64) = ring[s0 + 3];
+                let next: usize = i + BLOOM_BATCH_PREFETCH;
+                let o0: usize = *off_ptr.add(next) as usize;
+                let o1: usize = *off_ptr.add(next + 1) as usize;
+                let o2: usize = *off_ptr.add(next + 2) as usize;
+                let o3: usize = *off_ptr.add(next + 3) as usize;
+                let o4: usize = *off_ptr.add(next + 4) as usize;
+                let [
+                    (nh1_0, nh2_0),
+                    (nh1_1, nh2_1),
+                    (nh1_2, nh2_2),
+                    (nh1_3, nh2_3),
+                ]: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
+                    slice::from_raw_parts(data_ptr.add(o0), o1 - o0),
+                    slice::from_raw_parts(data_ptr.add(o1), o2 - o1),
+                    slice::from_raw_parts(data_ptr.add(o2), o3 - o2),
+                    slice::from_raw_parts(data_ptr.add(o3), o4 - o3),
+                );
+                let nidx0: usize = (((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx1: usize = (((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx2: usize = (((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let nidx3: usize = (((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[s0] = (nidx0, nh2_0);
+                ring[s0 + 1] = (nidx1, nh2_1);
+                ring[s0 + 2] = (nidx2, nh2_2);
+                ring[s0 + 3] = (nidx3, nh2_3);
+                Self::prefetch_read(base_u8.add(nidx0).cast::<u64>());
+                Self::prefetch_read(base_u8.add(nidx1).cast::<u64>());
+                Self::prefetch_read(base_u8.add(nidx2).cast::<u64>());
+                Self::prefetch_read(base_u8.add(nidx3).cast::<u64>());
+                dst.add(i)
+                    .cast::<u32>()
+                    .write_unaligned(Self::probe_4_sub64_neon(
+                        base_u8,
+                        [idx0, idx1, idx2, idx3],
+                        [h2_0, h2_1, h2_2, h2_3],
+                        &consts,
+                    ));
+                i += 4;
+            }
+            while i < main_end {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let next: usize = i + BLOOM_BATCH_PREFETCH;
+                let s: usize = *off_ptr.add(next) as usize;
+                let e: usize = *off_ptr.add(next + 1) as usize;
+                let (nh1, nh2): (u64, u64) =
+                    hash_pair(slice::from_raw_parts(data_ptr.add(s), e - s));
+                let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                ring[slot] = (nidx, nh2);
+                Self::prefetch_read(base_u8.add(nidx).cast::<u64>());
+                let mask: u64 = Self::mask_sub64(k, h2);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
+                i += 1;
+            }
+            while i < len {
+                let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (idx, h2): (usize, u64) = ring[slot];
+                let mask: u64 = Self::mask_sub64(k, h2);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
+                i += 1;
+            }
+        }
+    }
+
     /// Tests membership for a contiguous flat-buffer batch into reusable `out` without scattered `&[u8]` pointer chasing.
     ///
     /// # Arguments
@@ -3468,47 +3764,73 @@ impl BlockedBloomFilter {
         let off_ptr: *const u32 = offsets.as_ptr();
         #[cfg(target_arch = "aarch64")]
         #[cfg(any(target_feature = "aes", target_os = "macos"))]
-        if let Some((first_start, stride)) = uniform_info {
+        {
             let k: u32 = self.hash_count();
-            let units: usize = (self.bit_len() >> 3) - 7;
-            if k <= 8 && len >= 16 && (17..=32).contains(&stride) && units <= 524_288 {
+            if k <= 8 && len >= BLOOM_BATCH_PREFETCH {
+                let units: usize = (self.bit_len() >> 3) - 7;
                 let Self { blocks, .. } = self;
                 let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
-                unsafe {
-                    let start_ptr: *const u8 = data_ptr.add(first_start);
-                    if stride == 28 {
-                        let fixed: &[[u8; 28]] =
-                            slice::from_raw_parts(start_ptr.cast::<[u8; 28]>(), len);
-                        if k == 8 {
-                            Self::contains_batch_fixed_neon_aes_l2::<28, true>(
-                                base_u8, units, k, fixed, dst,
-                            );
-                        } else {
-                            Self::contains_batch_fixed_neon_aes_l2::<28, false>(
-                                base_u8, units, k, fixed, dst,
-                            );
+                if let Some((first_start, stride)) = uniform_info {
+                    if (17..=32).contains(&stride) && units <= 524_288 {
+                        unsafe {
+                            let start_ptr: *const u8 = data_ptr.add(first_start);
+                            if stride == 28 {
+                                let fixed: &[[u8; 28]] =
+                                    slice::from_raw_parts(start_ptr.cast::<[u8; 28]>(), len);
+                                if k == 8 {
+                                    Self::contains_batch_fixed_neon_aes_l2::<28, true>(
+                                        base_u8, units, k, fixed, dst,
+                                    );
+                                } else {
+                                    Self::contains_batch_fixed_neon_aes_l2::<28, false>(
+                                        base_u8, units, k, fixed, dst,
+                                    );
+                                }
+                            } else if stride == 32 {
+                                let fixed: &[[u8; 32]] =
+                                    slice::from_raw_parts(start_ptr.cast::<[u8; 32]>(), len);
+                                if k == 8 {
+                                    Self::contains_batch_fixed_neon_aes_l2::<32, true>(
+                                        base_u8, units, k, fixed, dst,
+                                    );
+                                } else {
+                                    Self::contains_batch_fixed_neon_aes_l2::<32, false>(
+                                        base_u8, units, k, fixed, dst,
+                                    );
+                                }
+                            } else if k == 8 {
+                                Self::contains_batch_stride_neon_aes_l2::<true>(
+                                    base_u8, units, k, start_ptr, stride, len, dst,
+                                );
+                            } else {
+                                Self::contains_batch_stride_neon_aes_l2::<false>(
+                                    base_u8, units, k, start_ptr, stride, len, dst,
+                                );
+                            }
+                            out.set_len(len);
                         }
-                    } else if stride == 32 {
-                        let fixed: &[[u8; 32]] =
-                            slice::from_raw_parts(start_ptr.cast::<[u8; 32]>(), len);
-                        if k == 8 {
-                            Self::contains_batch_fixed_neon_aes_l2::<32, true>(
-                                base_u8, units, k, fixed, dst,
-                            );
-                        } else {
-                            Self::contains_batch_fixed_neon_aes_l2::<32, false>(
-                                base_u8, units, k, fixed, dst,
-                            );
-                        }
-                    } else if k == 8 {
-                        Self::contains_batch_stride_neon_aes_l2::<true>(
-                            base_u8, units, k, start_ptr, stride, len, dst,
-                        );
-                    } else {
-                        Self::contains_batch_stride_neon_aes_l2::<false>(
-                            base_u8, units, k, start_ptr, stride, len, dst,
-                        );
+                        return;
                     }
+                    if (8..=32).contains(&stride) {
+                        unsafe {
+                            Self::contains_flat_batch_stride_neon_aes(
+                                base_u8,
+                                units,
+                                k,
+                                data_ptr.add(first_start),
+                                stride,
+                                len,
+                                dst,
+                            );
+                            out.set_len(len);
+                        }
+                        return;
+                    }
+                }
+                unsafe {
+                    Self::contains_flat_batch_var_neon_aes(
+                        base_u8, units, k, data_ptr, off_ptr, len, dst,
+                    );
                     out.set_len(len);
                 }
                 return;

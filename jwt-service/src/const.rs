@@ -1,11 +1,5 @@
 pub(crate) const BEARER: &str = "Bearer";
-#[cfg(target_endian = "little")]
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[cfg(any(target_arch = "aarch64", target_feature = "sha", not(debug_assertions)))]
 pub(crate) const BEARER_LO4: u32 = u32::from_le_bytes(*b"Bear");
-#[cfg(target_endian = "little")]
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[cfg(any(target_arch = "aarch64", target_feature = "sha", not(debug_assertions)))]
 pub(crate) const BEARER_HI4: u32 = u32::from_le_bytes(*b"arer");
 pub(crate) const HS256_HEADER_B64: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9";
 pub(crate) const HS256_HEADER_PREFIX: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.";
