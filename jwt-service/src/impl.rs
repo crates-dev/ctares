@@ -493,6 +493,135 @@ impl JwtToken {
     }
 }
 
+/// Implementation block for [`StackJsonWriter`].
+impl StackJsonWriter {
+    /// Creates an empty stack-first JSON byte writer.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized writer with zero heap allocation.
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            stack: [MaybeUninit::uninit(); STACK_JSON_BUF_LEN],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    /// Appends `bytes` into the inline stack buffer, spilling to `heap` if capacity is exceeded.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Byte slice to append.
+    #[inline(always)]
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
+        let Self { stack, len, heap } = self;
+        if heap.is_empty() && *len + bytes.len() <= STACK_JSON_BUF_LEN {
+            // SAFETY: `*len + bytes.len() <= STACK_JSON_BUF_LEN`, so the destination range is in bounds.
+            unsafe {
+                copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    stack.as_mut_ptr().cast::<u8>().add(*len),
+                    bytes.len(),
+                );
+            }
+            *len += bytes.len();
+            return;
+        }
+        if heap.is_empty() {
+            heap.reserve((*len + bytes.len()).max(STACK_JSON_BUF_LEN * 2));
+            // SAFETY: `stack[..*len]` was initialized by previous inline writes.
+            let prefix: &[u8] = unsafe { slice::from_raw_parts(stack.as_ptr().cast::<u8>(), *len) };
+            heap.extend_from_slice(prefix);
+        }
+        heap.extend_from_slice(bytes);
+    }
+
+    /// Returns the currently written bytes as a contiguous slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Written JSON bytes.
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        let Self { stack, len, heap } = self;
+        if heap.is_empty() {
+            // SAFETY: `stack[..*len]` was initialized by prior writes.
+            unsafe { slice::from_raw_parts(stack.as_ptr().cast::<u8>(), *len) }
+        } else {
+            heap.as_slice()
+        }
+    }
+
+    /// Removes the last written byte when non-empty.
+    #[inline(always)]
+    pub(crate) fn pop_last(&mut self) {
+        let Self { len, heap, .. } = self;
+        if heap.is_empty() {
+            *len -= 1;
+        } else {
+            let _: Option<u8> = heap.pop();
+        }
+    }
+
+    /// Appends a JSON-escaped string body into `self`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw UTF-8 string bytes.
+    #[inline(always)]
+    pub(crate) fn push_json_str_body(&mut self, bytes: &[u8]) {
+        if JwtTlsScratch::needs_json_escape(bytes) {
+            let mut esc: Vec<u8> = Vec::with_capacity(bytes.len() + 8);
+            JwtTlsScratch::push_json_escaped(&mut esc, bytes);
+            self.push_bytes(&esc);
+        } else {
+            self.push_bytes(bytes);
+        }
+    }
+
+    /// Appends an ASCII decimal `usize` into `self`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-negative integer to format.
+    #[inline(always)]
+    pub(crate) fn push_usize(&mut self, value: usize) {
+        let mut digits: [u8; 20] = [0u8; 20];
+        let written: usize = JwtTlsScratch::write_usize_ascii_buf(&mut digits, value);
+        self.push_bytes(&digits[..written]);
+    }
+}
+
+/// `io::Write` implementation for [`StackJsonWriter`].
+impl Write for StackJsonWriter {
+    /// Appends `buf` to the stack-first buffer and reports all bytes written.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<usize>` - Number of bytes written (`buf.len()`).
+    #[inline(always)]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.push_bytes(buf);
+        Ok(buf.len())
+    }
+
+    /// No-op flush for in-memory buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - Always `Ok(())`.
+    #[inline(always)]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Reusable thread-local HS256 signing, verification, and base64url helper implementation.
 impl JwtTlsScratch {
     /// Creates an empty thread-local scratch instance with pre-sized buffers.
@@ -2529,22 +2658,6 @@ impl JwtTlsScratch {
         }
     }
 
-    /// Restores a temporarily detached scratch `Vec<u8>` buffer back into `slot`,
-    /// shrinking oversized buffers to avoid retaining unbounded thread-local memory.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Vec<u8>` - Destination scratch slot.
-    /// - `Vec<u8>` - Buffer returned after user-code serialization/deserialization.
-    #[inline(always)]
-    fn restore_scratch_buf(slot: &mut Vec<u8>, mut buf: Vec<u8>) {
-        if buf.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
-            buf.clear();
-            buf.shrink_to(INITIAL_SCRATCH_CAPACITY);
-        }
-        *slot = buf;
-    }
-
     /// Formats a `u64` as ASCII decimal digits directly into `out`.
     ///
     /// # Arguments
@@ -2954,35 +3067,6 @@ impl JwtTlsScratch {
         self.verify_hs256_token_ex(token, key, validation, false)
     }
 
-    /// Verifies an HS256 token with the standard header and decodes its payload into `payload_buf`.
-    ///
-    /// Returns `Ok(true)` when verified and decoded into `payload_buf`, `Ok(false)` when caller
-    /// should fall back to `jsonwebtoken::decode`, or `Err(JwtValidationError)` on definite failure.
-    ///
-    /// # Arguments
-    ///
-    /// - `&[u8]` - Raw JWT token bytes.
-    /// - `&DecodingKey` - Decoding key.
-    /// - `&Validation` - Validation rules.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<bool, JwtValidationError>` - Fast-path status or validation error.
-    #[inline]
-    pub(crate) fn verify_and_decode_payload(
-        &mut self,
-        token: &[u8],
-        key: &DecodingKey,
-        validation: &Validation,
-    ) -> Result<bool, JwtValidationError> {
-        let Some(payload_b64) = self.verify_hs256_token(token, key, validation)? else {
-            return Ok(false);
-        };
-        let payload_buf: &mut Vec<u8> = self.get_mut_payload_buf();
-        payload_buf.clear();
-        Ok(Self::b64url_decode_into(payload_b64, payload_buf))
-    }
-
     /// Shrinks `payload_buf` if an unusually large token grew it past the retention cap.
     #[inline(always)]
     pub(crate) fn trim_payload_buf(&mut self) {
@@ -3080,30 +3164,6 @@ impl JwtTlsScratch {
             }
         }
         Self::validation_supports_hs256_slow(validation, forbid_nbf)
-    }
-
-    /// Checks whether `validation` requires `nbf` or enables `nbf` checking.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Validation` - Validation configuration.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` if `nbf` must be inspected.
-    #[inline(always)]
-    pub(crate) fn validation_needs_nbf(validation: &Validation) -> bool {
-        if validation.validate_nbf {
-            return true;
-        }
-        let req_len: usize = validation.required_spec_claims.len();
-        if req_len <= 1 {
-            return match validation.required_spec_claims.iter().next() {
-                Some(s) => s == CLAIM_NBF,
-                None => false,
-            };
-        }
-        validation.required_spec_claims.contains(CLAIM_NBF)
     }
 
     /// Validates the canonical HS256 header prefix and locates the two `.` delimiters.
@@ -4900,40 +4960,56 @@ impl JwtService {
         let expiration_seconds: u64 = self.get_config().get_expiration_seconds();
         let iss_str: &str = self.get_config().get_issuer().as_str();
         let key: &EncodingKey = self.get_encoding_key();
-        let (now, mut json_buf): (usize, Vec<u8>) =
-            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                // SAFETY: Borrow ends before calling user `Serialize` to prevent re-entrant aliasing.
-                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                let ts: usize = scratch.cached_unix_sec() as usize;
-                let buf: Vec<u8> = if key.family() == AlgorithmFamily::Hmac {
-                    take(scratch.get_mut_json_buf())
-                } else {
-                    Vec::new()
+        let mut fast_token: Option<String> = None;
+        if key.family() == AlgorithmFamily::Hmac {
+            let mut writer: StackJsonWriter = StackJsonWriter::new();
+            let direct_res: Result<(), serde_json::Error> =
+                serde_json::to_writer(&mut writer, claims);
+            let _: io::Result<()> = writer.flush();
+            let direct_slice: &[u8] = writer.as_slice();
+            if direct_res.is_ok() && direct_slice.first() == Some(&JSON_OPEN_BRACE) {
+                let non_empty: bool = direct_slice.len() > 2;
+                writer.pop_last();
+                if non_empty {
+                    writer.push_bytes(&[JSON_COMMA]);
+                }
+                writer.push_bytes(&JSON_SUB_PREFIX[1..]);
+                writer.push_json_str_body(sub_str.as_bytes());
+                writer.push_bytes(JSON_ISS_PREFIX);
+                writer.push_json_str_body(iss_str.as_bytes());
+                writer.push_bytes(JSON_EXP_PREFIX);
+                fast_token = Some(JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    // SAFETY: `JWT_TLS_SCRATCH` is thread-local and no user `Serialize` runs here.
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                    let now: usize = scratch.cached_unix_sec() as usize;
+                    let exp: usize = now.saturating_add(expiration_seconds as usize);
+                    writer.push_usize(exp);
+                    writer.push_bytes(JSON_IAT_PREFIX);
+                    writer.push_usize(now);
+                    writer.push_bytes(&[JSON_CLOSE_BRACE]);
+                    scratch.finalize_hs256_slice(writer.as_slice(), key)
+                }));
+            }
+        }
+        let token: String = match fast_token {
+            Some(token) => token,
+            None => {
+                let now: usize = JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                    // SAFETY: Borrow ends before calling user `Serialize` to prevent re-entrant aliasing.
+                    let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                    scratch.cached_unix_sec() as usize
+                });
+                let exp: usize = now.saturating_add(expiration_seconds as usize);
+                let borrowed: BorrowedCustomClaims<'_, U> = BorrowedCustomClaims {
+                    custom: claims,
+                    sub: sub_str,
+                    iss: iss_str,
+                    exp,
+                    iat: now,
                 };
-                (ts, buf)
-            });
-        let borrowed: BorrowedCustomClaims<'_, U> = BorrowedCustomClaims {
-            custom: claims,
-            sub: sub_str,
-            iss: iss_str,
-            exp: now.saturating_add(expiration_seconds as usize),
-            iat: now,
-        };
-        let token: String = if key.family() == AlgorithmFamily::Hmac {
-            json_buf.clear();
-            let serialized: Result<(), String> = serde_json::to_writer(&mut json_buf, &borrowed)
-                .map_err(|error: serde_json::Error| error.to_string());
-            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                // SAFETY: Re-borrowing after user `Serialize` completed; no user code runs here.
-                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                let out: Result<String, String> =
-                    serialized.map(|()| scratch.finalize_hs256_slice(&json_buf, key));
-                JwtTlsScratch::restore_scratch_buf(scratch.get_mut_json_buf(), json_buf);
-                out
-            })?
-        } else {
-            encode(&Header::new(Algorithm::HS256), &borrowed, key)
-                .map_err(|error: errors::Error| error.to_string())?
+                encode(&Header::new(Algorithm::HS256), &borrowed, key)
+                    .map_err(|error: errors::Error| error.to_string())?
+            }
         };
         Ok(JwtToken {
             token,
@@ -4965,35 +5041,42 @@ impl JwtService {
         self.generate_token_with_claims_str(subject.as_ref(), &claims)
     }
 
-    /// Verifies and decodes an HS256 token payload into `scratch.payload_buf` when `validate_token_with_claims` can use the fast path.
+    /// Parses and validates decoded custom-claims JSON bytes when eligible for the fast path.
     ///
     /// # Arguments
     ///
-    /// - `&mut JwtTlsScratch` - Thread-local scratch buffer.
-    /// - `&str` - Raw JWT token string.
-    /// - `&DecodingKey` - Decoding key.
-    /// - `&Validation` - Validation configuration.
+    /// - `&[u8]` - Decoded JSON payload bytes.
+    /// - `&Validation` - Active validation rules.
+    /// - `u64` - Cached current Unix timestamp in seconds.
     ///
     /// # Returns
     ///
-    /// - `Result<Option<u64>, JwtValidationError>` - `Some(now)` when verified payload is ready in `scratch.payload_buf`, `None` for fallback, or error.
-    fn prepare_custom_claims_fast(
-        scratch: &mut JwtTlsScratch,
-        token_str: &str,
-        key: &DecodingKey,
+    /// - `Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>>` - Validated claims, error, or `None` to fall back.
+    #[inline]
+    fn parse_custom_claims_payload<U>(
+        payload_slice: &[u8],
         validation: &Validation,
-    ) -> Result<Option<u64>, JwtValidationError> {
-        if JwtTlsScratch::validation_needs_nbf(validation) {
-            return Ok(None);
-        }
-        if !scratch.verify_and_decode_payload(token_str.as_bytes(), key, validation)? {
-            return Ok(None);
-        }
-        let payload_slice: &[u8] = scratch.get_payload_buf().as_slice();
+        now: u64,
+    ) -> Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>>
+    where
+        U: Clone + Default + Serialize + for<'de> Deserialize<'de>,
+    {
         if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(scratch.cached_unix_sec()))
+        let parsed: CustomExtraJwtClaims<U> = serde_json::from_slice(payload_slice).ok()?;
+        Some(
+            Self::validate_standard_claims_hoisted(
+                validation,
+                now,
+                parsed.get_exp(),
+                None,
+                parsed.get_sub().as_str(),
+                parsed.get_iss().as_str(),
+                Self::extract_single_iss(validation),
+            )
+            .map(|()| parsed),
+        )
     }
 
     /// Validates a JWT token slice and returns its custom claims.
@@ -5014,36 +5097,42 @@ impl JwtService {
     {
         let key: &DecodingKey = self.get_decoding_key();
         let validation: &Validation = self.get_validation();
-        let prepared: Result<Option<(u64, Vec<u8>)>, JwtValidationError> =
+        let verified: Result<Option<(&[u8], u64)>, JwtValidationError> =
             JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
                 // SAFETY: Borrow ends before calling user `Deserialize` to prevent re-entrant aliasing.
                 let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                match Self::prepare_custom_claims_fast(scratch, token_str, key, validation) {
-                    Ok(Some(ts)) => Ok(Some((ts, take(scratch.get_mut_payload_buf())))),
+                match scratch.verify_hs256_token_ex(token_str.as_bytes(), key, validation, true) {
+                    Ok(Some(b64)) => Ok(Some((b64, scratch.cached_unix_sec()))),
                     Ok(None) => Ok(None),
                     Err(err) => Err(err),
                 }
             });
-        if let Some((now, payload_buf)) = prepared? {
-            let parsed_res: Result<CustomExtraJwtClaims<U>, serde_json::Error> =
-                serde_json::from_slice(payload_buf.as_slice());
-            JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
-                // SAFETY: Re-borrowing after user `Deserialize` completed; no user code runs here.
-                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
-                JwtTlsScratch::restore_scratch_buf(scratch.get_mut_payload_buf(), payload_buf);
-            });
-            if let Ok(parsed) = parsed_res {
-                return match JwtTlsScratch::validate_standard_claims(
-                    validation,
-                    now,
-                    parsed.get_exp(),
-                    None,
-                    parsed.get_sub().as_str(),
-                    parsed.get_iss().as_str(),
-                ) {
-                    Ok(()) => Ok(parsed),
-                    Err(err) => Err(err),
-                };
+        if let Some((payload_b64, now)) = verified? {
+            if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+                let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                    [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+                if let Some(decoded_len) =
+                    unsafe { b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>()) }
+                {
+                    // SAFETY: `b64url_decode_raw` initialized `decoded_len` bytes at `stack_buf`.
+                    let payload_slice: &[u8] = unsafe {
+                        slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len)
+                    };
+                    if let Some(outcome) =
+                        Self::parse_custom_claims_payload::<U>(payload_slice, validation, now)
+                    {
+                        return outcome;
+                    }
+                }
+            } else {
+                let mut heap_buf: Vec<u8> = Vec::new();
+                if JwtTlsScratch::b64url_decode_into(payload_b64, &mut heap_buf)
+                    && let Some(outcome) =
+                        Self::parse_custom_claims_payload::<U>(&heap_buf, validation, now)
+                {
+                    return outcome;
+                }
             }
         }
         let token_data: TokenData<CustomExtraJwtClaims<U>> =

@@ -3017,3 +3017,126 @@ fn test_round86_coalesce_v4_identical_start_coverage() {
     assert!(set.contains_v4(Ipv4Addr::new(10, 0, 255, 254)));
     assert!(!set.contains_v4(Ipv4Addr::new(10, 1, 0, 0)));
 }
+
+#[test]
+fn test_round88_cidr_set_gallop_and_subtable_span_coverage() {
+    let empty: IpCidrSet = IpCidrSet::new();
+    let mut big_v4_cidrs: Vec<IpCidr> = Vec::with_capacity(128);
+    for i in 0..128_u32 {
+        let raw: u32 = (10_u32 << 24) | (i * 512);
+        big_v4_cidrs.push(IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::from(raw), 24).unwrap()));
+    }
+    let small_v4_cidrs: Vec<IpCidr> = vec![
+        IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 0), 24).unwrap()),
+        IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 0, 200, 0), 24).unwrap()),
+        IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 0, 240, 0), 24).unwrap()),
+        IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 200, 0, 0), 24).unwrap()),
+    ];
+    let big_v4: IpCidrSet = IpCidrSet::from_cidrs(&big_v4_cidrs);
+    let small_v4: IpCidrSet = IpCidrSet::from_cidrs(&small_v4_cidrs);
+    assert!(empty.intersect(&big_v4).is_empty());
+    assert!(big_v4.intersect(&empty).is_empty());
+    assert!(empty.difference(&big_v4).is_empty());
+    assert_eq!(big_v4.difference(&empty), big_v4);
+    let inter_ab: IpCidrSet = big_v4.intersect(&small_v4);
+    let inter_ba: IpCidrSet = small_v4.intersect(&big_v4);
+    assert_eq!(inter_ab, inter_ba);
+    assert_eq!(inter_ab.v4_range_count(), 3);
+    let diff_big: IpCidrSet = big_v4.difference(&small_v4);
+    let diff_small: IpCidrSet = small_v4.difference(&big_v4);
+    assert_eq!(diff_big.v4_range_count(), 125);
+    assert_eq!(diff_small.v4_range_count(), 1);
+    assert!(diff_small.contains_v4(Ipv4Addr::new(10, 200, 0, 1)));
+    let half_v4: IpCidrSet = IpCidrSet::from_cidrs(&[IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 0), 25).unwrap(),
+    )]);
+    let full_v4: IpCidrSet = IpCidrSet::from_cidrs(&[IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 0), 24).unwrap(),
+    )]);
+    assert_eq!(half_v4.intersect(&full_v4), half_v4);
+    let rem_v4: IpCidrSet = full_v4.difference(&half_v4);
+    assert!(rem_v4.contains_v4(Ipv4Addr::new(10, 0, 0, 128)));
+    assert!(!rem_v4.contains_v4(Ipv4Addr::new(10, 0, 0, 127)));
+    let mut big_v6_cidrs: Vec<IpCidr> = Vec::with_capacity(64);
+    for i in 0..64_u16 {
+        big_v6_cidrs.push(IpCidr::V6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, i * 4, 0, 0, 0, 0, 0), 48).unwrap(),
+        ));
+    }
+    let small_v6_cidrs: Vec<IpCidr> = vec![
+        IpCidr::V6(Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 40, 0, 0, 0, 0, 0), 48).unwrap()),
+        IpCidr::V6(Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 200, 0, 0, 0, 0, 0), 48).unwrap()),
+        IpCidr::V6(Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db9, 0, 0, 0, 0, 0, 0), 48).unwrap()),
+    ];
+    let big_v6: IpCidrSet = IpCidrSet::from_cidrs(&big_v6_cidrs);
+    let small_v6: IpCidrSet = IpCidrSet::from_cidrs(&small_v6_cidrs);
+    assert!(empty.difference(&big_v6).is_empty());
+    assert_eq!(big_v6.difference(&empty), big_v6);
+    assert_eq!(big_v6.intersect(&small_v6).v6_range_count(), 2);
+    assert_eq!(small_v6.difference(&big_v6).v6_range_count(), 1);
+    assert_eq!(big_v6.difference(&small_v6).v6_range_count(), 62);
+    let half_v6: IpCidrSet = IpCidrSet::from_cidrs(&[IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 49).unwrap(),
+    )]);
+    let full_v6: IpCidrSet = IpCidrSet::from_cidrs(&[IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 48).unwrap(),
+    )]);
+    assert_eq!(half_v6.intersect(&full_v6), half_v6);
+    let rem_v6: IpCidrSet = full_v6.difference(&half_v6);
+    assert!(rem_v6.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0x8000, 0, 0, 0, 1)));
+    assert!(!rem_v6.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)));
+    let mut partial_v4: Vec<IpCidr> = Vec::with_capacity(48);
+    partial_v4.push(IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 0), 14).unwrap(),
+    ));
+    partial_v4.push(IpCidr::V4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 4, 0, 0), 24).unwrap(),
+    ));
+    for i in 5..45_u8 {
+        partial_v4.push(IpCidr::V4(
+            Ipv4Cidr::new(Ipv4Addr::new(10, i * 2, 0, 0), 24).unwrap(),
+        ));
+    }
+    let partial_v4_set: IpCidrSet = IpCidrSet::from_cidrs(&partial_v4);
+    assert!(partial_v4_set.contains_v4(Ipv4Addr::new(10, 4, 0, 128)));
+    assert!(!partial_v4_set.contains_v4(Ipv4Addr::new(10, 4, 1, 0)));
+    let mut partial_v6_fast: Vec<IpCidr> = Vec::with_capacity(40);
+    partial_v6_fast.push(IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 40).unwrap(),
+    ));
+    partial_v6_fast.push(IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0x0100, 0, 0, 0, 0, 0), 64).unwrap(),
+    ));
+    for i in 2..36_u16 {
+        partial_v6_fast.push(IpCidr::V6(
+            Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, i * 0x0200, 0, 0, 0, 0, 0), 64).unwrap(),
+        ));
+    }
+    let partial_v6_fast_set: IpCidrSet = IpCidrSet::from_cidrs(&partial_v6_fast);
+    assert!(partial_v6_fast_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0x0100, 0, 0, 0, 0, 1)));
+    assert!(!partial_v6_fast_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0x0100, 1, 0, 0, 0, 1)));
+    let mut partial_v6_gen: Vec<IpCidr> = Vec::with_capacity(48);
+    partial_v6_gen.push(IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 37).unwrap(),
+    ));
+    partial_v6_gen.push(IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0x0800, 0, 0, 0, 0, 0), 120).unwrap(),
+    ));
+    for i in 5..45_u16 {
+        partial_v6_gen.push(IpCidr::V6(
+            Ipv6Cidr::new(
+                Ipv6Addr::new(0x2001, 0x0db8, i * 0x0200, 0, 0, 0, 0, 1),
+                128,
+            )
+            .unwrap(),
+        ));
+    }
+    let partial_v6_gen_set: IpCidrSet = IpCidrSet::from_cidrs(&partial_v6_gen);
+    assert!(partial_v6_gen_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0x0800, 0, 0, 0, 0, 5)));
+    assert!(!partial_v6_gen_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0x0800, 0, 0, 0, 1, 0)));
+    partial_v6_gen.push(IpCidr::V6(
+        Ipv6Cidr::new(Ipv6Addr::new(0x2001, 0x0db8, 0x7fff, 0, 0, 0, 0, 1), 128).unwrap(),
+    ));
+    let full_end_v6_gen_set: IpCidrSet = IpCidrSet::from_cidrs(&partial_v6_gen);
+    assert!(full_end_v6_gen_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0x7fff, 0, 0, 0, 0, 1)));
+}

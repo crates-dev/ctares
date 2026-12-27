@@ -318,21 +318,67 @@ impl Sdr {
         }
         let left: &[u16] = self.get_bits().as_slice();
         let right: &[u16] = other.get_bits().as_slice();
-        let mut bits: Vec<u16> = Vec::with_capacity(left.len().min(right.len()));
+        let a_len: usize = left.len();
+        let b_len: usize = right.len();
+        let mut bits: Vec<u16> = Vec::with_capacity(a_len.min(b_len));
+        let a_ptr: *const u16 = left.as_ptr();
+        let b_ptr: *const u16 = right.as_ptr();
+        let out_ptr: *mut u16 = bits.as_mut_ptr();
         let mut i: usize = 0;
         let mut j: usize = 0;
-        while i < left.len() && j < right.len() {
-            let a: u16 = left[i];
-            let b: u16 = right[j];
-            if a == b {
-                bits.push(a);
-                i += 1;
-                j += 1;
-            } else if a < b {
-                i += 1;
-            } else {
-                j += 1;
+        let mut out_len: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if a_len >= 8 && b_len >= 8 {
+            let a_end: usize = a_len - 7;
+            let b_end: usize = b_len - 7;
+            // SAFETY: NEON is baseline on little-endian aarch64; `i < a_end` and `j < b_end` guarantee 8 readable `u16` elements, and `bits` has capacity `min(a_len, b_len)`.
+            unsafe {
+                let bit_weights: uint16x8_t = vld1q_u16(SDR_LANE_BITS_8.as_ptr());
+                while i < a_end && j < b_end {
+                    let va: uint16x8_t = vld1q_u16(a_ptr.add(i));
+                    let vb: uint16x8_t = vld1q_u16(b_ptr.add(j));
+                    let a_max: u16 = *a_ptr.add(i + 7);
+                    let b_max: u16 = *b_ptr.add(j + 7);
+                    let m0: uint16x8_t =
+                        vorrq_u16(vceqq_u16(va, vb), vceqq_u16(va, vextq_u16::<1>(vb, vb)));
+                    let m1: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<2>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<3>(vb, vb)),
+                    );
+                    let m2: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<4>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<5>(vb, vb)),
+                    );
+                    let m3: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<6>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<7>(vb, vb)),
+                    );
+                    let hit: uint16x8_t = vorrq_u16(vorrq_u16(m0, m1), vorrq_u16(m2, m3));
+                    let mut mask: u32 = u32::from(vaddvq_u16(vandq_u16(hit, bit_weights)));
+                    while mask != 0 {
+                        let lane: usize = mask.trailing_zeros() as usize;
+                        out_ptr.add(out_len).write(*a_ptr.add(i + lane));
+                        out_len += 1;
+                        mask &= mask - 1;
+                    }
+                    i += usize::from(a_max <= b_max) << 3;
+                    j += usize::from(b_max <= a_max) << 3;
+                }
             }
+        }
+        // SAFETY: `bits` has capacity `min(a_len, b_len)` and every element written is a unique match from `left`.
+        unsafe {
+            while i < a_len && j < b_len {
+                let a: u16 = *a_ptr.add(i);
+                let b: u16 = *b_ptr.add(j);
+                if a == b {
+                    out_ptr.add(out_len).write(a);
+                    out_len += 1;
+                }
+                i += usize::from(a <= b);
+                j += usize::from(b <= a);
+            }
+            bits.set_len(out_len);
         }
         Self { width, bits }
     }

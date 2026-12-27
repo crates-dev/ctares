@@ -44,6 +44,158 @@ pub(crate) fn push_spaces(out: &mut String, count: usize) {
     }
 }
 
+/// Scans `bytes[start..]` for the first line-ending byte (`\n` or `\r`) using a scalar loop.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First index `>= start` matching `\n` or `\r`, or `bytes.len()`.
+#[inline(always)]
+fn find_line_end_scalar(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut p: usize = start;
+    while p < len {
+        // SAFETY: `p < len == bytes.len()`.
+        let b: u8 = unsafe { *ptr.add(p) };
+        if b == b'\n' || b == b'\r' {
+            return p;
+        }
+        p += 1;
+    }
+    len
+}
+
+/// Scans `bytes[start..]` for the first line-ending byte (`\n` or `\r`) using NEON SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First index `>= start` matching `\n` or `\r`, or `bytes.len()`.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn find_line_end_simd(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut p: usize = start;
+    // SAFETY: NEON is baseline on little-endian aarch64 and all loads stay within `bytes.len()`.
+    unsafe {
+        let v_lf: uint8x16_t = vdupq_n_u8(b'\n');
+        let v_cr: uint8x16_t = vdupq_n_u8(b'\r');
+        while p + 32 <= len {
+            let c0: uint8x16_t = vld1q_u8(ptr.add(p));
+            let c1: uint8x16_t = vld1q_u8(ptr.add(p + 16));
+            let m0: uint8x16_t = vorrq_u8(vceqq_u8(c0, v_lf), vceqq_u8(c0, v_cr));
+            let m1: uint8x16_t = vorrq_u8(vceqq_u8(c1, v_lf), vceqq_u8(c1, v_cr));
+            if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                let b0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(m0),
+                )));
+                if b0 != 0 {
+                    return p + ((b0.trailing_zeros() as usize) >> 2);
+                }
+                let b1: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                    vreinterpretq_u16_u8(m1),
+                )));
+                return p + 16 + ((b1.trailing_zeros() as usize) >> 2);
+            }
+            p += 32;
+        }
+        while p + 16 <= len {
+            let c0: uint8x16_t = vld1q_u8(ptr.add(p));
+            let m0: uint8x16_t = vorrq_u8(vceqq_u8(c0, v_lf), vceqq_u8(c0, v_cr));
+            let b0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(m0),
+            )));
+            if b0 != 0 {
+                return p + ((b0.trailing_zeros() as usize) >> 2);
+            }
+            p += 16;
+        }
+    }
+    find_line_end_scalar(bytes, p)
+}
+
+/// Scans `bytes[start..]` for the first line-ending byte (`\n` or `\r`) using SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First index `>= start` matching `\n` or `\r`, or `bytes.len()`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn find_line_end_simd(bytes: &[u8], start: usize) -> usize {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    let mut p: usize = start;
+    // SAFETY: SSE2 is baseline on x86_64 and all loads stay within `bytes.len()`.
+    unsafe {
+        let v_lf: __m128i = _mm_set1_epi8(b'\n' as i8);
+        let v_cr: __m128i = _mm_set1_epi8(b'\r' as i8);
+        while p + 32 <= len {
+            let c0: __m128i = _mm_loadu_si128(ptr.add(p).cast::<__m128i>());
+            let m0: i32 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(c0, v_lf),
+                _mm_cmpeq_epi8(c0, v_cr),
+            ));
+            if m0 != 0 {
+                return p + (m0.trailing_zeros() as usize);
+            }
+            let c1: __m128i = _mm_loadu_si128(ptr.add(p + 16).cast::<__m128i>());
+            let m1: i32 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(c1, v_lf),
+                _mm_cmpeq_epi8(c1, v_cr),
+            ));
+            if m1 != 0 {
+                return p + 16 + (m1.trailing_zeros() as usize);
+            }
+            p += 32;
+        }
+        while p + 16 <= len {
+            let c0: __m128i = _mm_loadu_si128(ptr.add(p).cast::<__m128i>());
+            let m0: i32 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(c0, v_lf),
+                _mm_cmpeq_epi8(c0, v_cr),
+            ));
+            if m0 != 0 {
+                return p + (m0.trailing_zeros() as usize);
+            }
+            p += 16;
+        }
+    }
+    find_line_end_scalar(bytes, p)
+}
+
+/// Scans `bytes[start..]` for the first line-ending byte (`\n` or `\r`) on non-SIMD targets.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First index `>= start` matching `\n` or `\r`, or `bytes.len()`.
+#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+#[inline]
+pub(crate) fn find_line_end_simd(bytes: &[u8], start: usize) -> usize {
+    find_line_end_scalar(bytes, start)
+}
+
 /// Scans `bytes[start..]` for the first byte terminating or disqualifying a plain ASCII JSON string (`"`, `\`, `< 0x20`, or `>= 0x7F`) using NEON/SSE2 SIMD.
 ///
 /// # Arguments

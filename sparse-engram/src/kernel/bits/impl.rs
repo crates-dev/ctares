@@ -692,13 +692,25 @@ impl InvertedBitIndex {
             }
             if let Some(buf) = scratch {
                 return Self::collect_dense_u8_scratch(
-                    postings, query_bits, dense_len, buf, threshold, top_k,
+                    postings,
+                    query_bits,
+                    dense_len,
+                    total_postings,
+                    buf,
+                    threshold,
+                    top_k,
                 );
             }
             return THREAD_DENSE_SCRATCH.with(|cell: &RefCell<DenseScratch>| {
                 let mut buf: RefMut<'_, DenseScratch> = cell.borrow_mut();
                 Self::collect_dense_u8_scratch(
-                    postings, query_bits, dense_len, &mut buf, threshold, top_k,
+                    postings,
+                    query_bits,
+                    dense_len,
+                    total_postings,
+                    &mut buf,
+                    threshold,
+                    top_k,
                 )
             });
         }
@@ -1078,13 +1090,14 @@ impl InvertedBitIndex {
         (max_count, out)
     }
 
-    /// Accumulates overlaps into a reusable [`DenseScratch`] and restores touched slots to zero in `O(touched)`.
+    /// Accumulates overlaps into a reusable [`DenseScratch`] using branchless SIMD scan when dense or touched-slot reset when sparse.
     ///
     /// # Arguments
     ///
     /// - `&[Vec<u32>]` - Posting lists indexed by active bit.
     /// - `&[u16]` - Unique sorted query bit indices (`len <= 255`).
     /// - `usize` - Active dense counter length `max_id + 1`.
+    /// - `usize` - Total posting entries across `query_bits`.
     /// - `&mut DenseScratch` - Zero-restored reusable counter and touched-slot reset buffers.
     /// - `u32` - Inclusive minimum overlap threshold (`>= 1`).
     /// - `Option<usize>` - Optional top-`k` hit cap.
@@ -1096,6 +1109,7 @@ impl InvertedBitIndex {
         postings: &[Vec<u32>],
         query_bits: &[u16],
         dense_len: usize,
+        total_postings: usize,
         scratch: &mut DenseScratch,
         threshold: u32,
         top_k: Option<usize>,
@@ -1104,20 +1118,32 @@ impl InvertedBitIndex {
             scratch.counts.resize(dense_len, 0);
         }
         let counts: &mut [u8] = &mut scratch.counts[..dense_len];
+        if total_postings.saturating_mul(4) >= dense_len {
+            let result: (u32, Vec<BitOverlap>) =
+                Self::collect_dense_u8(postings, query_bits, counts, threshold, top_k);
+            counts.fill(0);
+            return result;
+        }
         let touched: &mut Vec<u32> = &mut scratch.touched;
         touched.clear();
+        touched.reserve(total_postings);
+        let counts_ptr: *mut u8 = counts.as_mut_ptr();
         let threshold_u8: u8 = u8::try_from(threshold).unwrap_or(0);
         let mut max_count: u8 = 0;
         let mut out: Vec<BitOverlap> = Vec::new();
         for &bit in query_bits {
             for &id in &postings[usize::from(bit)] {
                 let slot: usize = id as usize;
-                let prev: u8 = counts[slot];
+                // SAFETY: `query_inner` sizes `counts` to `max_id + 1` where `max_id` is the maximum posting id.
+                let prev: u8 = unsafe { *counts_ptr.add(slot) };
                 if prev == 0 {
                     touched.push(id);
                 }
                 let next: u8 = prev + 1;
-                counts[slot] = next;
+                // SAFETY: `slot < dense_len == counts.len()`.
+                unsafe {
+                    *counts_ptr.add(slot) = next;
+                }
                 max_count = max_count.max(next);
                 if next == threshold_u8 {
                     out.push(BitOverlap::new(id, threshold));
@@ -1126,13 +1152,11 @@ impl InvertedBitIndex {
         }
         let result: (u32, Vec<BitOverlap>) =
             Self::finalize_dense_u8(counts, out, max_count, threshold, threshold_u8, top_k);
-        if touched.len().saturating_mul(4) < dense_len {
-            for id in touched.drain(..) {
-                counts[id as usize] = 0;
+        for id in touched.drain(..) {
+            // SAFETY: Every `id` in `touched` came from `postings`, so `(id as usize) < dense_len`.
+            unsafe {
+                *counts_ptr.add(id as usize) = 0;
             }
-        } else {
-            counts.fill(0);
-            touched.clear();
         }
         result
     }

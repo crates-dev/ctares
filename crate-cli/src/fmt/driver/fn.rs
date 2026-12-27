@@ -829,27 +829,31 @@ pub(crate) fn find_derive_content_span(line: &str) -> Option<(usize, usize)> {
 pub(crate) fn sort_derive_in_line(line: &str) -> Option<String> {
     let (content_start, content_end): (usize, usize) = find_derive_content_span(line)?;
     let derive_content: &str = &line[content_start..content_end];
-    let mut traits: Vec<&str> = Vec::with_capacity(8);
+    let mut stack_traits: [&str; 16] = [""; 16];
+    let mut stack_len: usize = 0;
+    let mut overflow: Vec<&str> = Vec::new();
     let mut already_canonical: bool = true;
     let mut expected_pos: usize = 0;
+    let mut prev_trait: Option<&str> = None;
     for raw in derive_content.split(',') {
         let trimmed: &str = raw.trim();
         if trimmed.is_empty() {
             already_canonical = false;
             continue;
         }
-        if let Some(prev) = traits.last()
+        if let Some(prev) = prev_trait
             && cmp_trait_lowercase(prev, trimmed) == cmp::Ordering::Greater
         {
             already_canonical = false;
         }
         if already_canonical {
-            let seg_len: usize = if traits.is_empty() {
+            let is_first: bool = prev_trait.is_none();
+            let seg_len: usize = if is_first {
                 trimmed.len()
             } else {
                 2 + trimmed.len()
             };
-            let matches_canonical: bool = if traits.is_empty() {
+            let matches_canonical: bool = if is_first {
                 derive_content.as_bytes().get(..trimmed.len()) == Some(trimmed.as_bytes())
             } else {
                 derive_content
@@ -866,22 +870,35 @@ pub(crate) fn sort_derive_in_line(line: &str) -> Option<String> {
             }
             expected_pos += seg_len;
         }
-        traits.push(trimmed);
+        prev_trait = Some(trimmed);
+        if overflow.is_empty() && stack_len < stack_traits.len() {
+            stack_traits[stack_len] = trimmed;
+            stack_len += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.reserve(stack_len + 8);
+                overflow.extend_from_slice(&stack_traits[..stack_len]);
+            }
+            overflow.push(trimmed);
+        }
     }
     if already_canonical && expected_pos == derive_content.len() {
         return None;
     }
-    traits.sort_by(|a: &&str, b: &&str| cmp_trait_lowercase(a, b));
-    let mut sorted_traits: String = String::with_capacity(derive_content.len());
-    for (idx, tr) in traits.iter().enumerate() {
-        if idx > 0 {
-            sorted_traits.push_str(", ");
-        }
-        sorted_traits.push_str(tr);
-    }
-    let mut result: String = String::with_capacity(line.len() + sorted_traits.len());
+    let traits_slice: &mut [&str] = if overflow.is_empty() {
+        &mut stack_traits[..stack_len]
+    } else {
+        overflow.as_mut_slice()
+    };
+    traits_slice.sort_by(|a: &&str, b: &&str| cmp_trait_lowercase(a, b));
+    let mut result: String = String::with_capacity(line.len() + 16);
     result.push_str(&line[..content_start]);
-    result.push_str(&sorted_traits);
+    for (idx, tr) in traits_slice.iter().enumerate() {
+        if idx > 0 {
+            result.push_str(", ");
+        }
+        result.push_str(tr);
+    }
     result.push_str(&line[content_end..]);
     Some(result)
 }

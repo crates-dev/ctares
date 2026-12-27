@@ -14,13 +14,14 @@ impl TextFormatter {
     #[inline]
     pub fn normalize_line_endings(input: &str) -> String {
         let bytes: &[u8] = input.as_bytes();
-        let Some(first_cr) = bytes.iter().position(|&b: &u8| b == b'\r') else {
+        let len: usize = bytes.len();
+        let first_cr: usize = find_byte_simd(bytes, 0, b'\r');
+        if first_cr == len {
             return input.to_string();
-        };
-        let mut out: String = String::with_capacity(input.len());
+        }
+        let mut out: String = String::with_capacity(len);
         out.push_str(&input[..first_cr]);
         let mut idx: usize = first_cr;
-        let len: usize = bytes.len();
         while idx < len {
             out.push(TEXT_LF);
             if idx + 1 < len && bytes[idx + 1] == b'\n' {
@@ -29,9 +30,7 @@ impl TextFormatter {
                 idx += 1;
             }
             let start: usize = idx;
-            while idx < len && bytes[idx] != b'\r' {
-                idx += 1;
-            }
+            idx = find_byte_simd(bytes, idx, b'\r');
             if idx > start {
                 out.push_str(&input[start..idx]);
             }
@@ -55,31 +54,59 @@ impl TextFormatter {
         }
         let bytes: &[u8] = input.as_bytes();
         let len: usize = bytes.len();
+        let mut clean: bool = bytes[len - 1] == b'\n';
+        let mut has_non_empty: bool = false;
+        let mut last_non_empty_lf: usize = 0;
+        let mut pos: usize = 0;
+        if clean {
+            while pos < len {
+                let line_end: usize = find_line_end_simd(bytes, pos);
+                if bytes[line_end] == b'\r' {
+                    clean = false;
+                    break;
+                }
+                if line_end > pos {
+                    let last_b: u8 = bytes[line_end - 1];
+                    if last_b == b' ' || last_b == b'\t' || (!preserve_tabs && bytes[pos] == b'\t')
+                    {
+                        clean = false;
+                        break;
+                    }
+                    has_non_empty = true;
+                    last_non_empty_lf = line_end + 1;
+                }
+                pos = line_end + 1;
+            }
+            if clean {
+                if !has_non_empty {
+                    return String::new();
+                }
+                return input[..last_non_empty_lf].to_string();
+            }
+        }
         let mut out: String = String::with_capacity(len + 1);
         let mut last_non_empty_end: usize = 0;
         let mut start: usize = 0;
-        let mut idx: usize = 0;
         let mut line_idx: usize = 0;
         loop {
-            while idx < len && bytes[idx] != b'\n' && bytes[idx] != b'\r' {
-                idx += 1;
+            let idx: usize = find_line_end_simd(bytes, start);
+            let mut end: usize = idx;
+            while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+                end -= 1;
             }
-            let raw_line: &str = &input[start..idx];
-            let trimmed: &str = raw_line.trim_end_matches([TEXT_SPACE, TEXT_TAB]);
             if line_idx > 0 {
                 out.push(TEXT_LF);
             }
-            if !trimmed.is_empty() {
-                if preserve_tabs || !trimmed.starts_with(TEXT_TAB) {
-                    out.push_str(trimmed);
+            if end > start {
+                if preserve_tabs || bytes[start] != b'\t' {
+                    out.push_str(&input[start..end]);
                 } else {
-                    let tab_count: usize = trimmed
-                        .as_bytes()
-                        .iter()
-                        .take_while(|&&b: &&u8| b == b'\t')
-                        .count();
-                    push_spaces(&mut out, tab_count * PRETTIER_TAB_WIDTH);
-                    out.push_str(&trimmed[tab_count..]);
+                    let mut tab_end: usize = start;
+                    while bytes[tab_end] == b'\t' {
+                        tab_end += 1;
+                    }
+                    push_spaces(&mut out, (tab_end - start) * PRETTIER_TAB_WIDTH);
+                    out.push_str(&input[tab_end..end]);
                 }
                 last_non_empty_end = out.len();
             }
@@ -87,11 +114,10 @@ impl TextFormatter {
                 break;
             }
             if bytes[idx] == b'\r' && idx + 1 < len && bytes[idx + 1] == b'\n' {
-                idx += 2;
+                start = idx + 2;
             } else {
-                idx += 1;
+                start = idx + 1;
             }
-            start = idx;
             line_idx += 1;
         }
         if last_non_empty_end == 0 {

@@ -3417,9 +3417,24 @@ impl BlockedBloomFilter {
     pub fn to_bytes(&self) -> Vec<u8> {
         let Self { blocks, hash_count } = self;
         let block_count: usize = blocks.len();
-        let mut out: Vec<u8> = Vec::with_capacity(8 + block_count * BLOCK_WORDS * 8);
+        let payload_bytes: usize = block_count * BLOCK_WORDS * 8;
+        let mut out: Vec<u8> = Vec::with_capacity(8 + payload_bytes);
         out.extend_from_slice(&hash_count.to_le_bytes());
         out.extend_from_slice(&(block_count as u32).to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(size_of::<BloomBlock>() == BLOCK_WORDS * 8) };
+            // SAFETY: `BloomBlock` is a single `[u64; 8]` array (64 bytes, no padding) and `out` has capacity `8 + payload_bytes`.
+            unsafe {
+                copy_nonoverlapping(
+                    blocks.as_ptr().cast::<u8>(),
+                    out.as_mut_ptr().add(8),
+                    payload_bytes,
+                );
+                out.set_len(8 + payload_bytes);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
         for block in blocks {
             for &word in &block.words {
                 out.extend_from_slice(&word.to_le_bytes());
@@ -3447,28 +3462,45 @@ impl BlockedBloomFilter {
         if !(1..=16).contains(&hash_count) || block_count == 0 {
             return None;
         }
-        let expected_len: usize = 8usize.checked_add(block_count.checked_mul(BLOCK_WORDS * 8)?)?;
+        let payload_bytes: usize = block_count.checked_mul(BLOCK_WORDS * 8)?;
+        let expected_len: usize = 8usize.checked_add(payload_bytes)?;
         if bytes.len() != expected_len {
             return None;
         }
         let mut blocks: Vec<BloomBlock> = Vec::with_capacity(block_count);
-        let mut offset: usize = 8;
-        for _ in 0..block_count {
-            let mut words: [u64; BLOCK_WORDS] = [0u64; BLOCK_WORDS];
-            for word in &mut words {
-                *word = u64::from_le_bytes([
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                    bytes[offset + 4],
-                    bytes[offset + 5],
-                    bytes[offset + 6],
-                    bytes[offset + 7],
-                ]);
-                offset += 8;
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(size_of::<BloomBlock>() == BLOCK_WORDS * 8) };
+            // SAFETY: `BloomBlock` is a single `[u64; 8]` array (all bit patterns valid, no padding) and `bytes.len() == 8 + payload_bytes`.
+            unsafe {
+                copy_nonoverlapping(
+                    bytes.as_ptr().add(8),
+                    blocks.as_mut_ptr().cast::<u8>(),
+                    payload_bytes,
+                );
+                blocks.set_len(block_count);
             }
-            blocks.push(BloomBlock { words });
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut offset: usize = 8;
+            for _ in 0..block_count {
+                let mut words: [u64; BLOCK_WORDS] = [0u64; BLOCK_WORDS];
+                for word in &mut words {
+                    *word = u64::from_le_bytes([
+                        bytes[offset],
+                        bytes[offset + 1],
+                        bytes[offset + 2],
+                        bytes[offset + 3],
+                        bytes[offset + 4],
+                        bytes[offset + 5],
+                        bytes[offset + 6],
+                        bytes[offset + 7],
+                    ]);
+                    offset += 8;
+                }
+                blocks.push(BloomBlock { words });
+            }
         }
         Some(Self { blocks, hash_count })
     }
