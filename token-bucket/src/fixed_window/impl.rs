@@ -569,6 +569,33 @@ impl FixedWindowCell {
         }
     }
 
+    /// Checks whether a raw packed atomic fixed-window word is idle against precomputed `cur_win`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&FixedWindowConfig` - Fixed-window configuration.
+    /// - `u64` - Precomputed masked window index (`div_window(now_ns) & window_mask`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when count is zero or belongs to a prior window.
+    #[inline(always)]
+    pub(crate) fn is_idle_atomic_at(
+        atomic: &AtomicU64,
+        config: &FixedWindowConfig,
+        cur_win: u64,
+    ) -> bool {
+        let state: u64 = atomic.load(Ordering::Relaxed);
+        let stored_count: u64 = state & config.get_count_mask();
+        if stored_count == 0 {
+            return true;
+        }
+        let stored_win: u64 = state >> config.get_count_bits();
+        let forward_diff: u64 = cur_win.wrapping_sub(stored_win) & config.get_window_mask();
+        forward_diff > 0 && forward_diff < config.get_window_half()
+    }
+
     /// Checks whether a raw packed atomic fixed-window word is idle at `now_ns`.
     ///
     /// # Arguments
@@ -586,15 +613,8 @@ impl FixedWindowCell {
         config: &FixedWindowConfig,
         now_ns: u64,
     ) -> bool {
-        let state: u64 = atomic.load(Ordering::Relaxed);
-        let stored_count: u64 = state & config.get_count_mask();
-        if stored_count == 0 {
-            return true;
-        }
-        let stored_win: u64 = state >> config.get_count_bits();
         let cur_win: u64 = config.div_window(now_ns) & config.get_window_mask();
-        let forward_diff: u64 = cur_win.wrapping_sub(stored_win) & config.get_window_mask();
-        forward_diff > 0 && forward_diff < config.get_window_half()
+        Self::is_idle_atomic_at(atomic, config, cur_win)
     }
 
     /// Non-mutating fixed-window availability check against a raw atomic word.

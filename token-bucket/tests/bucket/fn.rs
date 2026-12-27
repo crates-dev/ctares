@@ -430,3 +430,57 @@ fn test_wave25_same_ts_batch_and_try_acquire_batch_coverage() {
         w.join().unwrap();
     }
 }
+
+#[test]
+fn test_wave26_token_bucket_same_step_batch_coverage() {
+    let cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(3, 1, 10_000).unwrap();
+    let cell: TokenBucketCell = TokenBucketCell::full(&cfg);
+    let mut out: Vec<RateLimitDecision> = Vec::new();
+    let same_step_mixed: [u64; 5] = [10_100, 10_200, 10_300, 10_400, 10_500];
+    cell.check_batch_at_ns_into(&cfg, &same_step_mixed, &mut out);
+    assert_eq!(out.len(), 5);
+    assert!(out[0].is_allowed());
+    assert!(out[1].is_allowed());
+    assert!(out[2].is_allowed());
+    assert!(!out[3].is_allowed());
+    assert!(!out[4].is_allowed());
+    cell.check_batch_at_ns_into(&cfg, &[10_600, 10_700, 10_800], &mut out);
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().all(|d: &RateLimitDecision| !d.is_allowed()));
+    cell.reset_at_ns(&cfg, 10_000);
+    let non_mono_allow_back: [u64; 4] = [10_200, 10_100, 10_300, 10_400];
+    cell.check_batch_at_ns_into(&cfg, &non_mono_allow_back, &mut out);
+    assert_eq!(out.len(), 4);
+    assert!(out[0].is_allowed());
+    assert!(out[1].is_allowed());
+    assert!(out[2].is_allowed());
+    assert!(!out[3].is_allowed());
+    cell.reset_at_ns(&cfg, 10_000);
+    let non_mono_allow_gt_last: [u64; 4] = [10_100, 10_500, 10_600, 10_400];
+    cell.check_batch_at_ns_into(&cfg, &non_mono_allow_gt_last, &mut out);
+    assert_eq!(out.len(), 4);
+    cell.reset_at_ns(&cfg, 10_000);
+    let non_mono_deny_back: [u64; 5] = [10_100, 10_200, 10_300, 10_250, 10_400];
+    cell.check_batch_at_ns_into(&cfg, &non_mono_deny_back, &mut out);
+    assert_eq!(out.len(), 5);
+    assert!(!out[3].is_allowed());
+    assert!(!out[4].is_allowed());
+    cell.reset_at_ns(&cfg, 10_000);
+    let non_mono_deny_gt_last: [u64; 5] = [10_100, 10_200, 10_300, 10_500, 10_400];
+    cell.check_batch_at_ns_into(&cfg, &non_mono_deny_gt_last, &mut out);
+    assert_eq!(out.len(), 5);
+    cell.reset_at_ns(&cfg, 10_000);
+    let last_before_first: [u64; 3] = [10_500, 10_600, 10_200];
+    cell.check_batch_at_ns_into(&cfg, &last_before_first, &mut out);
+    assert_eq!(out.len(), 3);
+    let big_cfg: TokenBucketConfig =
+        TokenBucketConfig::from_nanos(1_000_000, 1, 100_000_000_000_000).unwrap();
+    let big_cell: TokenBucketCell = TokenBucketCell::full(&big_cfg);
+    big_cell.check_batch_at_ns_into(&big_cfg, &[1_000, 2_000], &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out[0].is_allowed());
+    assert!(out[1].is_allowed());
+    let near_max_ts: [u64; 2] = [u64::MAX - 10, u64::MAX - 5];
+    cell.check_batch_at_ns_into(&cfg, &near_max_ts, &mut out);
+    assert_eq!(out.len(), 2);
+}

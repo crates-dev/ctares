@@ -581,3 +581,108 @@ fn test_wave25_direct_send_batch_and_unsubscribe_if_empty_coverage() {
     uw_miss_holder.join().unwrap();
     drop(live_rxs);
 }
+
+#[test]
+fn test_wave26_keys_prune_empty_and_fresh_slice_coverage() {
+    let empty_map: BroadcastMap<u64> = BroadcastMap::new();
+    assert!(empty_map.keys().is_empty());
+    assert_eq!(empty_map.prune_empty(), 0);
+    let map: Arc<BroadcastMap<u64>> = Arc::new(BroadcastMap::new());
+    let rx_live: BroadcastReceiver<u64> = map.subscribe_or_insert("w26-live", 8);
+    let rx_drop: BroadcastReceiver<u64> = map.subscribe_or_insert("w26-drop", 8);
+    let mut keys_now: Vec<String> = map.keys();
+    keys_now.sort();
+    assert_eq!(
+        keys_now,
+        vec![String::from("w26-drop"), String::from("w26-live")]
+    );
+    let bar_k: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let mk: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+    let bk: Arc<Barrier> = Arc::clone(&bar_k);
+    let hk: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = mk.0.hash_and_shard("w26-live");
+        let _guard: BroadcastWriteGuard<'_, u64> = mk.0.write_shard(shard);
+        bk.wait();
+        thread::sleep(Duration::from_millis(40));
+    });
+    bar_k.wait();
+    let mut keys_busy: Vec<String> = map.keys();
+    keys_busy.sort();
+    assert_eq!(
+        keys_busy,
+        vec![String::from("w26-drop"), String::from("w26-live")]
+    );
+    hk.join().unwrap();
+    let bar_p: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let mp: Arc<BroadcastMap<u64>> = Arc::clone(&map);
+    let bp: Arc<Barrier> = Arc::clone(&bar_p);
+    let hp: JoinHandle<()> = thread::spawn(move || {
+        let (_, shard): (u64, &BroadcastShard<u64>) = mp.0.hash_and_shard("w26-live");
+        let _guard: BroadcastWriteGuard<'_, u64> = mp.0.write_shard(shard);
+        bp.wait();
+        thread::sleep(Duration::from_millis(40));
+    });
+    bar_p.wait();
+    assert_eq!(map.prune_empty(), 0);
+    hp.join().unwrap();
+    drop(rx_drop);
+    let (tid, slot): (u64, &ReaderSlot) = map.0.current_thread_reader();
+    let other_tid: u64 = if tid == u64::MAX { 1 } else { u64::MAX };
+    let prev_owner: u64 = slot.owner_tid.swap(other_tid, Ordering::Relaxed);
+    let mut ov_keys: Vec<String> = map.keys();
+    ov_keys.sort();
+    assert_eq!(
+        ov_keys,
+        vec![String::from("w26-drop"), String::from("w26-live")]
+    );
+    assert_eq!(map.prune_empty(), 1);
+    assert_eq!(map.prune_empty(), 0);
+    slot.owner_tid.store(prev_owner, Ordering::Relaxed);
+    drop(rx_live);
+    let fresh_ch: Broadcast<u64> = Broadcast::new(4);
+    let _fresh_rx: BroadcastReceiver<u64> = fresh_ch.subscribe();
+    assert_eq!(fresh_ch.send_slice(&[1u64, 2, 3]), 3);
+    assert_eq!(fresh_ch.send_slice(&[4u64, 5, 6, 7, 8, 9]), 6);
+    let _: u32 = fresh_ch
+        .get_inner()
+        .lock_flags
+        .fetch_or(WAITER_BIT, Ordering::SeqCst);
+    assert_eq!(fresh_ch.send_slice(&[10u64, 11]), 2);
+    fresh_ch
+        .get_inner()
+        .owner_tid
+        .store(OWNER_REVOKED, Ordering::Relaxed);
+    assert_eq!(fresh_ch.send_slice(&[12u64, 13]), 2);
+    let mapped_ch: Broadcast<u64> = Broadcast::new(4);
+    let _mapped_rx: BroadcastReceiver<u64> = mapped_ch.subscribe();
+    let tid_now: u64 = current_thread_token();
+    let pairs: [(u64, u64); 3] = [(1, 10), (2, 20), (3, 30)];
+    assert_eq!(
+        mapped_ch.send_mapped_slice_with_tid(&pairs, tid_now, |p: &(u64, u64)| p.1),
+        3
+    );
+    let _: u32 = mapped_ch
+        .get_inner()
+        .lock_flags
+        .fetch_or(WAITER_BIT, Ordering::SeqCst);
+    assert_eq!(
+        mapped_ch.send_mapped_slice_with_tid(&pairs, tid_now, |p: &(u64, u64)| p.1),
+        3
+    );
+    mapped_ch
+        .get_inner()
+        .owner_tid
+        .store(OWNER_REVOKED, Ordering::Relaxed);
+    assert_eq!(
+        mapped_ch.send_mapped_slice_with_tid(&pairs, tid_now, |p: &(u64, u64)| p.1),
+        3
+    );
+    let burst_ch: Broadcast<u64> = Broadcast::new(4);
+    let _burst_rx: BroadcastReceiver<u64> = burst_ch.subscribe();
+    let _: u32 = burst_ch
+        .get_inner()
+        .lock_flags
+        .fetch_or(WAITER_BIT, Ordering::SeqCst);
+    let mut burst_iter: array::IntoIter<u64, 2> = [1u64, 2].into_iter();
+    assert_eq!(burst_ch.send_batch(burst_iter.by_ref()), 2);
+}

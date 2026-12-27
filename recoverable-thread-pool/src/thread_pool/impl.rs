@@ -1718,7 +1718,7 @@ impl SharedQueue {
         let mut iter: I::IntoIter = jobs.into_iter();
         let Self { slots, .. } = self;
         let len: usize = slots.len();
-        let (lower, _): (usize, Option<usize>) = iter.size_hint();
+        let (lower, upper): (usize, Option<usize>) = iter.size_hint();
         let chunk_size: usize = if lower == 0 {
             BATCH_STREAM_CHUNK
         } else {
@@ -1726,7 +1726,8 @@ impl SharedQueue {
         };
         let tid: usize = SingleProducerLane::current_tid();
         let mut total: usize = 0;
-        if chunk_size == 1 {
+        let is_small_exact: bool = upper.is_some_and(|hi: usize| hi < (len << 1));
+        if chunk_size == 1 || is_small_exact {
             let mut slot_idx: usize = 0;
             for job in iter {
                 total += 1;
@@ -2486,27 +2487,6 @@ where
     pub(crate) fn new(queue: &'a SharedQueue, chunk_size: usize) -> Self {
         let worker_count: usize = queue.worker_count();
         let eff_chunk: usize = chunk_size.max(1);
-        if worker_count == 4 {
-            return Self {
-                queue,
-                tid: SingleProducerLane::current_tid(),
-                worker_count,
-                chunk_size: eff_chunk,
-                fast_ptrs: [ptr::null_mut(); 4],
-                fast_vecs: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-                next_slot: 0,
-                fast_cursor: 0,
-                fast_limit4: 0,
-                submitted: 0,
-                buckets: Vec::new(),
-            };
-        }
-        let mut buckets: Vec<Vec<F>> = Vec::with_capacity(worker_count);
-        let mut idx: usize = 0;
-        while idx < worker_count {
-            buckets.push(Vec::with_capacity(eff_chunk));
-            idx += 1;
-        }
         Self {
             queue,
             tid: SingleProducerLane::current_tid(),
@@ -2518,7 +2498,7 @@ where
             fast_cursor: 0,
             fast_limit4: 0,
             submitted: 0,
-            buckets,
+            buckets: Vec::new(),
         }
     }
 
@@ -2621,6 +2601,14 @@ where
             buckets,
             ..
         } = self;
+        if buckets.is_empty() {
+            buckets.reserve_exact(workers);
+            let mut idx: usize = 0;
+            while idx < workers {
+                buckets.push(Vec::with_capacity(*chunk_size));
+                idx += 1;
+            }
+        }
         let slot: usize = *next_slot;
         let bucket: &mut Vec<F> = unsafe { buckets.get_unchecked_mut(slot) };
         let b_len: usize = bucket.len();

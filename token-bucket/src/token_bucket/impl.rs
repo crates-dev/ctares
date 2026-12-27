@@ -797,80 +797,141 @@ impl TokenBucketCell {
                         .checked_add(1)
                         .and_then(|s: u64| s.checked_mul(step_ns))
                         .unwrap_or(0);
+                    let last_ts: u64 = unsafe { *timestamps_ns.get_unchecked(len - 1) };
                     let empty_reset_extra: u64 = (capacity - 1).saturating_mul(step_ns);
                     let no_mul_overflow: bool = capacity.checked_mul(step_ns).is_some();
-                    while i < len {
-                        let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
-                        if ts < prev_ts {
-                            monotonic = false;
-                            break;
-                        }
-                        prev_ts = ts;
-                        let (cur_step, base_rem_ns, avail): (u64, u64, u64) = if ts < step_end_ns {
-                            (prev_step, step_end_ns - ts, sim_tokens)
-                        } else {
-                            let next_end: u64 = step_end_ns.checked_add(step_ns).unwrap_or(0);
-                            if step_end_ns != 0 && ts < next_end {
-                                let step1: u64 = prev_step + 1;
-                                prev_step = step1;
-                                step_end_ns = next_end;
-                                (
-                                    step1,
-                                    next_end - ts,
-                                    sim_tokens.saturating_add(1).min(capacity),
-                                )
-                            } else {
-                                let cur_step_val: u64 = config.div_step_ns(ts);
-                                let rem_val: u64 =
-                                    step_ns - (ts - cur_step_val.wrapping_mul(step_ns));
-                                let diff_val: u64 = cur_step_val - prev_step;
-                                prev_step = cur_step_val;
-                                step_end_ns = ts.checked_add(rem_val).unwrap_or(0);
-                                (
-                                    cur_step_val,
-                                    rem_val,
-                                    sim_tokens.saturating_add(diff_val).min(capacity),
-                                )
+                    if step_end_ns != 0
+                        && no_mul_overflow
+                        && last_ts >= first_ts
+                        && last_ts < step_end_ns
+                    {
+                        let allow_n: usize = (sim_tokens as usize).min(len);
+                        let mut rem_tokens: u64 = sim_tokens;
+                        let mut extra_reset_ns: u64 = (capacity - sim_tokens) * step_ns;
+                        while i < allow_n {
+                            let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                            if ts < prev_ts || ts > last_ts {
+                                monotonic = false;
+                                break;
                             }
-                        };
-                        if avail >= 1 {
-                            let rem: u64 = avail - 1;
-                            sim_tokens = rem;
-                            last_committed_step = cur_step;
-                            last_committed_tokens = rem;
-                            mutated = true;
-                            let reset_after_ns: u64 = if no_mul_overflow {
-                                base_rem_ns + (capacity - rem - 1).wrapping_mul(step_ns)
-                            } else {
-                                base_rem_ns
-                                    .saturating_add((capacity - rem - 1).saturating_mul(step_ns))
-                            };
+                            prev_ts = ts;
+                            rem_tokens -= 1;
+                            let reset_after_ns: u64 = (step_end_ns - ts) + extra_reset_ns;
+                            extra_reset_ns += step_ns;
                             unsafe {
                                 dst.add(i).write(RateLimitDecision::new(
                                     true,
-                                    rem,
+                                    rem_tokens,
                                     reset_after_ns,
                                     0,
                                     capacity,
                                 ));
                             }
-                        } else {
-                            let reset_after_ns: u64 = if no_mul_overflow {
-                                base_rem_ns + empty_reset_extra
-                            } else {
-                                base_rem_ns.saturating_add(empty_reset_extra)
-                            };
-                            unsafe {
-                                dst.add(i).write(RateLimitDecision::new(
-                                    false,
-                                    0,
-                                    reset_after_ns,
-                                    base_rem_ns,
-                                    capacity,
-                                ));
+                            i += 1;
+                        }
+                        if monotonic {
+                            if allow_n > 0 {
+                                last_committed_step = first_step;
+                                last_committed_tokens = rem_tokens;
+                                mutated = true;
+                            }
+                            while i < len {
+                                let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                                if ts < prev_ts || ts > last_ts {
+                                    monotonic = false;
+                                    break;
+                                }
+                                prev_ts = ts;
+                                let base_rem_ns: u64 = step_end_ns - ts;
+                                unsafe {
+                                    dst.add(i).write(RateLimitDecision::new(
+                                        false,
+                                        0,
+                                        base_rem_ns + empty_reset_extra,
+                                        base_rem_ns,
+                                        capacity,
+                                    ));
+                                }
+                                i += 1;
                             }
                         }
-                        i += 1;
+                    } else {
+                        while i < len {
+                            let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                            if ts < prev_ts {
+                                monotonic = false;
+                                break;
+                            }
+                            prev_ts = ts;
+                            let (cur_step, base_rem_ns, avail): (u64, u64, u64) = if ts
+                                < step_end_ns
+                            {
+                                (prev_step, step_end_ns - ts, sim_tokens)
+                            } else {
+                                let next_end: u64 = step_end_ns.checked_add(step_ns).unwrap_or(0);
+                                if step_end_ns != 0 && ts < next_end {
+                                    let step1: u64 = prev_step + 1;
+                                    prev_step = step1;
+                                    step_end_ns = next_end;
+                                    (
+                                        step1,
+                                        next_end - ts,
+                                        sim_tokens.saturating_add(1).min(capacity),
+                                    )
+                                } else {
+                                    let cur_step_val: u64 = config.div_step_ns(ts);
+                                    let rem_val: u64 =
+                                        step_ns - (ts - cur_step_val.wrapping_mul(step_ns));
+                                    let diff_val: u64 = cur_step_val - prev_step;
+                                    prev_step = cur_step_val;
+                                    step_end_ns = ts.checked_add(rem_val).unwrap_or(0);
+                                    (
+                                        cur_step_val,
+                                        rem_val,
+                                        sim_tokens.saturating_add(diff_val).min(capacity),
+                                    )
+                                }
+                            };
+                            if avail >= 1 {
+                                let rem: u64 = avail - 1;
+                                sim_tokens = rem;
+                                last_committed_step = cur_step;
+                                last_committed_tokens = rem;
+                                mutated = true;
+                                let reset_after_ns: u64 = if no_mul_overflow {
+                                    base_rem_ns + (capacity - rem - 1).wrapping_mul(step_ns)
+                                } else {
+                                    base_rem_ns.saturating_add(
+                                        (capacity - rem - 1).saturating_mul(step_ns),
+                                    )
+                                };
+                                unsafe {
+                                    dst.add(i).write(RateLimitDecision::new(
+                                        true,
+                                        rem,
+                                        reset_after_ns,
+                                        0,
+                                        capacity,
+                                    ));
+                                }
+                            } else {
+                                let reset_after_ns: u64 = if no_mul_overflow {
+                                    base_rem_ns + empty_reset_extra
+                                } else {
+                                    base_rem_ns.saturating_add(empty_reset_extra)
+                                };
+                                unsafe {
+                                    dst.add(i).write(RateLimitDecision::new(
+                                        false,
+                                        0,
+                                        reset_after_ns,
+                                        base_rem_ns,
+                                        capacity,
+                                    ));
+                                }
+                            }
+                            i += 1;
+                        }
                     }
                 }
                 let next_packed: u64 =
@@ -932,6 +993,28 @@ impl TokenBucketCell {
         next_tokens
     }
 
+    /// Checks whether a raw packed atomic token-bucket word is full against precomputed `cur_step_low`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Atomic packed state word.
+    /// - `&TokenBucketConfig` - Token-bucket configuration.
+    /// - `u64` - Precomputed masked current step index (`div_step_ns(now_ns) & step_mask`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when available tokens equal capacity.
+    #[inline(always)]
+    pub(crate) fn is_idle_atomic_at(
+        atomic: &AtomicU64,
+        config: &TokenBucketConfig,
+        cur_step_low: u64,
+    ) -> bool {
+        let state: u64 = atomic.load(Ordering::Relaxed);
+        let (_, available): (u64, u64) = Self::resolve_tokens_at(config, state, cur_step_low);
+        available >= config.get_capacity()
+    }
+
     /// Checks whether a raw packed atomic token-bucket word is full at `now_ns`.
     ///
     /// # Arguments
@@ -949,10 +1032,8 @@ impl TokenBucketCell {
         config: &TokenBucketConfig,
         now_ns: u64,
     ) -> bool {
-        let state: u64 = atomic.load(Ordering::Relaxed);
         let cur_step_low: u64 = config.div_step_ns(now_ns) & config.get_step_mask();
-        let (_, available): (u64, u64) = Self::resolve_tokens_at(config, state, cur_step_low);
-        available >= config.get_capacity()
+        Self::is_idle_atomic_at(atomic, config, cur_step_low)
     }
 
     /// Non-mutating token-bucket availability check against a raw atomic word.

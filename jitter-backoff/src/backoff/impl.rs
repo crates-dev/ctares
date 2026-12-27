@@ -155,12 +155,27 @@ impl RetryPolicy {
             return *initial_delay_ms;
         }
         let mut delay: u64 = *initial_delay_ms;
+        if delay == 0 {
+            return 0;
+        }
         if *multiplier_tenths == 15 {
-            for _ in 0..shift {
+            let mut rem: u32 = shift;
+            while rem >= 4 {
+                delay = delay.saturating_add(delay >> 1);
+                delay = delay.saturating_add(delay >> 1);
+                delay = delay.saturating_add(delay >> 1);
                 delay = delay.saturating_add(delay >> 1);
                 if delay >= cap {
                     return cap;
                 }
+                rem -= 4;
+            }
+            while rem > 0 {
+                delay = delay.saturating_add(delay >> 1);
+                if delay >= cap {
+                    return cap;
+                }
+                rem -= 1;
             }
             return delay;
         }

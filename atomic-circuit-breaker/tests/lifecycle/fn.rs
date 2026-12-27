@@ -874,3 +874,60 @@ fn test_wave25_closed_call_guard_and_live_record_failure_coverage() {
     short_cb.record_failure();
     assert_eq!(short_cb.state(), CircuitState::Closed);
 }
+
+#[test]
+fn test_wave26_call_async_guard_and_snapshot_epoch0_coverage() {
+    let cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(3))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(1_000_000)
+            .with_half_open_max_probes(2)
+            .with_half_open_success_threshold(2),
+    )
+    .unwrap();
+    let waker: Waker = Waker::noop().clone();
+    let mut cx: Context<'_> = Context::from_waker(&waker);
+    {
+        let mut fut: Pin<&mut _> = pin!(cb.call_async(pending::<Result<u32, &'static str>>));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert_eq!(cb.snapshot().get_consecutive_failures(), 1);
+    cb.force_open();
+    assert!(matches!(
+        poll_ready(cb.call_async(|| async { Ok::<u32, &'static str>(1) })),
+        Err(CallError::Rejected { .. })
+    ));
+    thread::sleep(Duration::from_millis(3));
+    {
+        let mut fut: Pin<&mut _> = pin!(cb.call_async(pending::<Result<u32, &'static str>>));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert_eq!(cb.state(), CircuitState::Open);
+    thread::sleep(Duration::from_millis(3));
+    let g1: CircuitGuard<'_> = cb.acquire_guard().unwrap();
+    assert_eq!(cb.state(), CircuitState::HalfOpen);
+    let g2: CircuitGuard<'_> = cb.acquire_guard().unwrap();
+    assert!(matches!(
+        poll_ready(cb.call_async(|| async { Ok::<u32, &'static str>(9) })),
+        Err(CallError::Rejected { .. })
+    ));
+    g1.cancel();
+    g2.cancel();
+    assert_eq!(
+        poll_ready(cb.call_async(|| async { Err::<u32, &'static str>("ho-err") })),
+        Err(CallError::Inner("ho-err"))
+    );
+    assert_eq!(cb.state(), CircuitState::Open);
+    thread::sleep(Duration::from_millis(3));
+    assert_eq!(
+        poll_ready(cb.call_async(|| async { Ok::<u32, &'static str>(11) })),
+        Ok(11)
+    );
+    assert_eq!(
+        poll_ready(cb.call_async(|| async { Ok::<u32, &'static str>(12) })),
+        Ok(12)
+    );
+    assert_eq!(cb.state(), CircuitState::Closed);
+}

@@ -1345,27 +1345,24 @@ impl UuidV7 {
         if let Ok(b) = <&[u8; 36]>::try_from(bytes) {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             {
+                let mut bad_hyphens: u8 = b[8] ^ UUID_HYPHEN_BYTE;
+                bad_hyphens |= b[13] ^ UUID_HYPHEN_BYTE;
+                bad_hyphens |= b[18] ^ UUID_HYPHEN_BYTE;
+                bad_hyphens |= b[23] ^ UUID_HYPHEN_BYTE;
+                if bad_hyphens != 0 {
+                    return Err(IdError::InvalidUuidFormat);
+                }
                 let ptr: *const u8 = b.as_ptr();
                 return unsafe {
-                    let v0: uint8x16_t = vld1q_u8(ptr);
-                    let v1: uint8x16_t = vld1q_u8(ptr.add(16));
-                    let v_hyp: uint8x16_t = vdupq_n_u8(UUID_HYPHEN_BYTE);
-                    let hyp0: uint8x16_t = vorrq_u8(
-                        vceqq_u8(v0, v_hyp),
-                        vceqzq_u8(vld1q_u8(UUID_ENC_HYPHEN0.as_ptr())),
-                    );
-                    let hyp1: uint8x16_t = vorrq_u8(
-                        vceqq_u8(v1, v_hyp),
-                        vceqzq_u8(vld1q_u8(UUID_ENC_HYPHEN1.as_ptr())),
-                    );
-                    let tbl: uint8x16x3_t = uint8x16x3_t(v0, v1, vld1q_u8(ptr.add(20)));
+                    let tbl: uint8x16x3_t =
+                        uint8x16x3_t(vld1q_u8(ptr), vld1q_u8(ptr.add(16)), vld1q_u8(ptr.add(20)));
                     let hi_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_HI_SHUF_LE.as_ptr()));
                     let lo_ch: uint8x16_t = vqtbl3q_u8(tbl, vld1q_u8(UUID_LO_SHUF_LE.as_ptr()));
                     let v30: uint8x16_t = vdupq_n_u8(b'0');
                     let hex_lut: uint8x16x4_t = vld1q_u8_x4(HEX_NEON_LUT64.as_ptr());
                     let d_hi: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(hi_ch, v30));
                     let d_lo: uint8x16_t = vqtbl4q_u8(hex_lut, vsubq_u8(lo_ch, v30));
-                    if vminvq_u8(vandq_u8(vandq_u8(d_hi, d_lo), vandq_u8(hyp0, hyp1))) < 0x80 {
+                    if vminvq_u8(vandq_u8(d_hi, d_lo)) < 0x80 {
                         return Err(IdError::InvalidUuidFormat);
                     }
                     let raw: u128 = transmute::<uint8x16_t, u128>(vsliq_n_u8::<4>(d_lo, d_hi));

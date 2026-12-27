@@ -22,25 +22,9 @@ pub(crate) struct TimeFormatCache {
     /// Exclusive hardware tick deadline for the cached datetime microsecond buffer (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) us_deadline_ticks: u64,
-    /// Whole Unix seconds at calibration anchor.
-    pub(crate) anchor_sec: u64,
-    /// Cached RFC 1123 GMT ASCII buffer for `anchor_sec`.
-    pub(crate) gmt_buf: AlignedBuf<GMT_BUF_LEN>,
-    /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` ASCII buffer for `anchor_sec`.
-    pub(crate) rfc3339_buf: AlignedBuf<RFC3339_BUF_LEN>,
-    /// Cached `YYYY-MM-DD HH:MM:SS.sss` ASCII buffer for the active millisecond.
-    pub(crate) datetime_millis_buf: AlignedBuf<DATETIME_MILLIS_BUF_LEN>,
-    /// Cached `YYYY-MM-DD HH:MM:SS.ssssss` ASCII buffer for the active microsecond.
-    pub(crate) datetime_micros_buf: AlignedBuf<DATETIME_MICROS_BUF_LEN>,
-    /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SS.ssssssZ` ASCII buffer for the active microsecond.
-    pub(crate) rfc3339_micros_buf: AlignedBuf<RFC3339_MICROS_BUF_LEN>,
     /// Exclusive hardware tick deadline for the cached RFC 3339 microsecond buffer (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) rfc3339_us_deadline_ticks: u64,
-    /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
-    pub(crate) datetime_dot_buf: AlignedBuf<DATETIME_DOT_BUF_LEN>,
-    /// Cached `YYYY-MM-DD` ASCII buffer for `anchor_sec`.
-    pub(crate) date_buf: AlignedBuf<DATE_BUF_LEN>,
     /// Hardware tick counter captured at last wall-clock calibration (`aarch64`/`x86_64`).
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) anchor_ticks: u64,
@@ -62,6 +46,42 @@ pub(crate) struct TimeFormatCache {
     /// Q32.32 fixed-point sub-second microsecond anchor avoiding chained division on microsecond calls.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) anchor_subsec_us_q32: u64,
+    /// Whole Unix seconds at calibration anchor.
+    pub(crate) anchor_sec: u64,
+    /// Precomputed UTC Unix timestamp in nanoseconds at calibration anchor (`anchor_sec * 1e9 + anchor_subsec_ns`).
+    pub(crate) anchor_unix_ns: u64,
+    /// Precomputed UTC Unix timestamp in whole-second milliseconds (`anchor_sec * 1_000`).
+    pub(crate) anchor_unix_ms: u64,
+    /// Precomputed UTC Unix timestamp in whole-second microseconds (`anchor_sec * 1_000_000`).
+    pub(crate) anchor_unix_us: u64,
+    /// Precomputed local Unix timestamp in whole seconds (`anchor_sec.saturating_add(tz_offset)`).
+    pub(crate) anchor_local_sec: u64,
+    /// Precomputed local Unix timestamp in whole-second milliseconds (`anchor_local_sec * 1_000`).
+    pub(crate) anchor_local_ms: u64,
+    /// Precomputed local Unix timestamp in whole-second microseconds (`anchor_local_sec * 1_000_000`).
+    pub(crate) anchor_local_us: u64,
+    /// Cached `(year, month, day)` triple for `anchor_sec`.
+    pub(crate) ymd: (u64, u64, u64),
+    /// Cached local hour (`0..=23`) for `formatted_sec`.
+    pub(crate) local_hour: u64,
+    /// Cached minute (`0..=59`) for `formatted_sec`.
+    pub(crate) minute: u64,
+    /// Cached second (`0..=59`) for `formatted_sec`.
+    pub(crate) second: u64,
+    /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
+    pub(crate) datetime_dot_buf: AlignedBuf<DATETIME_DOT_BUF_LEN>,
+    /// Cached `YYYY-MM-DD` ASCII buffer for `anchor_sec`.
+    pub(crate) date_buf: AlignedBuf<DATE_BUF_LEN>,
+    /// Cached RFC 1123 GMT ASCII buffer for `anchor_sec`.
+    pub(crate) gmt_buf: AlignedBuf<GMT_BUF_LEN>,
+    /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` ASCII buffer for `anchor_sec`.
+    pub(crate) rfc3339_buf: AlignedBuf<RFC3339_BUF_LEN>,
+    /// Cached `YYYY-MM-DD HH:MM:SS.sss` ASCII buffer for the active millisecond.
+    pub(crate) datetime_millis_buf: AlignedBuf<DATETIME_MILLIS_BUF_LEN>,
+    /// Cached `YYYY-MM-DD HH:MM:SS.ssssss` ASCII buffer for the active microsecond.
+    pub(crate) datetime_micros_buf: AlignedBuf<DATETIME_MICROS_BUF_LEN>,
+    /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SS.ssssssZ` ASCII buffer for the active microsecond.
+    pub(crate) rfc3339_micros_buf: AlignedBuf<RFC3339_MICROS_BUF_LEN>,
     /// Q32.32 fixed-point ticks-per-millisecond multiplier avoiding 64-bit hardware division on refresh.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) ms_to_ticks_q32: u64,
@@ -76,30 +96,10 @@ pub(crate) struct TimeFormatCache {
     pub(crate) resync_ns: u64,
     /// Sub-second nanoseconds (`0..999_999_999`) at calibration anchor.
     pub(crate) anchor_subsec_ns: u64,
-    /// Precomputed UTC Unix timestamp in nanoseconds at calibration anchor (`anchor_sec * 1e9 + anchor_subsec_ns`).
-    pub(crate) anchor_unix_ns: u64,
-    /// Precomputed UTC Unix timestamp in whole-second milliseconds (`anchor_sec * 1_000`).
-    pub(crate) anchor_unix_ms: u64,
-    /// Precomputed UTC Unix timestamp in whole-second microseconds (`anchor_sec * 1_000_000`).
-    pub(crate) anchor_unix_us: u64,
-    /// Precomputed local Unix timestamp in whole seconds (`anchor_sec.saturating_add(tz_offset)`).
-    pub(crate) anchor_local_sec: u64,
-    /// Precomputed local Unix timestamp in whole-second milliseconds (`anchor_local_sec * 1_000`).
-    pub(crate) anchor_local_ms: u64,
-    /// Precomputed local Unix timestamp in whole-second microseconds (`anchor_local_sec * 1_000_000`).
-    pub(crate) anchor_local_us: u64,
     /// Unix second for which formatted buffers and H/M/S fields were populated.
     pub(crate) formatted_sec: u64,
     /// Cached UTC timezone offset in seconds for the active locale.
     pub(crate) tz_offset: u64,
-    /// Cached local hour (`0..=23`) for `formatted_sec`.
-    pub(crate) local_hour: u64,
-    /// Cached minute (`0..=59`) for `formatted_sec`.
-    pub(crate) minute: u64,
-    /// Cached second (`0..=59`) for `formatted_sec`.
-    pub(crate) second: u64,
-    /// Cached `(year, month, day)` triple for `anchor_sec`.
-    pub(crate) ymd: (u64, u64, u64),
     /// Sub-second millisecond (`0..=999`) currently formatted in `datetime_millis_buf` on non-HW-counter targets.
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) cached_ms: u64,

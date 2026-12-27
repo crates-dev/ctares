@@ -1173,3 +1173,67 @@ fn test_wave25_small_batch_and_strided_range_coverage() {
     }
     drop(pool2);
 }
+
+#[test]
+fn test_wave26_batch_unbounded_hint_and_lazy_producer_batch_coverage() {
+    let pool4: ThreadPool = ThreadPool::new(4);
+    let done4: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected4: usize = 0;
+    for count in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 520] {
+        let d: Arc<AtomicUsize> = Arc::clone(&done4);
+        assert_eq!(
+            pool4.execute_batch((0..count).filter(|_: &usize| true).map(move |_: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&d);
+                move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            count
+        );
+        expected4 += count;
+    }
+    while done4.load(Ordering::Acquire) < expected4 {
+        yield_now();
+    }
+    drop(pool4);
+    let pool3: ThreadPool = ThreadPool::new(3);
+    let done3: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected3: usize = 0;
+    for count in [0usize, 1, 2, 3, 4, 5] {
+        let d: Arc<AtomicUsize> = Arc::clone(&done3);
+        assert_eq!(
+            pool3.execute_batch((0..count).filter(|_: &usize| true).map(move |_: usize| {
+                let c: Arc<AtomicUsize> = Arc::clone(&d);
+                move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            count
+        );
+        expected3 += count;
+    }
+    while done3.load(Ordering::Acquire) < expected3 {
+        yield_now();
+    }
+    drop(pool3);
+    let pool2: ThreadPool = ThreadPool::new(2);
+    let done2: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    {
+        let mut empty_pb: ProducerBatch<'_, fn()> = pool2.producer_batch();
+        assert_eq!(empty_pb.flush(), 0);
+    }
+    {
+        let mut lazy_pb: ProducerBatch<'_, _> = pool2.producer_batch();
+        for _ in 0..4usize {
+            let c: Arc<AtomicUsize> = Arc::clone(&done2);
+            assert!(lazy_pb.push(move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(lazy_pb.flush(), 4);
+    }
+    while done2.load(Ordering::Acquire) < 4 {
+        yield_now();
+    }
+    drop(pool2);
+}
