@@ -1317,3 +1317,25 @@ fn test_wave29_enqueue_many_general_and_4w_contiguous_coverage() {
     }
     drop(pool4);
 }
+
+#[test]
+fn test_wave30_pipelined_4w_batch_exact_tail_coverage() {
+    let pool4: ThreadPool = ThreadPool::new(4);
+    let done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected: usize = 0;
+    for count in [9usize, 10, 11, 12, 17, 64] {
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done);
+        let accepted: usize = pool4.execute_batch((0..count).map(move |_: usize| {
+            let c: Arc<AtomicUsize> = Arc::clone(&d_ref);
+            move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        assert_eq!(accepted, count);
+        expected += count;
+    }
+    while done.load(Ordering::Acquire) < expected {
+        yield_now();
+    }
+    drop(pool4);
+}

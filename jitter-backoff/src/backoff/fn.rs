@@ -171,9 +171,13 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
         let mul_v: uint32x4_t = vdupq_n_u32(SIMD_MIX_MUL_U32);
         let step4: uint32x4_t = vdupq_n_u32(SIMD_WEYL_STEP_U32.wrapping_mul(4));
         let mut wa: uint32x4_t = vaddq_u32(base_v, vld1q_u32(NEON_SEED_OFF_A.as_ptr()));
-        let lo_m1: u64 = lo.wrapping_sub(1);
         let lo_q32: u64 = lo << 32;
         let cap_q32: u64 = cap << 32;
+        let v3_q: uint32x4_t = vdupq_n_u32(3);
+        let v3_lo: uint32x2_t = vget_low_u32(v3_q);
+        let v_lo_q: uint32x4_t = vdupq_n_u32(lo as u32);
+        let v_lo_lo: uint32x2_t = vget_low_u32(v_lo_q);
+        let v_lo_q32: uint64x2_t = vdupq_n_u64(lo_q32);
         let mut idx: usize = 0;
         if count >= 4 {
             let mut r_cur: uint32x4_t = weyl_mix_neon(wa, mul_v);
@@ -181,20 +185,20 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
             while idx + 7 < count {
                 let r_next: uint32x4_t = weyl_mix_neon(wa, mul_v);
                 wa = vaddq_u32(wa, step4);
-                let r_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(r_cur));
-                let r_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(r_cur));
-                let r0: u64 = r_lo & 0xffff_ffff;
-                let r1: u64 = r_lo >> 32;
-                let r2: u64 = r_hi & 0xffff_ffff;
-                let r3: u64 = r_hi >> 32;
-                let k0: u64 = r0 + (r0 << 1);
-                let k1: u64 = r1 + (r1 << 1);
-                let k2: u64 = r2 + (r2 << 1);
-                let k3: u64 = r3 + (r3 << 1);
-                let b0: u64 = lo_q32.wrapping_sub(r0.wrapping_mul(lo_m1));
-                let b1: u64 = lo_q32.wrapping_sub(r1.wrapping_mul(lo_m1));
-                let b2: u64 = lo_q32.wrapping_sub(r2.wrapping_mul(lo_m1));
-                let b3: u64 = lo_q32.wrapping_sub(r3.wrapping_mul(lo_m1));
+                let r_lo2: uint32x2_t = vget_low_u32(r_cur);
+                let k01: uint64x2_t = vmull_u32(r_lo2, v3_lo);
+                let k23: uint64x2_t = vmull_high_u32(r_cur, v3_q);
+                let b01: uint64x2_t = vmlsl_u32(vaddw_u32(v_lo_q32, r_lo2), r_lo2, v_lo_lo);
+                let b23: uint64x2_t =
+                    vmlsl_high_u32(vaddw_high_u32(v_lo_q32, r_cur), r_cur, v_lo_q);
+                let k0: u64 = vgetq_lane_u64::<0>(k01);
+                let k1: u64 = vgetq_lane_u64::<1>(k01);
+                let k2: u64 = vgetq_lane_u64::<0>(k23);
+                let k3: u64 = vgetq_lane_u64::<1>(k23);
+                let b0: u64 = vgetq_lane_u64::<0>(b01);
+                let b1: u64 = vgetq_lane_u64::<1>(b01);
+                let b2: u64 = vgetq_lane_u64::<0>(b23);
+                let b3: u64 = vgetq_lane_u64::<1>(b23);
                 let t0: u64 = k0.wrapping_mul(prev).wrapping_add(b0);
                 let v0: u64 = t0 >> 32;
                 prev = if t0 < cap_q32 { v0 } else { cap };
@@ -214,20 +218,19 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
                 r_cur = r_next;
                 idx += 4;
             }
-            let r_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(r_cur));
-            let r_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(r_cur));
-            let r0: u64 = r_lo & 0xffff_ffff;
-            let r1: u64 = r_lo >> 32;
-            let r2: u64 = r_hi & 0xffff_ffff;
-            let r3: u64 = r_hi >> 32;
-            let k0: u64 = r0 + (r0 << 1);
-            let k1: u64 = r1 + (r1 << 1);
-            let k2: u64 = r2 + (r2 << 1);
-            let k3: u64 = r3 + (r3 << 1);
-            let b0: u64 = lo_q32.wrapping_sub(r0.wrapping_mul(lo_m1));
-            let b1: u64 = lo_q32.wrapping_sub(r1.wrapping_mul(lo_m1));
-            let b2: u64 = lo_q32.wrapping_sub(r2.wrapping_mul(lo_m1));
-            let b3: u64 = lo_q32.wrapping_sub(r3.wrapping_mul(lo_m1));
+            let r_lo2: uint32x2_t = vget_low_u32(r_cur);
+            let k01: uint64x2_t = vmull_u32(r_lo2, v3_lo);
+            let k23: uint64x2_t = vmull_high_u32(r_cur, v3_q);
+            let b01: uint64x2_t = vmlsl_u32(vaddw_u32(v_lo_q32, r_lo2), r_lo2, v_lo_lo);
+            let b23: uint64x2_t = vmlsl_high_u32(vaddw_high_u32(v_lo_q32, r_cur), r_cur, v_lo_q);
+            let k0: u64 = vgetq_lane_u64::<0>(k01);
+            let k1: u64 = vgetq_lane_u64::<1>(k01);
+            let k2: u64 = vgetq_lane_u64::<0>(k23);
+            let k3: u64 = vgetq_lane_u64::<1>(k23);
+            let b0: u64 = vgetq_lane_u64::<0>(b01);
+            let b1: u64 = vgetq_lane_u64::<1>(b01);
+            let b2: u64 = vgetq_lane_u64::<0>(b23);
+            let b3: u64 = vgetq_lane_u64::<1>(b23);
             let t0: u64 = k0.wrapping_mul(prev).wrapping_add(b0);
             let v0: u64 = t0 >> 32;
             prev = if t0 < cap_q32 { v0 } else { cap };
@@ -247,6 +250,7 @@ pub(crate) unsafe fn fill_decorrelated_neon_u32(
             idx += 4;
         }
         if idx < count {
+            let lo_m1: u64 = lo.wrapping_sub(1);
             let r: uint32x4_t = weyl_mix_neon(wa, mul_v);
             let r_lo: u64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(r));
             let r_hi: u64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u32(r));
@@ -506,37 +510,6 @@ pub(crate) unsafe fn write_durations_quad_neon(
         dst.add(1).write(Duration::new(secs_lo >> 32, n1));
         dst.add(2).write(Duration::new(secs_hi & 0xffff_ffff, n2));
         dst.add(3).write(Duration::new(secs_hi >> 32, n3));
-    }
-}
-
-/// Computes and writes four `Duration`s from millisecond delays (`<= u32::MAX`) using scalar reciprocal multiply.
-///
-/// # Arguments
-///
-/// - `*mut Duration` - Destination buffer for 4 `Duration` values.
-/// - `(u64, u64, u64, u64)` - Four millisecond delays each in `0..=u32::MAX`.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) unsafe fn write_durations_ms_quad_scalar(dst: *mut Duration, ms: (u64, u64, u64, u64)) {
-    let (m0, m1, m2, m3): (u64, u64, u64, u64) = ms;
-    let s0: u64 = (m0.wrapping_mul(274_877_907u64)) >> 38;
-    let s1: u64 = (m1.wrapping_mul(274_877_907u64)) >> 38;
-    let s2: u64 = (m2.wrapping_mul(274_877_907u64)) >> 38;
-    let s3: u64 = (m3.wrapping_mul(274_877_907u64)) >> 38;
-    let n0: u32 = ((m0 - s0 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
-    let n1: u32 = ((m1 - s1 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
-    let n2: u32 = ((m2 - s2 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
-    let n3: u32 = ((m3 - s3 * 1_000) as u32).wrapping_mul(NANOS_PER_MILLI_U32);
-    unsafe {
-        assert_unchecked(n0 < NANOS_PER_SEC_U32);
-        assert_unchecked(n1 < NANOS_PER_SEC_U32);
-        assert_unchecked(n2 < NANOS_PER_SEC_U32);
-        assert_unchecked(n3 < NANOS_PER_SEC_U32);
-        dst.write(Duration::new(s0, n0));
-        dst.add(1).write(Duration::new(s1, n1));
-        dst.add(2).write(Duration::new(s2, n2));
-        dst.add(3).write(Duration::new(s3, n3));
     }
 }
 

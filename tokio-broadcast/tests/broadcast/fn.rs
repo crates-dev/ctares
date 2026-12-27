@@ -321,3 +321,34 @@ fn test_broadcast_send_batch_and_try_recv_batch_into() {
     assert_eq!(biased_drop_rx.try_recv().unwrap(), "a");
     assert_eq!(biased_drop_rx.try_recv().unwrap(), "b");
 }
+
+#[test]
+fn test_wave30_biased_subscribe_and_resubscribe_all_paths_coverage() {
+    let tx: Broadcast<u64> = Broadcast::new(16);
+    let mut rx0: BroadcastReceiver<u64> = tx.subscribe();
+    assert_eq!(tx.send(10).unwrap(), 1);
+    assert_eq!(rx0.try_recv(), Ok(10));
+    let rx_fast: BroadcastReceiver<u64> = tx.subscribe();
+    let rx_re_fast: BroadcastReceiver<u64> = rx0.resubscribe();
+    assert_eq!(rx_fast.len(), 0);
+    assert_eq!(rx_re_fast.len(), 0);
+    let waker: Waker = Waker::noop().clone();
+    let mut cx: Context<'_> = Context::from_waker(&waker);
+    {
+        let mut fut: Pin<&mut _> = pin!(rx0.recv());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        let rx_blocked: BroadcastReceiver<u64> = tx.subscribe();
+        let rx_re_blocked: BroadcastReceiver<u64> = rx_fast.resubscribe();
+        assert_eq!(rx_blocked.len(), 0);
+        assert_eq!(rx_re_blocked.len(), 0);
+    }
+    let tx_peer: Broadcast<u64> = tx.clone();
+    let handle: JoinHandle<(usize, usize)> = thread::spawn(move || {
+        let peer_sub: BroadcastReceiver<u64> = tx_peer.subscribe();
+        let peer_resub: BroadcastReceiver<u64> = rx_fast.resubscribe();
+        (peer_sub.len(), peer_resub.len())
+    });
+    assert_eq!(handle.join().unwrap(), (0, 0));
+    drop(rx_re_fast);
+    drop(rx0);
+}

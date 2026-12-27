@@ -912,7 +912,7 @@ impl Drop for FastRing {
 
 /// Constructors for cache-line-isolated [`PaddedInbox`].
 impl PaddedInbox {
-    /// Creates an empty cache-line-isolated inbox buffer with pre-allocated capacity.
+    /// Creates an empty cache-line-isolated inbox buffer allocated lazily on first overflow push.
     ///
     /// # Returns
     ///
@@ -922,7 +922,7 @@ impl PaddedInbox {
         Self {
             lock: AtomicBool::new(false),
             len: AtomicUsize::new(0),
-            buf: UnsafeCell::new(Vec::with_capacity(INITIAL_INBOX_CAP)),
+            buf: UnsafeCell::new(Vec::new()),
         }
     }
 }
@@ -1941,6 +1941,9 @@ impl SharedQueue {
             return total;
         }
         if len == 4 {
+            if (8..=256).contains(&lower) {
+                return self.enqueue_batch_iter_4w_pipelined(tid, chunk_size, iter);
+            }
             return self.enqueue_batch_iter_4w(tid, chunk_size, iter);
         }
         let wave_cap: usize = chunk_size * len;
@@ -1999,6 +2002,69 @@ impl SharedQueue {
             if exhausted {
                 break;
             }
+        }
+        total
+    }
+
+    /// Pipelined contiguous 4-worker batch packer dispatching each worker chunk immediately as soon as filled.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Non-zero calling producer thread token.
+    /// - `usize` - Maximum jobs per worker chunk (`>= 2`).
+    /// - `I` - Remaining iterator with `size_hint().0 >= 8`.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of jobs enqueued.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn enqueue_batch_iter_4w_pipelined<I, F>(
+        &self,
+        tid: usize,
+        chunk_size: usize,
+        mut iter: I,
+    ) -> usize
+    where
+        I: Iterator<Item = F>,
+        F: RecoverableFunction,
+    {
+        let mut total: usize = 0;
+        let mut worker: usize = 0;
+        loop {
+            let Some(first) = iter.next() else {
+                break;
+            };
+            let Some(second) = iter.next() else {
+                total += 1;
+                self.push_batch_task(tid, worker, InlineTask::new_raw(first));
+                break;
+            };
+            let mut buf: Vec<F> = Vec::with_capacity(chunk_size);
+            let ptr: *mut F = buf.as_mut_ptr();
+            unsafe {
+                ptr.write(first);
+                ptr.add(1).write(second);
+            }
+            let mut count: usize = 2;
+            while count < chunk_size {
+                let Some(next_job) = iter.next() else {
+                    break;
+                };
+                unsafe {
+                    ptr.add(count).write(next_job);
+                }
+                count += 1;
+            }
+            unsafe {
+                buf.set_len(count);
+            }
+            total += count;
+            self.push_batch_task(tid, worker, InlineTask::new_chunk(buf));
+            if count < chunk_size {
+                break;
+            }
+            worker = (worker + 1) & 3;
         }
         total
     }

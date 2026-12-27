@@ -427,20 +427,103 @@ impl FixedWindowCell {
                     let dst: *mut RateLimitDecision = out.as_mut_ptr();
                     let mut rem_quota: u64 = limit - used0;
                     let mut i: usize = 0;
-                    while i < allow_n {
-                        let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
-                        if ts < prev_ts || ts > last_ts {
+                    while i + 3 < allow_n {
+                        let t0: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                        let t1: u64 = unsafe { *timestamps_ns.get_unchecked(i + 1) };
+                        let t2: u64 = unsafe { *timestamps_ns.get_unchecked(i + 2) };
+                        let t3: u64 = unsafe { *timestamps_ns.get_unchecked(i + 3) };
+                        let mut bad: u8 = u8::from(t0 < prev_ts);
+                        bad |= u8::from(t1 < t0);
+                        bad |= u8::from(t2 < t1);
+                        bad |= u8::from(t3 < t2);
+                        bad |= u8::from(t3 > last_ts);
+                        if bad != 0 {
                             monotonic = false;
                             break;
                         }
-                        prev_ts = ts;
-                        rem_quota -= 1;
-                        let rem_ns: u64 = win_end_ns.wrapping_sub(ts);
+                        prev_ts = t3;
+                        let r0: u64 = rem_quota - 1;
+                        let r1: u64 = rem_quota - 2;
+                        let r2: u64 = rem_quota - 3;
+                        let r3: u64 = rem_quota - 4;
+                        rem_quota = r3;
                         unsafe {
-                            dst.add(i)
-                                .write(RateLimitDecision::new(true, rem_quota, rem_ns, 0, limit));
+                            dst.add(i).write(RateLimitDecision::new(
+                                true,
+                                r0,
+                                win_end_ns.wrapping_sub(t0),
+                                0,
+                                limit,
+                            ));
+                            dst.add(i + 1).write(RateLimitDecision::new(
+                                true,
+                                r1,
+                                win_end_ns.wrapping_sub(t1),
+                                0,
+                                limit,
+                            ));
+                            dst.add(i + 2).write(RateLimitDecision::new(
+                                true,
+                                r2,
+                                win_end_ns.wrapping_sub(t2),
+                                0,
+                                limit,
+                            ));
+                            dst.add(i + 3).write(RateLimitDecision::new(
+                                true,
+                                r3,
+                                win_end_ns.wrapping_sub(t3),
+                                0,
+                                limit,
+                            ));
                         }
-                        i += 1;
+                        i += 4;
+                    }
+                    if monotonic {
+                        while i < allow_n {
+                            let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                            if ts < prev_ts || ts > last_ts {
+                                monotonic = false;
+                                break;
+                            }
+                            prev_ts = ts;
+                            rem_quota -= 1;
+                            let rem_ns: u64 = win_end_ns.wrapping_sub(ts);
+                            unsafe {
+                                dst.add(i).write(RateLimitDecision::new(
+                                    true, rem_quota, rem_ns, 0, limit,
+                                ));
+                            }
+                            i += 1;
+                        }
+                    }
+                    if monotonic {
+                        while i + 3 < len {
+                            let t0: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                            let t1: u64 = unsafe { *timestamps_ns.get_unchecked(i + 1) };
+                            let t2: u64 = unsafe { *timestamps_ns.get_unchecked(i + 2) };
+                            let t3: u64 = unsafe { *timestamps_ns.get_unchecked(i + 3) };
+                            if (t0 < prev_ts) | (t1 < t0) | (t2 < t1) | (t3 < t2) | (t3 > last_ts) {
+                                monotonic = false;
+                                break;
+                            }
+                            prev_ts = t3;
+                            let rn0: u64 = win_end_ns.wrapping_sub(t0);
+                            let rn1: u64 = win_end_ns.wrapping_sub(t1);
+                            let rn2: u64 = win_end_ns.wrapping_sub(t2);
+                            let rn3: u64 = win_end_ns.wrapping_sub(t3);
+                            unsafe {
+                                dst.add(i)
+                                    .write(RateLimitDecision::new(false, 0, rn0, rn0, limit));
+                                dst.add(i + 1)
+                                    .write(RateLimitDecision::new(false, 0, rn1, rn1, limit));
+                                dst.add(i + 2)
+                                    .write(RateLimitDecision::new(false, 0, rn2, rn2, limit));
+                                dst.add(i + 3)
+                                    .write(RateLimitDecision::new(false, 0, rn3, rn3, limit));
+                            }
+                            i += 4;
+                        }
                     }
                     if monotonic {
                         while i < len {

@@ -12,9 +12,6 @@ pub(crate) const INLINE_TASK_ALIGN: usize = align_of::<usize>();
 /// Initial power-of-two capacity of each per-worker Chase-Lev work-stealing deque.
 pub(crate) const DEQUE_INITIAL_CAP: usize = 256;
 
-/// Initial pre-allocated capacity of each per-worker O(1)-swapped contiguous inbox buffer.
-pub(crate) const INITIAL_INBOX_CAP: usize = 256;
-
 /// Power-of-two slot capacity of each per-worker wait-free-producer SPSC fast ring.
 pub(crate) const FAST_RING_CAP: usize = 8_192;
 

@@ -117,6 +117,26 @@ pub(crate) const DIV_100_MUL: u64 = 5_243;
 /// Right shift paired with `DIV_100_MUL`.
 pub(crate) const DIV_100_SHIFT: u32 = 19;
 
+/// Exact Q64 reciprocal multiplier for `(subsec_ns << 32) / 1_000_000` (`>> 32`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const NS_TO_MS_Q32_MUL: u128 = 18_446_744_073_710;
+
+/// Exact Q64 reciprocal multiplier for `(subsec_ns << 32) / 1_000` (`>> 32`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const NS_TO_US_Q32_MUL: u128 = 18_446_744_073_709_552;
+
+/// Exact 32-bit reciprocal multiplier for `remaining_seconds / 3_600` over `0..=86_399` (`>> 28`).
+pub(crate) const DIV_3600_MUL: u64 = 74_566;
+
+/// Right shift paired with `DIV_3600_MUL`.
+pub(crate) const DIV_3600_SHIFT: u32 = 28;
+
+/// Exact 32-bit reciprocal multiplier for `n / 60` over `0..=3_599` (`>> 19`).
+pub(crate) const DIV_60_MUL: u64 = 8_739;
+
+/// Right shift paired with `DIV_60_MUL`.
+pub(crate) const DIV_60_SHIFT: u32 = 19;
+
 /// Number of seconds in one minute.
 pub(crate) const SECONDS_PER_MINUTE: u64 = 60;
 
@@ -133,7 +153,6 @@ pub(crate) const HOURS_PER_DAY: u64 = 24;
 pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// Monotonic calibration window (`1ms`) before re-anchoring against `SystemTime::now()`.
-#[cfg(not(target_arch = "aarch64"))]
 pub(crate) const CLOCK_RESYNC_NS: u64 = 1_000_000;
 
 /// Minimum elapsed wall-clock nanoseconds (`100us`) required to calibrate x86_64 TSC frequency.

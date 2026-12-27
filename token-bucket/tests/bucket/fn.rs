@@ -545,3 +545,44 @@ fn test_wave27_token_bucket_same_step_deny_max_step_and_cas_contention() {
     }
     assert!(total_ok > 0);
 }
+
+#[test]
+fn test_wave30_token_bucket_quad_unrolled_allow_deny_and_non_monotonic_coverage() {
+    let cfg: TokenBucketConfig = TokenBucketConfig::from_nanos(5, 1, 10_000).unwrap();
+    let cell_a: TokenBucketCell = TokenBucketCell::full(&cfg);
+    let cell_b: TokenBucketCell = TokenBucketCell::full(&cfg);
+    let mut out: Vec<RateLimitDecision> = Vec::new();
+    let mixed_ts: [u64; 10] = [
+        10_100, 10_200, 10_300, 10_400, 10_500, 10_600, 10_700, 10_800, 10_900, 11_000,
+    ];
+    cell_a.check_batch_at_ns_into(&cfg, &mixed_ts, &mut out);
+    let exp_mixed: Vec<RateLimitDecision> = mixed_ts
+        .iter()
+        .map(|&t: &u64| cell_b.check_n_at_ns(&cfg, t, 1))
+        .collect();
+    assert_eq!(out, exp_mixed);
+    cell_a.reset_at_ns(&cfg, 10_000);
+    cell_b.reset_at_ns(&cfg, 10_000);
+    let non_mono_allow: [u64; 6] = [10_100, 10_300, 10_200, 10_400, 10_500, 10_600];
+    cell_a.check_batch_at_ns_into(&cfg, &non_mono_allow, &mut out);
+    let exp_allow: Vec<RateLimitDecision> = non_mono_allow
+        .iter()
+        .map(|&t: &u64| cell_b.check_n_at_ns(&cfg, t, 1))
+        .collect();
+    assert_eq!(out, exp_allow);
+    cell_a.reset_at_ns(&cfg, 10_000);
+    cell_b.reset_at_ns(&cfg, 10_000);
+    let non_mono_deny: [u64; 10] = [
+        10_100, 10_200, 10_300, 10_400, 10_500, 10_600, 10_800, 10_700, 10_900, 11_000,
+    ];
+    cell_a.check_batch_at_ns_into(&cfg, &non_mono_deny, &mut out);
+    let exp_deny: Vec<RateLimitDecision> = non_mono_deny
+        .iter()
+        .map(|&t: &u64| cell_b.check_n_at_ns(&cfg, t, 1))
+        .collect();
+    assert_eq!(out, exp_deny);
+    let empty_ts: [u64; 5] = [11_100, 11_200, 11_300, 11_400, 11_500];
+    cell_a.check_batch_at_ns_into(&cfg, &empty_ts, &mut out);
+    assert_eq!(out.len(), 5);
+    assert!(out.iter().all(|d: &RateLimitDecision| !d.is_allowed()));
+}
