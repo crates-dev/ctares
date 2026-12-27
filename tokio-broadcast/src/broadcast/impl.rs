@@ -46,6 +46,16 @@ impl Drop for TailLockGuard<'_> {
     }
 }
 
+/// Releases biased single-producer ownership when [`BiasedOwnerGuard`] leaves scope.
+impl<T: BroadcastTrait> Drop for BiasedOwnerGuard<'_, T> {
+    /// Clears `owner_active` with release semantics.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { inner } = self;
+        inner.exit_biased_owner();
+    }
+}
+
 /// Stack staging helpers for [`StackChunk`].
 impl<T> StackChunk<T> {
     /// Creates an empty stack staging chunk with zero heap allocation.
@@ -216,6 +226,43 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         }
     }
 
+    /// Exits four biased single-producer Dekker sections using minimal platform release ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `[&BroadcastInner<T>; 4]` - Four distinct channels biased to the calling thread.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn exit_biased_owner_quad(inners: [&BroadcastInner<T>; 4]) {
+        let [i0, i1, i2, i3]: [&BroadcastInner<T>; 4] = inners;
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            compiler_fence(Ordering::Release);
+            i0.owner_active.store(0, Ordering::Relaxed);
+            i1.owner_active.store(0, Ordering::Relaxed);
+            i2.owner_active.store(0, Ordering::Relaxed);
+            i3.owner_active.store(0, Ordering::Relaxed);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            compiler_fence(Ordering::Release);
+            i0.owner_active.store(0, Ordering::Relaxed);
+            i1.owner_active.store(0, Ordering::Relaxed);
+            i2.owner_active.store(0, Ordering::Relaxed);
+            i3.owner_active.store(0, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            i0.owner_active.store(0, Ordering::Release);
+            i1.owner_active.store(0, Ordering::Release);
+            i2.owner_active.store(0, Ordering::Release);
+            i3.owner_active.store(0, Ordering::Release);
+        }
+    }
+
     /// Issues the two-channel biased-owner entry sequence and returns the OR-ed `lock_flags` words.
     ///
     /// # Arguments
@@ -251,6 +298,37 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
             i0.owner_active.store(1, Ordering::SeqCst);
             i1.owner_active.store(1, Ordering::SeqCst);
             i0.lock_flags.load(Ordering::SeqCst) | i1.lock_flags.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Exits two biased single-producer Dekker sections using minimal platform release ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - First channel biased to the calling thread.
+    /// - `&BroadcastInner<T>` - Second distinct channel biased to the calling thread.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn exit_biased_owner_pair(i0: &BroadcastInner<T>, i1: &BroadcastInner<T>) {
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            compiler_fence(Ordering::Release);
+            i0.owner_active.store(0, Ordering::Relaxed);
+            i1.owner_active.store(0, Ordering::Relaxed);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            compiler_fence(Ordering::Release);
+            i0.owner_active.store(0, Ordering::Relaxed);
+            i1.owner_active.store(0, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            i0.owner_active.store(0, Ordering::Release);
+            i1.owner_active.store(0, Ordering::Release);
         }
     }
 
@@ -701,12 +779,6 @@ impl<T: BroadcastTrait> Broadcast<T> {
         let i1: &BroadcastInner<T> = c1.get_inner();
         let i2: &BroadcastInner<T> = c2.get_inner();
         let i3: &BroadcastInner<T> = c3.get_inner();
-        let distinct: bool = !ptr::eq(i0, i1)
-            & !ptr::eq(i0, i2)
-            & !ptr::eq(i0, i3)
-            & !ptr::eq(i1, i2)
-            & !ptr::eq(i1, i3)
-            & !ptr::eq(i2, i3);
         let all_owned: bool = (i0.owner_tid.load(Ordering::Relaxed) == tid)
             & (i1.owner_tid.load(Ordering::Relaxed) == tid)
             & (i2.owner_tid.load(Ordering::Relaxed) == tid)
@@ -715,27 +787,21 @@ impl<T: BroadcastTrait> Broadcast<T> {
             & (i1.rx_count.load(Ordering::Relaxed) != 0)
             & (i2.rx_count.load(Ordering::Relaxed) != 0)
             & (i3.rx_count.load(Ordering::Relaxed) != 0);
-        if distinct & all_owned & all_rx {
+        if all_owned & all_rx {
             let flags: u32 = BroadcastInner::<T>::enter_biased_owner_quad([i0, i1, i2, i3]);
             if (flags & FAST_BLOCK_MASK) == 0 {
                 let o0: Option<T> = Self::write_biased_slot(i0, d0);
                 let o1: Option<T> = Self::write_biased_slot(i1, d1);
                 let o2: Option<T> = Self::write_biased_slot(i2, d2);
                 let o3: Option<T> = Self::write_biased_slot(i3, d3);
-                i0.exit_biased_owner();
-                i1.exit_biased_owner();
-                i2.exit_biased_owner();
-                i3.exit_biased_owner();
+                BroadcastInner::<T>::exit_biased_owner_quad([i0, i1, i2, i3]);
                 drop(o0);
                 drop(o1);
                 drop(o2);
                 drop(o3);
                 return 4;
             }
-            i0.exit_biased_owner();
-            i1.exit_biased_owner();
-            i2.exit_biased_owner();
-            i3.exit_biased_owner();
+            BroadcastInner::<T>::exit_biased_owner_quad([i0, i1, i2, i3]);
         }
         Self::send_pair_with_tid(c0, c1, d0, d1, tid)
             + Self::send_pair_with_tid(c2, c3, d2, d3, tid)
@@ -765,24 +831,21 @@ impl<T: BroadcastTrait> Broadcast<T> {
     ) -> usize {
         let i0: &BroadcastInner<T> = c0.get_inner();
         let i1: &BroadcastInner<T> = c1.get_inner();
-        let distinct: bool = !ptr::eq(i0, i1);
         let both_owned: bool = (i0.owner_tid.load(Ordering::Relaxed) == tid)
             & (i1.owner_tid.load(Ordering::Relaxed) == tid);
         let both_rx: bool =
             (i0.rx_count.load(Ordering::Relaxed) != 0) & (i1.rx_count.load(Ordering::Relaxed) != 0);
-        if distinct & both_owned & both_rx {
+        if both_owned & both_rx {
             let flags: u32 = BroadcastInner::<T>::enter_biased_owner_pair(i0, i1);
             if (flags & FAST_BLOCK_MASK) == 0 {
                 let o0: Option<T> = Self::write_biased_slot(i0, d0);
                 let o1: Option<T> = Self::write_biased_slot(i1, d1);
-                i0.exit_biased_owner();
-                i1.exit_biased_owner();
+                BroadcastInner::<T>::exit_biased_owner_pair(i0, i1);
                 drop(o0);
                 drop(o1);
                 return 2;
             }
-            i0.exit_biased_owner();
-            i1.exit_biased_owner();
+            BroadcastInner::<T>::exit_biased_owner_pair(i0, i1);
         }
         usize::from(c0.send_with_tid(d0, tid).is_ok())
             + usize::from(c1.send_with_tid(d1, tid).is_ok())
@@ -845,6 +908,17 @@ impl<T: BroadcastTrait> Broadcast<T> {
     #[inline(always)]
     pub fn send(&self, data: T) -> Result<usize, SendError<T>> {
         self.send_with_tid(data, current_thread_token())
+    }
+
+    /// Returns a raw pointer to the underlying [`BroadcastInner`] for L1 prefetching.
+    ///
+    /// # Returns
+    ///
+    /// - `*const BroadcastInner<T>` - Raw pointer to shared channel state.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn inner_ptr(&self) -> *const BroadcastInner<T> {
+        Arc::as_ptr(self.get_inner())
     }
 
     /// Returns `true` when at least one receiver is currently subscribed to this channel.
@@ -1016,6 +1090,64 @@ impl<T: BroadcastTrait> Broadcast<T> {
         Self::commit_send_chunk_with_tid(inner, chunk, current_thread_token());
     }
 
+    /// Writes `items` directly into the ring slots using 4-way unrolled cloning when `!needs_drop::<T>()`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - Biased-owner channel inner state.
+    /// - `&[T]` - Non-empty source slice with `items.len() <= inner.cap`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn write_slice_direct_biased(inner: &BroadcastInner<T>, items: &[T]) {
+        let len: usize = items.len();
+        let pos: u64 = inner.tail.load(Ordering::Relaxed);
+        let cap: usize = inner.cap;
+        let start_idx: usize = (pos as usize) & inner.mask;
+        let first: usize = len.min(cap - start_idx);
+        let slots_ptr: *mut MaybeUninit<T> =
+            inner.slots.as_ptr().cast::<MaybeUninit<T>>().cast_mut();
+        let mut idx: usize = 0;
+        let mut dst_idx: usize = start_idx;
+        while idx + 3 < first {
+            unsafe {
+                slots_ptr
+                    .add(dst_idx)
+                    .write(MaybeUninit::new(items.get_unchecked(idx).clone()));
+                slots_ptr
+                    .add(dst_idx + 1)
+                    .write(MaybeUninit::new(items.get_unchecked(idx + 1).clone()));
+                slots_ptr
+                    .add(dst_idx + 2)
+                    .write(MaybeUninit::new(items.get_unchecked(idx + 2).clone()));
+                slots_ptr
+                    .add(dst_idx + 3)
+                    .write(MaybeUninit::new(items.get_unchecked(idx + 3).clone()));
+            }
+            idx += 4;
+            dst_idx += 4;
+        }
+        while idx < first {
+            unsafe {
+                slots_ptr
+                    .add(dst_idx)
+                    .write(MaybeUninit::new(items.get_unchecked(idx).clone()));
+            }
+            idx += 1;
+            dst_idx += 1;
+        }
+        let mut wrap_dst: usize = 0;
+        while idx < len {
+            unsafe {
+                slots_ptr
+                    .add(wrap_dst)
+                    .write(MaybeUninit::new(items.get_unchecked(idx).clone()));
+            }
+            idx += 1;
+            wrap_dst += 1;
+        }
+        inner.tail.store(pos + len as u64, Ordering::Relaxed);
+    }
+
     /// Broadcasts all items in `items` to active receivers, amortizing ring locking across chunks.
     ///
     /// Stages items in a zero-allocation stack chunk outside the lock to preserve full panic and
@@ -1040,6 +1172,30 @@ impl<T: BroadcastTrait> Broadcast<T> {
         let tid: u64 = current_thread_token();
         let mut delivered: usize = 0;
         let mut chunk: StackChunk<T> = StackChunk::new();
+        if !mem::needs_drop::<T>() {
+            let mut count: usize = 0;
+            let buf_ptr: *mut MaybeUninit<T> = chunk.buf.as_mut_ptr();
+            for item in items {
+                if inner.rx_count.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                unsafe {
+                    buf_ptr.add(count).write(MaybeUninit::new(item));
+                }
+                count += 1;
+                delivered += 1;
+                if count == SEND_BATCH_CHUNK {
+                    chunk.len = count;
+                    count = 0;
+                    Self::commit_send_chunk_with_tid(inner, &mut chunk, tid);
+                }
+            }
+            if count > 0 {
+                chunk.len = count;
+                Self::commit_send_chunk_with_tid(inner, &mut chunk, tid);
+            }
+            return delivered;
+        }
         for item in items {
             if inner.rx_count.load(Ordering::Relaxed) == 0 {
                 break;
@@ -1058,23 +1214,37 @@ impl<T: BroadcastTrait> Broadcast<T> {
         delivered
     }
 
-    /// Broadcasts a slice of messages to active receivers in 64-item single-lock ring commits.
+    /// Broadcasts a slice of messages using a caller-hoisted thread token and zero-double-copy biased writes.
     ///
     /// # Arguments
     ///
     /// - `&[T]` - Slice of messages cloned into the channel ring buffer.
+    /// - `u64` - Hoisted calling thread token from `current_thread_token()`.
     ///
     /// # Returns
     ///
     /// - `usize` - Number of messages delivered (`items.len()` if active receivers exist, else `0`).
-    #[inline]
-    pub fn send_slice(&self, items: &[T]) -> usize {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn send_slice_with_tid(&self, items: &[T], tid: u64) -> usize {
         let inner: &BroadcastInner<T> = self.get_inner();
         let len: usize = items.len();
         if len == 0 || inner.rx_count.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-        let tid: u64 = current_thread_token();
+        if !mem::needs_drop::<T>()
+            && len <= inner.cap
+            && inner.owner_tid.load(Ordering::Relaxed) == tid
+        {
+            let flags: u32 = inner.enter_biased_owner();
+            let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
+            if (flags & FAST_BLOCK_MASK) == 0 {
+                Self::write_slice_direct_biased(inner, items);
+                drop(guard);
+                return len;
+            }
+            drop(guard);
+        }
         let mut chunk: StackChunk<T> = StackChunk::new();
         let mut offset: usize = 0;
         while offset < len {
@@ -1094,6 +1264,20 @@ impl<T: BroadcastTrait> Broadcast<T> {
             offset += take;
         }
         len
+    }
+
+    /// Broadcasts a slice of messages to active receivers in 64-item single-lock ring commits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[T]` - Slice of messages cloned into the channel ring buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`items.len()` if active receivers exist, else `0`).
+    #[inline]
+    pub fn send_slice(&self, items: &[T]) -> usize {
+        self.send_slice_with_tid(items, current_thread_token())
     }
 }
 

@@ -17,23 +17,18 @@ pub(crate) use ulid::PaddedAtomicU64;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    int16x8_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x3_t, uint16x4_t, uint16x8_t,
-    uint32x4_t, uint64x2_t, vaddq_u8, vaddw_high_u8, vaddw_high_u16, vaddw_high_u32, vaddw_u8,
-    vaddw_u16, vaddw_u32, vandq_u8, vandq_u16, vandq_u64, vbicq_u8, vbslq_u8, vcgeq_u8,
+    int16x8_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x3_t, uint8x16x4_t, uint16x4_t,
+    uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u8, vandq_u8, vandq_u16, vbslq_u8, vcgeq_u8,
     vcombine_u16, vcombine_u64, vcreate_u64, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16,
-    vdupq_n_u32, vdupq_n_u64, vextq_u8, vextq_u64, vget_high_u64, vget_low_u8, vget_low_u16,
-    vget_low_u32, vget_low_u64, vgetq_lane_u8, vgetq_lane_u16, vgetq_lane_u32, vgetq_lane_u64,
-    vld1q_s16, vld1q_u8, vld1q_u8_x2, vld1q_u8_x3, vld1q_u16, vld1q_u32, vld2q_u8, vmaxq_u8,
-    vmaxvq_u8, vminvq_u8, vmlsq_u16, vmlsq_u32, vmovn_u32, vmulq_u8, vmulq_u16, vmulq_u32,
-    vorrq_u8, vorrq_u16, vorrq_u64, vpaddlq_u8, vpaddlq_u16, vpaddlq_u32, vqdmulhq_s16,
-    vqdmulhq_s32, vqtbl1q_u8, vqtbl2q_u8, vqtbl3q_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
-    vreinterpretq_u8_u16, vreinterpretq_u8_u64, vreinterpretq_u16_s16, vreinterpretq_u16_u8,
-    vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
-    vreinterpretq_u64_u16, vrev64q_u8, vshll_high_n_u8, vshll_high_n_u16, vshll_high_n_u32,
-    vshll_n_u8, vshll_n_u16, vshll_n_u32, vshlq_n_u64, vshlq_u16, vshrq_n_u8, vshrq_n_u16,
-    vshrq_n_u32, vshrq_n_u64, vsliq_n_u8, vsliq_n_u16, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp1q_u16,
-    vuzp1q_u32, vuzp2q_u8, vuzp2q_u16, vuzp2q_u32, vzip1_u16, vzip1q_u16, vzip2_u16, vzip2q_u16,
-    vzipq_u8,
+    vdupq_n_u32, vextq_u8, vgetq_lane_u8, vgetq_lane_u16, vgetq_lane_u32, vgetq_lane_u64,
+    vld1q_s16, vld1q_u8, vld1q_u8_x2, vld1q_u8_x3, vld1q_u8_x4, vld1q_u16, vld1q_u32, vld2q_u8,
+    vmaxq_u8, vmaxvq_u8, vminvq_u8, vmlsq_u16, vmlsq_u32, vmovn_u32, vmulq_u8, vmulq_u16,
+    vmulq_u32, vorrq_u8, vorrq_u16, vpaddlq_u8, vpaddlq_u16, vpaddlq_u32, vqdmulhq_s16,
+    vqdmulhq_s32, vqtbl1q_u8, vqtbl2q_u8, vqtbl3q_u8, vqtbl4q_u8, vreinterpretq_s16_u16,
+    vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u64, vreinterpretq_u16_s16,
+    vreinterpretq_u16_u8, vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u64,
+    vreinterpretq_u64_u8, vrev64q_u8, vshlq_u16, vshrq_n_u8, vshrq_n_u16, vshrq_n_u32, vsliq_n_u8,
+    vsliq_n_u16, vst1q_u8, vsubq_u8, vzip1_u16, vzip1q_u16, vzip2_u16, vzip2q_u16, vzipq_u8,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;
@@ -74,7 +69,7 @@ use std::arch::x86_64::{
 #[cfg(not(target_arch = "aarch64"))]
 use std::time::Instant;
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::UnsafeCell,
     error::Error,
     fmt,
     mem::{MaybeUninit, transmute},

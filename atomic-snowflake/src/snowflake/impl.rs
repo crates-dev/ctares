@@ -902,22 +902,32 @@ impl SnowflakeId {
                             (m100, v100),
                             (m10, v10, v30),
                         );
-                    let len_a: usize = Self::write_top_digits_ptr(top_a, cursor);
-                    vst1q_u8(cursor.add(len_a), ascii_a);
-                    cursor.add(len_a + 16).write(b'\n');
-                    cursor = cursor.add(len_a + 17);
-                    let len_b: usize = Self::write_top_digits_ptr(top_b, cursor);
-                    vst1q_u8(cursor.add(len_b), ascii_b);
-                    cursor.add(len_b + 16).write(b'\n');
-                    cursor = cursor.add(len_b + 17);
-                    let len_c: usize = Self::write_top_digits_ptr(top_c, cursor);
-                    vst1q_u8(cursor.add(len_c), ascii_c);
-                    cursor.add(len_c + 16).write(b'\n');
-                    cursor = cursor.add(len_c + 17);
-                    let len_d: usize = Self::write_top_digits_ptr(top_d, cursor);
-                    vst1q_u8(cursor.add(len_d), ascii_d);
-                    cursor.add(len_d + 16).write(b'\n');
-                    cursor = cursor.add(len_d + 17);
+                    let lut: *const u64 = TOP_DEC_LUT.as_ptr();
+                    let ta: u64 = *lut.add(top_a as usize);
+                    let tb: u64 = *lut.add(top_b as usize);
+                    let tc: u64 = *lut.add(top_c as usize);
+                    let td: u64 = *lut.add(top_d as usize);
+                    let len_a: usize = (ta >> 32) as usize;
+                    let len_b: usize = (tb >> 32) as usize;
+                    let len_c: usize = (tc >> 32) as usize;
+                    let len_d: usize = (td >> 32) as usize;
+                    let ptr_a: *mut u8 = cursor;
+                    let ptr_b: *mut u8 = ptr_a.add(len_a + 17);
+                    let ptr_c: *mut u8 = ptr_b.add(len_b + 17);
+                    let ptr_d: *mut u8 = ptr_c.add(len_c + 17);
+                    cursor = ptr_d.add(len_d + 17);
+                    ptr_a.cast::<u32>().write_unaligned(ta as u32);
+                    vst1q_u8(ptr_a.add(len_a), ascii_a);
+                    ptr_a.add(len_a + 16).write(b'\n');
+                    ptr_b.cast::<u32>().write_unaligned(tb as u32);
+                    vst1q_u8(ptr_b.add(len_b), ascii_b);
+                    ptr_b.add(len_b + 16).write(b'\n');
+                    ptr_c.cast::<u32>().write_unaligned(tc as u32);
+                    vst1q_u8(ptr_c.add(len_c), ascii_c);
+                    ptr_c.add(len_c + 16).write(b'\n');
+                    ptr_d.cast::<u32>().write_unaligned(td as u32);
+                    vst1q_u8(ptr_d.add(len_d), ascii_d);
+                    ptr_d.add(len_d + 16).write(b'\n');
                     idx += 4;
                     continue;
                 }

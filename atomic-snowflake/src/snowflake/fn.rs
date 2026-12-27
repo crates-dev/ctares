@@ -56,9 +56,38 @@ fn init_clock_anchor() -> ClockAnchor {
         base_ticks,
         base_unix_ms,
         div_mul,
+        ticks_per_ms: d,
         div_sh1: 1,
         div_sh2: l - 1,
     }
+}
+
+/// Cold millisecond tick-deadline refill invoked once per millisecond per thread on `aarch64`.
+///
+/// # Arguments
+///
+/// - `u64` - Current observed ARMv8 virtual counter ticks.
+/// - `&mut (u64, u64)` - Thread-local `(deadline_ticks, cached_unix_ms)` slot to refresh.
+///
+/// # Returns
+///
+/// - `u64` - Current Unix wall-clock timestamp in milliseconds.
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+fn current_unix_ms_slow(ticks: u64, cache: &mut (u64, u64)) -> u64 {
+    let anchor: &ClockAnchor = CLOCK_ANCHOR.get_or_init(init_clock_anchor);
+    let delta: u64 = ticks.wrapping_sub(anchor.base_ticks);
+    let t1: u64 = (((delta as u128).wrapping_mul(anchor.div_mul as u128)) >> 64) as u64;
+    let elapsed_ms: u64 =
+        (((delta.wrapping_sub(t1)) >> anchor.div_sh1).wrapping_add(t1)) >> anchor.div_sh2;
+    let unix_ms: u64 = anchor.base_unix_ms.saturating_add(elapsed_ms);
+    let next_ms_offset: u64 = elapsed_ms
+        .saturating_add(1)
+        .saturating_mul(anchor.ticks_per_ms);
+    let deadline: u64 = anchor.base_ticks.checked_add(next_ms_offset).unwrap_or(0);
+    *cache = (deadline, unix_ms);
+    unix_ms
 }
 
 /// Calibrates the one-time monotonic `Instant` anchor against `SystemTime::now()`.
@@ -91,21 +120,23 @@ fn init_clock_anchor() -> ClockAnchor {
 /// - `u64` - Milliseconds since Unix epoch (`0` if system clock precedes 1970).
 #[inline(always)]
 pub(crate) fn current_unix_ms() -> u64 {
-    let anchor: &ClockAnchor = match CLOCK_ANCHOR.get() {
-        Some(cached) => cached,
-        None => CLOCK_ANCHOR.get_or_init(init_clock_anchor),
-    };
     #[cfg(target_arch = "aarch64")]
     {
         let ticks: u64 = read_cntvct();
-        let delta: u64 = ticks.wrapping_sub(anchor.base_ticks);
-        let t1: u64 = (((delta as u128).wrapping_mul(anchor.div_mul as u128)) >> 64) as u64;
-        let elapsed_ms: u64 =
-            (((delta.wrapping_sub(t1)) >> anchor.div_sh1).wrapping_add(t1)) >> anchor.div_sh2;
-        anchor.base_unix_ms.saturating_add(elapsed_ms)
+        THREAD_UNIX_MS_CACHE.with(|cell: &UnsafeCell<(u64, u64)>| {
+            let cache: &mut (u64, u64) = unsafe { &mut *cell.get() };
+            if ticks < cache.0 {
+                return cache.1;
+            }
+            current_unix_ms_slow(ticks, cache)
+        })
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let anchor: &ClockAnchor = match CLOCK_ANCHOR.get() {
+            Some(cached) => cached,
+            None => CLOCK_ANCHOR.get_or_init(init_clock_anchor),
+        };
         let elapsed_ms: u64 = anchor.base_instant.elapsed().as_millis() as u64;
         anchor.base_unix_ms.saturating_add(elapsed_ms)
     }

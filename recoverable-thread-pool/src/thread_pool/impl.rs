@@ -934,7 +934,7 @@ impl InlineTask {
     where
         F: RecoverableFunction,
     {
-        Self::pack(job, invoke_inline_raw::<F>, invoke_boxed_raw::<F>)
+        Self::pack(job, invoke_inline_task::<F>, invoke_boxed_task::<F>)
     }
 
     /// Creates an already panic-guarded task executed directly by the worker.
@@ -951,7 +951,7 @@ impl InlineTask {
     where
         F: RecoverableFunction,
     {
-        Self::pack(job, invoke_inline_guarded::<F>, invoke_boxed_guarded::<F>)
+        Self::pack(job, invoke_inline_task::<F>, invoke_boxed_task::<F>)
     }
 
     /// Packs a homogeneous `Vec<F>` chunk directly inline into `InlineTask::storage`.
@@ -1798,7 +1798,8 @@ impl SharedQueue {
     /// # Returns
     ///
     /// - `usize` - Total number of jobs enqueued.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn enqueue_batch_iter_4w<I, F>(&self, tid: usize, chunk_size: usize, mut iter: I) -> usize
     where
         I: Iterator<Item = F>,
@@ -1825,8 +1826,6 @@ impl SharedQueue {
             unsafe {
                 p0.write(j0);
                 p1.write(j1);
-                b0.set_len(1);
-                b1.set_len(1);
             }
             let mut c0: usize = 1;
             let mut c1: usize = 1;
@@ -1836,60 +1835,77 @@ impl SharedQueue {
             if let Some(j2) = iter.next() {
                 unsafe {
                     p2.write(j2);
-                    b2.set_len(1);
                 }
                 c2 = 1;
                 if let Some(j3) = iter.next() {
                     unsafe {
                         p3.write(j3);
-                        b3.set_len(1);
                     }
-                    c3 = 1;
-                    while c3 < chunk_size {
+                    let mut row: usize = 1;
+                    while row < chunk_size {
                         let Some(k0) = iter.next() else {
+                            c0 = row;
+                            c1 = row;
+                            c2 = row;
+                            c3 = row;
                             exhausted = true;
                             break;
                         };
                         unsafe {
-                            p0.add(c0).write(k0);
+                            p0.add(row).write(k0);
                         }
-                        c0 += 1;
                         let Some(k1) = iter.next() else {
+                            c0 = row + 1;
+                            c1 = row;
+                            c2 = row;
+                            c3 = row;
                             exhausted = true;
                             break;
                         };
                         unsafe {
-                            p1.add(c1).write(k1);
+                            p1.add(row).write(k1);
                         }
-                        c1 += 1;
                         let Some(k2) = iter.next() else {
+                            c0 = row + 1;
+                            c1 = row + 1;
+                            c2 = row;
+                            c3 = row;
                             exhausted = true;
                             break;
                         };
                         unsafe {
-                            p2.add(c2).write(k2);
+                            p2.add(row).write(k2);
                         }
-                        c2 += 1;
                         let Some(k3) = iter.next() else {
+                            c0 = row + 1;
+                            c1 = row + 1;
+                            c2 = row + 1;
+                            c3 = row;
                             exhausted = true;
                             break;
                         };
                         unsafe {
-                            p3.add(c3).write(k3);
+                            p3.add(row).write(k3);
                         }
-                        c3 += 1;
+                        row += 1;
                     }
-                    unsafe {
-                        b0.set_len(c0);
-                        b1.set_len(c1);
-                        b2.set_len(c2);
-                        b3.set_len(c3);
+                    if !exhausted {
+                        c0 = row;
+                        c1 = row;
+                        c2 = row;
+                        c3 = row;
                     }
                 } else {
                     exhausted = true;
                 }
             } else {
                 exhausted = true;
+            }
+            unsafe {
+                b0.set_len(c0);
+                b1.set_len(c1);
+                b2.set_len(c2);
+                b3.set_len(c3);
             }
             total += c0 + c1 + c2 + c3;
             if !exhausted {
@@ -2158,8 +2174,24 @@ impl SharedQueue {
             .deque
             .pop_batch_into(child_batch, DEQUE_POP_BATCH, worker_count)
         {
-            for child in child_batch.drain(..) {
-                child.run();
+            let batch_len: usize = child_batch.len();
+            let batch_ptr: *mut InlineTask = child_batch.as_mut_ptr();
+            unsafe {
+                child_batch.set_len(0);
+            }
+            let mut idx: usize = 0;
+            loop {
+                let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
+                    while idx < batch_len {
+                        let cur: usize = idx;
+                        idx = cur + 1;
+                        let child: InlineTask = unsafe { ptr::read(batch_ptr.add(cur)) };
+                        child.run();
+                    }
+                }));
+                if res.is_ok() {
+                    break;
+                }
             }
         }
     }
@@ -2873,6 +2905,7 @@ impl ThreadPool {
     /// # Returns
     ///
     /// - `usize` - Number of jobs accepted (`0` when the pool has zero workers).
+    #[inline]
     pub fn execute_batch<I, F>(&self, jobs: I) -> usize
     where
         I: IntoIterator<Item = F>,
@@ -2895,7 +2928,7 @@ impl ThreadPool {
     where
         F: RecoverableFunction,
     {
-        ProducerBatch::new(self.get_queue(), BATCH_STREAM_CHUNK)
+        ProducerBatch::new(self.get_queue(), PRODUCER_BATCH_DEFAULT_CHUNK)
     }
 
     /// Creates a reusable [`ProducerBatch`] with an explicit per-worker chunk size.

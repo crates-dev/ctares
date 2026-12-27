@@ -174,6 +174,197 @@ impl RetryPolicy {
         delay
     }
 
+    /// Generates `count` jittered retry delays in milliseconds for `attempt` into `out` using a 4-way branchless Weyl+splitmix64 batch loop.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Zero-based retry attempt index (`0` = first retry).
+    /// - `u64` - Initial 64-bit PRNG seed for reproducible jitter.
+    /// - `usize` - Number of delay samples to generate.
+    /// - `&mut Vec<u64>` - Reusable output buffer cleared and filled with `count` delays in milliseconds.
+    #[inline]
+    pub fn delay_batch_into(&self, attempt: u32, seed: u64, count: usize, out: &mut Vec<u64>) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        let Self {
+            initial_delay_ms,
+            max_delay_ms,
+            jitter,
+            ..
+        } = self;
+        let base_ms: u64 = self.raw_delay_ms(attempt);
+        out.reserve(count);
+        let dst: *mut u64 = out.as_mut_ptr();
+        match *jitter {
+            JitterMode::None => {
+                out.resize(count, base_ms);
+                return;
+            }
+            JitterMode::Full => {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                if base_ms < u64::from(u32::MAX) {
+                    unsafe {
+                        fill_jitter_neon_u32(dst, count, seed, 0, (base_ms + 1) as u32);
+                        out.set_len(count);
+                    }
+                    return;
+                }
+                #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+                if base_ms < u64::from(u32::MAX) && has_avx2() {
+                    unsafe {
+                        fill_jitter_avx2_u32(dst, count, seed, 0, (base_ms + 1) as u32);
+                        out.set_len(count);
+                    }
+                    return;
+                }
+                let inc4: u64 = JITTER_MIX_INC.wrapping_mul(4);
+                let mut s0: u64 = seed.wrapping_add(JITTER_MIX_INC);
+                let mut s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+                let mut s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+                let mut s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+                let mut idx: usize = 0;
+                if base_ms == u64::MAX {
+                    while idx + 3 < count {
+                        unsafe {
+                            dst.add(idx).write(splitmix_rand(s0));
+                            dst.add(idx + 1).write(splitmix_rand(s1));
+                            dst.add(idx + 2).write(splitmix_rand(s2));
+                            dst.add(idx + 3).write(splitmix_rand(s3));
+                        }
+                        s0 = s0.wrapping_add(inc4);
+                        s1 = s1.wrapping_add(inc4);
+                        s2 = s2.wrapping_add(inc4);
+                        s3 = s3.wrapping_add(inc4);
+                        idx += 4;
+                    }
+                    let mut st: u64 = s0;
+                    while idx < count {
+                        unsafe {
+                            dst.add(idx).write(splitmix_rand(st));
+                        }
+                        st = st.wrapping_add(JITTER_MIX_INC);
+                        idx += 1;
+                    }
+                } else {
+                    let span: u128 = u128::from(base_ms + 1);
+                    while idx + 3 < count {
+                        let r0: u64 =
+                            (u128::from(splitmix_rand(s0)).wrapping_mul(span) >> 64) as u64;
+                        let r1: u64 =
+                            (u128::from(splitmix_rand(s1)).wrapping_mul(span) >> 64) as u64;
+                        let r2: u64 =
+                            (u128::from(splitmix_rand(s2)).wrapping_mul(span) >> 64) as u64;
+                        let r3: u64 =
+                            (u128::from(splitmix_rand(s3)).wrapping_mul(span) >> 64) as u64;
+                        unsafe {
+                            dst.add(idx).write(r0);
+                            dst.add(idx + 1).write(r1);
+                            dst.add(idx + 2).write(r2);
+                            dst.add(idx + 3).write(r3);
+                        }
+                        s0 = s0.wrapping_add(inc4);
+                        s1 = s1.wrapping_add(inc4);
+                        s2 = s2.wrapping_add(inc4);
+                        s3 = s3.wrapping_add(inc4);
+                        idx += 4;
+                    }
+                    let mut st: u64 = s0;
+                    while idx < count {
+                        let r: u64 =
+                            (u128::from(splitmix_rand(st)).wrapping_mul(span) >> 64) as u64;
+                        unsafe {
+                            dst.add(idx).write(r);
+                        }
+                        st = st.wrapping_add(JITTER_MIX_INC);
+                        idx += 1;
+                    }
+                }
+            }
+            JitterMode::Equal => {
+                let half: u64 = base_ms >> 1;
+                let span_u64: u64 = (base_ms - half) + 1;
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                if span_u64 <= u64::from(u32::MAX) {
+                    unsafe {
+                        fill_jitter_neon_u32(dst, count, seed, half, span_u64 as u32);
+                        out.set_len(count);
+                    }
+                    return;
+                }
+                #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
+                if span_u64 <= u64::from(u32::MAX) && has_avx2() {
+                    unsafe {
+                        fill_jitter_avx2_u32(dst, count, seed, half, span_u64 as u32);
+                        out.set_len(count);
+                    }
+                    return;
+                }
+                let span: u128 = u128::from(span_u64);
+                let inc4: u64 = JITTER_MIX_INC.wrapping_mul(4);
+                let mut s0: u64 = seed.wrapping_add(JITTER_MIX_INC);
+                let mut s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+                let mut s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+                let mut s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+                let mut idx: usize = 0;
+                while idx + 3 < count {
+                    let r0: u64 =
+                        half + ((u128::from(splitmix_rand(s0)).wrapping_mul(span) >> 64) as u64);
+                    let r1: u64 =
+                        half + ((u128::from(splitmix_rand(s1)).wrapping_mul(span) >> 64) as u64);
+                    let r2: u64 =
+                        half + ((u128::from(splitmix_rand(s2)).wrapping_mul(span) >> 64) as u64);
+                    let r3: u64 =
+                        half + ((u128::from(splitmix_rand(s3)).wrapping_mul(span) >> 64) as u64);
+                    unsafe {
+                        dst.add(idx).write(r0);
+                        dst.add(idx + 1).write(r1);
+                        dst.add(idx + 2).write(r2);
+                        dst.add(idx + 3).write(r3);
+                    }
+                    s0 = s0.wrapping_add(inc4);
+                    s1 = s1.wrapping_add(inc4);
+                    s2 = s2.wrapping_add(inc4);
+                    s3 = s3.wrapping_add(inc4);
+                    idx += 4;
+                }
+                let mut st: u64 = s0;
+                while idx < count {
+                    let r: u64 =
+                        half + ((u128::from(splitmix_rand(st)).wrapping_mul(span) >> 64) as u64);
+                    unsafe {
+                        dst.add(idx).write(r);
+                    }
+                    st = st.wrapping_add(JITTER_MIX_INC);
+                    idx += 1;
+                }
+            }
+            JitterMode::Decorrelated => {
+                let lo: u64 = *initial_delay_ms;
+                let cap: u64 = (*max_delay_ms).max(lo);
+                let mut prev: u64 = base_ms;
+                let mut st: u64 = seed;
+                let mut idx: usize = 0;
+                while idx < count {
+                    st = st.wrapping_add(JITTER_MIX_INC);
+                    let entropy: u64 = splitmix_rand(st);
+                    let hi: u64 = prev.saturating_mul(3);
+                    let span: u64 = hi - lo;
+                    let val: u64 = lo.saturating_add(rand_inclusive(entropy, span)).min(cap);
+                    prev = val;
+                    unsafe {
+                        dst.add(idx).write(val);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        unsafe {
+            out.set_len(count);
+        }
+    }
+
     /// Starts a stateful [`RetrySchedule`] seeded from system time.
     ///
     /// # Returns
@@ -375,6 +566,31 @@ impl RetrySchedule {
             return None;
         }
         Some(Duration::from_millis(chosen_ms))
+    }
+
+    /// Appends up to `count` remaining jittered retry delays into cleared `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum number of delays to generate.
+    /// - `&mut Vec<Duration>` - Reusable output buffer cleared and populated in attempt order.
+    #[inline]
+    pub fn delay_batch_into(&mut self, count: usize, out: &mut Vec<Duration>) {
+        out.clear();
+        let rem: usize = self.remaining_attempts() as usize;
+        let limit: usize = count.min(rem);
+        if limit == 0 {
+            return;
+        }
+        out.reserve(limit);
+        let mut idx: usize = 0;
+        while idx < limit {
+            let Some(delay) = self.next_delay() else {
+                break;
+            };
+            out.push(delay);
+            idx += 1;
+        }
     }
 
     /// Returns the number of retries consumed so far.

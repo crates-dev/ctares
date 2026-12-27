@@ -21,6 +21,9 @@ pub(crate) struct ClockAnchor {
     /// Granlund-Montgomery reciprocal multiplier for `ticks_per_ms`.
     #[cfg(target_arch = "aarch64")]
     pub(crate) div_mul: u64,
+    /// Hardware counter ticks elapsed per millisecond (`freq / 1_000`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) ticks_per_ms: u64,
     /// First Granlund-Montgomery right shift count (`0` for power-of-two, `1` otherwise).
     #[cfg(target_arch = "aarch64")]
     pub(crate) div_sh1: u32,

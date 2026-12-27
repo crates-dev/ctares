@@ -342,13 +342,8 @@ impl SystemClock {
     pub fn rfc3339_micros_bytes() -> [u8; 27] {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
-            let mut out: MaybeUninit<[u8; RFC3339_MICROS_BUF_LEN]> = MaybeUninit::uninit();
-            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
-            unsafe {
-                write_rfc3339_micros_ptr(cache.rfc3339_buf.bytes.as_ptr(), dst, microseconds);
-                out.assume_init()
-            }
+            refresh_time_micros_cache(cache);
+            cache.rfc3339_micros_buf.bytes
         })
     }
 
@@ -361,14 +356,8 @@ impl SystemClock {
     pub fn write_rfc3339_micros_into(dst: &mut [u8; 27]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
-            unsafe {
-                write_rfc3339_micros_ptr(
-                    cache.rfc3339_buf.bytes.as_ptr(),
-                    dst.as_mut_ptr(),
-                    microseconds,
-                );
-            }
+            refresh_time_micros_cache(cache);
+            *dst = cache.rfc3339_micros_buf.bytes;
         })
     }
 
@@ -381,13 +370,13 @@ impl SystemClock {
     pub fn rfc3339_micros() -> String {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
+            refresh_time_micros_cache(cache);
             let mut vec: Vec<u8> = Vec::with_capacity(RFC3339_MICROS_BUF_LEN);
             unsafe {
-                write_rfc3339_micros_ptr(
-                    cache.rfc3339_buf.bytes.as_ptr(),
+                copy_nonoverlapping(
+                    cache.rfc3339_micros_buf.bytes.as_ptr(),
                     vec.as_mut_ptr(),
-                    microseconds,
+                    RFC3339_MICROS_BUF_LEN,
                 );
                 vec.set_len(RFC3339_MICROS_BUF_LEN);
                 String::from_utf8_unchecked(vec)
@@ -579,13 +568,8 @@ impl SystemClock {
     pub fn time_micros_bytes() -> [u8; 26] {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
-            let mut out: MaybeUninit<[u8; DATETIME_MICROS_BUF_LEN]> = MaybeUninit::uninit();
-            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
-            unsafe {
-                write_time_micros_ptr(cache.datetime_dot_buf.bytes.as_ptr(), dst, microseconds);
-                out.assume_init()
-            }
+            refresh_time_micros_cache(cache);
+            cache.datetime_micros_buf.bytes
         })
     }
 
@@ -598,14 +582,8 @@ impl SystemClock {
     pub fn write_time_micros_into(dst: &mut [u8; 26]) {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
-            unsafe {
-                write_time_micros_ptr(
-                    cache.datetime_dot_buf.bytes.as_ptr(),
-                    dst.as_mut_ptr(),
-                    microseconds,
-                );
-            }
+            refresh_time_micros_cache(cache);
+            *dst = cache.datetime_micros_buf.bytes;
         })
     }
 
@@ -618,13 +596,13 @@ impl SystemClock {
     pub fn time_micros() -> String {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
-            let (_, microseconds): (u64, u64) = cached_sec_and_subsec_us(cache);
+            refresh_time_micros_cache(cache);
             let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MICROS_BUF_LEN);
             unsafe {
-                write_time_micros_ptr(
-                    cache.datetime_dot_buf.bytes.as_ptr(),
+                copy_nonoverlapping(
+                    cache.datetime_micros_buf.bytes.as_ptr(),
                     vec.as_mut_ptr(),
-                    microseconds,
+                    DATETIME_MICROS_BUF_LEN,
                 );
                 vec.set_len(DATETIME_MICROS_BUF_LEN);
                 String::from_utf8_unchecked(vec)

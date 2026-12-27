@@ -76,11 +76,21 @@ pub(crate) const FLAG_SHARED_SUCCESSES: u32 = 1 << 3;
 /// Window activity bit indicating `owner_consec` tracks the owner consecutive failure streak explicitly.
 pub(crate) const FLAG_OWNER_CONSEC_ACTIVE: u32 = 1 << 4;
 
+/// Window activity bit indicating the owner consecutive failure streak may currently be non-zero.
+pub(crate) const FLAG_CONSEC_DIRTY: u32 = 1 << 5;
+
+/// Window activity bit indicating the owner recorded a success into a non-zero ILP lane (`1..8`).
+pub(crate) const FLAG_OWNER_SUCCESSES_MULTI_LANE: u32 = 1 << 6;
+
+/// Combined mask indicating both owner successes and multi-lane owner ILP lanes are active.
+pub(crate) const FLAG_OWNER_SUCCESSES_ALL_LANES: u32 =
+    FLAG_OWNER_SUCCESSES | FLAG_OWNER_SUCCESSES_MULTI_LANE;
+
 /// Combined mask testing whether any success (owner or shared) has been recorded since last clear.
 pub(crate) const FLAG_ANY_SUCCESS: u32 = FLAG_OWNER_SUCCESSES | FLAG_SHARED_SUCCESSES;
 
-/// Combined mask testing whether any failure (owner or shared) has been recorded since last clear.
-pub(crate) const FLAG_ANY_FAILURE: u32 = FLAG_OWNER_FAILURES | FLAG_SHARED_FAILURES;
+/// Combined mask indicating a success must check and clear an active consecutive failure streak.
+pub(crate) const FLAG_NEEDS_CONSEC_CLEAR: u32 = FLAG_CONSEC_DIRTY | FLAG_SHARED_FAILURES;
 
 /// Combined mask indicating both owner failures and explicit `owner_consec` tracking are active.
 pub(crate) const FLAG_EXPLICIT_OWNER_CONSEC: u32 = FLAG_OWNER_FAILURES | FLAG_OWNER_CONSEC_ACTIVE;

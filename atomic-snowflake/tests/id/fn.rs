@@ -745,8 +745,8 @@ fn test_snowflake_and_uuidv7_tls_lease_slots_and_batch() {
     let _: UuidV7 = uv_b.next_uuid_at(10_000);
     let u_a2: UuidV7 = uv_a.next_uuid_at(16_000);
     assert!(u_a2 > *uv_out.last().unwrap());
-    uv_a.next_batch_at_into(128, 16_000, &mut uv_out);
-    assert_eq!(uv_out.len(), 128);
+    uv_a.next_batch_at_into(600, 16_000, &mut uv_out);
+    assert_eq!(uv_out.len(), 600);
     let _: UuidV7 = uv_b.next_uuid_at(10_000);
     let u_a3: UuidV7 = uv_a.next_uuid_at(16_000);
     assert!(u_a3 > *uv_out.last().unwrap());

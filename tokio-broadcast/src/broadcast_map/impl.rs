@@ -3341,6 +3341,130 @@ where
         sent
     }
 
+    /// Broadcasts a slice of `(&TopicHandle<T>, T)` pairs with zero map lookups, zero shard fencing,
+    /// 4-way software-pipelined biased-owner commits, L1 channel prefetching, and burst run coalescing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&TopicHandle<T>, T)]` - Slice of `(topic_handle, payload)` pairs to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered to channels with at least one active receiver.
+    #[inline]
+    pub fn try_send_handles(&self, items: &[(&TopicHandle<T>, T)]) -> usize {
+        let len: usize = items.len();
+        if len == 0 {
+            return 0;
+        }
+        let tid: u64 = current_thread_token();
+        let mut sent: usize = 0;
+        let mut i: usize = 0;
+        while i + 3 < len {
+            let (h0, d0): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
+            let (h1, d1): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 1) };
+            let (h2, d2): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 2) };
+            let (h3, d3): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 3) };
+            if ptr::eq(*h0, *h1) {
+                let mut run_end: usize = i + 2;
+                while run_end < len && ptr::eq(*h0, unsafe { items.get_unchecked(run_end) }.0) {
+                    run_end += 1;
+                }
+                let sender: &Broadcast<T> = h0.channel();
+                if sender.has_receivers() {
+                    let mut chunk: StackChunk<T> = StackChunk::new();
+                    let mut j: usize = i;
+                    while j < run_end {
+                        unsafe {
+                            chunk.push_unchecked(items.get_unchecked(j).1.clone());
+                        }
+                        sent += 1;
+                        if chunk.len == SEND_BATCH_CHUNK {
+                            sender.commit_staged_chunk(&mut chunk);
+                        }
+                        j += 1;
+                    }
+                    if chunk.len > 0 {
+                        sender.commit_staged_chunk(&mut chunk);
+                    }
+                }
+                i = run_end;
+                continue;
+            }
+            if i + 7 < len {
+                unsafe {
+                    prefetch_l1(items.get_unchecked(i + 4).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 5).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 6).0.channel().inner_ptr());
+                    prefetch_l1(items.get_unchecked(i + 7).0.channel().inner_ptr());
+                }
+            }
+            sent += Broadcast::send_quad_with_tid(
+                (h0.channel(), h1.channel(), h2.channel(), h3.channel()),
+                (d0.clone(), d1.clone(), d2.clone(), d3.clone()),
+                tid,
+            );
+            i += 4;
+        }
+        while i + 1 < len {
+            let (h0, d0): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
+            let (h1, d1): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 1) };
+            sent += Broadcast::send_pair_with_tid(
+                h0.channel(),
+                h1.channel(),
+                d0.clone(),
+                d1.clone(),
+                tid,
+            );
+            i += 2;
+        }
+        if i < len {
+            let (h, d): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i) };
+            sent += usize::from(h.channel().send_with_tid(d.clone(), tid).is_ok());
+        }
+        sent
+    }
+
+    /// Evaluates a pair of batched sends with a single shared Dekker biased-owner fence when uncontended.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&BroadcastShard<T>, &BroadcastShard<T>)` - Pair of target shard partitions.
+    /// - `(u64, u64)` - Precomputed 64-bit hashes for both keys.
+    /// - `(&str, &str)` - Pair of channel key slices.
+    /// - `(T, T)` - Pair of payload messages.
+    /// - `u64` - Hoisted calling thread token.
+    /// - `&mut BroadcastBatchGuard<'_>` - Active amortized batch reader guard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`0..=2`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn eval_batch_send_pair(
+        &self,
+        shards: (&BroadcastShard<T>, &BroadcastShard<T>),
+        hashes: (u64, u64),
+        keys: (&str, &str),
+        data: (T, T),
+        tid: u64,
+        guard: &mut BroadcastBatchGuard<'_>,
+    ) -> usize {
+        let (s0, s1): (&BroadcastShard<T>, &BroadcastShard<T>) = shards;
+        let (h0, h1): (u64, u64) = hashes;
+        let (key0, key1): (&str, &str) = keys;
+        let (d0, d1): (T, T) = data;
+        if (s0.writer_flag.load(Ordering::Relaxed) | s1.writer_flag.load(Ordering::Relaxed)) == 0 {
+            let t0: &ShardStorage<T> = unsafe { &*s0.storage.get() };
+            let t1: &ShardStorage<T> = unsafe { &*s1.storage.get() };
+            if let (Some(c0), Some(c1)) = (t0.get_by_hash(h0, key0), t1.get_by_hash(h1, key1)) {
+                return Broadcast::send_pair_with_tid(c0, c1, d0, d1, tid);
+            }
+        }
+        self.eval_batch_send(s0, (h0, SLOT_HINT_NONE), key0, d0, tid, guard)
+            + self.eval_batch_send(s1, (h1, SLOT_HINT_NONE), key1, d1, tid, guard)
+    }
+
     /// Evaluates one batched send inside an active reader epoch using a Stage-2 speculative slot hint.
     ///
     /// # Arguments
@@ -3538,10 +3662,14 @@ where
                         prefetch_l1(s2 as *const BroadcastShard<T>);
                         prefetch_l1(s3 as *const BroadcastShard<T>);
                     }
-                    sent +=
-                        self.eval_batch_send(s0, (h0, SLOT_HINT_NONE), key0, d0, tid, &mut guard);
-                    sent +=
-                        self.eval_batch_send(s1, (h1, SLOT_HINT_NONE), key1, d1, tid, &mut guard);
+                    sent += self.eval_batch_send_pair(
+                        (s0, s1),
+                        (h0, h1),
+                        (key0, key1),
+                        (d0, d1),
+                        tid,
+                        &mut guard,
+                    );
                     k0 = k2;
                     d0 = d2;
                     k1 = k3;
@@ -3552,10 +3680,14 @@ where
                     s1 = s3;
                 }
                 (Some((k2, d2)), None) => {
-                    sent +=
-                        self.eval_batch_send(s0, (h0, SLOT_HINT_NONE), key0, d0, tid, &mut guard);
-                    sent +=
-                        self.eval_batch_send(s1, (h1, SLOT_HINT_NONE), key1, d1, tid, &mut guard);
+                    sent += self.eval_batch_send_pair(
+                        (s0, s1),
+                        (h0, h1),
+                        (key0, key1),
+                        (d0, d1),
+                        tid,
+                        &mut guard,
+                    );
                     let (h2, s2): (u64, &BroadcastShard<T>) = map.hash_and_shard(k2.as_ref());
                     sent += self.eval_batch_send(
                         s2,
@@ -3568,10 +3700,14 @@ where
                     break;
                 }
                 (None, _) => {
-                    sent +=
-                        self.eval_batch_send(s0, (h0, SLOT_HINT_NONE), key0, d0, tid, &mut guard);
-                    sent +=
-                        self.eval_batch_send(s1, (h1, SLOT_HINT_NONE), key1, d1, tid, &mut guard);
+                    sent += self.eval_batch_send_pair(
+                        (s0, s1),
+                        (h0, h1),
+                        (key0, key1),
+                        (d0, d1),
+                        tid,
+                        &mut guard,
+                    );
                     break;
                 }
             }

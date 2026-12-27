@@ -79,46 +79,16 @@ pub(crate) fn release_flag(flag: &AtomicBool) {
     flag.store(false, Ordering::Release);
 }
 
-/// Invokes or drops an inline unguarded task stored directly in `storage`, catching unwinding panics.
+/// Invokes or drops an inline task stored directly in `storage`.
+///
+/// Worker loops wrap drained batches in an amortized `catch_unwind` frame so non-panicking
+/// tasks execute without per-task unwind setup.
 ///
 /// # Arguments
 ///
 /// - `*mut u8` - Pointer to the inline closure storage.
 /// - `bool` - `true` to invoke the closure, `false` to drop it without running.
-pub(crate) unsafe fn invoke_inline_raw<F>(storage: *mut u8, execute: bool)
-where
-    F: RecoverableFunction,
-{
-    let job: F = unsafe { ptr::read(storage.cast::<F>()) };
-    if execute {
-        let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(job));
-    }
-}
-
-/// Invokes or drops a boxed unguarded task stored as a raw pointer in `storage`, catching unwinding panics.
-///
-/// # Arguments
-///
-/// - `*mut u8` - Pointer to the inline storage holding `*mut F`.
-/// - `bool` - `true` to invoke the boxed closure, `false` to drop it without running.
-pub(crate) unsafe fn invoke_boxed_raw<F>(storage: *mut u8, execute: bool)
-where
-    F: RecoverableFunction,
-{
-    let raw: *mut F = unsafe { ptr::read(storage.cast::<*mut F>()) };
-    let job: Box<F> = unsafe { Box::from_raw(raw) };
-    if execute {
-        let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(*job));
-    }
-}
-
-/// Invokes or drops an inline already-guarded task stored directly in `storage`.
-///
-/// # Arguments
-///
-/// - `*mut u8` - Pointer to the inline closure storage.
-/// - `bool` - `true` to invoke the closure, `false` to drop it without running.
-pub(crate) unsafe fn invoke_inline_guarded<F>(storage: *mut u8, execute: bool)
+pub(crate) unsafe fn invoke_inline_task<F>(storage: *mut u8, execute: bool)
 where
     F: RecoverableFunction,
 {
@@ -128,13 +98,13 @@ where
     }
 }
 
-/// Invokes or drops a boxed already-guarded task stored as a raw pointer in `storage`.
+/// Invokes or drops a boxed task stored as a raw pointer in `storage`.
 ///
 /// # Arguments
 ///
 /// - `*mut u8` - Pointer to the inline storage holding `*mut F`.
 /// - `bool` - `true` to invoke the boxed closure, `false` to drop it without running.
-pub(crate) unsafe fn invoke_boxed_guarded<F>(storage: *mut u8, execute: bool)
+pub(crate) unsafe fn invoke_boxed_task<F>(storage: *mut u8, execute: bool)
 where
     F: RecoverableFunction,
 {
@@ -158,14 +128,22 @@ pub(crate) unsafe fn invoke_chunk_raw<F>(storage: *mut u8, execute: bool)
 where
     F: RecoverableFunction,
 {
-    let jobs: Vec<F> = unsafe { ptr::read(storage.cast::<Vec<F>>()) };
+    let mut jobs: Vec<F> = unsafe { ptr::read(storage.cast::<Vec<F>>()) };
     if !execute {
         return;
     }
-    let mut iter: IntoIter<F> = jobs.into_iter();
+    let len: usize = jobs.len();
+    let base: *mut F = jobs.as_mut_ptr();
+    unsafe {
+        jobs.set_len(0);
+    }
+    let mut idx: usize = 0;
     loop {
         let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-            for job in iter.by_ref() {
+            while idx < len {
+                let cur: usize = idx;
+                idx = cur + 1;
+                let job: F = unsafe { ptr::read(base.add(cur)) };
                 job();
             }
         }));
