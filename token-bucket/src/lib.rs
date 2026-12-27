@@ -18,8 +18,9 @@ pub(crate) use hasher::*;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint16x8_t, vandq_u16, vceqq_u8, vceqzq_u8, vdupq_n_u8, vdupq_n_u16, vget_lane_u64,
-    vld1q_u8, vminvq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    uint8x16_t, uint16x8_t, vandq_u16, vceqq_u8, vceqzq_u8, vcltzq_s8, vdupq_n_u8, vdupq_n_u16,
+    vget_lane_u64, vld1q_u8, vminvq_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8,
+    vreinterpretq_u16_u8, vshrn_n_u16,
 };
 #[cfg(target_arch = "aarch64")]
 use std::arch::asm;

@@ -1620,10 +1620,11 @@ impl UuidV7Generator {
     ///
     /// # Returns
     ///
-    /// - `u64` - First reserved packed `(ts_48 << 12) | seq_12` slot.
+    /// - `(u64, u64)` - Tuple of `(first_slot, reserved_count)` with optional same-millisecond lease refill.
     #[inline]
-    fn reserve_batch_atomic(atomic: &AtomicU64, ts_48: u64, count: u64) -> u64 {
+    fn reserve_batch_atomic(atomic: &AtomicU64, ts_48: u64, count: u64) -> (u64, u64) {
         let mut out_first: u64 = 0;
+        let mut out_reserved: u64 = count;
         let _: Result<u64, u64> =
             atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: u64| {
                 let last_ts: u64 = cur >> 12;
@@ -1636,10 +1637,20 @@ impl UuidV7Generator {
                     ((last_ts + 1) & ULID_TS_MASK_48, 0)
                 };
                 let first: u64 = (next_ts << 12) | next_seq;
+                let avail: u64 = (UUID_V7_SEQ_MASK + 1) - next_seq;
+                let reserve: u64 = if count < UUID_V7_LEASE_BATCH
+                    && avail >= count
+                    && next_ts < ULID_TS_MASK_48 - 65_536
+                {
+                    avail.min(UUID_V7_LEASE_BATCH)
+                } else {
+                    count
+                };
                 out_first = first;
-                Some(first.wrapping_add(count - 1))
+                out_reserved = reserve;
+                Some(first.wrapping_add(reserve - 1))
             });
-        out_first
+        (out_first, out_reserved)
     }
 
     /// Attempts to consume one pre-composed UUIDv7 upper half from the per-thread 2-slot lease cache.
@@ -1793,7 +1804,26 @@ impl UuidV7Generator {
             }
             return;
         }
-        let first: u64 = Self::reserve_batch_atomic(&state.inner, ts_48, count as u64);
+        let (first, reserved): (u64, u64) =
+            Self::reserve_batch_atomic(&state.inner, ts_48, count as u64);
+        if reserved > (count as u64) {
+            let out_ts: u64 = (first >> 12) & ULID_TS_MASK_48;
+            let out_seq: u64 = first & UUID_V7_SEQ_MASK;
+            let first_hi: u64 = ((out_ts << 16) | UUID_V7_VERSION_NIBBLE) | out_seq;
+            THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+                let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+                let next_slot: (u64, u64, u64, u64) = (
+                    gen_id,
+                    first_hi + (count as u64),
+                    first_hi + reserved,
+                    out_ts,
+                );
+                if cache.uv_slot0.0 != gen_id {
+                    cache.uv_slot1 = cache.uv_slot0;
+                }
+                cache.uv_slot0 = next_slot;
+            });
+        }
         let mut written: usize = 0;
         let mut cur_slot: u64 = first;
         while written < count {

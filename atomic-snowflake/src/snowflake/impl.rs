@@ -1080,6 +1080,8 @@ impl SnowflakeId {
     /// # Returns
     ///
     /// - `usize` - Number of ASCII decimal digits written (`1..=4`).
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     unsafe fn write_top_digits_ptr(top: u32, dst: *mut u8) -> usize {
@@ -1129,10 +1131,19 @@ impl SnowflakeId {
     #[inline(always)]
     unsafe fn format_u64_into_ptr(value: u64, dst: *mut u8) -> usize {
         if value >= 10_000_000_000_000_000 {
+            let top: u32 = (value / 10_000_000_000_000_000) as u32;
             let q1: u64 = value / 100_000_000;
             let lo8: u32 = (value - q1 * 100_000_000) as u32;
-            let top: u32 = (q1 / 100_000_000) as u32;
             let mid8: u32 = (q1 - u64::from(top) * 100_000_000) as u32;
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(target_endian = "little")]
+            let top_len: usize = unsafe {
+                let packed: u64 = *TOP_DEC_LUT.get_unchecked(top as usize);
+                dst.cast::<u32>().write_unaligned(packed as u32);
+                (packed >> 32) as usize
+            };
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
             let top_len: usize = unsafe { Self::write_top_digits_ptr(top, dst) };
             unsafe {
                 Self::write_8_digits_ptr(mid8, dst.add(top_len));
@@ -1221,9 +1232,8 @@ impl SnowflakeId {
                 m10000,
             )));
             let lo4: uint32x4_t = vmlsq_u32(v8, hi4, v10000);
-            let h16: uint16x4_t = vmovn_u32(hi4);
-            let l16: uint16x4_t = vmovn_u32(lo4);
-            let chunks4: uint16x8_t = vcombine_u16(vzip1_u16(h16, l16), vzip2_u16(h16, l16));
+            let chunks4: uint16x8_t =
+                vtrn1q_u16(vreinterpretq_u16_u32(hi4), vreinterpretq_u16_u32(lo4));
             let p_hi: uint16x8_t = vshrq_n_u16::<4>(vreinterpretq_u16_s16(vqdmulhq_s16(
                 vreinterpretq_s16_u16(chunks4),
                 m100,
@@ -1418,28 +1428,37 @@ impl SnowflakeId {
                 let ascii_bd: __m256i =
                     _mm256_add_epi8(_mm256_or_si256(tens_bd, _mm256_slli_epi16(ones_bd, 8)), v30);
                 unsafe {
-                    let len_a: usize = Self::write_top_digits_ptr(top_a, cursor);
+                    let top_lut: *const u64 = TOP_DEC_LUT.as_ptr();
+                    let pa: u64 = *top_lut.add(top_a as usize);
+                    cursor.cast::<u32>().write_unaligned(pa as u32);
+                    let len_a: usize = (pa >> 32) as usize;
                     _mm_storeu_si128(
                         cursor.add(len_a).cast::<__m128i>(),
                         _mm256_castsi256_si128(ascii_ac),
                     );
                     cursor.add(len_a + 16).write(b'\n');
                     cursor = cursor.add(len_a + 17);
-                    let len_b: usize = Self::write_top_digits_ptr(top_b, cursor);
+                    let pb: u64 = *top_lut.add(top_b as usize);
+                    cursor.cast::<u32>().write_unaligned(pb as u32);
+                    let len_b: usize = (pb >> 32) as usize;
                     _mm_storeu_si128(
                         cursor.add(len_b).cast::<__m128i>(),
                         _mm256_castsi256_si128(ascii_bd),
                     );
                     cursor.add(len_b + 16).write(b'\n');
                     cursor = cursor.add(len_b + 17);
-                    let len_c: usize = Self::write_top_digits_ptr(top_c, cursor);
+                    let pc: u64 = *top_lut.add(top_c as usize);
+                    cursor.cast::<u32>().write_unaligned(pc as u32);
+                    let len_c: usize = (pc >> 32) as usize;
                     _mm_storeu_si128(
                         cursor.add(len_c).cast::<__m128i>(),
                         _mm256_extracti128_si256::<1>(ascii_ac),
                     );
                     cursor.add(len_c + 16).write(b'\n');
                     cursor = cursor.add(len_c + 17);
-                    let len_d: usize = Self::write_top_digits_ptr(top_d, cursor);
+                    let pd: u64 = *top_lut.add(top_d as usize);
+                    cursor.cast::<u32>().write_unaligned(pd as u32);
+                    let len_d: usize = (pd >> 32) as usize;
                     _mm_storeu_si128(
                         cursor.add(len_d).cast::<__m128i>(),
                         _mm256_extracti128_si256::<1>(ascii_bd),
@@ -1510,10 +1529,8 @@ impl SnowflakeId {
             }
             ptr
         };
-        #[cfg(not(any(
-            all(target_arch = "aarch64", target_endian = "little"),
-            all(target_arch = "x86_64", not(debug_assertions))
-        )))]
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(target_arch = "x86_64", not(debug_assertions))))]
         let cursor: *mut u8 = {
             let mut ptr: *mut u8 = base;
             let mut idx: usize = 0;
@@ -1702,34 +1719,10 @@ impl fmt::Display for SnowflakeId {
     /// - `fmt::Result` - Formatting outcome.
     #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut value: u64 = self.as_u64();
-        let mut buf: [u8; U64_MAX_DEC_LEN] = [0u8; U64_MAX_DEC_LEN];
-        let mut pos: usize = U64_MAX_DEC_LEN;
-        while value >= 100 {
-            let q: u64 = value / 100;
-            let rem: usize = (value - q * 100) as usize;
-            value = q;
-            pos -= 2;
-            unsafe {
-                buf.as_mut_ptr()
-                    .add(pos)
-                    .cast::<u16>()
-                    .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(rem));
-            }
-        }
-        if value >= 10 {
-            pos -= 2;
-            unsafe {
-                buf.as_mut_ptr()
-                    .add(pos)
-                    .cast::<u16>()
-                    .write_unaligned(*DEC_PAIRS_U16.as_ptr().add(value as usize));
-            }
-        } else {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO_BYTE + (value as u8);
-        }
-        let text: &str = unsafe { from_utf8_unchecked(buf.get_unchecked(pos..)) };
+        let mut buf: MaybeUninit<[u8; U64_MAX_DEC_LEN]> = MaybeUninit::uninit();
+        let ptr: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+        let len: usize = unsafe { Self::format_u64_into_ptr(self.as_u64(), ptr) };
+        let text: &str = unsafe { from_utf8_unchecked(slice::from_raw_parts(ptr, len)) };
         f.write_str(text)
     }
 }
@@ -1907,10 +1900,11 @@ impl SnowflakeGenerator {
     ///
     /// # Returns
     ///
-    /// - `u64` - First reserved packed `(timestamp << 12) | sequence` slot.
+    /// - `(u64, u64)` - Tuple of `(first_slot, reserved_count)` with optional same-millisecond lease refill.
     #[inline]
-    fn reserve_batch_atomic(atomic: &AtomicU64, rel_now: u64, count: u64) -> u64 {
+    fn reserve_batch_atomic(atomic: &AtomicU64, rel_now: u64, count: u64) -> (u64, u64) {
         let mut out_first: u64 = 0;
+        let mut out_reserved: u64 = count;
         let _: Result<u64, u64> =
             atomic.try_update(Ordering::Relaxed, Ordering::Relaxed, |observed: u64| {
                 let last_ts: u64 = observed >> SEQUENCE_BITS;
@@ -1923,10 +1917,20 @@ impl SnowflakeGenerator {
                     ((last_ts + 1) & TIMESTAMP_MASK, 0)
                 };
                 let first: u64 = (next_ts << SEQUENCE_BITS) | next_seq;
+                let avail: u64 = (SEQUENCE_MASK + 1) - next_seq;
+                let reserve: u64 = if count < SNOWFLAKE_OWNER_BATCH
+                    && avail >= count
+                    && next_ts < TIMESTAMP_MASK - 65_536
+                {
+                    avail.min(SNOWFLAKE_OWNER_BATCH)
+                } else {
+                    count
+                };
                 out_first = first;
-                Some(first.wrapping_add(count - 1))
+                out_reserved = reserve;
+                Some(first.wrapping_add(reserve - 1))
             });
-        out_first
+        (out_first, out_reserved)
     }
 
     /// Generates `count` strictly monotonic Snowflake IDs using the current wall clock into reusable `out`.
@@ -2014,10 +2018,31 @@ impl SnowflakeGenerator {
             }
             return;
         }
-        let first: u64 = Self::reserve_batch_atomic(&state.inner, rel_now, count as u64);
+        let (first, reserved): (u64, u64) =
+            Self::reserve_batch_atomic(&state.inner, rel_now, count as u64);
+        let node_bits: u64 = *shifted_node;
+        if reserved > (count as u64) {
+            let out_ts: u64 = (first >> SEQUENCE_BITS) & TIMESTAMP_MASK;
+            let out_seq: u64 = first & SEQUENCE_MASK;
+            let base: u64 = ((out_ts << TIMESTAMP_SHIFT) | node_bits) | out_seq;
+            if let Some(valid_unix_ms) = epoch_ms.checked_add(out_ts) {
+                THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+                    let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+                    let next_slot: (u64, u64, u64, u64) = (
+                        gen_id,
+                        base + (count as u64),
+                        base + reserved,
+                        valid_unix_ms,
+                    );
+                    if cache.sf_slot0.0 != gen_id {
+                        cache.sf_slot1 = cache.sf_slot0;
+                    }
+                    cache.sf_slot0 = next_slot;
+                });
+            }
+        }
         out.reserve(count);
         let dst: *mut SnowflakeId = out.as_mut_ptr();
-        let node_bits: u64 = *shifted_node;
         let mut written: usize = 0;
         let mut cur_slot: u64 = first;
         while written < count {

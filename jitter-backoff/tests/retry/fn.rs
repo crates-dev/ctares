@@ -948,3 +948,33 @@ fn test_wave26_retry_after_20digit_and_15x_raw_delay_coverage() {
     assert_eq!(uncapped_15x.raw_delay_ms(5), 757);
     assert_eq!(uncapped_15x.raw_delay_ms(2), 225);
 }
+
+#[test]
+fn test_wave27_raw_delay_general_4x_and_decorrelated_batch_coverage() {
+    let uncapped_13x: RetryPolicy = RetryPolicy::new(10, 100, 100_000)
+        .with_multiplier_tenths(13)
+        .with_jitter(JitterMode::None);
+    assert_eq!(uncapped_13x.raw_delay_ms(5), 369);
+    let cap_in_4x_13x: RetryPolicy = RetryPolicy::new(10, 500, 1_000)
+        .with_multiplier_tenths(13)
+        .with_jitter(JitterMode::None);
+    assert_eq!(cap_in_4x_13x.raw_delay_ms(5), 1_000);
+    let cap_in_rem_13x: RetryPolicy = RetryPolicy::new(10, 900, 1_000)
+        .with_multiplier_tenths(13)
+        .with_jitter(JitterMode::None);
+    assert_eq!(cap_in_rem_13x.raw_delay_ms(2), 1_000);
+    let high_mult: RetryPolicy = RetryPolicy::new(10, 100, 100_000)
+        .with_multiplier_tenths(120)
+        .with_jitter(JitterMode::None);
+    assert_eq!(high_mult.raw_delay_ms(3), 100_000);
+    let dec_policy: RetryPolicy =
+        RetryPolicy::new(25, 100, 10_000).with_jitter(JitterMode::Decorrelated);
+    let mut sched_batch: RetrySchedule = dec_policy.start_with_seed(77);
+    let mut sched_single: RetrySchedule = dec_policy.start_with_seed(77);
+    let mut batch_out: Vec<Duration> = Vec::new();
+    sched_batch.delay_batch_into(25, &mut batch_out);
+    let single_out: Vec<Duration> = (0..25usize)
+        .map(|_: usize| sched_single.next_delay().unwrap())
+        .collect();
+    assert_eq!(batch_out, single_out);
+}

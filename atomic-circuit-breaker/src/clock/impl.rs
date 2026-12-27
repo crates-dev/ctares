@@ -248,9 +248,8 @@ impl CircuitClock {
             let ticks: u64 = Self::read_tsc();
             let delta: u64 = ticks.wrapping_sub(cache.get_anchor_ticks());
             if delta < cache.get_resync_ticks() {
-                let elapsed_ns: u64 = ((u128::from(delta)
-                    * u128::from(cache.get_ticks_to_ns_mul()))
-                    >> CLOCK_Q32_SHIFT) as u64;
+                let elapsed_ns: u64 =
+                    delta.wrapping_mul(cache.get_ticks_to_ns_mul()) >> CLOCK_Q32_SHIFT;
                 return cache.get_anchor_ns().saturating_add(elapsed_ns);
             }
             Self::reanchor_x86_clock(cache, ticks)

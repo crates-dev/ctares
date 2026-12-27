@@ -23,6 +23,8 @@ pub struct TokenBucketConfig {
     pub(crate) step_mask: u64,
     /// Half-ring threshold for monotonic modular step comparison.
     pub(crate) step_half: u64,
+    /// Maximum stored step where `step * step_ns + step_ns <= u64::MAX` for division-free same-step hits.
+    pub(crate) max_direct_step: u64,
 }
 
 /// Lock-free single-`AtomicU64` token-bucket state cell packing `(last_step, tokens)`.

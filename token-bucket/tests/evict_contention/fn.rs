@@ -82,4 +82,65 @@ fn test_wave26_evict_idle_contention_overflow_and_all_policies() {
     assert_eq!(ov.evict_idle_at_ns(100_000), 2);
     assert_eq!(ov.len(), 0);
     slot.get_owner_tid().store(prev_owner, Ordering::Relaxed);
+
+    let older_lim: Arc<KeyedRateLimiter<String>> = Arc::new(
+        KeyedRateLimiter::new(
+            RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(10, 1, 1_000).unwrap()),
+            4_096,
+        )
+        .unwrap(),
+    );
+    assert!(older_lim.check_at_ns("older-a", 100).is_allowed());
+    assert!(older_lim.check_at_ns("older-b", 100).is_allowed());
+    let older_shard_idx: usize = older_lim
+        .get_shards()
+        .iter()
+        .position(|s: &KeyedShard<String>| s.get_count().load(Ordering::Relaxed) > 0)
+        .unwrap();
+    let older_bar1: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let older_lim1: Arc<KeyedRateLimiter<String>> = Arc::clone(&older_lim);
+    let older_b1: Arc<Barrier> = Arc::clone(&older_bar1);
+    let older_h1: JoinHandle<()> = thread::spawn(move || {
+        let shard: &KeyedShard<String> = &older_lim1.get_shards()[older_shard_idx];
+        let _guard: ShardWriteGuard<'_, ShardMap<String>> = shard.write_map(
+            older_lim1.get_reader_slots(),
+            older_lim1.get_overflow_readers(),
+        );
+        older_b1.wait();
+        thread::sleep(Duration::from_millis(40));
+    });
+    older_bar1.wait();
+    assert_eq!(older_lim.evict_older_than_ns(50), 0);
+    older_h1.join().unwrap();
+    let older_bar2: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let older_lim2: Arc<KeyedRateLimiter<String>> = Arc::clone(&older_lim);
+    let older_b2: Arc<Barrier> = Arc::clone(&older_bar2);
+    let older_h2: JoinHandle<()> = thread::spawn(move || {
+        let shard: &KeyedShard<String> = &older_lim2.get_shards()[older_shard_idx];
+        let _guard: ShardWriteGuard<'_, ShardMap<String>> = shard.write_map(
+            older_lim2.get_reader_slots(),
+            older_lim2.get_overflow_readers(),
+        );
+        older_b2.wait();
+        thread::sleep(Duration::from_millis(40));
+    });
+    older_bar2.wait();
+    assert_eq!(older_lim.evict_older_than_ns(500), 2);
+    older_h2.join().unwrap();
+    let older_ov: KeyedRateLimiter<String> = KeyedRateLimiter::new(
+        RateLimitPolicy::TokenBucket(TokenBucketConfig::from_nanos(10, 1, 1_000).unwrap()),
+        4_096,
+    )
+    .unwrap();
+    assert!(older_ov.check_at_ns("ov-older-a", 100).is_allowed());
+    assert!(older_ov.check_at_ns("ov-older-b", 100).is_allowed());
+    let (o_tid, o_slot): (u64, &ReaderSlot<String>) = older_ov.current_thread_reader();
+    let o_other_tid: u64 = if o_tid == u64::MAX { 1 } else { u64::MAX };
+    let o_prev_owner: u64 = o_slot.get_owner_tid().swap(o_other_tid, Ordering::Relaxed);
+    assert_eq!(older_ov.evict_older_than_ns(50), 0);
+    assert_eq!(older_ov.evict_older_than_ns(500), 2);
+    assert_eq!(older_ov.len(), 0);
+    o_slot
+        .get_owner_tid()
+        .store(o_prev_owner, Ordering::Relaxed);
 }

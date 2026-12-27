@@ -400,10 +400,8 @@ impl InlineKey {
                     let tail_b: u64 = b.add(n - 8).cast::<u64>().read_unaligned();
                     head_eq & (tail_a == tail_b)
                 }
-                #[cfg(not(any(
-                    all(target_arch = "aarch64", target_endian = "little"),
-                    target_arch = "x86_64"
-                )))]
+                #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                #[cfg(not(target_arch = "x86_64"))]
                 unsafe {
                     let a0: u64 = a.cast::<u64>().read_unaligned();
                     let b0: u64 = b.cast::<u64>().read_unaligned();
@@ -767,6 +765,21 @@ impl<K> ShardMap<K> {
         Self::neon_movemask_16(unsafe { vceqzq_u8(group) })
     }
 
+    /// Returns a 16-lane bitmask marking every occupied (`>= SLOT_OCCUPIED_BIT`) lane in `group` on ARM64 NEON.
+    ///
+    /// # Arguments
+    ///
+    /// - `uint8x16_t` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Match bitmask with bit `4*i` set for each occupied lane `i`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    fn match_occupied_group(group: uint8x16_t) -> u64 {
+        Self::neon_movemask_16(unsafe { vcltzq_s8(vreinterpretq_s8_u8(group)) })
+    }
+
     /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on ARM64 NEON.
     ///
     /// # Arguments
@@ -812,6 +825,21 @@ impl<K> ShardMap<K> {
     #[inline(always)]
     fn match_empty_group(group: __m128i) -> u32 {
         unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(group, _mm_setzero_si128())) as u32 }
+    }
+
+    /// Returns a 16-lane bitmask marking every occupied (`>= SLOT_OCCUPIED_BIT`) lane in `group` on x86_64 SSE2.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - Sixteen packed control tag bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Match bitmask with bit `i` set for each occupied lane `i`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn match_occupied_group(group: __m128i) -> u32 {
+        unsafe { _mm_movemask_epi8(group) as u32 }
     }
 
     /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on x86_64 SSE2.
@@ -907,6 +935,22 @@ impl<K> ShardMap<K> {
     #[inline(always)]
     fn match_empty_group(group: (u64, u64)) -> u128 {
         ((Self::swar_match_zero(group.1) as u128) << 64) | (Self::swar_match_zero(group.0) as u128)
+    }
+
+    /// Returns a 16-lane bitmask marking every occupied (`>= SLOT_OCCUPIED_BIT`) lane in `group` on portable targets.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u64, u64)` - Lower and upper 8-byte control words.
+    ///
+    /// # Returns
+    ///
+    /// - `u128` - Match bitmask with bit `8*i + 7` set for each occupied lane `i`.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn match_occupied_group(group: (u64, u64)) -> u128 {
+        (((group.1 & SWAR_HI_BYTES) as u128) << 64) | ((group.0 & SWAR_HI_BYTES) as u128)
     }
 
     /// Returns a 16-lane bitmask marking every lane equal to `needle` in `group` on portable targets.
@@ -1844,14 +1888,20 @@ impl<K> ShardMap<K> {
                     }
                     i += 1;
                 }
-                let mut idx: usize = 0;
-                while idx < cap {
-                    if unsafe { *ctrl.get_unchecked(idx) } >= SLOT_OCCUPIED_BIT
-                        && self.entry_at(idx).get_state().load(Ordering::Relaxed) <= unit
-                    {
-                        return true;
+                let ctrl_ptr: *const u8 = ctrl.as_ptr();
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        if self.entry_at(idx).get_state().load(Ordering::Relaxed) <= unit {
+                            return true;
+                        }
+                        occ &= occ - 1;
                     }
-                    idx += 1;
+                    group += CTRL_GROUP_WIDTH;
                 }
                 false
             }
@@ -1865,18 +1915,24 @@ impl<K> ShardMap<K> {
                     }
                     i += 1;
                 }
-                let mut idx: usize = 0;
-                while idx < cap {
-                    if unsafe { *ctrl.get_unchecked(idx) } >= SLOT_OCCUPIED_BIT
-                        && FixedWindowCell::is_idle_atomic_at(
+                let ctrl_ptr: *const u8 = ctrl.as_ptr();
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        if FixedWindowCell::is_idle_atomic_at(
                             self.entry_at(idx).get_state(),
                             cfg,
                             unit,
-                        )
-                    {
-                        return true;
+                        ) {
+                            return true;
+                        }
+                        occ &= occ - 1;
                     }
-                    idx += 1;
+                    group += CTRL_GROUP_WIDTH;
                 }
                 false
             }
@@ -1890,22 +1946,69 @@ impl<K> ShardMap<K> {
                     }
                     i += 1;
                 }
-                let mut idx: usize = 0;
-                while idx < cap {
-                    if unsafe { *ctrl.get_unchecked(idx) } >= SLOT_OCCUPIED_BIT
-                        && TokenBucketCell::is_idle_atomic_at(
+                let ctrl_ptr: *const u8 = ctrl.as_ptr();
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        if TokenBucketCell::is_idle_atomic_at(
                             self.entry_at(idx).get_state(),
                             cfg,
                             unit,
-                        )
-                    {
-                        return true;
+                        ) {
+                            return true;
+                        }
+                        occ &= occ - 1;
                     }
-                    idx += 1;
+                    group += CTRL_GROUP_WIDTH;
                 }
                 false
             }
         }
+    }
+
+    /// Returns `true` when at least one entry in this shard has `last_seen_ns < cutoff_ns`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Exclusive nanosecond cutoff timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when one or more inline or table entries are older than `cutoff_ns`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn has_older_than(&self, cutoff_ns: u64) -> bool {
+        let inline_len: usize = self.get_inline_len();
+        let Self { inline_slots, .. } = self;
+        let mut i: usize = 0;
+        while i < inline_len {
+            let slot: &ShardSlot<K> = unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+            if slot.entry.load_last_seen_ns() < cutoff_ns {
+                return true;
+            }
+            i += 1;
+        }
+        let ctrl: &[u8] = self.get_ctrl();
+        let cap: usize = ctrl.len();
+        let ctrl_ptr: *const u8 = ctrl.as_ptr();
+        let mut group: usize = 0;
+        while group < cap {
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+            while occ != 0 {
+                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                if self.entry_at(idx).load_last_seen_ns() < cutoff_ns {
+                    return true;
+                }
+                occ &= occ - 1;
+            }
+            group += CTRL_GROUP_WIDTH;
+        }
+        false
     }
 
     /// Evicts all idle entries according to `policy` using a hoisted time unit, returning the evicted count.
@@ -1941,20 +2044,25 @@ impl<K> ShardMap<K> {
         }
         let cap: usize = self.get_ctrl().len();
         let mut table_removed: usize = 0;
-        let mut idx: usize = 0;
-        while idx < cap {
-            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
-                && policy.is_idle_atomic_precomputed(self.entry_at(idx).get_state(), unit)
-            {
-                self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
-                unsafe {
-                    self.get_mut_slots()
-                        .get_unchecked_mut(idx)
-                        .assume_init_drop();
+        let mut group: usize = 0;
+        while group < cap {
+            let group_vec: CtrlGroup =
+                unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+            while occ != 0 {
+                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                if policy.is_idle_atomic_precomputed(self.entry_at(idx).get_state(), unit) {
+                    self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
+                    unsafe {
+                        self.get_mut_slots()
+                            .get_unchecked_mut(idx)
+                            .assume_init_drop();
+                    }
+                    table_removed += 1;
                 }
-                table_removed += 1;
+                occ &= occ - 1;
             }
-            idx += 1;
+            group += CTRL_GROUP_WIDTH;
         }
         if table_removed > 0 {
             let next_len: usize = self.len() - table_removed;
@@ -2013,20 +2121,25 @@ impl<K> ShardMap<K> {
         }
         let cap: usize = self.get_ctrl().len();
         let mut table_removed: usize = 0;
-        let mut idx: usize = 0;
-        while idx < cap {
-            if self.get_ctrl()[idx] >= SLOT_OCCUPIED_BIT
-                && self.entry_at(idx).load_last_seen_ns() < cutoff_ns
-            {
-                self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
-                unsafe {
-                    self.get_mut_slots()
-                        .get_unchecked_mut(idx)
-                        .assume_init_drop();
+        let mut group: usize = 0;
+        while group < cap {
+            let group_vec: CtrlGroup =
+                unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+            while occ != 0 {
+                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                if self.entry_at(idx).load_last_seen_ns() < cutoff_ns {
+                    self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
+                    unsafe {
+                        self.get_mut_slots()
+                            .get_unchecked_mut(idx)
+                            .assume_init_drop();
+                    }
+                    table_removed += 1;
                 }
-                table_removed += 1;
+                occ &= occ - 1;
             }
-            idx += 1;
+            group += CTRL_GROUP_WIDTH;
         }
         if table_removed > 0 {
             let next_len: usize = self.len() - table_removed;
@@ -6739,20 +6852,166 @@ where
         }
         let reader_slots: &[ReaderSlot<K>] = self.get_reader_slots();
         let overflow: &OverflowReaders = self.get_overflow_readers();
+        let (tid, reader_slot): (u64, &ReaderSlot<K>) = self.current_thread_reader();
+        let owned: bool = reader_slot.get_owner_tid().load(Ordering::Relaxed) == tid
+            || reader_slot
+                .get_owner_tid()
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if !owned {
+            return self.evict_older_than_overflow(
+                cutoff_ns,
+                reader_slot,
+                reader_slots,
+                overflow,
+                tid,
+            );
+        }
+        let mut removed: usize = 0;
+        let mut batch_guard: BatchReaderGuard<'_> =
+            BatchReaderGuard::acquire(reader_slot.get_active());
+        for shard in self.get_shards() {
+            if shard.get_count().load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let lock: &ShardRwLock<ShardMap<K>> = shard.get_map();
+            let has_older: bool = if lock.get_writer_flag().load(Ordering::Relaxed) == 0 {
+                let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
+                map_ref.has_older_than(cutoff_ns)
+            } else {
+                Self::shard_has_older_contended(
+                    shard,
+                    cutoff_ns,
+                    reader_slot,
+                    overflow,
+                    tid,
+                    &mut batch_guard,
+                )
+            };
+            if has_older {
+                removed += self.evict_shard_older_than(
+                    shard,
+                    cutoff_ns,
+                    reader_slots,
+                    overflow,
+                    &mut batch_guard,
+                );
+            }
+        }
+        removed
+    }
+
+    /// Cold contended read-check path for `evict_older_than_ns` when a writer flag is active on a shard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&KeyedShard<K>` - Shard with an active writer flag.
+    /// - `u64` - Exclusive nanosecond cutoff timestamp.
+    /// - `&ReaderSlot<K>` - Current thread's reader slot.
+    /// - `&OverflowReaders` - Shared overflow reader counter.
+    /// - `u64` - Current thread token.
+    /// - `&mut BatchReaderGuard<'_>` - Active batch reader guard to pause across slow read.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the shard contains at least one stale entry.
+    #[cold]
+    #[inline(never)]
+    fn shard_has_older_contended(
+        shard: &KeyedShard<K>,
+        cutoff_ns: u64,
+        reader_slot: &ReaderSlot<K>,
+        overflow: &OverflowReaders,
+        tid: u64,
+        batch_guard: &mut BatchReaderGuard<'_>,
+    ) -> bool {
+        batch_guard.pause();
+        let found: bool = {
+            let read_guard: ShardReadGuard<'_, ShardMap<K>> =
+                shard.read_map(reader_slot, overflow, tid);
+            read_guard.has_older_than(cutoff_ns)
+        };
+        batch_guard.resume();
+        found
+    }
+
+    /// Cold write-eviction path for `evict_older_than_ns` when a shard has at least one stale entry.
+    ///
+    /// # Arguments
+    ///
+    /// - `&KeyedShard<K>` - Target shard to sweep under write lock.
+    /// - `u64` - Exclusive nanosecond cutoff timestamp.
+    /// - `&[ReaderSlot<K>]` - All per-thread reader slots.
+    /// - `&OverflowReaders` - Shared overflow reader counter.
+    /// - `&mut BatchReaderGuard<'_>` - Active batch reader guard paused during write lock.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of stale entries evicted from `shard`.
+    #[cold]
+    #[inline(never)]
+    fn evict_shard_older_than(
+        &self,
+        shard: &KeyedShard<K>,
+        cutoff_ns: u64,
+        reader_slots: &[ReaderSlot<K>],
+        overflow: &OverflowReaders,
+        batch_guard: &mut BatchReaderGuard<'_>,
+    ) -> usize {
+        batch_guard.pause();
+        let mut guard: ShardWriteGuard<'_, ShardMap<K>> = shard.write_map(reader_slots, overflow);
+        let evicted: usize = guard.retain_newer_than(cutoff_ns);
+        self.bump_shard_epoch(shard);
+        shard.get_count().store(guard.len(), Ordering::Relaxed);
+        self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
+        drop(guard);
+        batch_guard.resume();
+        evicted
+    }
+
+    /// Cold overflow-reader fallback for `evict_older_than_ns` when the thread does not own its reader slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Exclusive nanosecond cutoff timestamp.
+    /// - `&ReaderSlot<K>` - Current thread's hashed reader slot.
+    /// - `&[ReaderSlot<K>]` - All per-thread reader slots.
+    /// - `&OverflowReaders` - Shared overflow reader counter.
+    /// - `u64` - Current thread token.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of evicted keys.
+    #[cold]
+    #[inline(never)]
+    fn evict_older_than_overflow(
+        &self,
+        cutoff_ns: u64,
+        reader_slot: &ReaderSlot<K>,
+        reader_slots: &[ReaderSlot<K>],
+        overflow: &OverflowReaders,
+        tid: u64,
+    ) -> usize {
         let mut removed: usize = 0;
         for shard in self.get_shards() {
             if shard.get_count().load(Ordering::Relaxed) == 0 {
                 continue;
             }
+            let has_older: bool = {
+                let read_guard: ShardReadGuard<'_, ShardMap<K>> =
+                    shard.read_map(reader_slot, overflow, tid);
+                read_guard.has_older_than(cutoff_ns)
+            };
+            if !has_older {
+                continue;
+            }
             let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
                 shard.write_map(reader_slots, overflow);
             let evicted: usize = guard.retain_newer_than(cutoff_ns);
-            if evicted > 0 {
-                self.bump_shard_epoch(shard);
-                shard.get_count().store(guard.len(), Ordering::Relaxed);
-                self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
-                removed += evicted;
-            }
+            self.bump_shard_epoch(shard);
+            shard.get_count().store(guard.len(), Ordering::Relaxed);
+            self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
+            removed += evicted;
         }
         removed
     }

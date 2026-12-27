@@ -188,14 +188,13 @@ impl SystemClock {
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn compute_date(days_since_epoch: u64) -> (u64, u64, u64) {
         if days_since_epoch <= FAST_2100_MAX_DAYS {
-            let d: u32 = (days_since_epoch as u32) + EPOCH_1968_OFFSET;
-            let n2: u32 = (d << 2) | 3;
-            let prod: u64 = EAF_YEAR_OF_CENTURY_MUL * u64::from(n2);
-            let y: u32 = (prod >> 32) as u32;
+            let prod: u64 = days_since_epoch
+                .wrapping_mul(FAST_1968_STEP_Q32)
+                .wrapping_add(FAST_1968_BIAS_Q32);
             let doy: u32 =
                 ((u64::from(prod as u32) * u64::from(DAYS_PER_4_YEARS_PLUS_1)) >> 34) as u32;
             let md: u16 = unsafe { *DOY_MONTH_DAY_LUT.get_unchecked(doy as usize) };
-            let year: u64 = u64::from(FAST_1968_BASE_YEAR + y + u32::from(md >> 12));
+            let year: u64 = (prod >> 32) + u64::from(md >> 12);
             let month: u64 = u64::from((md >> 8) & 0x0F);
             let day: u64 = u64::from(md & 0xFF);
             return (year, month, day);

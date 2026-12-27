@@ -492,21 +492,33 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         }
     }
 
-    /// Waits for an in-flight biased single producer to exit before non-owner `lock_tail` proceeds.
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Observed biased owner thread token.
+    /// Waits for an in-flight biased single producer on another thread to exit before `lock_tail` proceeds.
     #[cold]
     #[inline(never)]
-    fn drain_biased_owner(&self, owner: u64) {
+    fn drain_biased_owner(&self) {
         let Self { owner_active, .. } = self;
-        if owner == current_thread_token() {
-            return;
+        #[cfg(target_os = "linux")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            issue_asymmetric_writer_barrier();
+            while owner_active.load(Ordering::Acquire) != 0 {
+                spin_loop();
+            }
         }
-        issue_asymmetric_writer_barrier();
-        while owner_active.load(Ordering::Acquire) != 0 {
-            spin_loop();
+        #[cfg(target_os = "windows")]
+        {
+            issue_asymmetric_writer_barrier();
+            while owner_active.load(Ordering::Acquire) != 0 {
+                spin_loop();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            while owner_active.load(Ordering::SeqCst) != 0 {
+                spin_loop();
+            }
         }
     }
 
@@ -576,8 +588,8 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         };
         if (flags & REVOKED_BIT) == 0 {
             let owner: u64 = owner_tid.load(Ordering::SeqCst);
-            if owner != OWNER_UNCLAIMED {
-                self.drain_biased_owner(owner);
+            if owner != OWNER_UNCLAIMED && owner != current_thread_token() {
+                self.drain_biased_owner();
             }
         }
         TailLockGuard {

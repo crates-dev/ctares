@@ -931,3 +931,68 @@ fn test_wave26_call_async_guard_and_snapshot_epoch0_coverage() {
     );
     assert_eq!(cb.state(), CircuitState::Closed);
 }
+
+#[test]
+fn test_wave27_multi_epoch_snapshot_consec_and_shared_only_coverage() {
+    let sat_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(Some(10_000))
+        .with_minimum_calls(100_000)
+        .with_window_ns(16_000_000)
+        .with_cooldown_ns(1_000_000);
+    let sat_cb: CircuitBreaker = CircuitBreaker::new(sat_cfg).unwrap();
+    for _ in 0..65_540usize {
+        sat_cb.record_failure_at_ns(2_000_000);
+    }
+    let sat_snap: CircuitSnapshot = sat_cb.snapshot_at_ns(2_000_000);
+    assert_eq!(sat_snap.get_consecutive_failures(), u16::MAX);
+
+    let owner_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(sat_cfg).unwrap());
+    owner_cb.record_failure_at_ns(0);
+    let snap_in_win: CircuitSnapshot = owner_cb.snapshot_at_ns(1_000_000);
+    assert_eq!(snap_in_win.get_window_failures(), 1);
+    assert_eq!(snap_in_win.get_consecutive_failures(), 1);
+    let snap_past_win: CircuitSnapshot = owner_cb.snapshot_at_ns(20_000_000);
+    assert_eq!(snap_past_win.get_window_failures(), 0);
+    assert_eq!(snap_past_win.get_consecutive_failures(), 1);
+    let reader_ref: Arc<CircuitBreaker> = Arc::clone(&owner_cb);
+    let reader_handle: JoinHandle<(u64, u16)> = thread::spawn(move || {
+        let s: CircuitSnapshot = reader_ref.snapshot_at_ns(1_000_000);
+        (s.get_window_failures(), s.get_consecutive_failures())
+    });
+    assert_eq!(reader_handle.join().unwrap(), (1, 1));
+
+    let shared_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(1))
+        .with_failure_rate_bps(Some(5_000))
+        .with_minimum_calls(5)
+        .with_window_ns(16_000_000)
+        .with_cooldown_ns(1_000_000)
+        .with_half_open_max_probes(1)
+        .with_half_open_success_threshold(1);
+    let shared_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(shared_cfg).unwrap());
+    shared_cb.record_failure_at_ns(0);
+    assert_eq!(shared_cb.state(), CircuitState::Open);
+    let probe_dec: CircuitDecision = shared_cb.try_acquire_at_ns(2_000_000);
+    assert!(probe_dec.is_allowed());
+    shared_cb.record_success_at_ns(2_000_000);
+    assert_eq!(shared_cb.state(), CircuitState::Closed);
+    let rate_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(Some(5_000))
+        .with_minimum_calls(2)
+        .with_window_ns(16_000_000)
+        .with_cooldown_ns(1_000_000)
+        .with_half_open_max_probes(1)
+        .with_half_open_success_threshold(1);
+    let shared_rate_cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(rate_cfg).unwrap());
+    shared_rate_cb.record_failure_at_ns(0);
+    shared_rate_cb.reset();
+    let shared_ref: Arc<CircuitBreaker> = Arc::clone(&shared_rate_cb);
+    let writer_handle: JoinHandle<CircuitState> = thread::spawn(move || {
+        shared_ref.record_failure_at_ns(4_000_000);
+        shared_ref.record_failure_at_ns(4_000_000);
+        shared_ref.state()
+    });
+    assert_eq!(writer_handle.join().unwrap(), CircuitState::Open);
+}
