@@ -1523,7 +1523,11 @@ impl Utf8Chunker {
                 let b2: u8 = unsafe { *ptr.add(pos + step2) };
                 let b3: u8 = unsafe { *ptr.add(pos + step3) };
                 let b4: u8 = unsafe { *ptr.add(pos + stride4) };
-                if ((b1 | b2) | (b3 | b4)) < 0x80 {
+                let is_b1: bool = (b1 as i8) >= UTF8_LEAD_MIN_I8;
+                let is_b2: bool = (b2 as i8) >= UTF8_LEAD_MIN_I8;
+                let is_b3: bool = (b3 as i8) >= UTF8_LEAD_MIN_I8;
+                let is_b4: bool = (b4 as i8) >= UTF8_LEAD_MIN_I8;
+                if (is_b1 & is_b2) & (is_b3 & is_b4) {
                     if written + 4 > cap {
                         unsafe {
                             out.set_len(written);
@@ -1940,6 +1944,73 @@ impl GearChunker {
         }
     }
 
+    /// Computes the 8-byte algebraic Gear oct-sum for little-endian word `w`.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u64` - Pointer to `GEAR_TABLE`.
+    /// - `u64` - Little-endian packed 8 input bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Algebraic oct-sum `sum_{k=0..8} (GEAR_TABLE[b_k] << (7 - k))`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn gear_oct_sum(t0: *const u64, w: u64) -> u64 {
+        unsafe {
+            let p01: u64 = (*t0.add((w & 0xFF) as usize) << 1)
+                .wrapping_add(*t0.add(((w >> 8) & 0xFF) as usize));
+            let p23: u64 = (*t0.add(((w >> 16) & 0xFF) as usize) << 1)
+                .wrapping_add(*t0.add(((w >> 24) & 0xFF) as usize));
+            let p45: u64 = (*t0.add(((w >> 32) & 0xFF) as usize) << 1)
+                .wrapping_add(*t0.add(((w >> 40) & 0xFF) as usize));
+            let p67: u64 = (*t0.add(((w >> 48) & 0xFF) as usize) << 1)
+                .wrapping_add(*t0.add((w >> 56) as usize));
+            let q03: u64 = (p01 << 2).wrapping_add(p23);
+            let q47: u64 = (p45 << 2).wrapping_add(p67);
+            (q03 << 4).wrapping_add(q47)
+        }
+    }
+
+    /// Computes the exact 64-bit Gear fingerprint of a 64-byte suffix using a depth-3 reduction tree.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to 64 readable trailing bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact 64-bit Gear fingerprint.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn fingerprint_64(ptr: *const u8) -> u64 {
+        let t0: *const u64 = GEAR_TABLE.as_ptr();
+        unsafe {
+            let o0: u64 = Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.cast::<u64>())));
+            let o1: u64 =
+                Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.add(8).cast::<u64>())));
+            let o2: u64 =
+                Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.add(16).cast::<u64>())));
+            let o3: u64 =
+                Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.add(24).cast::<u64>())));
+            let o4: u64 =
+                Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.add(32).cast::<u64>())));
+            let o5: u64 =
+                Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.add(40).cast::<u64>())));
+            let o6: u64 =
+                Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.add(48).cast::<u64>())));
+            let o7: u64 =
+                Self::gear_oct_sum(t0, u64::from_le(read_unaligned(ptr.add(56).cast::<u64>())));
+            let q01: u64 = (o0 << 8).wrapping_add(o1);
+            let q23: u64 = (o2 << 8).wrapping_add(o3);
+            let q45: u64 = (o4 << 8).wrapping_add(o5);
+            let q67: u64 = (o6 << 8).wrapping_add(o7);
+            let h03: u64 = (q01 << 16).wrapping_add(q23);
+            let h47: u64 = (q45 << 16).wrapping_add(q67);
+            (h03 << 32).wrapping_add(h47)
+        }
+    }
+
     /// Continues a 64-bit Gear-hash fingerprint over `data` using 8-byte word-loaded algebraic oct sums.
     ///
     /// # Arguments
@@ -1960,17 +2031,7 @@ impl GearChunker {
         unsafe {
             while pos + 8 <= len {
                 let w: u64 = u64::from_le(read_unaligned(ptr.add(pos).cast::<u64>()));
-                let p01: u64 = (*t0.add((w & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add(((w >> 8) & 0xFF) as usize));
-                let p23: u64 = (*t0.add(((w >> 16) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add(((w >> 24) & 0xFF) as usize));
-                let p45: u64 = (*t0.add(((w >> 32) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add(((w >> 40) & 0xFF) as usize));
-                let p67: u64 = (*t0.add(((w >> 48) & 0xFF) as usize) << 1)
-                    .wrapping_add(*t0.add((w >> 56) as usize));
-                let q03: u64 = (p01 << 2).wrapping_add(p23);
-                let q47: u64 = (p45 << 2).wrapping_add(p67);
-                fp = (fp << 8).wrapping_add((q03 << 4).wrapping_add(q47));
+                fp = (fp << 8).wrapping_add(Self::gear_oct_sum(t0, w));
                 pos += 8;
             }
             while pos < len {
@@ -1980,6 +2041,29 @@ impl GearChunker {
             }
         }
         fp
+    }
+
+    /// Returns the suffix of `block` (`<= 64` bytes) that algebraically determines its 64-bit Gear fingerprint.
+    ///
+    /// Because each byte shifts the 64-bit fingerprint left by one bit, bytes more than 64 positions
+    /// from the end are shifted by `>= 64` bits and contribute zero modulo `2^64`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice of arbitrary length.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Suffix slice of length `block.len().min(64)`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn gear_tail(block: &[u8]) -> &[u8] {
+        let len: usize = block.len();
+        if len > 64 {
+            unsafe { block.get_unchecked(len - 64..) }
+        } else {
+            block
+        }
     }
 
     /// Computes the 64-bit Gear-hash fingerprint of `data`.
@@ -1993,7 +2077,12 @@ impl GearChunker {
     /// - `u64` - 64-bit Gear fingerprint.
     #[inline]
     pub fn fingerprint(data: &[u8]) -> u64 {
-        Self::fingerprint_from(0, data)
+        let len: usize = data.len();
+        if len >= 64 {
+            unsafe { Self::fingerprint_64(data.as_ptr().add(len - 64)) }
+        } else {
+            Self::fingerprint_from(0, data)
+        }
     }
 
     /// Computes Gear-hash fingerprints for eight blocks simultaneously via 8-way 8-byte oct-sum ILP.
@@ -2315,14 +2404,14 @@ impl GearChunker {
         while i + 8 <= len {
             let oct: [u64; 8] = unsafe {
                 Self::fingerprint_oct_ilp([
-                    *blocks.get_unchecked(i),
-                    *blocks.get_unchecked(i + 1),
-                    *blocks.get_unchecked(i + 2),
-                    *blocks.get_unchecked(i + 3),
-                    *blocks.get_unchecked(i + 4),
-                    *blocks.get_unchecked(i + 5),
-                    *blocks.get_unchecked(i + 6),
-                    *blocks.get_unchecked(i + 7),
+                    Self::gear_tail(blocks.get_unchecked(i)),
+                    Self::gear_tail(blocks.get_unchecked(i + 1)),
+                    Self::gear_tail(blocks.get_unchecked(i + 2)),
+                    Self::gear_tail(blocks.get_unchecked(i + 3)),
+                    Self::gear_tail(blocks.get_unchecked(i + 4)),
+                    Self::gear_tail(blocks.get_unchecked(i + 5)),
+                    Self::gear_tail(blocks.get_unchecked(i + 6)),
+                    Self::gear_tail(blocks.get_unchecked(i + 7)),
                 ])
             };
             unsafe {
@@ -2340,10 +2429,10 @@ impl GearChunker {
         while i + 4 <= len {
             let quad: [u64; 4] = unsafe {
                 Self::fingerprint_quad_ilp([
-                    *blocks.get_unchecked(i),
-                    *blocks.get_unchecked(i + 1),
-                    *blocks.get_unchecked(i + 2),
-                    *blocks.get_unchecked(i + 3),
+                    Self::gear_tail(blocks.get_unchecked(i)),
+                    Self::gear_tail(blocks.get_unchecked(i + 1)),
+                    Self::gear_tail(blocks.get_unchecked(i + 2)),
+                    Self::gear_tail(blocks.get_unchecked(i + 3)),
                 ])
             };
             unsafe {

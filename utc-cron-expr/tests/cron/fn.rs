@@ -1344,3 +1344,32 @@ fn test_cron_minutely_simd_6field_r67() {
         }
     }
 }
+
+#[test]
+fn test_cron_calendar_contiguous_simd_and_display_r73() {
+    let mut out_fwd: Vec<i64> = Vec::new();
+    let mut out_bwd: Vec<i64> = Vec::new();
+    let start: i64 = UtcDateTime::days_from_civil(2024, 1, 1) * 86_400;
+    let end: i64 = UtcDateTime::days_from_civil(2025, 1, 1) * 86_400;
+    for expr in ["0 9 * 1,6,12 *", "0 9 1-3 1,6 *", "0 9 1,10,20 1,6 *"] {
+        let sched: CronSchedule = CronSchedule::parse(expr).unwrap();
+        sched.next_n_after_into(start, 64, &mut out_fwd);
+        assert_eq!(out_fwd.len(), 64);
+        let mut cur: i64 = start;
+        for &ts in &out_fwd {
+            assert_eq!(ts, sched.next_after(cur).unwrap());
+            cur = ts;
+        }
+        sched.prev_n_before_into(end, 64, &mut out_bwd);
+        assert_eq!(out_bwd.len(), 64);
+        let mut pcur: i64 = end;
+        for &ts in &out_bwd {
+            assert_eq!(ts, sched.prev_before(pcur).unwrap());
+            pcur = ts;
+        }
+    }
+    let dt_leap: UtcDateTime = UtcDateTime::from_unix_secs(1_709_208_345);
+    assert_eq!(format!("{dt_leap}"), "2024-02-29T12:05:45Z");
+    let dt_epoch: UtcDateTime = UtcDateTime::from_unix_secs(0);
+    assert_eq!(format!("{dt_epoch}"), "1970-01-01T00:00:00Z");
+}

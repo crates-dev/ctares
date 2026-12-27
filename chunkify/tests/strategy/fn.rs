@@ -993,3 +993,54 @@ fn test_split_chars_stream_256_boundary_r67() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0], long_utf8.as_str());
 }
+
+#[test]
+fn test_gear_tail_64b_and_utf8_cjk_4way_r73() {
+    let payload: Vec<u8> = (0usize..4096)
+        .map(|i: usize| ((i * 131 + 17) & 0xFF) as u8)
+        .collect();
+    for len in 0usize..=130 {
+        let slice: &[u8] = &payload[..len];
+        let mut expected: u64 = 0;
+        let tail_start: usize = len.saturating_sub(64);
+        let tail_fp: u64 = GearChunker::fingerprint(&slice[tail_start..]);
+        for &byte in slice {
+            let single: [u8; 1] = [byte];
+            expected = (expected << 1).wrapping_add(GearChunker::fingerprint(&single));
+        }
+        assert_eq!(GearChunker::fingerprint(slice), expected);
+        assert_eq!(tail_fp, expected);
+    }
+    let blocks: [&[u8]; 12] = [
+        &payload[..0],
+        &payload[..17],
+        &payload[..63],
+        &payload[..64],
+        &payload[..65],
+        &payload[..128],
+        &payload[..512],
+        &payload[..4096],
+        &payload[10..522],
+        &payload[20..4000],
+        &payload[30..94],
+        &payload[40..88],
+    ];
+    let mut fps: Vec<u64> = Vec::new();
+    GearChunker::fingerprint_blocks_into(&blocks, &mut fps);
+    assert_eq!(fps.len(), blocks.len());
+    for (idx, &blk) in blocks.iter().enumerate() {
+        assert_eq!(fps[idx], GearChunker::fingerprint(blk));
+    }
+    let cjk: String = "汉字测试".repeat(120);
+    let mut chunks: Vec<&str> = Vec::new();
+    Utf8Chunker::split_by_bytes_into(&cjk, 48, &mut chunks);
+    assert_eq!(chunks.concat(), cjk);
+    for &part in &chunks {
+        assert!(part.len() <= 48);
+    }
+    Utf8Chunker::split_by_bytes_into(&cjk, 50, &mut chunks);
+    assert_eq!(chunks.concat(), cjk);
+    for &part in &chunks {
+        assert!(part.len() <= 50);
+    }
+}

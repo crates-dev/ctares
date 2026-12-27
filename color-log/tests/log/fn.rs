@@ -898,3 +898,43 @@ fn test_common_log_lines_fixed_width_60_to_91_bytes_r66() {
         assert_eq!(out_ref.lines().count(), 4);
     }
 }
+
+#[test]
+fn test_common_log_into_64_to_91b_fast_and_fallbacks_r73() {
+    let mut out: String = String::new();
+    let line72: String = "a".repeat(72);
+    let line84: String = "b".repeat(84);
+    let mut doc72: String = String::new();
+    let mut doc84: String = String::new();
+    for _ in 0usize..16 {
+        doc72.push_str(&line72);
+        doc72.push('\n');
+        doc84.push_str(&line84);
+        doc84.push('\n');
+    }
+    FileLogger::common_log_into(&doc72, &mut out);
+    assert_eq!(out.lines().count(), 16);
+    for line in out.lines() {
+        assert_eq!(&line[20..], line72.as_str());
+    }
+    FileLogger::common_log_into(&doc84, &mut out);
+    assert_eq!(out.lines().count(), 16);
+    for line in out.lines() {
+        assert_eq!(&line[20..], line84.as_str());
+    }
+    let crlf72: String = format!("{}\r\n{}\r\n{}\r\n", line72, line72, line72);
+    FileLogger::common_log_into(&crlf72, &mut out);
+    assert_eq!(out.lines().count(), 3);
+    for line in out.lines() {
+        assert_eq!(&line[20..], line72.as_str());
+    }
+    let double_nl: String = format!("{}\n\n{}\n{}", line72, line72, "z".repeat(120));
+    FileLogger::common_log_into(&double_nl, &mut out);
+    assert_eq!(out.lines().count(), 4);
+    let mut tight: String = String::with_capacity(doc72.len() + 140);
+    FileLogger::common_log_into(&doc72, &mut tight);
+    assert_eq!(tight.lines().count(), 16);
+    let over91: String = format!("{}\n{}\n", "q".repeat(100), "r".repeat(100));
+    FileLogger::common_log_into(&over91, &mut out);
+    assert_eq!(out.lines().count(), 2);
+}

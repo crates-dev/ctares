@@ -837,6 +837,81 @@ pub(crate) fn try_compile_simple_branch(pattern: &str, path_aware: bool) -> Opti
     let mut runs: [(usize, usize, bool); 3] = [(0, 0, false); 3];
     let mut run_count: usize = 0;
     let mut idx: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_star: uint8x16_t = vdupq_n_u8(BYTE_STAR);
+            let v_ob: uint8x16_t = vdupq_n_u8(BYTE_OPEN_BRACE);
+            let v_cb: uint8x16_t = vdupq_n_u8(BYTE_CLOSE_BRACE);
+            let v_bk: uint8x16_t = vdupq_n_u8(BYTE_OPEN_BRACKET);
+            let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+            let v_qm: uint8x16_t = vdupq_n_u8(BYTE_QUESTION);
+            while idx + 16 <= len {
+                let v: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad0: uint8x16_t = vorrq_u8(vceqq_u8(v, v_ob), vceqq_u8(v, v_cb));
+                let bad1: uint8x16_t = vorrq_u8(vceqq_u8(v, v_bk), vceqq_u8(v, v_bs));
+                let bad: uint8x16_t = vorrq_u8(vorrq_u8(bad0, bad1), vceqq_u8(v, v_qm));
+                if vmaxvq_u8(bad) != 0 {
+                    return None;
+                }
+                let star_eq: uint8x16_t = vceqq_u8(v, v_star);
+                let star_mask: u64 = neon_byte_mask(star_eq);
+                if star_mask == 0 {
+                    idx += 16;
+                    continue;
+                }
+                if run_count == 3 {
+                    return None;
+                }
+                let start: usize = idx + ((star_mask.trailing_zeros() as usize) >> 2);
+                idx = start + 1;
+                while idx < len && *ptr.add(idx) == BYTE_STAR {
+                    idx += 1;
+                }
+                let is_double: bool = (idx - start >= 2) || !path_aware;
+                runs[run_count] = (start, idx, is_double);
+                run_count += 1;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let v_star: __m128i = _mm_set1_epi8(BYTE_STAR as i8);
+            let v_ob: __m128i = _mm_set1_epi8(BYTE_OPEN_BRACE as i8);
+            let v_cb: __m128i = _mm_set1_epi8(BYTE_CLOSE_BRACE as i8);
+            let v_bk: __m128i = _mm_set1_epi8(BYTE_OPEN_BRACKET as i8);
+            let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+            let v_qm: __m128i = _mm_set1_epi8(BYTE_QUESTION as i8);
+            while idx + 16 <= len {
+                let v: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let bad0: __m128i = _mm_or_si128(_mm_cmpeq_epi8(v, v_ob), _mm_cmpeq_epi8(v, v_cb));
+                let bad1: __m128i = _mm_or_si128(_mm_cmpeq_epi8(v, v_bk), _mm_cmpeq_epi8(v, v_bs));
+                let bad: __m128i = _mm_or_si128(_mm_or_si128(bad0, bad1), _mm_cmpeq_epi8(v, v_qm));
+                if _mm_movemask_epi8(bad) != 0 {
+                    return None;
+                }
+                let star_mask: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_star)) as u32;
+                if star_mask == 0 {
+                    idx += 16;
+                    continue;
+                }
+                if run_count == 3 {
+                    return None;
+                }
+                let start: usize = idx + (star_mask.trailing_zeros() as usize);
+                idx = start + 1;
+                while idx < len && *ptr.add(idx) == BYTE_STAR {
+                    idx += 1;
+                }
+                let is_double: bool = (idx - start >= 2) || !path_aware;
+                runs[run_count] = (start, idx, is_double);
+                run_count += 1;
+            }
+        }
+    }
     while idx < len {
         let b: u8 = unsafe { *bytes.get_unchecked(idx) };
         if b == BYTE_STAR {

@@ -1984,3 +1984,29 @@ fn test_match_batch_ci_masked_exact_and_long_suffix_r67() {
     );
     assert_eq!(out, vec![true, false]);
 }
+
+#[test]
+fn test_simple_branch_simd_16b_scanner_r73() {
+    let plain: GlobPattern =
+        GlobPattern::compile("alpha_beta_gamma_delta_epsilon_zeta_0123").unwrap();
+    assert!(plain.is_match("alpha_beta_gamma_delta_epsilon_zeta_0123"));
+    assert!(!plain.is_match("alpha_beta_gamma_delta_epsilon_zeta_0124"));
+    let star1: GlobPattern =
+        GlobPattern::compile("src/components/navigation/header/*.typescript.tsx").unwrap();
+    assert!(star1.is_match("src/components/navigation/header/app.typescript.tsx"));
+    assert!(!star1.is_match("src/components/navigation/header/a/b.typescript.tsx"));
+    let star2: GlobPattern =
+        GlobPattern::compile("packages/frontend/modules/**/index.bundle.js").unwrap();
+    assert!(star2.is_match("packages/frontend/modules/a/b/index.bundle.js"));
+    let star3: GlobPattern = GlobPattern::compile("long_directory_prefix_0123/***suffix").unwrap();
+    assert!(star3.is_match("long_directory_prefix_0123/a/b/xsuffix"));
+    let brace_pat: GlobPattern = GlobPattern::compile("long_prefix_0123456{a,b}").unwrap();
+    assert!(brace_pat.is_match("long_prefix_0123456a"));
+    let cls_pat: GlobPattern = GlobPattern::compile("long_prefix_0123456[a-z]").unwrap();
+    assert!(cls_pat.is_match("long_prefix_0123456k"));
+    let esc_pat: GlobPattern = GlobPattern::compile("long_prefix_0123456\\*").unwrap();
+    assert!(esc_pat.is_match("long_prefix_0123456*"));
+    let q_pat: GlobPattern = GlobPattern::compile("long_prefix_0123456?").unwrap();
+    assert!(q_pat.is_match("long_prefix_0123456z"));
+    assert!(GlobPattern::compile("long_prefix_0123456}").is_err());
+}

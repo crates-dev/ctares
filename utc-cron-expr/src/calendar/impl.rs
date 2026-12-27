@@ -312,29 +312,25 @@ impl fmt::Display for UtcDateTime {
             let hr: usize = (hour as usize) * 2;
             let mi: usize = (minute as usize) * 2;
             let se: usize = (second as usize) * 2;
-            let buf: [u8; 20] = [
-                DIGIT_PAIRS[yh],
-                DIGIT_PAIRS[yh + 1],
-                DIGIT_PAIRS[yl],
-                DIGIT_PAIRS[yl + 1],
-                b'-',
-                DIGIT_PAIRS[mo],
-                DIGIT_PAIRS[mo + 1],
-                b'-',
-                DIGIT_PAIRS[da],
-                DIGIT_PAIRS[da + 1],
-                b'T',
-                DIGIT_PAIRS[hr],
-                DIGIT_PAIRS[hr + 1],
-                b':',
-                DIGIT_PAIRS[mi],
-                DIGIT_PAIRS[mi + 1],
-                b':',
-                DIGIT_PAIRS[se],
-                DIGIT_PAIRS[se + 1],
-                b'Z',
-            ];
-            let text: &str = unsafe { str::from_utf8_unchecked(&buf) };
+            let mut buf: MaybeUninit<[u8; 20]> = MaybeUninit::uninit();
+            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+            let pairs: *const u8 = DIGIT_PAIRS.as_ptr();
+            let text: &str = unsafe {
+                copy_nonoverlapping(pairs.add(yh), dst, 2);
+                copy_nonoverlapping(pairs.add(yl), dst.add(2), 2);
+                *dst.add(4) = b'-';
+                copy_nonoverlapping(pairs.add(mo), dst.add(5), 2);
+                *dst.add(7) = b'-';
+                copy_nonoverlapping(pairs.add(da), dst.add(8), 2);
+                *dst.add(10) = b'T';
+                copy_nonoverlapping(pairs.add(hr), dst.add(11), 2);
+                *dst.add(13) = b':';
+                copy_nonoverlapping(pairs.add(mi), dst.add(14), 2);
+                *dst.add(16) = b':';
+                copy_nonoverlapping(pairs.add(se), dst.add(17), 2);
+                *dst.add(19) = b'Z';
+                str::from_utf8_unchecked(from_raw_parts(dst.cast_const(), 20))
+            };
             return f.write_str(text);
         }
         write!(

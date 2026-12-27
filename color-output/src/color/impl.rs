@@ -171,24 +171,29 @@ impl Display for ColorType {
     /// # Returns
     ///
     /// - `fmt::Result` - The result of the formatting operation.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             ColorType::Use(color) => f.write_str(color.as_str(DisplayType::Text)),
             ColorType::Rgb(r, g, b) => {
-                let mut buf: [u8; 16] = [0u8; 16];
-                let prefix_bytes: &[u8] = RGB_FG_PREFIX.as_bytes();
-                let mut pos: usize = prefix_bytes.len();
-                buf[..pos].copy_from_slice(prefix_bytes);
-                pos += write_u8_to_bytes(&mut buf, pos, *r);
-                buf[pos] = SEMICOLON_BYTE;
-                pos += 1;
-                pos += write_u8_to_bytes(&mut buf, pos, *g);
-                buf[pos] = SEMICOLON_BYTE;
-                pos += 1;
-                pos += write_u8_to_bytes(&mut buf, pos, *b);
-                let formatted: &str = unsafe { from_utf8_unchecked(&buf[..pos]) };
-                f.write_str(formatted)
+                let mut buf: MaybeUninit<[u8; 20]> = MaybeUninit::uninit();
+                let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+                let rl: usize = U8_DEC_LEN[*r as usize] as usize;
+                let gl: usize = U8_DEC_LEN[*g as usize] as usize;
+                let bl: usize = U8_DEC_LEN[*b as usize] as usize;
+                let total: usize = 7 + rl + gl + bl;
+                unsafe {
+                    write_unaligned(dst.cast::<u32>(), RGB_FG_PREFIX_U32);
+                    *dst.add(4) = SEMICOLON_BYTE;
+                    write_unaligned(dst.add(5).cast::<u32>(), U8_DEC_SEMI_U32[*r as usize]);
+                    write_unaligned(dst.add(6 + rl).cast::<u32>(), U8_DEC_SEMI_U32[*g as usize]);
+                    write_unaligned(
+                        dst.add(7 + rl + gl).cast::<u32>(),
+                        U8_DEC_SEMI_U32[*b as usize],
+                    );
+                    f.write_str(from_utf8_unchecked(from_raw_parts(dst.cast_const(), total)))
+                }
             }
             ColorType::Color256(code) => {
                 if *code > MAX_HEX_COLOR {
