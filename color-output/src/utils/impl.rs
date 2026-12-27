@@ -60,31 +60,17 @@ impl ColorPrinter {
         });
     }
 
-    /// Strips ANSI CSI escape sequences (`\x1b[...<final>`) from `input` into a reusable `String` buffer.
-    ///
-    /// Clears `out` and copies plain runs in bulk via SIMD `ESC` scanning with zero per-call heap allocation.
+    /// Strips ANSI CSI escape sequences starting at a precomputed first `ESC` offset into `out_str`.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Input text possibly containing ANSI CSI escape sequences.
-    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    /// - `&str` - Input text containing at least one `ESC` byte at `first_esc`.
+    /// - `usize` - Byte index of the first `ESC` byte (`< input.len()`).
+    /// - `&mut String` - Empty destination buffer with capacity `>= input.len()`.
     #[inline]
-    pub fn strip_ansi_into(input: &str, out_str: &mut String) {
-        out_str.clear();
+    fn strip_ansi_from_esc(input: &str, first_esc: usize, out_str: &mut String) {
         let bytes: &[u8] = input.as_bytes();
         let len: usize = bytes.len();
-        if len == 0 {
-            return;
-        }
-        let first_esc: usize = if unsafe { *bytes.get_unchecked(0) } == ESC_BYTE {
-            0
-        } else {
-            find_esc_simd(bytes, 0)
-        };
-        if first_esc == len {
-            out_str.push_str(input);
-            return;
-        }
         let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
         if out.capacity() < len {
             out.reserve_exact(len);
@@ -513,6 +499,34 @@ impl ColorPrinter {
         }
     }
 
+    /// Strips ANSI CSI escape sequences (`\x1b[...<final>`) from `input` into a reusable `String` buffer.
+    ///
+    /// Clears `out` and copies plain runs in bulk via SIMD `ESC` scanning with zero per-call heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input text possibly containing ANSI CSI escape sequences.
+    /// - `&mut String` - Reusable destination buffer cleared before writing.
+    #[inline]
+    pub fn strip_ansi_into(input: &str, out_str: &mut String) {
+        out_str.clear();
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 {
+            return;
+        }
+        let first_esc: usize = if unsafe { *bytes.get_unchecked(0) } == ESC_BYTE {
+            0
+        } else {
+            find_esc_simd(bytes, 0)
+        };
+        if first_esc == len {
+            out_str.push_str(input);
+            return;
+        }
+        Self::strip_ansi_from_esc(input, first_esc, out_str);
+    }
+
     /// Strips ANSI CSI escape sequences (`\x1b[...<final>`) from `input`.
     ///
     /// # Arguments
@@ -529,11 +543,16 @@ impl ColorPrinter {
         if len == 0 {
             return String::new();
         }
-        if unsafe { *bytes.get_unchecked(0) } != ESC_BYTE && find_esc_simd(bytes, 0) == len {
+        let first_esc: usize = if unsafe { *bytes.get_unchecked(0) } == ESC_BYTE {
+            0
+        } else {
+            find_esc_simd(bytes, 0)
+        };
+        if first_esc == len {
             return input.to_owned();
         }
         let mut out: String = String::with_capacity(len);
-        Self::strip_ansi_into(input, &mut out);
+        Self::strip_ansi_from_esc(input, first_esc, &mut out);
         out
     }
 }

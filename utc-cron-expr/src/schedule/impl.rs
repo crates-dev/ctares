@@ -1047,6 +1047,108 @@ impl CronSchedule {
         written
     }
 
+    /// Streams periodic timestamps for any `period >= 8` by reading `dst[written - period]` in 8-lane SIMD batches.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut i64` - Destination buffer whose first `period` entries are already initialized.
+    /// - `usize` - Repetition period (`>= 8`).
+    /// - `i64` - Signed constant timestamp offset added per `period` entries.
+    /// - `usize` - Total output count (`> period`).
+    #[inline(never)]
+    unsafe fn stream_periodic_general_simd(
+        dst: *mut i64,
+        period: usize,
+        stride_secs: i64,
+        count: usize,
+    ) {
+        if period == 8 || period == 10 || period == 12 {
+            let _: usize = unsafe { Self::stream_periodic_simd(dst, period, stride_secs, count) };
+            return;
+        }
+        let mut written: usize = period;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let vstride: int64x2_t = vdupq_n_s64(stride_secs);
+            while written + 8 <= count {
+                let src: *const i64 = dst.add(written - period);
+                let out: *mut i64 = dst.add(written);
+                let v0: int64x2_t = vaddq_s64(vld1q_s64(src), vstride);
+                let v1: int64x2_t = vaddq_s64(vld1q_s64(src.add(2)), vstride);
+                let v2: int64x2_t = vaddq_s64(vld1q_s64(src.add(4)), vstride);
+                let v3: int64x2_t = vaddq_s64(vld1q_s64(src.add(6)), vstride);
+                vst1q_s64(out, v0);
+                vst1q_s64(out.add(2), v1);
+                vst1q_s64(out.add(4), v2);
+                vst1q_s64(out.add(6), v3);
+                written += 8;
+            }
+            while written + 2 <= count {
+                let v: int64x2_t = vaddq_s64(vld1q_s64(dst.add(written - period)), vstride);
+                vst1q_s64(dst.add(written), v);
+                written += 2;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let vstride: __m128i = _mm_set1_epi64x(stride_secs);
+            while written + 8 <= count {
+                let src: *const i64 = dst.add(written - period);
+                let out: *mut i64 = dst.add(written);
+                let v0: __m128i = _mm_add_epi64(_mm_loadu_si128(src.cast::<__m128i>()), vstride);
+                let v1: __m128i =
+                    _mm_add_epi64(_mm_loadu_si128(src.add(2).cast::<__m128i>()), vstride);
+                let v2: __m128i =
+                    _mm_add_epi64(_mm_loadu_si128(src.add(4).cast::<__m128i>()), vstride);
+                let v3: __m128i =
+                    _mm_add_epi64(_mm_loadu_si128(src.add(6).cast::<__m128i>()), vstride);
+                _mm_storeu_si128(out.cast::<__m128i>(), v0);
+                _mm_storeu_si128(out.add(2).cast::<__m128i>(), v1);
+                _mm_storeu_si128(out.add(4).cast::<__m128i>(), v2);
+                _mm_storeu_si128(out.add(6).cast::<__m128i>(), v3);
+                written += 8;
+            }
+            while written + 2 <= count {
+                let v: __m128i = _mm_add_epi64(
+                    _mm_loadu_si128(dst.add(written - period).cast::<__m128i>()),
+                    vstride,
+                );
+                _mm_storeu_si128(dst.add(written).cast::<__m128i>(), v);
+                written += 2;
+            }
+        }
+        unsafe {
+            while written < count {
+                let prev: i64 = *dst.add(written - period);
+                dst.add(written).write(prev + stride_secs);
+                written += 1;
+            }
+        }
+    }
+
+    /// Computes `(period, stride_secs)` with `period >= 8` for periodic SIMD streaming over `base_period`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Base repetition count (`>= 1`).
+    /// - `i64` - Base signed timestamp stride in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, i64)` - `(effective_period, effective_stride_secs)` with `effective_period >= 8`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn periodic_simd_params(base_period: usize, base_stride: i64) -> (usize, i64) {
+        if base_period >= 8 {
+            return (base_period, base_stride);
+        }
+        let mult: usize = match base_period {
+            2 | 3 => 4,
+            _ => 2,
+        };
+        (base_period * mult, base_stride * (mult as i64))
+    }
+
     /// Fills `dst[1..count]` for calendar-restricted (`day`/`month`) single-HMS schedules using incremental year-day stepping.
     ///
     /// # Arguments
@@ -1214,16 +1316,56 @@ impl CronSchedule {
         let first_month: u8 = months.trailing_zeros() as u8;
         let mut month_start_days: i64 =
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        let (run_period, run_stride): (usize, i64) = Self::periodic_simd_params(per_day, 86_400);
+        let seed_days: usize = run_period / per_day;
         loop {
-            while rem_days != 0 && written < count {
-                let next_day: u32 = rem_days.trailing_zeros();
-                rem_days &= rem_days - 1;
-                let cur_day_base: i64 = (month_start_days + i64::from(next_day - 1)) * 86_400;
-                let take: usize = per_day.min(count - written);
-                unsafe {
-                    Self::add_day_offsets_simd(cur_day_base, off_ptr, take, dst.add(written));
+            if rem_days != 0 {
+                let month_base_secs: i64 = (month_start_days - 1) * 86_400;
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let total_days: usize = shifted.trailing_ones() as usize;
+                    let run_entries: usize = (total_days * per_day).min(count - written);
+                    if run_entries > run_period {
+                        let run_dst: *mut i64 = unsafe { dst.add(written) };
+                        let mut sd: usize = 0;
+                        let mut seeded: usize = 0;
+                        let mut cur_day_base: i64 = month_base_secs + i64::from(lo) * 86_400;
+                        while sd < seed_days {
+                            unsafe {
+                                Self::add_day_offsets_simd(
+                                    cur_day_base,
+                                    off_ptr,
+                                    per_day,
+                                    run_dst.add(seeded),
+                                );
+                            }
+                            seeded += per_day;
+                            cur_day_base += 86_400;
+                            sd += 1;
+                        }
+                        unsafe {
+                            Self::stream_periodic_general_simd(
+                                run_dst,
+                                run_period,
+                                run_stride,
+                                run_entries,
+                            );
+                        }
+                        written += run_entries;
+                        rem_days = 0;
+                    }
                 }
-                written += take;
+                while rem_days != 0 && written < count {
+                    let next_day: u32 = rem_days.trailing_zeros();
+                    rem_days &= rem_days - 1;
+                    let cur_day_base: i64 = month_base_secs + i64::from(next_day) * 86_400;
+                    let take: usize = per_day.min(count - written);
+                    unsafe {
+                        Self::add_day_offsets_simd(cur_day_base, off_ptr, take, dst.add(written));
+                    }
+                    written += take;
+                }
             }
             if written >= count {
                 return;
@@ -1720,16 +1862,57 @@ impl CronSchedule {
         let last_month: u8 = 63 - months.leading_zeros() as u8;
         let mut month_start_days: i64 =
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
+        let (run_period, run_stride): (usize, i64) = Self::periodic_simd_params(per_day, -86_400);
+        let seed_days: usize = run_period / per_day;
         loop {
-            while rem_days != 0 && written < count {
-                let prev_day: u32 = 63 - rem_days.leading_zeros();
-                rem_days ^= 1u64 << prev_day;
-                let cur_day_base: i64 = (month_start_days + i64::from(prev_day - 1)) * 86_400;
-                let take: usize = per_day.min(count - written);
-                unsafe {
-                    Self::add_day_offsets_simd(cur_day_base, off_ptr, take, dst.add(written));
+            if rem_days != 0 {
+                let month_base_secs: i64 = (month_start_days - 1) * 86_400;
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let total_bits: u32 = shifted.trailing_ones();
+                    let run_entries: usize = ((total_bits as usize) * per_day).min(count - written);
+                    if run_entries > run_period {
+                        let hi: u32 = lo + total_bits - 1;
+                        let run_dst: *mut i64 = unsafe { dst.add(written) };
+                        let mut sd: usize = 0;
+                        let mut seeded: usize = 0;
+                        let mut cur_day_base: i64 = month_base_secs + i64::from(hi) * 86_400;
+                        while sd < seed_days {
+                            unsafe {
+                                Self::add_day_offsets_simd(
+                                    cur_day_base,
+                                    off_ptr,
+                                    per_day,
+                                    run_dst.add(seeded),
+                                );
+                            }
+                            seeded += per_day;
+                            cur_day_base -= 86_400;
+                            sd += 1;
+                        }
+                        unsafe {
+                            Self::stream_periodic_general_simd(
+                                run_dst,
+                                run_period,
+                                run_stride,
+                                run_entries,
+                            );
+                        }
+                        written += run_entries;
+                        rem_days = 0;
+                    }
                 }
-                written += take;
+                while rem_days != 0 && written < count {
+                    let prev_day: u32 = 63 - rem_days.leading_zeros();
+                    rem_days ^= 1u64 << prev_day;
+                    let cur_day_base: i64 = month_base_secs + i64::from(prev_day) * 86_400;
+                    let take: usize = per_day.min(count - written);
+                    unsafe {
+                        Self::add_day_offsets_simd(cur_day_base, off_ptr, take, dst.add(written));
+                    }
+                    written += take;
+                }
             }
             if written >= count {
                 return;
@@ -1822,8 +2005,20 @@ impl CronSchedule {
             next_dows[d_idx] = (if nd >= 7 { nd - 7 } else { nd }) as u8;
             d_idx += 1;
         }
+        let k: usize = (w14 & ALL_WEEKDAYS_MASK).count_ones() as usize;
+        let (base_p, base_stride): (usize, i64) = if k == 7 {
+            (per_day, 86_400)
+        } else {
+            (k * per_day, 604_800)
+        };
+        let (period, stride): (usize, i64) = Self::periodic_simd_params(base_p, base_stride);
+        let seed_target: usize = if (per_day < 16 || period <= 64) && count > period {
+            period
+        } else {
+            count
+        };
         let mut written: usize = 1;
-        let rem_first: usize = (per_day - (first_idx + 1)).min(count - 1);
+        let rem_first: usize = (per_day - (first_idx + 1)).min(seed_target - 1);
         if rem_first > 0 {
             unsafe {
                 Self::add_day_offsets_simd(
@@ -1838,12 +2033,15 @@ impl CronSchedule {
         let mut d: usize = start_dow as usize;
         let off_ptr: *const i64 = day_offsets.as_ptr().cast::<i64>();
         unsafe {
-            while written < count {
+            while written < seed_target {
                 day_base += *step_secs.get_unchecked(d);
                 d = *next_dows.get_unchecked(d) as usize;
-                let take: usize = per_day.min(count - written);
+                let take: usize = per_day.min(seed_target - written);
                 Self::add_day_offsets_simd(day_base, off_ptr, take, dst.add(written));
                 written += take;
+            }
+            if written < count {
+                Self::stream_periodic_general_simd(dst, period, stride, count);
             }
         }
     }
@@ -2538,9 +2736,20 @@ impl CronSchedule {
             next_dows[d_idx] = (if nd >= 7 { nd - 7 } else { nd }) as u8;
             d_idx += 1;
         }
+        let k: usize = (w14 & ALL_WEEKDAYS_MASK).count_ones() as usize;
+        let (period, stride): (usize, i64) = if k == 7 && hr_count == 24 && per_hour <= 128 {
+            Self::periodic_simd_params(per_hour, 3600)
+        } else {
+            (0, 0)
+        };
+        let seed_target: usize = if period != 0 && count >= period * 3 {
+            period
+        } else {
+            count
+        };
         let off_ptr: *const i64 = hr_offsets.as_ptr().cast::<i64>();
         let mut written: usize = 1;
-        let rem_first: usize = (per_hour - (first_idx + 1)).min(count - 1);
+        let rem_first: usize = (per_hour - (first_idx + 1)).min(seed_target - 1);
         if rem_first > 0 {
             let hr_base: i64 = day_base + day_hours[first_h_idx];
             unsafe {
@@ -2556,17 +2765,20 @@ impl CronSchedule {
         let mut hi: usize = first_h_idx + 1;
         let mut d: usize = start_dow as usize;
         unsafe {
-            while written < count {
+            while written < seed_target {
                 if hi >= hr_count {
                     day_base += *step_secs.get_unchecked(d);
                     d = *next_dows.get_unchecked(d) as usize;
                     hi = 0;
                 }
                 let hr_base: i64 = day_base + *day_hours.get_unchecked(hi);
-                let take: usize = per_hour.min(count - written);
+                let take: usize = per_hour.min(seed_target - written);
                 Self::add_day_offsets_simd(hr_base, off_ptr, take, dst.add(written));
                 written += take;
                 hi += 1;
+            }
+            if written < count {
+                Self::stream_periodic_general_simd(dst, period, stride, count);
             }
         }
     }
@@ -3288,8 +3500,20 @@ impl CronSchedule {
             }) as u8;
             d_idx += 1;
         }
+        let k: usize = (w14 & ALL_WEEKDAYS_MASK).count_ones() as usize;
+        let (base_p, base_stride): (usize, i64) = if k == 7 {
+            (per_day, -86_400)
+        } else {
+            (k * per_day, -604_800)
+        };
+        let (period, stride): (usize, i64) = Self::periodic_simd_params(base_p, base_stride);
+        let seed_target: usize = if (per_day < 16 || period <= 64) && count > period {
+            period
+        } else {
+            count
+        };
         let mut written: usize = 1;
-        let rem_first: usize = (per_day - (first_idx + 1)).min(count - 1);
+        let rem_first: usize = (per_day - (first_idx + 1)).min(seed_target - 1);
         if rem_first > 0 {
             unsafe {
                 Self::add_day_offsets_simd(
@@ -3304,12 +3528,15 @@ impl CronSchedule {
         let mut d: usize = start_dow as usize;
         let off_ptr: *const i64 = day_offsets.as_ptr().cast::<i64>();
         unsafe {
-            while written < count {
+            while written < seed_target {
                 day_base -= *step_secs.get_unchecked(d);
                 d = *prev_dows.get_unchecked(d) as usize;
-                let take: usize = per_day.min(count - written);
+                let take: usize = per_day.min(seed_target - written);
                 Self::add_day_offsets_simd(day_base, off_ptr, take, dst.add(written));
                 written += take;
+            }
+            if written < count {
+                Self::stream_periodic_general_simd(dst, period, stride, count);
             }
         }
     }
@@ -3385,9 +3612,20 @@ impl CronSchedule {
             }) as u8;
             d_idx += 1;
         }
+        let k: usize = (w14 & ALL_WEEKDAYS_MASK).count_ones() as usize;
+        let (period, stride): (usize, i64) = if k == 7 && hr_count == 24 && per_hour <= 128 {
+            Self::periodic_simd_params(per_hour, -3600)
+        } else {
+            (0, 0)
+        };
+        let seed_target: usize = if period != 0 && count >= period * 3 {
+            period
+        } else {
+            count
+        };
         let off_ptr: *const i64 = hr_offsets.as_ptr().cast::<i64>();
         let mut written: usize = 1;
-        let rem_first: usize = (per_hour - (first_idx + 1)).min(count - 1);
+        let rem_first: usize = (per_hour - (first_idx + 1)).min(seed_target - 1);
         if rem_first > 0 {
             let hr_base: i64 = day_base + day_hours[first_h_idx];
             unsafe {
@@ -3403,17 +3641,20 @@ impl CronSchedule {
         let mut hi: usize = first_h_idx + 1;
         let mut d: usize = start_dow as usize;
         unsafe {
-            while written < count {
+            while written < seed_target {
                 if hi >= hr_count {
                     day_base -= *step_secs.get_unchecked(d);
                     d = *prev_dows.get_unchecked(d) as usize;
                     hi = 0;
                 }
                 let hr_base: i64 = day_base + *day_hours.get_unchecked(hi);
-                let take: usize = per_hour.min(count - written);
+                let take: usize = per_hour.min(seed_target - written);
                 Self::add_day_offsets_simd(hr_base, off_ptr, take, dst.add(written));
                 written += take;
                 hi += 1;
+            }
+            if written < count {
+                Self::stream_periodic_general_simd(dst, period, stride, count);
             }
         }
     }

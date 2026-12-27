@@ -155,6 +155,40 @@ pub(crate) unsafe fn hmac_finish_outer_regs_aarch64(
     }
 }
 
+/// Finalizes a streaming HMAC-SHA256 inner state and outer block directly in ARMv8 NEON registers.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Current block-aligned inner SHA-256 state vector.
+/// - `&[u32; 8]` - Precomputed outer HMAC SHA-256 midstate vector.
+/// - `u64` - Total inner bytes already absorbed into `inner_state` (multiple of 64).
+/// - `&[u8]` - Remaining buffered inner message bytes (`0..64`).
+///
+/// # Returns
+///
+/// - `[u8; SHA256_DIGEST_LEN]` - Final 32-byte HMAC-SHA256 authentication tag.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(target_feature = "sha2", inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+pub(crate) unsafe fn hmac_finalize_stream_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    prefix_bytes: u64,
+    rem: &[u8],
+) -> [u8; SHA256_DIGEST_LEN] {
+    // SAFETY: Caller guarantees ARMv8 `sha2` support and valid 8-word state arrays.
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let in_abcd: uint32x4_t = vld1q_u32(inner_state.as_ptr());
+        let in_efgh: uint32x4_t = vld1q_u32(inner_state.as_ptr().add(4));
+        let (ia, ie): (uint32x4_t, uint32x4_t) =
+            sha256_absorb_final_aarch64(in_abcd, in_efgh, prefix_bytes, rem, k_ptr);
+        let out_abcd: uint32x4_t = vld1q_u32(outer_state.as_ptr());
+        let out_efgh: uint32x4_t = vld1q_u32(outer_state.as_ptr().add(4));
+        hmac_finish_outer_regs_aarch64(out_abcd, out_efgh, ia, ie, k_ptr)
+    }
+}
+
 /// Expands register-resident PRK words `(prk_a, prk_e)` and `info` directly into `out` via ARMv8 SHA-2.
 ///
 /// # Arguments

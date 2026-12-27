@@ -1373,3 +1373,95 @@ fn test_cron_calendar_contiguous_simd_and_display_r73() {
     let dt_epoch: UtcDateTime = UtcDateTime::from_unix_secs(0);
     assert_eq!(format!("{dt_epoch}"), "1970-01-01T00:00:00Z");
 }
+
+#[test]
+fn test_cron_periodic_general_simd_calendar_and_hourly_r75() {
+    let mut out_fwd: Vec<i64> = Vec::new();
+    let mut out_bwd: Vec<i64> = Vec::new();
+    let t0: i64 = UtcDateTime::days_from_civil(2024, 3, 10) * 86_400 + 12 * 3600 + 345;
+    let cases: [(&str, usize); 14] = [
+        ("0 9,17 * * *", 45),
+        ("0 8,12,16 * * *", 47),
+        ("0 1,3,5,7,9 * * *", 43),
+        ("0 1,2,3,4,5,6,7,8,9 * * *", 49),
+        ("0 9,17 * * 1-4", 45),
+        ("0 9,17 * * 1-5", 45),
+        ("0 9,17 * * 1-6", 45),
+        ("0 9,12,17 * * 1-5", 47),
+        ("0,30 9-17 * * 1-5", 32),
+        ("0 9,17 1-15 * *", 90),
+        ("0 9,17 1-3 * *", 40),
+        ("0 9,17 1,10,20 * *", 40),
+        ("*/5 * * * *", 60),
+        ("0,5,10,15,20,25,30,35,40 * * * *", 50),
+    ];
+    for (expr, count) in cases {
+        let sched: CronSchedule = CronSchedule::parse(expr).unwrap();
+        sched.next_n_after_into(t0, count, &mut out_fwd);
+        assert_eq!(out_fwd.len(), count);
+        let mut cur: i64 = t0;
+        for &ts in &out_fwd {
+            assert_eq!(ts, sched.next_after(cur).unwrap());
+            cur = ts;
+        }
+        sched.prev_n_before_into(t0, count, &mut out_bwd);
+        assert_eq!(out_bwd.len(), count);
+        let mut pcur: i64 = t0;
+        for &ts in &out_bwd {
+            assert_eq!(ts, sched.prev_before(pcur).unwrap());
+            pcur = ts;
+        }
+    }
+    let hourly_edge_cases: [(&str, usize); 9] = [
+        ("0,30 0-7 * * *", 40),
+        ("0,5,15,20,30,35,45,50 * * * *", 20),
+        ("0,5,15,20,30,35,45,50 * * * *", 40),
+        ("0,1,2,3,4,5,6 * * * *", 60),
+        ("*/2 0-10 * * *", 40),
+        ("*/5 0-23 * * 1-5", 40),
+        ("0,10,20,30,45 * * * * *", 40),
+        ("0 9,17 31 1,2,12 *", 8),
+        ("0 9,17 * 1,2,12 1-5", 8),
+    ];
+    for (expr, count) in hourly_edge_cases {
+        let sched: CronSchedule = CronSchedule::parse(expr).unwrap();
+        sched.next_n_after_into(t0, count, &mut out_fwd);
+        assert_eq!(out_fwd.len(), count);
+        let mut cur: i64 = t0;
+        for &ts in &out_fwd {
+            assert_eq!(ts, sched.next_after(cur).unwrap());
+            cur = ts;
+        }
+        sched.prev_n_before_into(t0, count, &mut out_bwd);
+        assert_eq!(out_bwd.len(), count);
+        let mut pcur: i64 = t0;
+        for &ts in &out_bwd {
+            assert_eq!(ts, sched.prev_before(pcur).unwrap());
+            pcur = ts;
+        }
+    }
+    let cal_fwd_t: i64 = UtcDateTime::days_from_civil(2024, 1, 31) * 86_400 + 10 * 3600;
+    let cal_bwd_t: i64 = UtcDateTime::days_from_civil(2024, 2, 1) * 86_400 + 10 * 3600;
+    for expr in [
+        "0 9,17 31 1,2,3 *",
+        "0 9,17 31 1,2,12 *",
+        "0 9,17 31 1,2,12 1-5",
+        "0 9,17 * 1,2,12 1-5",
+    ] {
+        let sched: CronSchedule = CronSchedule::parse(expr).unwrap();
+        sched.next_n_after_into(cal_fwd_t, 8, &mut out_fwd);
+        assert_eq!(out_fwd.len(), 8);
+        let mut cur: i64 = cal_fwd_t;
+        for &ts in &out_fwd {
+            assert_eq!(ts, sched.next_after(cur).unwrap());
+            cur = ts;
+        }
+        sched.prev_n_before_into(cal_bwd_t, 8, &mut out_bwd);
+        assert_eq!(out_bwd.len(), 8);
+        let mut pcur: i64 = cal_bwd_t;
+        for &ts in &out_bwd {
+            assert_eq!(ts, sched.prev_before(pcur).unwrap());
+            pcur = ts;
+        }
+    }
+}

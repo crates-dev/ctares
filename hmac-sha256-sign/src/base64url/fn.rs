@@ -16,6 +16,20 @@ pub(crate) fn base64url_encoded_len(input_len: usize) -> usize {
     full * 4 + if rem == 0 { 0 } else { rem + 1 }
 }
 
+/// Returns whether runtime CPU detection confirms x86_64 SSSE3 support.
+///
+/// # Returns
+///
+/// - `bool` - `true` when SSSE3 instructions are supported.
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_feature = "ssse3"))]
+#[cfg(not(debug_assertions))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_x86_ssse3() -> bool {
+    (__cpuid(X86_CPUID_FEATURE_LEAF).ecx & X86_CPUID_ECX_SSSE3_BIT) != 0
+}
+
 /// Encodes 12-byte blocks to 16 Base64URL ASCII bytes using x86_64 SSSE3 instructions.
 ///
 /// # Arguments
@@ -26,7 +40,8 @@ pub(crate) fn base64url_encoded_len(input_len: usize) -> usize {
 /// # Returns
 ///
 /// - `usize` - Number of input bytes consumed (multiple of 12).
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "ssse3", not(debug_assertions)))]
 #[target_feature(enable = "ssse3")]
 unsafe fn base64url_encode_ssse3(input: &[u8], mut dst: *mut u8) -> usize {
     let len: usize = input.len();
@@ -76,7 +91,8 @@ unsafe fn base64url_encode_ssse3(input: &[u8], mut dst: *mut u8) -> usize {
 /// # Returns
 ///
 /// - `(usize, bool)` - `(consumed_input_bytes, valid)` where `consumed_input_bytes` is a multiple of 16.
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "ssse3", not(debug_assertions)))]
 #[target_feature(enable = "ssse3")]
 pub(crate) unsafe fn base64url_decode_ssse3(bytes: &[u8], mut dst: *mut u8) -> (usize, bool) {
     let aligned: usize = bytes.len() & !3;
@@ -410,7 +426,8 @@ pub(crate) unsafe fn base64url_encode_raw(input: &[u8], mut dst: *mut u8) -> usi
     };
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     let rest: &[u8] = {
-        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(target_feature = "ssse3")]
         {
             if input.len() >= 16 {
                 let consumed: usize = unsafe { base64url_encode_ssse3(input, dst) };
@@ -420,7 +437,25 @@ pub(crate) unsafe fn base64url_encode_raw(input: &[u8], mut dst: *mut u8) -> usi
                 input
             }
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(target_feature = "ssse3"))]
+        #[cfg(not(debug_assertions))]
+        {
+            if input.len() >= 16 && has_x86_ssse3() {
+                let consumed: usize = unsafe { base64url_encode_ssse3(input, dst) };
+                dst = unsafe { dst.add((consumed / 3) * 4) };
+                &input[consumed..]
+            } else {
+                input
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            input
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(target_feature = "ssse3"))]
+        #[cfg(debug_assertions)]
         {
             input
         }

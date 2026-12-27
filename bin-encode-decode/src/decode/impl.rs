@@ -1618,6 +1618,57 @@ impl Decode {
                             }
                         }
                     }
+                } else if cache.compact_80_ok {
+                    let base_ptr: *const u8 =
+                        cache.simd_decode_lut.as_ptr().add(cache.min_ch as usize);
+                    let lut64: uint8x16x4_t = uint8x16x4_t(
+                        vld1q_u8(base_ptr),
+                        vld1q_u8(base_ptr.add(16)),
+                        vld1q_u8(base_ptr.add(32)),
+                        vld1q_u8(base_ptr.add(48)),
+                    );
+                    let lut16: uint8x16_t = vld1q_u8(base_ptr.add(64));
+                    let min_v: uint8x8_t = vdup_n_u8(cache.min_ch);
+                    let min64_v: uint8x8_t = vdup_n_u8(cache.min_ch.wrapping_add(64));
+                    let chunk0: uint8x8x4_t = vld4_u8(in_ptr);
+                    let p_diff0: uint8x8_t =
+                        vorr_u8(veor_u8(chunk0.0, c0_vec), veor_u8(chunk0.1, c0_vec));
+                    let d2_0: uint8x8_t = vsub_u8(chunk0.2, c0_vec);
+                    let v0: uint8x8_t = vqtbx1_u8(
+                        vqtbl4_u8(lut64, vsub_u8(chunk0.3, min_v)),
+                        lut16,
+                        vsub_u8(chunk0.3, min64_v),
+                    );
+                    let dec0: uint8x8_t = vsli_n_u8::<6>(v0, d2_0);
+                    if (vmaxv_u8(p_diff0) | (vmaxv_u8(d2_0) & 0xFC)) == 0
+                        && vminv_u8(vmin_u8(v0, dec0)) != 0
+                    {
+                        vst1_u8(out_ptr, dec0);
+                        ascii_or |= (vmaxv_u8(d2_0) & 0x02) << 6;
+                        pos = 32;
+                        out_len = 8;
+                        if len > 32 {
+                            let tail_pos: usize = len - 32;
+                            let chunk1: uint8x8x4_t = vld4_u8(in_ptr.add(tail_pos));
+                            let p_diff1: uint8x8_t =
+                                vorr_u8(veor_u8(chunk1.0, c0_vec), veor_u8(chunk1.1, c0_vec));
+                            let d2_1: uint8x8_t = vsub_u8(chunk1.2, c0_vec);
+                            let v1: uint8x8_t = vqtbx1_u8(
+                                vqtbl4_u8(lut64, vsub_u8(chunk1.3, min_v)),
+                                lut16,
+                                vsub_u8(chunk1.3, min64_v),
+                            );
+                            let dec1: uint8x8_t = vsli_n_u8::<6>(v1, d2_1);
+                            if (vmaxv_u8(p_diff1) | (vmaxv_u8(d2_1) & 0xFC)) == 0
+                                && vminv_u8(vmin_u8(v1, dec1)) != 0
+                            {
+                                vst1_u8(out_ptr.add(tail_pos >> 2), dec1);
+                                ascii_or |= (vmaxv_u8(d2_1) & 0x02) << 6;
+                                pos = len;
+                                out_len = len >> 2;
+                            }
+                        }
+                    }
                 } else {
                     let simd_ptr: *const u8 = cache.simd_decode_lut.as_ptr();
                     let lut_lo: uint8x16x4_t = uint8x16x4_t(
@@ -2756,9 +2807,92 @@ impl Decode {
         ];
         let table: &[(u32, u32); UNICODE_HASH_SLOTS] = &cache.decode_table;
         let ascii_lut: &[u8; 128] = &cache.mixed_ascii_lut;
+        let c0_mask: u64 = if c0_pair_len == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (c0_pair_len * 8)) - 1
+        };
+        let mut c0_buf: [u8; 8] = [0u8; 8];
+        c0_buf[..c0_pair_len].copy_from_slice(c0_pair);
+        let c0_expect_u64: u64 = u64::from_le_bytes(c0_buf);
+        let mut c2_vals: [u32; 4] = [0u32; 4];
+        let mut c2_masks: [u32; 4] = [0u32; 4];
+        let mut k: usize = 0;
+        while k < 4 {
+            let cl: usize = c2_lens[k];
+            c2_masks[k] = if cl == 4 {
+                u32::MAX
+            } else {
+                (1u32 << (cl * 8)) - 1
+            };
+            c2_vals[k] = u32::from_le_bytes(cache.utf8_bufs[k]) & c2_masks[k];
+            k += 1;
+        }
         let mut pos: usize = 0;
         let mut out_len: usize = 0;
         let mut ascii_or: u8 = 0;
+        let fast_margin: usize = c0_pair_len + 8;
+        while pos + fast_margin <= len {
+            let w0: u64 = u64::from_le(unsafe { in_ptr.add(pos).cast::<u64>().read_unaligned() });
+            if (w0 & c0_mask) != c0_expect_u64 {
+                break;
+            }
+            let p2: usize = pos + c0_pair_len;
+            let w2: u32 = u32::from_le(unsafe { in_ptr.add(p2).cast::<u32>().read_unaligned() });
+            let (v2, l2): (u32, usize) = if (w2 & c2_masks[0]) == c2_vals[0] {
+                (0, c2_lens[0])
+            } else if (w2 & c2_masks[1]) == c2_vals[1] {
+                (1, c2_lens[1])
+            } else if (w2 & c2_masks[2]) == c2_vals[2] {
+                (2, c2_lens[2])
+            } else if (w2 & c2_masks[3]) == c2_vals[3] {
+                (3, c2_lens[3])
+            } else {
+                break;
+            };
+            let p3: usize = p2 + l2;
+            let b0: u8 = unsafe { *in_ptr.add(p3) };
+            let (v3, l3): (u32, usize) = if b0 < 0x80 {
+                let av: u8 = unsafe { *ascii_lut.get_unchecked(b0 as usize) };
+                let val: u32 = if av == INVALID_DECODE_VAL {
+                    UNICODE_EMPTY_SLOT
+                } else {
+                    u32::from(av)
+                };
+                (val, 1)
+            } else if b0 < 0xE0 {
+                let b1: u8 = unsafe { *in_ptr.add(p3 + 1) };
+                let key: u32 = (u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F);
+                (Self::lookup_unicode_scalar(table, key), 2)
+            } else if b0 < 0xF0 {
+                let b1: u8 = unsafe { *in_ptr.add(p3 + 1) };
+                let b2: u8 = unsafe { *in_ptr.add(p3 + 2) };
+                let key: u32 = ((u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6))
+                    | u32::from(b2 & 0x3F);
+                (Self::lookup_unicode_scalar(table, key), 3)
+            } else {
+                let b1: u8 = unsafe { *in_ptr.add(p3 + 1) };
+                let b2: u8 = unsafe { *in_ptr.add(p3 + 2) };
+                let b3: u8 = unsafe { *in_ptr.add(p3 + 3) };
+                let key: u32 = (((u32::from(b0 & 0x07) << 18) | (u32::from(b1 & 0x3F) << 12))
+                    | (u32::from(b2 & 0x3F) << 6))
+                    | u32::from(b3 & 0x3F);
+                (Self::lookup_unicode_scalar(table, key), 4)
+            };
+            if v3 >= CHARSET_LEN as u32 {
+                break;
+            }
+            let b: u8 = ((v2 << 6) | v3) as u8;
+            if b == 0 {
+                break;
+            }
+            ascii_or |= b;
+            unsafe {
+                *out_ptr.add(out_len) = b;
+            }
+            out_len += 1;
+            pos = p3 + l3;
+        }
         while pos + c0_pair_len + 2 <= len {
             if unsafe { bytes.get_unchecked(pos..pos + c0_pair_len) } != c0_pair {
                 break;

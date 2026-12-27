@@ -77,8 +77,8 @@ impl Sha256 {
         }
         let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
             rest.as_chunks::<SHA256_BLOCK_LEN>();
-        for block in chunks {
-            sha256_compress(state, block);
+        if !chunks.is_empty() {
+            sha256_compress_blocks(state, chunks);
         }
         if !rem.is_empty() {
             buffer[..rem.len()].copy_from_slice(rem);
@@ -98,18 +98,40 @@ impl Sha256 {
             ref mut buffer_len,
             total_bytes,
         } = self;
-        let bit_len: u64 = total_bytes.wrapping_mul(8);
-        buffer[*buffer_len] = 0x80;
-        *buffer_len += 1;
-        if *buffer_len > 56 {
-            buffer[*buffer_len..SHA256_BLOCK_LEN].fill(0);
-            sha256_compress(state, buffer);
-            *buffer_len = 0;
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        {
+            let prefix_bytes: u64 = total_bytes.wrapping_sub(*buffer_len as u64);
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `*buffer_len < SHA256_BLOCK_LEN`.
+            unsafe { sha256_finalize_aarch64(state, prefix_bytes, &buffer[..*buffer_len]) }
         }
-        buffer[*buffer_len..56].fill(0);
-        buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        sha256_compress(state, buffer);
-        sha256_state_to_bytes(state)
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(not(debug_assertions))]
+            if has_aarch64_sha2() {
+                let prefix_bytes: u64 = total_bytes.wrapping_sub(*buffer_len as u64);
+                // SAFETY: Runtime detection confirmed ARMv8 `sha2` support.
+                return unsafe {
+                    sha256_finalize_aarch64(state, prefix_bytes, &buffer[..*buffer_len])
+                };
+            }
+            let bit_len: u64 = total_bytes.wrapping_mul(8);
+            buffer[*buffer_len] = 0x80;
+            *buffer_len += 1;
+            if *buffer_len > 56 {
+                buffer[*buffer_len..SHA256_BLOCK_LEN].fill(0);
+                sha256_compress(state, buffer);
+                *buffer_len = 0;
+            }
+            buffer[*buffer_len..56].fill(0);
+            buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress(state, buffer);
+            sha256_state_to_bytes(state)
+        }
     }
 
     /// Computes the one-shot FIPS 180-4 SHA-256 digest of `data`.
