@@ -5189,3 +5189,204 @@ fn test_round97_batch_reuse_w01_w012_and_custom_claims_prefix_coverage() {
         "sub_esc"
     );
 }
+
+#[test]
+fn test_round100_jwt_custom_claims_direct_prefix_strip_and_fallbacks() {
+    let secret: &[u8] = b"round100_custom_claims_secret_key_0123456789";
+    let svc: JwtService = JwtService::from(JwtConfig::new(
+        String::from_utf8_lossy(secret).to_string(),
+        3_600,
+        "test_issuer".to_string(),
+    ));
+    let now: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let future_exp: u64 = now + 3_600;
+    let past_exp: u64 = now.saturating_sub(3_600);
+
+    let tok_valid: JwtToken = svc
+        .generate_token_with_claims(
+            "user_ok",
+            TestCustomClaims {
+                tenant: "acme".to_string(),
+                level: 7,
+            },
+        )
+        .unwrap();
+    let dec_valid: CustomExtraJwtClaims<TestCustomClaims> = svc
+        .validate_token_with_claims(tok_valid.get_token())
+        .unwrap();
+    assert_eq!(dec_valid.get_sub(), "user_ok");
+    assert_eq!(dec_valid.get_custom().tenant, "acme");
+    assert_eq!(dec_valid.get_custom().level, 7);
+
+    let tok_empty: JwtToken = svc
+        .generate_token_with_claims("user_empty", HashMap::<String, Value>::new())
+        .unwrap();
+    let dec_empty: CustomExtraJwtClaims<HashMap<String, Value>> = svc
+        .validate_token_with_claims(tok_empty.get_token())
+        .unwrap();
+    assert_eq!(dec_empty.get_sub(), "user_empty");
+    assert!(dec_empty.get_custom().is_empty());
+
+    let tok_empty_expired: String = sign_raw_hs256_payload(
+        &format!("{{\"iss\":\"test_issuer\",\"exp\":{past_exp},\"iat\":{past_exp},\"sub\":\"u\"}}"),
+        secret,
+    );
+    assert_eq!(
+        svc.validate_token_with_claims::<HashMap<String, Value>, _>(&tok_empty_expired)
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+
+    let tok_custom_expired: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{past_exp},\"iat\":{past_exp},\"sub\":\"u\",\"tenant\":\"a\",\"level\":1}}"
+        ),
+        secret,
+    );
+    assert_eq!(
+        svc.validate_token_with_claims::<TestCustomClaims, _>(&tok_custom_expired)
+            .unwrap_err(),
+        JwtValidationError::Expired
+    );
+
+    let tok_wrong_iss: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"iss\":\"other_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\",\"tenant\":\"a\",\"level\":1}}"
+        ),
+        secret,
+    );
+    assert_eq!(
+        svc.validate_token_with_claims::<TestCustomClaims, _>(&tok_wrong_iss)
+            .unwrap_err(),
+        JwtValidationError::InvalidIssuer
+    );
+
+    let tok_type_mismatch: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\",\"tenant\":\"a\",\"level\":\"bad\"}}"
+        ),
+        secret,
+    );
+    assert!(
+        svc.validate_token_with_claims::<TestCustomClaims, _>(&tok_type_mismatch)
+            .is_err()
+    );
+
+    let tok_short_tail: String = sign_raw_hs256_payload(
+        &format!("{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\",x}}"),
+        secret,
+    );
+    assert!(
+        svc.validate_token_with_claims::<TestCustomClaims, _>(&tok_short_tail)
+            .is_err()
+    );
+
+    let tok_trailing_ws: String = sign_raw_hs256_payload(
+        &format!("{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\"}} "),
+        secret,
+    );
+    assert_eq!(
+        svc.validate_token_with_claims::<HashMap<String, Value>, _>(&tok_trailing_ws)
+            .unwrap()
+            .get_sub(),
+        "u"
+    );
+
+    assert!(
+        svc.validate_token_with_claims::<TestCustomClaims, _>(tok_empty.get_token())
+            .is_err()
+    );
+
+    let tok_non_std_3char: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\",\"foo\":1,\"tenant\":\"a\",\"level\":2}}"
+        ),
+        secret,
+    );
+    assert_eq!(
+        svc.validate_token_with_claims::<TestCustomClaims, _>(&tok_non_std_3char)
+            .unwrap()
+            .get_custom()
+            .level,
+        2
+    );
+
+    for (shadow_key, shadow_val) in [
+        ("sub", "\"u\""),
+        ("iss", "\"test_issuer\""),
+        ("exp", &future_exp.to_string()),
+        ("iat", &now.to_string()),
+    ] {
+        let payload: String = format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\",\"tenant\":\"a\",\"level\":2,\"{shadow_key}\":{shadow_val}}}"
+        );
+        let tok: String = sign_raw_hs256_payload(&payload, secret);
+        assert!(
+            svc.validate_token_with_claims::<TestCustomClaims, _>(&tok)
+                .is_err()
+        );
+    }
+
+    let non_canon_payloads: Vec<String> = vec![
+        format!(
+            "{{\"sub\":\"u\",\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"tenant\":\"a\",\"level\":1}}"
+        ),
+        format!(
+            "{{\"iss\":\"test_issuer\",\"iat\":{now},\"exp\":{future_exp},\"sub\":\"u\",\"tenant\":\"a\",\"level\":1}}"
+        ),
+        format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"sub\":\"u\",\"iat\":{now},\"tenant\":\"a\",\"level\":1}}"
+        ),
+        format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"tenant\":\"a\",\"level\":1,\"sub\":\"u\"}}"
+        ),
+        format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\\\"1\",\"tenant\":\"a\",\"level\":1}}"
+        ),
+    ];
+    for payload in non_canon_payloads {
+        let tok: String = sign_raw_hs256_payload(&payload, secret);
+        let dec: CustomExtraJwtClaims<TestCustomClaims> =
+            svc.validate_token_with_claims(&tok).unwrap();
+        assert_eq!(dec.get_custom().level, 1);
+    }
+
+    let malformed_prefix_payloads: Vec<String> = vec![
+        format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":\"bad\",\"iat\":{now},\"sub\":\"u\",\"tenant\":\"a\",\"level\":1}}"
+        ),
+        format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":\"bad\",\"sub\":\"u\",\"tenant\":\"a\",\"level\":1}}"
+        ),
+        format!(
+            "{{\"iss\":\"test_issuer\",\"exp\":{future_exp},\"iat\":{now},\"sub\":\"u\" \"tenant\":\"a\"}}"
+        ),
+    ];
+    for payload in malformed_prefix_payloads {
+        let tok: String = sign_raw_hs256_payload(&payload, secret);
+        assert!(
+            svc.validate_token_with_claims::<TestCustomClaims, _>(&tok)
+                .is_err()
+        );
+    }
+
+    let big_tenant: String = "t".repeat(320);
+    let tok_heap: JwtToken = svc
+        .generate_token_with_claims(
+            "user_heap",
+            TestCustomClaims {
+                tenant: big_tenant.clone(),
+                level: 9,
+            },
+        )
+        .unwrap();
+    let dec_heap: CustomExtraJwtClaims<TestCustomClaims> = svc
+        .validate_token_with_claims(tok_heap.get_token())
+        .unwrap();
+    assert_eq!(dec_heap.get_sub(), "user_heap");
+    assert_eq!(dec_heap.get_custom().tenant, big_tenant);
+    assert_eq!(dec_heap.get_custom().level, 9);
+}

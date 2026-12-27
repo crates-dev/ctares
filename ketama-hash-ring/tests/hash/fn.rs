@@ -1396,3 +1396,52 @@ fn test_round97_flat_batch_wyhash_and_maglev_large_aes_parity() {
         assert_eq!(out[i], maglev_large.get(k));
     }
 }
+
+#[test]
+fn test_round100_ketama_long_fqdn_vnode_hash_and_bitset_replicas() {
+    let fqdn_nodes: Vec<(String, String, usize)> = (0..6usize)
+        .map(|i: usize| {
+            let id: String =
+                format!("cache-shard-{i:02}.us-east-1a.prod-cluster.internal.example.com:11211");
+            (id.clone(), id, 1)
+        })
+        .collect();
+    let mut ring_fqdn: ConsistentHashRing<String> = ConsistentHashRing::from_nodes(13, fqdn_nodes);
+    let extra_id: String =
+        "cache-shard-extra-long-identifier-with-more-than-sixty-four-bytes-0123456789.internal:11211"
+            .to_string();
+    ring_fqdn.add_node(extra_id.clone(), extra_id);
+    assert_eq!(ring_fqdn.len(), 7);
+    assert!(ring_fqdn.get(b"user:session:42").is_some());
+
+    let nodes_300: Vec<(String, String, usize)> = (0..300usize)
+        .map(|i: usize| {
+            let id: String = format!("shard-node-{i:04}.svc.local");
+            (id.clone(), id, 1)
+        })
+        .collect();
+    let ring_300: ConsistentHashRing<String> = ConsistentHashRing::from_nodes(4, nodes_300);
+    let mut reps: Vec<&String> = Vec::new();
+    for key_idx in 0..32usize {
+        let key: String = format!("replica-key-{key_idx:04}");
+        ring_300.get_replicas_into(key.as_bytes(), 24, &mut reps);
+        assert_eq!(reps.len(), 24);
+        let uniq: HashSet<&String> = reps.iter().copied().collect();
+        assert_eq!(uniq.len(), 24);
+    }
+
+    let nodes_4200: Vec<(String, String, usize)> = (0..4200usize)
+        .map(|i: usize| {
+            let id: String = format!("n{i:04}");
+            (id.clone(), id, 1)
+        })
+        .collect();
+    let ring_4200: ConsistentHashRing<String> = ConsistentHashRing::from_nodes(2, nodes_4200);
+    for key_idx in 0..16usize {
+        let key: String = format!("huge-ring-key-{key_idx:04}");
+        ring_4200.get_replicas_into(key.as_bytes(), 24, &mut reps);
+        assert_eq!(reps.len(), 24);
+        let uniq: HashSet<&String> = reps.iter().copied().collect();
+        assert_eq!(uniq.len(), 24);
+    }
+}

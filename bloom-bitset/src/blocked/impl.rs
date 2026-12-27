@@ -2932,6 +2932,175 @@ impl BlockedBloomFilter {
         }
     }
 
+    /// Evaluates a contiguous fixed-length `N`-byte membership batch without heap-allocating `&[u8]` slice wrappers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[u8; N]]` - Contiguous fixed-length keys (`len >= BLOOM_BATCH_PREFETCH`).
+    /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
+    #[inline]
+    unsafe fn contains_batch_fixed_generic<const N: usize>(
+        &self,
+        items: &[[u8; N]],
+        dst: *mut bool,
+    ) {
+        let len: usize = items.len();
+        let is_half: bool = self.hash_count() <= 8;
+        let units: usize = if is_half {
+            (self.bit_len() >> 3) - 7
+        } else {
+            self.bit_len() >> 9
+        };
+        let units_u64: u64 = units as u64;
+        let idx_shift: u32 = u32::from(!is_half) * 6;
+        let Self { blocks, .. } = self;
+        let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
+        let mut ring: [(*const u8, u64); BLOOM_BATCH_PREFETCH] =
+            [(base_u8, 0); BLOOM_BATCH_PREFETCH];
+        let mut init: usize = 0;
+        while init < BLOOM_BATCH_PREFETCH {
+            let hashes: [(u64, u64); 4] = unsafe {
+                hash_pair_4(
+                    items.get_unchecked(init),
+                    items.get_unchecked(init + 1),
+                    items.get_unchecked(init + 2),
+                    items.get_unchecked(init + 3),
+                )
+            };
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let (h1, h2): (u64, u64) = hashes[lane];
+                let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
+                let ptr: *const u8 = unsafe { base_u8.add(idx << idx_shift) };
+                ring[init + lane] = (ptr, h2);
+                unsafe {
+                    Self::prefetch_read(ptr.cast::<u64>());
+                }
+                lane += 1;
+            }
+            init += 4;
+        }
+        let main_end: usize = len - BLOOM_BATCH_PREFETCH;
+        let mut i: usize = 0;
+        if is_half {
+            let k: u32 = self.hash_count();
+            while i + 4 <= main_end {
+                let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (p0, h2_0): (*const u8, u64) = ring[s0];
+                let (p1, h2_1): (*const u8, u64) = ring[s0 + 1];
+                let (p2, h2_2): (*const u8, u64) = ring[s0 + 2];
+                let (p3, h2_3): (*const u8, u64) = ring[s0 + 3];
+                unsafe {
+                    let ms: [u64; 4] = [
+                        Self::mask_sub64(k, h2_0),
+                        Self::mask_sub64(k, h2_1),
+                        Self::mask_sub64(k, h2_2),
+                        Self::mask_sub64(k, h2_3),
+                    ];
+                    dst.add(i)
+                        .cast::<u32>()
+                        .write_unaligned(Self::probe_4_sub64_pack([p0, p1, p2, p3], ms));
+                }
+                let next: usize = i + BLOOM_BATCH_PREFETCH;
+                let [
+                    (nh1_0, nh2_0),
+                    (nh1_1, nh2_1),
+                    (nh1_2, nh2_2),
+                    (nh1_3, nh2_3),
+                ]: [(u64, u64); 4] = unsafe {
+                    hash_pair_4(
+                        items.get_unchecked(next),
+                        items.get_unchecked(next + 1),
+                        items.get_unchecked(next + 2),
+                        items.get_unchecked(next + 3),
+                    )
+                };
+                let np0: *const u8 = unsafe {
+                    base_u8.add((((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize)
+                };
+                let np1: *const u8 = unsafe {
+                    base_u8.add((((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize)
+                };
+                let np2: *const u8 = unsafe {
+                    base_u8.add((((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize)
+                };
+                let np3: *const u8 = unsafe {
+                    base_u8.add((((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize)
+                };
+                ring[s0] = (np0, nh2_0);
+                ring[s0 + 1] = (np1, nh2_1);
+                ring[s0 + 2] = (np2, nh2_2);
+                ring[s0 + 3] = (np3, nh2_3);
+                unsafe {
+                    Self::prefetch_read(np0.cast::<u64>());
+                    Self::prefetch_read(np1.cast::<u64>());
+                    Self::prefetch_read(np2.cast::<u64>());
+                    Self::prefetch_read(np3.cast::<u64>());
+                }
+                i += 4;
+            }
+            while i < main_end {
+                let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (ptr, h2): (*const u8, u64) = ring[s];
+                unsafe {
+                    let mask: u64 = Self::mask_sub64(k, h2);
+                    let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                    dst.add(i).write((mask & !word) == 0);
+                }
+                let (nh1, nh2): (u64, u64) =
+                    hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
+                let np: *const u8 = unsafe {
+                    base_u8.add((((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize)
+                };
+                ring[s] = (np, nh2);
+                unsafe {
+                    Self::prefetch_read(np.cast::<u64>());
+                }
+                i += 1;
+            }
+            while i < len {
+                let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+                let (ptr, h2): (*const u8, u64) = ring[s];
+                unsafe {
+                    let mask: u64 = Self::mask_sub64(k, h2);
+                    let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                    dst.add(i).write((mask & !word) == 0);
+                }
+                i += 1;
+            }
+            return;
+        }
+        while i < main_end {
+            let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (ptr, h2): (*const u8, u64) = ring[s];
+            let idx: usize = (unsafe { ptr.offset_from(base_u8) } as usize) >> 6;
+            let hit: bool = self.contains_wide_at(idx, h2);
+            unsafe {
+                dst.add(i).write(hit);
+            }
+            let (nh1, nh2): (u64, u64) =
+                hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
+            let np: *const u8 = unsafe {
+                base_u8.add(((((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize) << 6)
+            };
+            ring[s] = (np, nh2);
+            unsafe {
+                Self::prefetch_read(np.cast::<u64>());
+            }
+            i += 1;
+        }
+        while i < len {
+            let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
+            let (ptr, h2): (*const u8, u64) = ring[s];
+            let idx: usize = (unsafe { ptr.offset_from(base_u8) } as usize) >> 6;
+            let hit: bool = self.contains_wide_at(idx, h2);
+            unsafe {
+                dst.add(i).write(hit);
+            }
+            i += 1;
+        }
+    }
+
     /// Tests membership for a contiguous slice of fixed-length `N`-byte keys (`&[[u8; N]]`) into reusable `out` without `&[u8]` pointer indirection.
     ///
     /// # Arguments
@@ -2939,18 +3108,21 @@ impl BlockedBloomFilter {
     /// - `&[[u8; N]]` - Contiguous fixed-length keys.
     /// - `&mut Vec<bool>` - Reusable output buffer cleared and populated in input order.
     pub fn contains_batch_fixed_len<const N: usize>(&self, items: &[[u8; N]], out: &mut Vec<bool>) {
+        out.clear();
         let len: usize = items.len();
+        if len == 0 {
+            return;
+        }
+        out.reserve(len);
+        let dst: *mut bool = out.as_mut_ptr();
         #[cfg(target_arch = "aarch64")]
         #[cfg(any(target_feature = "aes", target_os = "macos"))]
         {
             let k: u32 = self.hash_count();
             let units: usize = (self.bit_len() >> 3) - 7;
             if k <= 8 && len >= 16 && (17..=32).contains(&N) && units <= 524_288 {
-                out.clear();
-                out.reserve(len);
                 let Self { blocks, .. } = self;
                 let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
-                let dst: *mut bool = out.as_mut_ptr();
                 unsafe {
                     if k == 8 {
                         Self::contains_batch_fixed_neon_aes_l2::<N, true>(
@@ -2965,6 +3137,23 @@ impl BlockedBloomFilter {
                 }
                 return;
             }
+            if k <= 8 && len >= BLOOM_BATCH_PREFETCH && (8..=32).contains(&N) {
+                let Self { blocks, .. } = self;
+                let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
+                unsafe {
+                    Self::contains_flat_batch_stride_neon_aes(
+                        base_u8,
+                        units,
+                        k,
+                        items.as_ptr().cast::<u8>(),
+                        N,
+                        len,
+                        dst,
+                    );
+                    out.set_len(len);
+                }
+                return;
+            }
         }
         #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
         {
@@ -2972,11 +3161,8 @@ impl BlockedBloomFilter {
             let units: usize = (self.bit_len() >> 3) - 7;
             if k <= 8 && len >= BLOOM_BATCH_PREFETCH && (17..=32).contains(&N) && has_x86_aes_avx2()
             {
-                out.clear();
-                out.reserve(len);
                 let Self { blocks, .. } = self;
                 let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
-                let dst: *mut bool = out.as_mut_ptr();
                 unsafe {
                     Self::contains_batch_fixed_x86_aes_avx2::<N>(base_u8, units, k, items, dst);
                     out.set_len(len);
@@ -2984,11 +3170,23 @@ impl BlockedBloomFilter {
                 return;
             }
         }
-        let mut refs: Vec<&[u8]> = Vec::with_capacity(len);
-        for item in items {
-            refs.push(item.as_slice());
+        if len < BLOOM_BATCH_PREFETCH {
+            let mut i: usize = 0;
+            while i < len {
+                unsafe {
+                    dst.add(i).write(self.contains(items.get_unchecked(i)));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
         }
-        self.contains_batch_into(&refs, out);
+        unsafe {
+            self.contains_batch_fixed_generic(items, dst);
+            out.set_len(len);
+        }
     }
 
     /// Inserts two fixed-lane 8-byte sub-window masks built with a single NEON `vqtbl1q_u8` lookup.

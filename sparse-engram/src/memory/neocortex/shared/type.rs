@@ -15,9 +15,6 @@ pub(crate) type MatchTable = BTreeMap<FactTriple, RelationMatch>;
 /// Deterministic BFS queue state `(node, depth, confidence_bps, status, path)`.
 pub(crate) type BfsState = (u32, u8, u16, FactStatus, Vec<FactTriple>);
 
-/// Map from two-hop relation pair `(r1, r2)` to distinct connected `(x, z)` node pairs.
-pub(crate) type RulePairMap = BTreeMap<(u32, u32), BTreeSet<(u32, u32)>>;
-
 /// Ranking key preferring higher status rank, higher confidence, and fewer hops.
 pub(crate) type MatchRank = (Reverse<u8>, Reverse<u16>, u8);
 

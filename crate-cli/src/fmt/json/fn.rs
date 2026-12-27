@@ -46,7 +46,68 @@ pub(crate) fn skip_fast_json_ws(bytes: &[u8], pos: &mut usize) -> Option<bool> {
     Some(newlines > 0)
 }
 
-/// Scans a plain ASCII JSON string literal with no backslash escapes or control characters.
+/// Scans an escaped ASCII JSON string literal starting at `backslash_pos`, validating RFC 8259 escape sequences (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input bytes.
+/// - `usize` - Opening `"` byte offset of the string literal.
+/// - `usize` - Byte offset of the first `\` encountered inside the string.
+/// - `&mut usize` - Current byte cursor updated past the closing `"` on success.
+///
+/// # Returns
+///
+/// - `Option<(u32, u32)>` - Inclusive-start/exclusive-end byte range of the quoted string, or `None` to fall back to `tidy`.
+#[inline(never)]
+fn parse_fast_json_escaped_string(
+    bytes: &[u8],
+    start: usize,
+    backslash_pos: usize,
+    pos: &mut usize,
+) -> Option<(u32, u32)> {
+    let len: usize = bytes.len();
+    let mut cur: usize = backslash_pos;
+    loop {
+        cur += 1;
+        if cur >= len {
+            return None;
+        }
+        match bytes[cur] {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                cur += 1;
+            }
+            b'u' => {
+                if cur + 4 >= len {
+                    return None;
+                }
+                if !bytes[cur + 1].is_ascii_hexdigit()
+                    || !bytes[cur + 2].is_ascii_hexdigit()
+                    || !bytes[cur + 3].is_ascii_hexdigit()
+                    || !bytes[cur + 4].is_ascii_hexdigit()
+                {
+                    return None;
+                }
+                cur += 5;
+            }
+            _ => return None,
+        }
+        let hit: usize = find_json_string_special_simd(bytes, cur);
+        if hit >= len {
+            return None;
+        }
+        if bytes[hit] == JSON_BYTE_QUOTE {
+            *pos = hit + 1;
+            return Some((start as u32, (hit + 1) as u32));
+        }
+        if bytes[hit] == JSON_BYTE_BACKSLASH {
+            cur = hit;
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Scans an ASCII JSON string literal with zero or more valid RFC 8259 backslash escapes and no unescaped control characters.
 ///
 /// # Arguments
 ///
@@ -64,14 +125,20 @@ pub(crate) fn parse_fast_json_string(bytes: &[u8], pos: &mut usize) -> Option<(u
         return None;
     }
     let hit: usize = find_json_string_special_simd(bytes, start + 1);
-    if hit < len && bytes[hit] == JSON_BYTE_QUOTE {
-        *pos = hit + 1;
-        return Some((start as u32, (hit + 1) as u32));
+    if hit < len {
+        let hit_byte: u8 = bytes[hit];
+        if hit_byte == JSON_BYTE_QUOTE {
+            *pos = hit + 1;
+            return Some((start as u32, (hit + 1) as u32));
+        }
+        if hit_byte == JSON_BYTE_BACKSLASH {
+            return parse_fast_json_escaped_string(bytes, start, hit, pos);
+        }
     }
     None
 }
 
-/// Scans a canonical JSON primitive scalar (plain ASCII string, canonical integer, `true`, `false`, or `null`).
+/// Scans a canonical JSON primitive scalar (ASCII string with valid escapes, canonical integer or float, `true`, `false`, or `null`).
 ///
 /// # Arguments
 ///
@@ -120,10 +187,8 @@ pub(crate) fn parse_fast_json_scalar(bytes: &[u8], pos: &mut usize) -> Option<(u
                     return None;
                 }
             }
-            if bytes[i] == JSON_BYTE_ZERO {
-                if negative {
-                    return None;
-                }
+            let leading_zero: bool = bytes[i] == JSON_BYTE_ZERO;
+            if leading_zero {
                 i += 1;
                 if i < len && bytes[i].is_ascii_digit() {
                     return None;
@@ -136,11 +201,36 @@ pub(crate) fn parse_fast_json_scalar(bytes: &[u8], pos: &mut usize) -> Option<(u
             } else {
                 return None;
             }
-            if i < len
-                && (bytes[i] == JSON_BYTE_DOT
-                    || bytes[i] == JSON_BYTE_LOWER_E
-                    || bytes[i] == JSON_BYTE_UPPER_E)
-            {
+            let mut has_frac_or_exp: bool = false;
+            if i < len && bytes[i] == JSON_BYTE_DOT {
+                has_frac_or_exp = true;
+                i += 1;
+                let frac_start: usize = i;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let frac_len: usize = i - frac_start;
+                if frac_len == 0 || (frac_len > 1 && bytes[i - 1] == JSON_BYTE_ZERO) {
+                    return None;
+                }
+            }
+            if i < len && bytes[i] == JSON_BYTE_LOWER_E {
+                has_frac_or_exp = true;
+                i += 1;
+                if i < len && bytes[i] == JSON_BYTE_MINUS {
+                    i += 1;
+                }
+                if i >= len || !(JSON_BYTE_ZERO + 1..=JSON_BYTE_NINE).contains(&bytes[i]) {
+                    return None;
+                }
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            } else if i < len && bytes[i] == JSON_BYTE_UPPER_E {
+                return None;
+            }
+            if negative && leading_zero && !has_frac_or_exp {
                 return None;
             }
             *pos = i;

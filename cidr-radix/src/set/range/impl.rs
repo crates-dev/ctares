@@ -610,8 +610,52 @@ impl IpCidrSet {
         let sub_meta: &[(u128, u128, u32, u32)] = self.get_v6_sub_meta();
         let sub_buckets: &[u64] = self.get_v6_sub_buckets();
         let ranges: &[(u128, u128)] = self.get_v6_ranges();
+        if len < BATCH_PREFETCH_AHEAD {
+            let mut i: usize = 0;
+            while i < len {
+                let ip: u128 = to_u128(unsafe { *items.get_unchecked(i) });
+                unsafe {
+                    dst.add(i).write(self.contains_v6_u128(ip));
+                }
+                i += 1;
+            }
+            unsafe {
+                out.set_len(len);
+            }
+            return;
+        }
+        let sub_ptr: *const u64 = sub_buckets.as_ptr();
+        let mut ring: [(u128, u64, bool); BATCH_PREFETCH_AHEAD] =
+            [(0, 0, false); BATCH_PREFETCH_AHEAD];
+        let mut init: usize = 0;
+        while init < BATCH_PREFETCH_AHEAD {
+            let ip: u128 = to_u128(unsafe { *items.get_unchecked(init) });
+            let b_entry: u64 =
+                unsafe { *buckets.get_unchecked((ip >> IPV6_FIRST_BYTE_SHIFT) as usize) };
+            if (b_entry & BUCKET_SUBTABLE_FLAG) != 0 {
+                let meta_idx: usize = (b_entry & BUCKET_LO_MASK) as usize;
+                let (p_val, p_mask, s_and_m, t_off): (u128, u128, u32, u32) =
+                    unsafe { *sub_meta.get_unchecked(meta_idx) };
+                if (ip & p_mask) == p_val {
+                    let s_shift: u32 = s_and_m & IPV6_META_SHIFT_MASK;
+                    let s_mask: usize = (s_and_m >> IPV6_META_MASK_POS) as usize;
+                    let sub_pos: usize = (t_off as usize) + (((ip >> s_shift) as usize) & s_mask);
+                    ring[init] = (ip, sub_pos as u64, true);
+                    unsafe {
+                        Self::prefetch_l1(sub_ptr.add(sub_pos));
+                    }
+                } else {
+                    ring[init] = (ip, BUCKET_EMPTY, false);
+                }
+            } else {
+                ring[init] = (ip, b_entry, false);
+            }
+            init += 1;
+        }
         let mut i: usize = 0;
         while i < len {
+            let slot: usize = i & (BATCH_PREFETCH_AHEAD - 1);
+            let (ip, entry_or_idx, is_sub): (u128, u64, bool) = ring[slot];
             let next: usize = i + BATCH_PREFETCH_AHEAD;
             if next < len {
                 let nip: u128 = to_u128(unsafe { *items.get_unchecked(next) });
@@ -624,40 +668,33 @@ impl IpCidrSet {
                     if (nip & p_mask) == p_val {
                         let s_shift: u32 = s_and_m & IPV6_META_SHIFT_MASK;
                         let s_mask: usize = (s_and_m >> IPV6_META_MASK_POS) as usize;
-                        let s_idx: usize = ((nip >> s_shift) as usize) & s_mask;
+                        let sub_pos: usize =
+                            (t_off as usize) + (((nip >> s_shift) as usize) & s_mask);
+                        ring[slot] = (nip, sub_pos as u64, true);
                         unsafe {
-                            Self::prefetch_l1(sub_buckets.as_ptr().add((t_off as usize) + s_idx));
+                            Self::prefetch_l1(sub_ptr.add(sub_pos));
                         }
+                    } else {
+                        ring[slot] = (nip, BUCKET_EMPTY, false);
                     }
-                }
-            }
-            let ip: u128 = to_u128(unsafe { *items.get_unchecked(i) });
-            let bucket_idx: usize = (ip >> IPV6_FIRST_BYTE_SHIFT) as usize;
-            let mut entry: u64 = unsafe { *buckets.get_unchecked(bucket_idx) };
-            let mut hit: bool = false;
-            let mut skip: bool = false;
-            if (entry & BUCKET_SUBTABLE_FLAG) != 0 {
-                let meta_idx: usize = (entry & BUCKET_LO_MASK) as usize;
-                let (p_val, p_mask, s_and_m, t_off): (u128, u128, u32, u32) =
-                    unsafe { *sub_meta.get_unchecked(meta_idx) };
-                if (ip & p_mask) != p_val {
-                    skip = true;
                 } else {
-                    let s_shift: u32 = s_and_m & IPV6_META_SHIFT_MASK;
-                    let s_mask: usize = (s_and_m >> IPV6_META_MASK_POS) as usize;
-                    let s_idx: usize = ((ip >> s_shift) as usize) & s_mask;
-                    entry = unsafe { *sub_buckets.get_unchecked((t_off as usize) + s_idx) };
+                    ring[slot] = (nip, nb_entry, false);
                 }
             }
-            if !skip && entry != BUCKET_EMPTY {
-                if entry == BUCKET_FULL {
-                    hit = true;
-                } else {
-                    let lo: usize = (entry & BUCKET_LO_MASK) as usize;
-                    let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
-                    hit = Self::search_v6_slice(unsafe { ranges.get_unchecked(lo..hi) }, ip);
-                }
-            }
+            let entry: u64 = if is_sub {
+                unsafe { *sub_ptr.add(entry_or_idx as usize) }
+            } else {
+                entry_or_idx
+            };
+            let hit: bool = if entry == BUCKET_EMPTY {
+                false
+            } else if entry == BUCKET_FULL {
+                true
+            } else {
+                let lo: usize = (entry & BUCKET_LO_MASK) as usize;
+                let hi: usize = (entry >> BUCKET_HI_SHIFT) as usize;
+                Self::search_v6_slice(unsafe { ranges.get_unchecked(lo..hi) }, ip)
+            };
             unsafe {
                 dst.add(i).write(hit);
             }

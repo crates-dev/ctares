@@ -5543,11 +5543,69 @@ impl JwtService {
         self.generate_token_with_claims_str(subject.as_ref(), &claims)
     }
 
-    /// Parses and validates decoded custom-claims JSON bytes when eligible for the fast path.
+    /// Checks whether a custom-claims JSON tail could contain a duplicate standard claim key (`sub`, `iss`, `exp`, or `iat`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Custom JSON tail bytes following the leading standard claims prefix.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any 3-byte standard claim token appears in `tail`.
+    #[inline]
+    fn custom_tail_may_shadow_std_claim(tail: &[u8]) -> bool {
+        let len: usize = tail.len();
+        let mut i: usize = 0;
+        while i + 5 < len {
+            if tail[i] == JSON_QUOTE && tail[i + 4] == JSON_QUOTE && tail[i + 5] == JSON_COLON {
+                let key: &[u8] = &tail[i + 1..i + 4];
+                if key == b"sub" || key == b"iss" || key == b"exp" || key == b"iat" {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Scans the canonical `generate_token_with_claims` leading prefix `{"iss":"...","exp":...,"iat":...,"sub":"..."` and returns `(iss, exp, iat, sub, tail_pos)`.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Decoded JSON payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(&str, usize, usize, &str, usize)>` - Parsed standard claims and byte offset immediately after `sub`'s closing quote.
+    #[inline]
+    fn scan_custom_claims_std_prefix(payload: &[u8]) -> Option<(&str, usize, usize, &str, usize)> {
+        if !payload.starts_with(JSON_ISS_FIRST_PREFIX) {
+            return None;
+        }
+        let (iss, pos): (&str, usize) = scan_plain_json_str(payload, JSON_ISS_FIRST_PREFIX.len())?;
+        if !payload[pos..].starts_with(JSON_EXP_PREFIX) {
+            return None;
+        }
+        let (exp, pos): (usize, usize) =
+            scan_json_usize(payload, pos + JSON_EXP_PREFIX.len(), JSON_COMMA)?;
+        if !payload[pos..].starts_with(JSON_IAT_PREFIX) {
+            return None;
+        }
+        let (iat, pos): (usize, usize) =
+            scan_json_usize(payload, pos + JSON_IAT_PREFIX.len(), JSON_COMMA)?;
+        if !payload[pos..].starts_with(JSON_SUB_LAST_PREFIX) {
+            return None;
+        }
+        let (sub, pos): (&str, usize) =
+            scan_plain_json_str(payload, pos + JSON_SUB_LAST_PREFIX.len())?;
+        Some((iss, exp, iat, sub, pos + 1))
+    }
+
+    /// Parses and validates decoded custom-claims JSON bytes, bypassing `#[serde(flatten)]` `Content` buffering on canonical `iss`-first tokens.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Mutable decoded JSON payload bytes.
     /// - `&Validation` - Active validation rules.
     /// - `u64` - Cached current Unix timestamp in seconds.
     ///
@@ -5556,7 +5614,7 @@ impl JwtService {
     /// - `Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>>` - Validated claims, error, or `None` to fall back.
     #[inline]
     fn parse_custom_claims_payload<U>(
-        payload_slice: &[u8],
+        payload_slice: &mut [u8],
         validation: &Validation,
         now: u64,
     ) -> Option<Result<CustomExtraJwtClaims<U>, JwtValidationError>>
@@ -5565,6 +5623,63 @@ impl JwtService {
     {
         if validation.validate_aud && JwtTlsScratch::payload_may_have_aud(payload_slice) {
             return None;
+        }
+        if let Some((iss, exp, iat, sub, tail_pos)) =
+            Self::scan_custom_claims_std_prefix(payload_slice)
+        {
+            let tail_byte: Option<u8> = payload_slice.get(tail_pos).copied();
+            if tail_byte == Some(JSON_CLOSE_BRACE) && tail_pos + 1 == payload_slice.len() {
+                if let Err(err) = Self::validate_standard_claims_hoisted(
+                    validation,
+                    now,
+                    exp,
+                    None,
+                    sub,
+                    iss,
+                    Self::extract_single_iss(validation),
+                ) {
+                    return Some(Err(err));
+                }
+                let empty_obj: [u8; 2] = [JSON_OPEN_BRACE, JSON_CLOSE_BRACE];
+                if let Ok(custom) = serde_json::from_slice::<U>(&empty_obj) {
+                    return Some(Ok(CustomExtraJwtClaims {
+                        custom,
+                        sub: clone_short_str(sub),
+                        iss: clone_short_str(iss),
+                        exp,
+                        iat,
+                    }));
+                }
+            } else if tail_byte == Some(JSON_COMMA)
+                && !Self::custom_tail_may_shadow_std_claim(&payload_slice[tail_pos + 1..])
+            {
+                if let Err(err) = Self::validate_standard_claims_hoisted(
+                    validation,
+                    now,
+                    exp,
+                    None,
+                    sub,
+                    iss,
+                    Self::extract_single_iss(validation),
+                ) {
+                    return Some(Err(err));
+                }
+                let sub_owned: String = clone_short_str(sub);
+                let iss_owned: String = clone_short_str(iss);
+                payload_slice[tail_pos] = JSON_OPEN_BRACE;
+                let custom_res: Result<U, serde_json::Error> =
+                    serde_json::from_slice::<U>(&payload_slice[tail_pos..]);
+                payload_slice[tail_pos] = JSON_COMMA;
+                if let Ok(custom) = custom_res {
+                    return Some(Ok(CustomExtraJwtClaims {
+                        custom,
+                        sub: sub_owned,
+                        iss: iss_owned,
+                        exp,
+                        iat,
+                    }));
+                }
+            }
         }
         let parsed: CustomExtraJwtClaims<U> = serde_json::from_slice(payload_slice).ok()?;
         Some(
@@ -5618,8 +5733,8 @@ impl JwtService {
                     unsafe { b64url_decode_raw(payload_b64, stack_buf.as_mut_ptr().cast::<u8>()) }
                 {
                     // SAFETY: `b64url_decode_raw` initialized `decoded_len` bytes at `stack_buf`.
-                    let payload_slice: &[u8] = unsafe {
-                        slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len)
+                    let payload_slice: &mut [u8] = unsafe {
+                        slice::from_raw_parts_mut(stack_buf.as_mut_ptr().cast::<u8>(), decoded_len)
                     };
                     if let Some(outcome) =
                         Self::parse_custom_claims_payload::<U>(payload_slice, validation, now)
@@ -5631,7 +5746,7 @@ impl JwtService {
                 let mut heap_buf: Vec<u8> = Vec::new();
                 if JwtTlsScratch::b64url_decode_into(payload_b64, &mut heap_buf)
                     && let Some(outcome) =
-                        Self::parse_custom_claims_payload::<U>(&heap_buf, validation, now)
+                        Self::parse_custom_claims_payload::<U>(&mut heap_buf, validation, now)
                 {
                     return outcome;
                 }

@@ -1299,3 +1299,80 @@ fn test_round97_contains_flat_batch_neon_aes_and_large_parity() {
     assert_eq!(added, ref_added);
     assert_eq!(bf_half.to_bytes(), bf_half_ref.to_bytes());
 }
+
+#[test]
+fn test_round100_blocked_bloom_fixed_len_dispatch_and_generic_paths() {
+    let mut out: Vec<bool> = Vec::new();
+    let bf_empty: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let empty_items: &[[u8; 16]] = &[];
+    bf_empty.contains_batch_fixed_len(empty_items, &mut out);
+    assert!(out.is_empty());
+
+    let mut bf_small: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 7);
+    let keys4: Vec<[u8; 4]> = (0..45u32).map(|i: u32| i.to_le_bytes()).collect();
+    for k in &keys4[..23] {
+        let _: bool = bf_small.insert(k);
+    }
+    bf_small.contains_batch_fixed_len(&keys4, &mut out);
+    assert_eq!(out.len(), keys4.len());
+    for (idx, k) in keys4.iter().enumerate() {
+        assert_eq!(out[idx], bf_small.contains(k));
+    }
+
+    let keys16: Vec<[u8; 16]> = (0..45u128)
+        .map(|i: u128| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes())
+        .collect();
+    for k in &keys16[..23] {
+        let _: bool = bf_small.insert(k);
+    }
+    bf_small.contains_batch_fixed_len(&keys16[..5], &mut out);
+    assert_eq!(out.len(), 5);
+    for (idx, k) in keys16[..5].iter().enumerate() {
+        assert_eq!(out[idx], bf_small.contains(k));
+    }
+    bf_small.contains_batch_fixed_len(&keys16, &mut out);
+    assert_eq!(out.len(), keys16.len());
+    for (idx, k) in keys16.iter().enumerate() {
+        assert_eq!(out[idx], bf_small.contains(k));
+    }
+
+    let mut bf_wide: BlockedBloomFilter = BlockedBloomFilter::with_blocks(64, 10);
+    for k in &keys16[..23] {
+        let _: bool = bf_wide.insert(k);
+    }
+    bf_wide.contains_batch_fixed_len(&keys16, &mut out);
+    assert_eq!(out.len(), keys16.len());
+    for (idx, k) in keys16.iter().enumerate() {
+        assert_eq!(out[idx], bf_wide.contains(k));
+    }
+
+    let mut bf_mid: BlockedBloomFilter = BlockedBloomFilter::with_blocks(10_000, 7);
+    for k in &keys4[..23] {
+        let _: bool = bf_mid.insert(k);
+    }
+    bf_mid.contains_batch_fixed_len(&keys4, &mut out);
+    assert_eq!(out.len(), keys4.len());
+    for (idx, k) in keys4.iter().enumerate() {
+        assert_eq!(out[idx], bf_mid.contains(k));
+    }
+
+    let mut bf_large: BlockedBloomFilter = BlockedBloomFilter::with_blocks(70_000, 7);
+    let keys24: Vec<[u8; 24]> = (0..45usize)
+        .map(|i: usize| {
+            let mut buf: [u8; 24] = [0u8; 24];
+            let v: u64 = (i as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+            buf[..8].copy_from_slice(&v.to_le_bytes());
+            buf[8..16].copy_from_slice(&v.rotate_left(17).to_le_bytes());
+            buf[16..24].copy_from_slice(&v.rotate_left(39).to_le_bytes());
+            buf
+        })
+        .collect();
+    for k in &keys24[..23] {
+        let _: bool = bf_large.insert(k);
+    }
+    bf_large.contains_batch_fixed_len(&keys24, &mut out);
+    assert_eq!(out.len(), keys24.len());
+    for (idx, k) in keys24.iter().enumerate() {
+        assert_eq!(out[idx], bf_large.contains(k));
+    }
+}

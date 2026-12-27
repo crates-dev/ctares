@@ -3440,3 +3440,61 @@ fn test_round97_toml_multiline_array_fast_path_parity_and_edges() {
         assert_eq!(TomlFormatter::format_toml(&actual), actual);
     }
 }
+
+#[test]
+fn test_round100_json_fast_escaped_strings_and_floats_parity() {
+    let mut json_opts: Options = tidy::Options::default().json;
+    json_opts.dialect = Dialect::Json;
+    json_opts.width = 80;
+    json_opts.tab_width = 2;
+    json_opts.object_wrap = ObjectWrap::Preserve;
+    let cases: [&str; 35] = [
+        "{\"msg\":\"hello \\\"world\\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u0041 \\u00e9 \\uABCD\",\"ok\":true}",
+        "{\n  \"msg\": \"hello \\\"world\\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u0041\",\n  \"score\": 1.5,\n  \"neg\": -0.75,\n  \"zero\": 0.0,\n  \"nzero\": -0.0,\n  \"sci1\": 1e5,\n  \"sci2\": 1.5e-4,\n  \"sci3\": 4.5e2\n}\n",
+        "{\"a\":1.5,\"b\":-0.75,\"c\":0.0,\"d\":-0.0,\"e\":1.0,\"f\":1e5,\"g\":1.5e-4,\"h\":4.5e2}",
+        "{\"trailing_zero\":1.50,\"upper_e\":1E5,\"plus_e\":1e+5,\"lead_zero_e\":1.2e-05,\"zero_e\":1e0,\"neg_zero\":-0}",
+        "{\"bad_esc\":\"\\x\"}",
+        "{\"trunc_esc\":\"\\",
+        "{\"short_u\":\"\\u12\"}",
+        "{\"eof_u\":\"\\u12",
+        "{\"bad_u1\":\"\\ug123\"}",
+        "{\"bad_u2\":\"\\u1g23\"}",
+        "{\"bad_u\":\"\\u123g\"}",
+        "{\"eof_after_esc\":\"\\nabc",
+        "{\"ctrl_after_esc\":\"\\n\x01\"}",
+        "{\"ctrl\":\"a\x01b\"}",
+        "{\"utf8\":\"caf\u{00e9}\"}",
+        "{\"unterm\":\"abc",
+        "{\"dot_end\":1.}",
+        "{\"exp_end\":1e}",
+        "{\"exp_minus_end\":1e-}",
+        "{\"exp_zero_neg\":1e-0}",
+        "{\"exp_trail\":1e5x}",
+        "{\"frac_trail\":1.5x}",
+        "{\"int_trail\":12a}",
+        "{\"minus_only\":-}",
+        "{\"lead_zero\":01}",
+        "{\"escaped_key\\\"1\":\"val\\\\2\",\"arr\":[1.25,-2.5e-3,\"a\\nb\"]}",
+        "{\"u_hi\":\"\\u00aF\",\"u_lo\":\"\\u0000\"}",
+        "{\"arr\":[0,1,-1,0.5,-0.5,12.345e-6,9.87e12]}",
+        "{\"s\":\"\\\\\"}",
+        "{\"s\":\"\\\"\\n\\t\"}",
+        "{\"empty\":\"\",\"nested\":{\"x\":-12.34,\"y\":\"a\\/b\\bc\\fd\\re\"}}",
+        "1.5",
+        "1e",
+        "1e-",
+        "1e5",
+    ];
+    for case in cases {
+        let actual: Result<String, io::Error> = JsonFormatter::format_json(case);
+        let expected: Result<String, tidy::Error> = format(case, &json_opts);
+        match (actual, expected) {
+            (Ok(got), Ok(exp)) => {
+                assert_eq!(got, exp, "JSON parity mismatch for: {case:?}");
+                assert_eq!(JsonFormatter::format_json(&got).unwrap(), got);
+            }
+            (Err(_), Err(_)) => {}
+            (got, exp) => panic!("JSON Ok/Err mismatch for {case:?}: got={got:?}, exp={exp:?}"),
+        }
+    }
+}
