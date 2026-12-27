@@ -232,32 +232,37 @@ fn test_fixed_window_edge_paths_rewind_and_contention() {
     assert_eq!(mw_out, mw_ovf_exp);
     let mw_conc_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(1_000_000, 100).unwrap();
     let mw_conc_lim: Arc<FixedWindowLimiter> = Arc::new(FixedWindowLimiter::new(mw_conc_cfg));
-    let mw_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let mw_bar: Arc<Barrier> = Arc::new(Barrier::new(3));
     let mw_stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let mw_ts_shared: Arc<AtomicU64> = Arc::new(AtomicU64::new(10_000));
-    let mw_lim_t: Arc<FixedWindowLimiter> = Arc::clone(&mw_conc_lim);
-    let mw_bar_t: Arc<Barrier> = Arc::clone(&mw_bar);
-    let mw_stop_t: Arc<AtomicBool> = Arc::clone(&mw_stop);
-    let mw_ts_t: Arc<AtomicU64> = Arc::clone(&mw_ts_shared);
-    let mw_writer: JoinHandle<()> = thread::spawn(move || {
-        mw_bar_t.wait();
-        while !mw_stop_t.load(Ordering::Relaxed) {
-            let cur_ts: u64 = mw_ts_t.load(Ordering::Relaxed);
-            let _: RateLimitDecision = mw_lim_t.check_at_ns(cur_ts);
-        }
-    });
+    let mut mw_writers: Vec<JoinHandle<()>> = Vec::with_capacity(2);
+    for _ in 0..2usize {
+        let mw_lim_t: Arc<FixedWindowLimiter> = Arc::clone(&mw_conc_lim);
+        let mw_bar_t: Arc<Barrier> = Arc::clone(&mw_bar);
+        let mw_stop_t: Arc<AtomicBool> = Arc::clone(&mw_stop);
+        let mw_ts_t: Arc<AtomicU64> = Arc::clone(&mw_ts_shared);
+        mw_writers.push(thread::spawn(move || {
+            mw_bar_t.wait();
+            while !mw_stop_t.load(Ordering::Relaxed) {
+                let cur_ts: u64 = mw_ts_t.load(Ordering::Relaxed);
+                let _: RateLimitDecision = mw_lim_t.check_at_ns(cur_ts);
+            }
+        }));
+    }
     mw_bar.wait();
-    let mut mw_conc_out: Vec<RateLimitDecision> = Vec::with_capacity(32);
-    let mut mw_conc_ts: [u64; 32] = [0u64; 32];
-    for round in 1..=1_000u64 {
-        let base_ts: u64 = round * 10_000;
+    let mut mw_conc_out: Vec<RateLimitDecision> = Vec::with_capacity(2_048);
+    let mut mw_conc_ts: Vec<u64> = vec![0u64; 2_048];
+    for round in 1..=200u64 {
+        let base_ts: u64 = round * 500_000;
         mw_ts_shared.store(base_ts, Ordering::Relaxed);
         for (idx, slot) in mw_conc_ts.iter_mut().enumerate() {
             *slot = base_ts + (idx as u64) * 100;
         }
         mw_conc_lim.check_batch_at_ns_into(&mw_conc_ts, &mut mw_conc_out);
-        assert_eq!(mw_conc_out.len(), 32);
+        assert_eq!(mw_conc_out.len(), 2_048);
     }
     mw_stop.store(true, Ordering::Relaxed);
-    mw_writer.join().unwrap();
+    for mw_writer in mw_writers {
+        mw_writer.join().unwrap();
+    }
 }
