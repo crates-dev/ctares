@@ -67,7 +67,7 @@ fn init_clock_anchor() -> ClockAnchor {
 /// # Arguments
 ///
 /// - `u64` - Current observed ARMv8 virtual counter ticks.
-/// - `&mut (u64, u64)` - Thread-local `(deadline_ticks, cached_unix_ms)` slot to refresh.
+/// - `&mut ThreadIdCache` - Unified thread-local clock and lease cache to refresh.
 ///
 /// # Returns
 ///
@@ -75,7 +75,7 @@ fn init_clock_anchor() -> ClockAnchor {
 #[cfg(target_arch = "aarch64")]
 #[cold]
 #[inline(never)]
-fn current_unix_ms_slow(ticks: u64, cache: &mut (u64, u64)) -> u64 {
+fn current_unix_ms_slow(ticks: u64, cache: &mut ThreadIdCache) -> u64 {
     let anchor: &ClockAnchor = CLOCK_ANCHOR.get_or_init(init_clock_anchor);
     let delta: u64 = ticks.wrapping_sub(anchor.base_ticks);
     let t1: u64 = (((delta as u128).wrapping_mul(anchor.div_mul as u128)) >> 64) as u64;
@@ -86,7 +86,8 @@ fn current_unix_ms_slow(ticks: u64, cache: &mut (u64, u64)) -> u64 {
         .saturating_add(1)
         .saturating_mul(anchor.ticks_per_ms);
     let deadline: u64 = anchor.base_ticks.checked_add(next_ms_offset).unwrap_or(0);
-    *cache = (deadline, unix_ms);
+    cache.clock_deadline_ticks = deadline;
+    cache.clock_unix_ms = unix_ms;
     unix_ms
 }
 
@@ -113,26 +114,29 @@ fn init_clock_anchor() -> ClockAnchor {
     }
 }
 
-/// Returns the current Unix wall-clock timestamp in milliseconds via the calibrated monotonic anchor.
+/// Returns the current Unix wall-clock timestamp in milliseconds using an already-borrowed `ThreadIdCache`.
+///
+/// # Arguments
+///
+/// - `&mut ThreadIdCache` - Active thread-local clock and lease cache.
 ///
 /// # Returns
 ///
 /// - `u64` - Milliseconds since Unix epoch (`0` if system clock precedes 1970).
-#[inline(always)]
-pub(crate) fn current_unix_ms() -> u64 {
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn current_unix_ms_in_cache(cache: &mut ThreadIdCache) -> u64 {
     #[cfg(target_arch = "aarch64")]
     {
         let ticks: u64 = read_cntvct();
-        THREAD_UNIX_MS_CACHE.with(|cell: &UnsafeCell<(u64, u64)>| {
-            let cache: &mut (u64, u64) = unsafe { &mut *cell.get() };
-            if ticks < cache.0 {
-                return cache.1;
-            }
-            current_unix_ms_slow(ticks, cache)
-        })
+        if ticks < cache.clock_deadline_ticks {
+            return cache.clock_unix_ms;
+        }
+        current_unix_ms_slow(ticks, cache)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let _: &mut ThreadIdCache = cache;
         let anchor: &ClockAnchor = match CLOCK_ANCHOR.get() {
             Some(cached) => cached,
             None => CLOCK_ANCHOR.get_or_init(init_clock_anchor),
@@ -140,6 +144,19 @@ pub(crate) fn current_unix_ms() -> u64 {
         let elapsed_ms: u64 = anchor.base_instant.elapsed().as_millis() as u64;
         anchor.base_unix_ms.saturating_add(elapsed_ms)
     }
+}
+
+/// Returns the current Unix wall-clock timestamp in milliseconds via the calibrated monotonic anchor.
+///
+/// # Returns
+///
+/// - `u64` - Milliseconds since Unix epoch (`0` if system clock precedes 1970).
+#[inline(always)]
+pub(crate) fn current_unix_ms() -> u64 {
+    THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+        let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+        current_unix_ms_in_cache(cache)
+    })
 }
 
 /// Mixes a 64-bit state word using SplitMix64 for fast non-cryptographic entropy.

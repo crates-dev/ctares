@@ -32,6 +32,22 @@ pub(crate) struct ClockAnchor {
     pub(crate) div_sh2: u32,
 }
 
+/// Per-thread unified clock deadline and 2-slot generator lease cache avoiding dual TLS lookups.
+pub(crate) struct ThreadIdCache {
+    /// ARM64 virtual-counter tick deadline for `clock_unix_ms`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) clock_deadline_ticks: u64,
+    /// Cached Unix wall-clock timestamp in milliseconds.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) clock_unix_ms: u64,
+    /// 2-slot thread-local Snowflake batch lease cache `[(gen_id, cur, end); 2]`.
+    pub(crate) sf_slots: [(u64, u64, u64); 2],
+    /// 2-slot thread-local UUIDv7 batch lease cache `[(gen_id, cur, end); 2]`.
+    pub(crate) uv_slots: [(u64, u64, u64); 2],
+    /// 2-slot thread-local ULID batch lease cache `[(gen_id, packed_hi, cur_lo, remaining); 2]`.
+    pub(crate) ul_slots: [(u64, u64, u64, u32); 2],
+}
+
 /// Lock-free monotonic 64-bit Snowflake ID generator safe for multi-threaded sharing.
 #[derive(Debug)]
 pub struct SnowflakeGenerator {

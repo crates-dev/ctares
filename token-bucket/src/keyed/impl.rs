@@ -2160,31 +2160,28 @@ impl<K> LeaseState<K> {
             & (now_ns < *valid_until_ns)
     }
 
-    /// Returns whether this lease is already bound to `(lookup_key, target_epoch)` for fast refill.
+    /// Returns whether this bound lease matches `lookup_key` for in-place refill across epochs.
+    ///
+    /// # Safety
+    ///
+    /// - Caller must guarantee `self.has_binding()` (established by a non-zero matching hash tag).
     ///
     /// # Arguments
     ///
     /// - `&Q` - Borrowed lookup key.
-    /// - `u32` - Current low 32 bits of limiter `global_epoch`.
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when this slot holds a live binding for `lookup_key` at `target_epoch`.
+    /// - `bool` - `true` when this slot's bound key equals `lookup_key`.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn is_bound_to<Q>(&self, lookup_key: &Q, target_epoch: u32) -> bool
+    pub(crate) unsafe fn is_bound_to<Q>(&self, lookup_key: &Q) -> bool
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
     {
-        let Self {
-            lease_word,
-            global_epoch,
-            key,
-            ..
-        } = self;
-        (((*lease_word & LEASE_WORD_BOUND) != 0) & (*global_epoch == target_epoch))
-            && (unsafe { key.assume_init_ref() }.borrow() == lookup_key)
+        let Self { key, .. } = self;
+        unsafe { key.assume_init_ref() }.borrow() == lookup_key
     }
 
     /// Refills a batched permit lease under contention or falls back to an exact single-unit debit.
@@ -2236,9 +2233,8 @@ impl<K> LeaseState<K> {
             let batch_rem: u64 = batch_decision.get_remaining();
             let batch_reset: u64 = batch_decision.get_reset_after_ns();
             let extra: u32 = (batch_size - 1) as u32;
-            let same_binding: bool = was_bound
-                && (*global_epoch == target_epoch)
-                && (unsafe { key.assume_init_ref() }.borrow() == lookup_key);
+            let same_binding: bool =
+                was_bound && (unsafe { key.assume_init_ref() }.borrow() == lookup_key);
             if !same_binding {
                 if was_bound {
                     unsafe {
@@ -2326,7 +2322,21 @@ impl<K> LeaseCache<K> {
         *active_mask
     }
 
-    /// Returns mutable access to the extended lease table and its hash-tag matrix when `mode == LEASE_MODE_EXT`.
+    /// Extracts a non-zero 32-bit hash tag orthogonal to the low extended-table set index bits.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Full 64-bit key hash.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Non-zero 32-bit tag (`(hash >> 32) | 1`).
+    #[inline(always)]
+    pub(crate) const fn ext_tag(hash: u64) -> u32 {
+        ((hash >> 32) as u32) | 1
+    }
+
+    /// Returns mutable access to the extended lease table and its 32-bit hash-tag matrix when `mode == LEASE_MODE_EXT`.
     ///
     /// # Safety
     ///
@@ -2334,12 +2344,12 @@ impl<K> LeaseCache<K> {
     ///
     /// # Returns
     ///
-    /// - `(&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]])` - Extended slots and hash-tag rows.
+    /// - `(&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]])` - Extended slots and 16-byte hash-tag rows.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub(crate) unsafe fn get_mut_ext_parts_unchecked(
         &mut self,
-    ) -> (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) {
+    ) -> (&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]]) {
         let Self {
             ext, ext_hashes, ..
         } = self;
@@ -2351,7 +2361,48 @@ impl<K> LeaseCache<K> {
         }
     }
 
-    /// Attempts a lock-free pre-shard lease hit inside a 4-way set slice using an explicit equality predicate.
+    /// Attempts a lock-free pre-shard lease hit inside a 4-way extended set using compact 16-byte `u32` tags.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32; LEASE_CACHE_WAYS]` - 16-byte 32-bit hash-tag row for the 4 ways.
+    /// - `&mut [LeaseState<K>]` - 4-way set slice.
+    /// - `(u32, u32, u64, u64)` - Tuple of `(target_tag, target_epoch, now_ns, limit)`.
+    /// - `&Q` - Borrowed lookup key.
+    /// - `E` - Fast key-equality predicate comparing a stored `&K` against `&Q`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - Admitted decision on hot-key lease hit.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn try_consume_in_ext_set_with<Q, E>(
+        tags: &[u32; LEASE_CACHE_WAYS],
+        set: &mut [LeaseState<K>],
+        meta: (u32, u32, u64, u64),
+        lookup_key: &Q,
+        eq_key: E,
+    ) -> Option<RateLimitDecision>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+        E: Copy + Fn(&K, &Q) -> bool,
+    {
+        let (target_tag, target_epoch, now_ns, limit): (u32, u32, u64, u64) = meta;
+        let mut way: usize = 0;
+        while way < LEASE_CACHE_WAYS {
+            if unsafe { *tags.get_unchecked(way) } == target_tag
+                && let Some(decision) = unsafe { set.get_unchecked_mut(way) }
+                    .try_consume_prelock_with(target_epoch, lookup_key, now_ns, limit, eq_key)
+            {
+                return Some(decision);
+            }
+            way += 1;
+        }
+        None
+    }
+
+    /// Attempts a lock-free pre-shard lease hit inside a 4-way inline set slice using an explicit equality predicate.
     ///
     /// # Arguments
     ///
@@ -2426,21 +2477,61 @@ impl<K> LeaseCache<K> {
         Self::try_consume_in_set_with(
             hashes,
             slots,
-            (target_hash, target_epoch, now_ns, limit),
+            (
+                target_hash | INLINE_TAG_BOUND_BIT,
+                target_epoch,
+                now_ns,
+                limit,
+            ),
             lookup_key,
             eq_key,
         )
     }
 
-    /// Finds the active way bound to `(target_hash, lookup_key, target_epoch)` inside a 4-way set slice.
+    /// Finds the active way bound to `(target_tag, lookup_key)` inside a 4-way extended set slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u32; LEASE_CACHE_WAYS]` - 16-byte hash-tag row for the 4 ways.
+    /// - `&[LeaseState<K>]` - 4-way set slice.
+    /// - `u32` - Precomputed 32-bit key hash tag.
+    /// - `&Q` - Borrowed lookup key.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matching way index in `0..LEASE_CACHE_WAYS`, or `None`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn find_bound_in_ext_set<Q>(
+        tags: &[u32; LEASE_CACHE_WAYS],
+        set: &[LeaseState<K>],
+        target_tag: u32,
+        lookup_key: &Q,
+    ) -> Option<usize>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let mut way: usize = 0;
+        while way < LEASE_CACHE_WAYS {
+            if unsafe { *tags.get_unchecked(way) } == target_tag
+                && unsafe { set.get_unchecked(way).is_bound_to(lookup_key) }
+            {
+                return Some(way);
+            }
+            way += 1;
+        }
+        None
+    }
+
+    /// Finds the active way bound to `(target_hash, lookup_key)` inside a 4-way inline set slice.
     ///
     /// # Arguments
     ///
     /// - `&[u64; LEASE_CACHE_WAYS]` - 32-byte key-hash tag row for the 4 ways.
     /// - `&[LeaseState<K>]` - 4-way set slice.
-    /// - `u64` - Precomputed 64-bit key hash.
+    /// - `u64` - Precomputed non-zero 64-bit inline key tag.
     /// - `&Q` - Borrowed lookup key.
-    /// - `u32` - Current low 32 bits of limiter `global_epoch`.
     ///
     /// # Returns
     ///
@@ -2452,7 +2543,6 @@ impl<K> LeaseCache<K> {
         set: &[LeaseState<K>],
         target_hash: u64,
         lookup_key: &Q,
-        target_epoch: u32,
     ) -> Option<usize>
     where
         K: Borrow<Q>,
@@ -2461,7 +2551,7 @@ impl<K> LeaseCache<K> {
         let mut way: usize = 0;
         while way < LEASE_CACHE_WAYS {
             if unsafe { *tags.get_unchecked(way) } == target_hash
-                && unsafe { set.get_unchecked(way) }.is_bound_to(lookup_key, target_epoch)
+                && unsafe { set.get_unchecked(way).is_bound_to(lookup_key) }
             {
                 return Some(way);
             }
@@ -2492,31 +2582,30 @@ impl<K> LeaseCache<K> {
         None
     }
 
-    /// Finds the active inline way bound to `(target_hash, lookup_key, target_epoch)`, if any.
+    /// Finds the active inline way bound to `(target_hash, lookup_key)`, if any.
     ///
     /// # Arguments
     ///
     /// - `u64` - Precomputed 64-bit key hash.
     /// - `&Q` - Borrowed lookup key.
-    /// - `u32` - Current low 32 bits of limiter `global_epoch`.
     ///
     /// # Returns
     ///
     /// - `Option<usize>` - Matching way index in `0..LEASE_CACHE_WAYS`, or `None`.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn find_bound_way<Q>(
-        &self,
-        target_hash: u64,
-        lookup_key: &Q,
-        target_epoch: u32,
-    ) -> Option<usize>
+    pub(crate) fn find_bound_way<Q>(&self, target_hash: u64, lookup_key: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
     {
         let Self { hashes, slots, .. } = self;
-        Self::find_bound_in_set(hashes, slots, target_hash, lookup_key, target_epoch)
+        Self::find_bound_in_set(
+            hashes,
+            slots,
+            target_hash | INLINE_TAG_BOUND_BIT,
+            lookup_key,
+        )
     }
 
     /// Finds the first inline way without a live unconsumed lease at `now_ns`.
@@ -2569,18 +2658,22 @@ impl<K> LeaseCache<K> {
         let active: u8 = u8::from(has_binding);
         *active_mask = (*active_mask & !bit) | (active << way);
         unsafe {
-            *hashes.get_unchecked_mut(way) = if has_binding { key_hash } else { 0 };
+            *hashes.get_unchecked_mut(way) = if has_binding {
+                key_hash | INLINE_TAG_BOUND_BIT
+            } else {
+                0
+            };
         }
     }
 
-    /// Lazily allocates the 2048-slot 4-way extended lease table and hash-tag matrix, migrating inline leases.
+    /// Lazily allocates the 4096-slot 4-way extended lease table and 16 KiB tag matrix, migrating inline leases.
     ///
     /// # Returns
     ///
-    /// - `(&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]])` - Newly allocated extended table and hash tags.
+    /// - `(&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]])` - Newly allocated extended table and 32-bit hash tags.
     #[cold]
     #[inline(never)]
-    pub(crate) fn promote_ext(&mut self) -> (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) {
+    pub(crate) fn promote_ext(&mut self) -> (&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]]) {
         let Self {
             active_mask,
             hashes,
@@ -2591,8 +2684,8 @@ impl<K> LeaseCache<K> {
         let mut table_vec: Vec<LeaseState<K>> = Vec::with_capacity(EXT_LEASE_SLOTS);
         table_vec.resize_with(EXT_LEASE_SLOTS, LeaseState::empty);
         let mut table: Box<[LeaseState<K>]> = table_vec.into_boxed_slice();
-        let mut tags: Box<[[u64; LEASE_CACHE_WAYS]]> =
-            vec![[0u64; LEASE_CACHE_WAYS]; EXT_LEASE_SETS].into_boxed_slice();
+        let mut tags: Box<[[u32; LEASE_CACHE_WAYS]]> =
+            vec![[0u32; LEASE_CACHE_WAYS]; EXT_LEASE_SETS].into_boxed_slice();
         let mut i: usize = 0;
         while i < LEASE_CACHE_WAYS {
             let state: LeaseState<K> = mem::replace(&mut slots[i], LeaseState::empty());
@@ -2603,7 +2696,7 @@ impl<K> LeaseCache<K> {
             while table[set_base + w].has_binding() {
                 w += 1;
             }
-            tags[set_idx][w] = key_hash;
+            tags[set_idx][w] = Self::ext_tag(key_hash);
             table[set_base + w] = state;
             hashes[i] = 0;
             i += 1;
@@ -3906,17 +3999,17 @@ where
                 eq_key,
             );
         }
-        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
+        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]]) =
             unsafe { lease_cache.get_mut_ext_parts_unchecked() };
         let set_idx: usize = (hash as usize) & EXT_LEASE_SET_MASK;
         let set_base: usize = set_idx * LEASE_CACHE_WAYS;
-        let set_tags: &[u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked(set_idx) };
+        let set_tags: &[u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked(set_idx) };
         let set_slice: &mut [LeaseState<K>] =
             unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
-        LeaseCache::<K>::try_consume_in_set_with(
+        LeaseCache::<K>::try_consume_in_ext_set_with(
             set_tags,
             set_slice,
-            (hash, global_epoch, now_ns, limit),
+            (LeaseCache::<K>::ext_tag(hash), global_epoch, now_ns, limit),
             key,
             eq_key,
         )
@@ -3957,7 +4050,7 @@ where
             ctx;
         if lease_mode != 0 {
             if lease_mode != LEASE_MODE_EXT {
-                if let Some(way) = lease_cache.find_bound_way(hash, key, global_epoch) {
+                if let Some(way) = lease_cache.find_bound_way(hash, key) {
                     let lease: &mut LeaseState<K> = lease_cache.slot_mut(way);
                     let decision: RateLimitDecision =
                         lease.refill_or_exact(policy, entry, global_epoch, key, now_ns, make_owned);
@@ -3965,22 +4058,23 @@ where
                     return (decision, false);
                 }
             } else {
-                let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
+                let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]]) =
                     unsafe { lease_cache.get_mut_ext_parts_unchecked() };
+                let tag: u32 = LeaseCache::<K>::ext_tag(hash);
                 let set_idx: usize = (hash as usize) & EXT_LEASE_SET_MASK;
                 let set_base: usize = set_idx * LEASE_CACHE_WAYS;
-                let set_tags: &[u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked(set_idx) };
+                let set_tags: &[u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked(set_idx) };
                 let set_slice: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
                 if let Some(way) =
-                    LeaseCache::<K>::find_bound_in_set(set_tags, set_slice, hash, key, global_epoch)
+                    LeaseCache::<K>::find_bound_in_ext_set(set_tags, set_slice, tag, key)
                 {
                     let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
                     let decision: RateLimitDecision =
                         lease.refill_or_exact(policy, entry, global_epoch, key, now_ns, make_owned);
                     unsafe {
                         *ext_tags.get_unchecked_mut(set_idx).get_unchecked_mut(way) =
-                            if lease.has_binding() { hash } else { 0 };
+                            if lease.has_binding() { tag } else { 0 };
                     }
                     return (decision, false);
                 }
@@ -3990,7 +4084,7 @@ where
                         lease.refill_or_exact(policy, entry, global_epoch, key, now_ns, make_owned);
                     unsafe {
                         *ext_tags.get_unchecked_mut(set_idx).get_unchecked_mut(way) =
-                            if lease.has_binding() { hash } else { 0 };
+                            if lease.has_binding() { tag } else { 0 };
                     }
                     return (decision, false);
                 }
@@ -4009,8 +4103,9 @@ where
                 lease_cache.sync_way_bit(way, hash);
                 return (decision, promote_after);
             }
-            let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
+            let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]]) =
                 lease_cache.promote_ext();
+            let tag: u32 = LeaseCache::<K>::ext_tag(hash);
             let set_idx: usize = (hash as usize) & EXT_LEASE_SET_MASK;
             let set_base: usize = set_idx * LEASE_CACHE_WAYS;
             let set_slice: &mut [LeaseState<K>] =
@@ -4021,7 +4116,7 @@ where
                 lease.refill_or_exact(policy, entry, global_epoch, key, now_ns, make_owned);
             unsafe {
                 *ext_tags.get_unchecked_mut(set_idx).get_unchecked_mut(way) =
-                    if lease.has_binding() { hash } else { 0 };
+                    if lease.has_binding() { tag } else { 0 };
             }
             return (decision, promote_after);
         }
@@ -4761,7 +4856,7 @@ where
     ///
     /// - `&ReaderSlot<K>` - Caller's exclusively owned reader slot.
     /// - `&mut [LeaseState<K>]` - 4-way extended lease set slice for `key`.
-    /// - `&mut [u64; LEASE_CACHE_WAYS]` - 4-way hash tag row for `key`.
+    /// - `&mut [u32; LEASE_CACHE_WAYS]` - 4-way 32-bit hash tag row for `key`.
     /// - `&mut u32` - Cached low 32 bits of limiter `global_epoch`, refreshed on miss.
     /// - `(&Q, u64, u64)` - Tuple of `(key, key_hash, now_ns)`.
     /// - `(M, E)` - Tuple of owned-key constructor and fast key-equality predicate.
@@ -4775,7 +4870,7 @@ where
         &self,
         reader_slot: &ReaderSlot<K>,
         set_slice: &mut [LeaseState<K>],
-        set_tags: &mut [u64; LEASE_CACHE_WAYS],
+        set_tags: &mut [u32; LEASE_CACHE_WAYS],
         cur_ge: &mut u32,
         key_ctx: (&Q, u64, u64),
         ops: (M, E),
@@ -4788,6 +4883,7 @@ where
     {
         let (key, hash, now_ns): (&Q, u64, u64) = key_ctx;
         let (make_owned, eq_key): (M, E) = ops;
+        let tag: u32 = LeaseCache::<K>::ext_tag(hash);
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let shard_idx: usize = ((hash >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
@@ -4798,7 +4894,7 @@ where
                 shard.get_map().read_with_owned_slot(reader_slot);
             if let Some(entry) = guard.get_by_hash_with(hash, key, eq_key) {
                 let target_way: Option<usize> =
-                    LeaseCache::<K>::find_bound_in_set(set_tags, set_slice, hash, key, ge)
+                    LeaseCache::<K>::find_bound_in_ext_set(set_tags, set_slice, tag, key)
                         .or_else(|| LeaseCache::<K>::find_free_in_set(set_slice, now_ns));
                 if let Some(way) = target_way {
                     let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
@@ -4806,7 +4902,7 @@ where
                         lease.refill_or_exact(policy, entry, ge, key, now_ns, make_owned);
                     unsafe {
                         *set_tags.get_unchecked_mut(way) =
-                            if lease.has_binding() { hash } else { 0 };
+                            if lease.has_binding() { tag } else { 0 };
                     }
                     return decision;
                 }
@@ -4848,7 +4944,7 @@ where
     {
         let (hash_key, hash_pair, make_owned, eq_key): (H, P, M, E) = key_ops;
         let lease_cache: &mut LeaseCache<K> = unsafe { &mut *reader_slot.get_lease_cache_ptr() };
-        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
+        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]]) =
             if lease_cache.mode() == LEASE_MODE_EXT {
                 unsafe { lease_cache.get_mut_ext_parts_unchecked() }
             } else {
@@ -4872,13 +4968,13 @@ where
                 ShardMap::<K>::prefetch_l1(ext_table.as_ptr().add(b1));
             }
             let d0: RateLimitDecision = {
-                let tags0: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
+                let tags0: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
                 let set0: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) };
-                if let Some(dec) = LeaseCache::<K>::try_consume_in_set_with(
+                if let Some(dec) = LeaseCache::<K>::try_consume_in_ext_set_with(
                     tags0,
                     set0,
-                    (h0, cur_ge, now_ns, limit),
+                    (LeaseCache::<K>::ext_tag(h0), cur_ge, now_ns, limit),
                     k0,
                     eq_key,
                 ) {
@@ -4895,13 +4991,13 @@ where
                 }
             };
             let d1: RateLimitDecision = {
-                let tags1: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
+                let tags1: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
                 let set1: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) };
-                if let Some(dec) = LeaseCache::<K>::try_consume_in_set_with(
+                if let Some(dec) = LeaseCache::<K>::try_consume_in_ext_set_with(
                     tags1,
                     set1,
-                    (h1, cur_ge, now_ns, limit),
+                    (LeaseCache::<K>::ext_tag(h1), cur_ge, now_ns, limit),
                     k1,
                     eq_key,
                 ) {
@@ -4928,16 +5024,17 @@ where
             let h: u64 = hash_key(k);
             let s: usize = (h as usize) & EXT_LEASE_SET_MASK;
             let b: usize = s * LEASE_CACHE_WAYS;
-            let tags: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s) };
+            let tags: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s) };
             let set: &mut [LeaseState<K>] =
                 unsafe { ext_table.get_unchecked_mut(b..b + LEASE_CACHE_WAYS) };
-            let dec: RateLimitDecision = if let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
-                tags,
-                set,
-                (h, cur_ge, now_ns, limit),
-                k,
-                eq_key,
-            ) {
+            let dec: RateLimitDecision = if let Some(d) =
+                LeaseCache::<K>::try_consume_in_ext_set_with(
+                    tags,
+                    set,
+                    (LeaseCache::<K>::ext_tag(h), cur_ge, now_ns, limit),
+                    k,
+                    eq_key,
+                ) {
                 d
             } else {
                 self.eval_batch_lease_miss_with(
@@ -5502,7 +5599,7 @@ where
     ///
     /// - `&ReaderSlot<K>` - Caller's exclusively owned reader slot.
     /// - `&mut [LeaseState<K>]` - 4-way extended lease set slice for `tok`.
-    /// - `&mut [u64; LEASE_CACHE_WAYS]` - 4-way hash tag row for `tok`.
+    /// - `&mut [u32; LEASE_CACHE_WAYS]` - 4-way 32-bit hash tag row for `tok`.
     /// - `&mut u32` - Cached low 32 bits of limiter `global_epoch`, refreshed on miss.
     /// - `(&PrehashedKey<K>, u64, u64)` - Tuple of `(token, expected_seed, now_ns)`.
     /// - `E` - Fast key-equality predicate comparing two `&K` references.
@@ -5516,7 +5613,7 @@ where
         &self,
         reader_slot: &ReaderSlot<K>,
         set_slice: &mut [LeaseState<K>],
-        set_tags: &mut [u64; LEASE_CACHE_WAYS],
+        set_tags: &mut [u32; LEASE_CACHE_WAYS],
         cur_ge: &mut u32,
         tok_ctx: (&PrehashedKey<K>, u64, u64),
         eq_key: E,
@@ -5529,6 +5626,7 @@ where
         if tok.limiter_seed != expected_seed {
             return self.check_prehashed_n_at_ns_with(tok, now_ns, 1, eq_key);
         }
+        let tag: u32 = LeaseCache::<K>::ext_tag(tok.hash);
         let policy: &RateLimitPolicy = self.get_policy_ref();
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(tok.shard_idx) };
         let ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
@@ -5539,21 +5637,16 @@ where
             if let Some(entry) =
                 guard.get_by_hint_or_hash_with(tok.slot_hint, tok.hash, tok.key(), eq_key)
             {
-                let target_way: Option<usize> = LeaseCache::<K>::find_bound_in_set(
-                    set_tags,
-                    set_slice,
-                    tok.hash,
-                    tok.key(),
-                    ge,
-                )
-                .or_else(|| LeaseCache::<K>::find_free_in_set(set_slice, now_ns));
+                let target_way: Option<usize> =
+                    LeaseCache::<K>::find_bound_in_ext_set(set_tags, set_slice, tag, tok.key())
+                        .or_else(|| LeaseCache::<K>::find_free_in_set(set_slice, now_ns));
                 if let Some(way) = target_way {
                     let lease: &mut LeaseState<K> = unsafe { set_slice.get_unchecked_mut(way) };
                     let decision: RateLimitDecision =
                         lease.refill_or_exact(policy, entry, ge, tok.key(), now_ns, K::clone);
                     unsafe {
                         *set_tags.get_unchecked_mut(way) =
-                            if lease.has_binding() { tok.hash } else { 0 };
+                            if lease.has_binding() { tag } else { 0 };
                     }
                     return decision;
                 }
@@ -5590,7 +5683,7 @@ where
         E: Copy + Fn(&K, &K) -> bool,
     {
         let lease_cache: &mut LeaseCache<K> = unsafe { &mut *reader_slot.get_lease_cache_ptr() };
-        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u64; LEASE_CACHE_WAYS]]) =
+        let (ext_table, ext_tags): (&mut [LeaseState<K>], &mut [[u32; LEASE_CACHE_WAYS]]) =
             if lease_cache.mode() == LEASE_MODE_EXT {
                 unsafe { lease_cache.get_mut_ext_parts_unchecked() }
             } else {
@@ -5623,14 +5716,14 @@ where
             let b0: usize = s0 * LEASE_CACHE_WAYS;
             let b1: usize = s1 * LEASE_CACHE_WAYS;
             let d0: RateLimitDecision = {
-                let tags0: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
+                let tags0: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s0) };
                 let set0: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b0..b0 + LEASE_CACHE_WAYS) };
                 if tok0.limiter_seed == expected_seed
-                    && let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
+                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags0,
                         set0,
-                        (tok0.hash, cur_ge, now_ns, limit),
+                        (LeaseCache::<K>::ext_tag(tok0.hash), cur_ge, now_ns, limit),
                         tok0.key(),
                         eq_key,
                     )
@@ -5648,14 +5741,14 @@ where
                 }
             };
             let d1: RateLimitDecision = {
-                let tags1: &mut [u64; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
+                let tags1: &mut [u32; LEASE_CACHE_WAYS] = unsafe { ext_tags.get_unchecked_mut(s1) };
                 let set1: &mut [LeaseState<K>] =
                     unsafe { ext_table.get_unchecked_mut(b1..b1 + LEASE_CACHE_WAYS) };
                 if tok1.limiter_seed == expected_seed
-                    && let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
+                    && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                         tags1,
                         set1,
-                        (tok1.hash, cur_ge, now_ns, limit),
+                        (LeaseCache::<K>::ext_tag(tok1.hash), cur_ge, now_ns, limit),
                         tok1.key(),
                         eq_key,
                     )
@@ -5682,15 +5775,15 @@ where
             let tok: &PrehashedKey<K> = unsafe { keys.get_unchecked(i) };
             let set_idx: usize = (tok.hash as usize) & EXT_LEASE_SET_MASK;
             let set_base: usize = set_idx * LEASE_CACHE_WAYS;
-            let set_tags: &mut [u64; LEASE_CACHE_WAYS] =
+            let set_tags: &mut [u32; LEASE_CACHE_WAYS] =
                 unsafe { ext_tags.get_unchecked_mut(set_idx) };
             let set_slice: &mut [LeaseState<K>] =
                 unsafe { ext_table.get_unchecked_mut(set_base..set_base + LEASE_CACHE_WAYS) };
             let dec: RateLimitDecision = if tok.limiter_seed == expected_seed
-                && let Some(d) = LeaseCache::<K>::try_consume_in_set_with(
+                && let Some(d) = LeaseCache::<K>::try_consume_in_ext_set_with(
                     set_tags,
                     set_slice,
-                    (tok.hash, cur_ge, now_ns, limit),
+                    (LeaseCache::<K>::ext_tag(tok.hash), cur_ge, now_ns, limit),
                     tok.key(),
                     eq_key,
                 ) {
@@ -5907,9 +6000,18 @@ where
         let Self { inner, .. } = self;
         let cur_ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
         let self_addr: usize = Arc::as_ptr(inner) as usize;
+        let policy: &RateLimitPolicy = self.get_policy_ref();
+        let policy_limit: u64 = policy.limit();
+        let is_fixed_window: bool = matches!(policy, RateLimitPolicy::FixedWindow(_));
         let dst: *mut RateLimitDecision = out.as_mut_ptr();
         let mut i: usize = 0;
         while i + 3 < len {
+            if i + 8 < len {
+                unsafe {
+                    ShardMap::<K>::prefetch_l1(handles.as_ptr().add(i + 8));
+                    ShardMap::<K>::prefetch_l1(handles.as_ptr().add(i + 9));
+                }
+            }
             let h0: &KeyHandle<K> = unsafe { handles.get_unchecked(i) };
             let h1: &KeyHandle<K> = unsafe { handles.get_unchecked(i + 1) };
             let h2: &KeyHandle<K> = unsafe { handles.get_unchecked(i + 2) };
@@ -5922,23 +6024,68 @@ where
             let e1: u64 = now_ns.wrapping_sub(h1.anchor_ns.get());
             let e2: u64 = now_ns.wrapping_sub(h2.anchor_ns.get());
             let e3: u64 = now_ns.wrapping_sub(h3.anchor_ns.get());
-            let meta_diff: usize = (((h0.global_epoch.get() ^ cur_ge)
-                | (h1.global_epoch.get() ^ cur_ge)
-                | (h2.global_epoch.get() ^ cur_ge)
-                | (h3.global_epoch.get() ^ cur_ge)) as usize)
-                | ((h0.inner_ptr as usize) ^ self_addr)
-                | ((h1.inner_ptr as usize) ^ self_addr)
-                | ((h2.inner_ptr as usize) ^ self_addr)
-                | ((h3.inner_ptr as usize) ^ self_addr);
-            let spans_ok: bool = (e0 < h0.valid_span_ns.get())
-                & (e1 < h1.valid_span_ns.get())
-                & (e2 < h2.valid_span_ns.get())
-                & (e3 < h3.valid_span_ns.get());
-            if (meta_diff == 0) & (r0.min(r1).min(r2).min(r3) > 0) & spans_ok {
-                let d0: RateLimitDecision = h0.consume_hot_lease_unchecked(e0, r0);
-                let d1: RateLimitDecision = h1.consume_hot_lease_unchecked(e1, r1);
-                let d2: RateLimitDecision = h2.consume_hot_lease_unchecked(e2, r2);
-                let d3: RateLimitDecision = h3.consume_hot_lease_unchecked(e3, r3);
+            let g01: u32 = (h0.global_epoch.get() ^ cur_ge) | (h1.global_epoch.get() ^ cur_ge);
+            let g23: u32 = (h2.global_epoch.get() ^ cur_ge) | (h3.global_epoch.get() ^ cur_ge);
+            let p01: usize =
+                ((h0.inner_ptr as usize) ^ self_addr) | ((h1.inner_ptr as usize) ^ self_addr);
+            let p23: usize =
+                ((h2.inner_ptr as usize) ^ self_addr) | ((h3.inner_ptr as usize) ^ self_addr);
+            let meta_diff: usize = ((g01 | g23) as usize) | (p01 | p23);
+            let s01: bool = (e0 < h0.valid_span_ns.get()) & (e1 < h1.valid_span_ns.get());
+            let s23: bool = (e2 < h2.valid_span_ns.get()) & (e3 < h3.valid_span_ns.get());
+            let min_rem: u32 = r0.min(r1).min(r2.min(r3));
+            if (meta_diff == 0) & (min_rem > 0) & (s01 & s23) {
+                let n0: u32 = r0 - 1;
+                let n1: u32 = r1 - 1;
+                let n2: u32 = r2 - 1;
+                let n3: u32 = r3 - 1;
+                h0.remaining_lease.set(n0);
+                h1.remaining_lease.set(n1);
+                h2.remaining_lease.set(n2);
+                h3.remaining_lease.set(n3);
+                let (rst0, rst1, rst2, rst3): (u64, u64, u64, u64) = if is_fixed_window {
+                    (
+                        h0.valid_span_ns.get() - e0,
+                        h1.valid_span_ns.get() - e1,
+                        h2.valid_span_ns.get() - e2,
+                        h3.valid_span_ns.get() - e3,
+                    )
+                } else {
+                    (
+                        h0.reset_after_ns.get(),
+                        h1.reset_after_ns.get(),
+                        h2.reset_after_ns.get(),
+                        h3.reset_after_ns.get(),
+                    )
+                };
+                let d0: RateLimitDecision = RateLimitDecision::new(
+                    true,
+                    h0.base_remaining.get() + u64::from(n0),
+                    rst0,
+                    0,
+                    policy_limit,
+                );
+                let d1: RateLimitDecision = RateLimitDecision::new(
+                    true,
+                    h1.base_remaining.get() + u64::from(n1),
+                    rst1,
+                    0,
+                    policy_limit,
+                );
+                let d2: RateLimitDecision = RateLimitDecision::new(
+                    true,
+                    h2.base_remaining.get() + u64::from(n2),
+                    rst2,
+                    0,
+                    policy_limit,
+                );
+                let d3: RateLimitDecision = RateLimitDecision::new(
+                    true,
+                    h3.base_remaining.get() + u64::from(n3),
+                    rst3,
+                    0,
+                    policy_limit,
+                );
                 unsafe {
                     dst.add(i).write(d0);
                     dst.add(i + 1).write(d1);

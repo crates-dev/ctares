@@ -7,17 +7,16 @@ pub(crate) static CLOCK_ANCHOR: OnceLock<ClockAnchor> = OnceLock::new();
 pub(crate) static NEXT_GENERATOR_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    /// 2-slot thread-local Snowflake batch lease cache `[(gen_id, cur, end); 2]` eliminating cross-thread CAS contention.
-    pub(crate) static THREAD_SNOWFLAKE_LEASE: UnsafeCell<[(u64, u64, u64); 2]> =
-        const { UnsafeCell::new([(0, 0, 0), (0, 0, 0)]) };
-    /// 2-slot thread-local UUIDv7 batch lease cache `[(gen_id, cur, end); 2]` eliminating cross-thread CAS contention.
-    pub(crate) static THREAD_UUIDV7_LEASE: UnsafeCell<[(u64, u64, u64); 2]> =
-        const { UnsafeCell::new([(0, 0, 0), (0, 0, 0)]) };
-    /// 2-slot thread-local ULID batch lease cache `[(gen_id, packed_hi, cur_lo, remaining); 2]` eliminating spinlock contention.
-    pub(crate) static THREAD_ULID_LEASE: UnsafeCell<[(u64, u64, u64, u32); 2]> =
-        const { UnsafeCell::new([(0, 0, 0, 0), (0, 0, 0, 0)]) };
-    /// Thread-local millisecond tick-deadline cache `(deadline_ticks, cached_unix_ms)` eliminating per-call division.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) static THREAD_UNIX_MS_CACHE: UnsafeCell<(u64, u64)> =
-        const { UnsafeCell::new((0, 0)) };
+    /// Unified per-thread clock and generator lease cache eliminating repeated TLS descriptor lookups.
+    pub(crate) static THREAD_ID_CACHE: UnsafeCell<ThreadIdCache> = const {
+        UnsafeCell::new(ThreadIdCache {
+            #[cfg(target_arch = "aarch64")]
+            clock_deadline_ticks: 0,
+            #[cfg(target_arch = "aarch64")]
+            clock_unix_ms: 0,
+            sf_slots: [(0, 0, 0), (0, 0, 0)],
+            uv_slots: [(0, 0, 0), (0, 0, 0)],
+            ul_slots: [(0, 0, 0, 0), (0, 0, 0, 0)],
+        })
+    };
 }

@@ -14,6 +14,9 @@ pub struct CircuitBreaker {
     /// Maximum ARM64 hardware tick delta guaranteed to fall inside bucket epoch `0` (`0` when unavailable).
     #[cfg(target_arch = "aarch64")]
     pub(crate) first_bucket_ticks: u64,
+    /// Generation-tagged ARM64 coarse tick deadline `((gen << 34) | coarse_ticks)` for multiply-free `Open` rejection.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) open_tick_guard: AtomicU64,
     /// Cache-line-isolated packed `(state_2 | generation_30 | hi_aux_16 | lo_aux_16)` state word.
     pub(crate) state_word: CachePadded<AtomicU64>,
     /// Cache-line-isolated generation-indexed open timestamp slots (`generation & 7`).

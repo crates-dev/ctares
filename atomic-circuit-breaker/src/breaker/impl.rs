@@ -70,6 +70,8 @@ impl CircuitBreaker {
             clock,
             #[cfg(target_arch = "aarch64")]
             first_bucket_ticks,
+            #[cfg(target_arch = "aarch64")]
+            open_tick_guard: AtomicU64::new(0),
             state_word: CachePadded::new(AtomicU64::new(Self::pack_state(STATE_CLOSED, 0, 0, 0))),
             opened_at_slots: CachePadded::new(opened_at_slots),
             window,
@@ -119,6 +121,17 @@ impl CircuitBreaker {
     #[inline(always)]
     pub(crate) fn get_first_bucket_ticks(&self) -> u64 {
         self.first_bucket_ticks
+    }
+
+    /// Returns the generation-tagged ARM64 coarse open tick deadline atomic.
+    ///
+    /// # Returns
+    ///
+    /// - `&AtomicU64` - Reference to `open_tick_guard`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub(crate) fn get_open_tick_guard(&self) -> &AtomicU64 {
+        &self.open_tick_guard
     }
 
     /// Returns a reference to the embedded monotonic clock.
@@ -214,11 +227,27 @@ impl CircuitBreaker {
         if tag == STATE_CLOSED {
             return true;
         }
+        #[cfg(target_arch = "aarch64")]
+        if tag == STATE_OPEN {
+            let guard: u64 = self.get_open_tick_guard().load(Ordering::Relaxed);
+            let generation: u64 = (current >> GEN_SHIFT) & GEN_MASK;
+            let delta_ticks: u64 =
+                CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
+            if ((guard >> OPEN_TICK_GEN_SHIFT) == generation)
+                & ((delta_ticks >> OPEN_TICK_SHIFT) < (guard & OPEN_TICK_MASK))
+            {
+                return false;
+            }
+        }
         let now_ns: u64 = self.get_clock().now_ns();
         if tag == STATE_OPEN {
-            let coarse_deadline_ns: u64 = (current & COARSE_DEADLINE_MASK) << COARSE_DEADLINE_SHIFT;
-            if now_ns < coarse_deadline_ns {
-                return false;
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let coarse_deadline_ns: u64 =
+                    (current & COARSE_DEADLINE_MASK) << COARSE_DEADLINE_SHIFT;
+                if now_ns < coarse_deadline_ns {
+                    return false;
+                }
             }
             fence(Ordering::Acquire);
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
@@ -339,6 +368,17 @@ impl CircuitBreaker {
         }
         let current: u64 = self.get_state_word().load(Ordering::Relaxed);
         let tag: u64 = current >> STATE_SHIFT;
+        #[cfg(target_arch = "aarch64")]
+        if tag == STATE_CLOSED {
+            let delta_ticks: u64 =
+                CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
+            if delta_ticks < self.get_first_bucket_ticks() {
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                self.get_window()
+                    .record_success_batch_epoch0_and_clear_consec(generation, count as u64);
+                return count;
+            }
+        }
         let now_ns: u64 = self.get_clock().now_ns();
         if tag == STATE_CLOSED {
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
@@ -935,6 +975,20 @@ impl CircuitBreaker {
     /// - `u64` - Number of successful calls to record.
     #[inline(always)]
     pub fn record_success_batch(&self, count: u64) {
+        #[cfg(target_arch = "aarch64")]
+        if count != 0 {
+            let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+            if (current >> STATE_SHIFT) == STATE_CLOSED {
+                let delta_ticks: u64 =
+                    CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
+                if delta_ticks < self.get_first_bucket_ticks() {
+                    let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                    self.get_window()
+                        .record_success_batch_epoch0_and_clear_consec(generation, count);
+                    return;
+                }
+            }
+        }
         self.record_success_batch_at_ns(count, self.get_clock().now_ns());
     }
 
@@ -971,6 +1025,24 @@ impl CircuitBreaker {
     /// - `u64` - Number of failed calls to record.
     #[inline(always)]
     pub fn record_failure_batch(&self, count: u64) {
+        #[cfg(target_arch = "aarch64")]
+        if count != 0 {
+            let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+            if (current >> STATE_SHIFT) == STATE_CLOSED {
+                let delta_ticks: u64 =
+                    CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
+                if delta_ticks < self.get_first_bucket_ticks() {
+                    let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                    if self.get_window().record_failure_batch_epoch0_no_trip(
+                        generation,
+                        count,
+                        self.get_fast_no_trip_limit(),
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
         self.record_failure_batch_at_ns(count, self.get_clock().now_ns());
     }
 
@@ -1408,6 +1480,21 @@ impl CircuitBreaker {
     pub(crate) fn store_opened_at(&self, generation: u32, now_ns: u64) {
         let slot: usize = (generation as usize) & OPENED_AT_SLOT_MASK;
         self.get_opened_at_slots()[slot].store(now_ns, Ordering::Release);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let scale: u64 = self.get_clock().get_scale_q32();
+            let guard: u64 = if scale != 0 {
+                let deadline_ns: u64 = now_ns.saturating_add(self.get_config().get_cooldown_ns());
+                let deadline_ticks: u128 =
+                    (u128::from(deadline_ns) << CLOCK_Q32_SHIFT) / u128::from(scale);
+                let coarse_ticks: u64 =
+                    (deadline_ticks >> OPEN_TICK_SHIFT).min(u128::from(OPEN_TICK_MASK)) as u64;
+                ((u64::from(generation) & GEN_MASK) << OPEN_TICK_GEN_SHIFT) | coarse_ticks
+            } else {
+                0
+            };
+            self.get_open_tick_guard().store(guard, Ordering::Release);
+        }
     }
 
     /// Loads the open timestamp for `generation` after an established `Acquire` synchronization.

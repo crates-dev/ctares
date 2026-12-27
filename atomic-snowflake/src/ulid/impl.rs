@@ -656,6 +656,76 @@ impl Ulid {
         ((q & 0x000f_ffff) << 20) | (q >> 32)
     }
 
+    /// Packs two decoded tagged ULID pairs `(d0a, d1a)` and `(d0b, d1b)` simultaneously on NEON pipes.
+    ///
+    /// # Arguments
+    ///
+    /// - `(uint8x16_t, uint8x16_t)` - Decoded tagged symbols `0..16` and `10..26` for ULID `a`.
+    /// - `(uint8x16_t, uint8x16_t)` - Decoded tagged symbols `0..16` and `10..26` for ULID `b`.
+    /// - `uint8x16_t` - Broadcast `0x1f` 5-bit mask.
+    ///
+    /// # Returns
+    ///
+    /// - `((u64, u64), (u64, u64))` - Packed `((hi_a, lo_a), (hi_b, lo_b))` 128-bit halves.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn pack_ulid_pair_neon(
+        a: (uint8x16_t, uint8x16_t),
+        b: (uint8x16_t, uint8x16_t),
+        m5: uint8x16_t,
+    ) -> ((u64, u64), (u64, u64)) {
+        let (d0a, d1a): (uint8x16_t, uint8x16_t) = a;
+        let (d0b, d1b): (uint8x16_t, uint8x16_t) = b;
+        unsafe {
+            let v0a: uint8x16_t = vandq_u8(d0a, m5);
+            let v0b: uint8x16_t = vandq_u8(d0b, m5);
+            let ev0: uint8x16_t = vuzp1q_u8(v0a, v0b);
+            let od0: uint8x16_t = vuzp2q_u8(v0a, v0b);
+            let pa0: uint16x8_t = vaddw_u8(vshll_n_u8::<5>(vget_low_u8(ev0)), vget_low_u8(od0));
+            let pb0: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(ev0), od0);
+            let pe0: uint16x8_t = vuzp1q_u16(pa0, pb0);
+            let po0: uint16x8_t = vuzp2q_u16(pa0, pb0);
+            let qa0: uint32x4_t =
+                vaddw_u16(vshll_n_u16::<10>(vget_low_u16(pe0)), vget_low_u16(po0));
+            let qb0: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(pe0), po0);
+            let qe0: uint32x4_t = vuzp1q_u32(qa0, qb0);
+            let qo0: uint32x4_t = vuzp2q_u32(qa0, qb0);
+            let wa01: uint64x2_t =
+                vaddw_u32(vshll_n_u32::<20>(vget_low_u32(qe0)), vget_low_u32(qo0));
+            let wb01: uint64x2_t = vaddw_high_u32(vshll_high_n_u32::<20>(qe0), qo0);
+            let v1a: uint8x16_t = vandq_u8(d1a, m5);
+            let v1b: uint8x16_t = vandq_u8(d1b, m5);
+            let ev1: uint8x16_t = vuzp1q_u8(v1a, v1b);
+            let od1: uint8x16_t = vuzp2q_u8(v1a, v1b);
+            let pa1: uint16x8_t = vaddw_u8(vshll_n_u8::<5>(vget_low_u8(ev1)), vget_low_u8(od1));
+            let pb1: uint16x8_t = vaddw_high_u8(vshll_high_n_u8::<5>(ev1), od1);
+            let pe1: uint16x8_t = vuzp1q_u16(pa1, pb1);
+            let po1: uint16x8_t = vuzp2q_u16(pa1, pb1);
+            let qa1: uint32x4_t =
+                vaddw_u16(vshll_n_u16::<10>(vget_low_u16(pe1)), vget_low_u16(po1));
+            let qb1: uint32x4_t = vaddw_high_u16(vshll_high_n_u16::<10>(pe1), po1);
+            let qa1_hi: uint32x2_t = vget_high_u32(qa1);
+            let qb1_hi: uint32x2_t = vget_high_u32(qb1);
+            let w2_ab: uint64x2_t = vaddw_u32(
+                vshll_n_u32::<20>(vuzp1_u32(qa1_hi, qb1_hi)),
+                vuzp2_u32(qa1_hi, qb1_hi),
+            );
+            let w0a: u64 = vgetq_lane_u64::<0>(wa01);
+            let w1a: u64 = vgetq_lane_u64::<1>(wa01);
+            let mid_a: u64 = u64::from(vgetq_lane_u16::<3>(pa1));
+            let w2a: u64 = vgetq_lane_u64::<0>(w2_ab);
+            let w0b: u64 = vgetq_lane_u64::<0>(wb01);
+            let w1b: u64 = vgetq_lane_u64::<1>(wb01);
+            let mid_b: u64 = u64::from(vgetq_lane_u16::<3>(pb1));
+            let w2b: u64 = vgetq_lane_u64::<1>(w2_ab);
+            (
+                ((w0a << 26) | (w1a >> 14), (w1a << 50) | (mid_a << 40) | w2a),
+                ((w0b << 26) | (w1b >> 14), (w1b << 50) | (mid_b << 40) | w2b),
+            )
+        }
+    }
+
     /// Packs two 16-byte NEON decoded tagged ULID halves (`d0[0..16]`, `d1[6..16]`) into `(hi, lo)` on 64-bit ALU pipes.
     ///
     /// # Arguments
@@ -951,37 +1021,63 @@ impl Ulid {
             let dst: *mut Ulid = out.as_mut_ptr();
             unsafe {
                 let v30: uint8x16_t = vdupq_n_u8(b'0');
+                let m5: uint8x16_t = vdupq_n_u8(0x1f);
                 let lane0_bias: uint8x16_t = vld1q_u8(ULID_LANE0_BIAS.as_ptr());
                 let lut3: uint8x16x3_t = vld1q_u8_x3(CROCKFORD_NEON_LUT48.as_ptr());
                 let mut idx: usize = 0;
-                while idx + 1 < len {
+                while idx + 3 < len {
                     let ba: &[u8] = inputs.get_unchecked(idx).as_ref().as_bytes();
                     let bb: &[u8] = inputs.get_unchecked(idx + 1).as_ref().as_bytes();
-                    if ((ba.len() ^ ULID_STR_LEN) | (bb.len() ^ ULID_STR_LEN)) != 0 {
+                    let bc: &[u8] = inputs.get_unchecked(idx + 2).as_ref().as_bytes();
+                    let bd: &[u8] = inputs.get_unchecked(idx + 3).as_ref().as_bytes();
+                    if ((ba.len() ^ ULID_STR_LEN)
+                        | (bb.len() ^ ULID_STR_LEN)
+                        | (bc.len() ^ ULID_STR_LEN)
+                        | (bd.len() ^ ULID_STR_LEN))
+                        != 0
+                    {
                         break;
                     }
                     let pa: *const u8 = ba.as_ptr();
                     let pb: *const u8 = bb.as_ptr();
+                    let pc: *const u8 = bc.as_ptr();
+                    let pd: *const u8 = bd.as_ptr();
                     let d0a: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pa), v30));
                     let d1a: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pa.add(10)), v30));
                     let d0b: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pb), v30));
                     let d1b: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pb.add(10)), v30));
-                    let chk: uint8x16_t = vandq_u8(
+                    let d0c: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pc), v30));
+                    let d1c: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pc.add(10)), v30));
+                    let d0d: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pd), v30));
+                    let d1d: uint8x16_t = vqtbl3q_u8(lut3, vsubq_u8(vld1q_u8(pd.add(10)), v30));
+                    let chk_ab: uint8x16_t = vandq_u8(
                         vandq_u8(vaddq_u8(d0a, lane0_bias), d1a),
                         vandq_u8(vaddq_u8(d0b, lane0_bias), d1b),
                     );
-                    if vminvq_u8(chk) < 0x80 {
+                    let chk_cd: uint8x16_t = vandq_u8(
+                        vandq_u8(vaddq_u8(d0c, lane0_bias), d1c),
+                        vandq_u8(vaddq_u8(d0d, lane0_bias), d1d),
+                    );
+                    if vminvq_u8(vandq_u8(chk_ab, chk_cd)) < 0x80 {
                         break;
                     }
-                    let (hi_a, lo_a): (u64, u64) = Self::pack_ulid_neon_swar(d0a, d1a);
-                    let (hi_b, lo_b): (u64, u64) = Self::pack_ulid_neon_swar(d0b, d1b);
+                    let ((hi_a, lo_a), (hi_b, lo_b)): ((u64, u64), (u64, u64)) =
+                        Self::pack_ulid_pair_neon((d0a, d1a), (d0b, d1b), m5);
+                    let (hi_c, lo_c): (u64, u64) = Self::pack_ulid_neon_swar(d0c, d1c);
+                    let (hi_d, lo_d): (u64, u64) = Self::pack_ulid_neon_swar(d0d, d1d);
                     dst.add(idx).write(Self {
                         raw: (u128::from(hi_a) << 64) | u128::from(lo_a),
                     });
                     dst.add(idx + 1).write(Self {
                         raw: (u128::from(hi_b) << 64) | u128::from(lo_b),
                     });
-                    idx += 2;
+                    dst.add(idx + 2).write(Self {
+                        raw: (u128::from(hi_c) << 64) | u128::from(lo_c),
+                    });
+                    dst.add(idx + 3).write(Self {
+                        raw: (u128::from(hi_d) << 64) | u128::from(lo_d),
+                    });
+                    idx += 4;
                 }
                 while idx < len {
                     let tail: Ulid = Self::parse(inputs.get_unchecked(idx).as_ref())?;
@@ -1362,6 +1458,42 @@ impl UlidGenerator {
         (out_hi, base_lo)
     }
 
+    /// Attempts to consume one ULID sequence slot from a 2-slot per-thread lease cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [(u64, u64, u64, u32); 2]` - Thread-local 2-slot ULID lease cache.
+    /// - `u64` - Unique generator instance identity.
+    /// - `u64` - Masked 48-bit Unix millisecond timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(u64, u64)>` - Reserved `(packed_hi, lo)` pair on hit, or `None` on miss.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn take_lease_slot(
+        slots: &mut [(u64, u64, u64, u32); 2],
+        gen_id: u64,
+        ts_48: u64,
+    ) -> Option<(u64, u64)> {
+        if slots[0].0 == gen_id && slots[0].3 > 0 && ts_48 <= (slots[0].1 >> 16) {
+            let hi: u64 = slots[0].1;
+            let lo: u64 = slots[0].2;
+            slots[0].2 = lo + 1;
+            slots[0].3 -= 1;
+            return Some((hi, lo));
+        }
+        if slots[1].0 == gen_id && slots[1].3 > 0 && ts_48 <= (slots[1].1 >> 16) {
+            let hi: u64 = slots[1].1;
+            let lo: u64 = slots[1].2;
+            slots[1].2 = lo + 1;
+            slots[1].3 -= 1;
+            slots.swap(0, 1);
+            return Some((hi, lo));
+        }
+        None
+    }
+
     /// Generates the next strictly monotonic [`Ulid`] using the current system clock.
     ///
     /// # Returns
@@ -1369,7 +1501,21 @@ impl UlidGenerator {
     /// - `Ulid` - A unique, monotonically increasing ULID.
     #[inline(always)]
     pub fn next_ulid(&self) -> Ulid {
-        self.next_ulid_at(current_unix_ms())
+        let Self { instance_id, .. } = self;
+        let gen_id: u64 = *instance_id;
+        let (hit, ts_48): (Option<(u64, u64)>, u64) =
+            THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+                let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+                let ts_48: u64 = current_unix_ms_in_cache(cache) & ULID_TS_MASK_48;
+                (
+                    Self::take_lease_slot(&mut cache.ul_slots, gen_id, ts_48),
+                    ts_48,
+                )
+            });
+        if let Some((hi, lo)) = hit {
+            return Ulid::from_u128((u128::from(hi) << 64) | u128::from(lo));
+        }
+        self.next_ulid_at_slow(ts_48, gen_id)
     }
 
     /// Generates `count` strictly monotonic [`Ulid`] values using the current system clock.
@@ -1419,8 +1565,8 @@ impl UlidGenerator {
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
         let tls_hit: Option<(u64, u64)> =
-            THREAD_ULID_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64, u32); 2]>| {
-                let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut *cell.get() };
+            THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+                let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut (*cell.get()).ul_slots };
                 if slots[0].0 == gen_id {
                     if count <= (slots[0].3 as usize) && ts_48 <= (slots[0].1 >> 16) {
                         let hi: u64 = slots[0].1;
@@ -1490,26 +1636,10 @@ impl UlidGenerator {
         let Self { instance_id, .. } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
-        let hit: Option<(u64, u64)> =
-            THREAD_ULID_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64, u32); 2]>| {
-                let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut *cell.get() };
-                if slots[0].0 == gen_id && slots[0].3 > 0 && ts_48 <= (slots[0].1 >> 16) {
-                    let hi: u64 = slots[0].1;
-                    let lo: u64 = slots[0].2;
-                    slots[0].2 = lo + 1;
-                    slots[0].3 -= 1;
-                    return Some((hi, lo));
-                }
-                if slots[1].0 == gen_id && slots[1].3 > 0 && ts_48 <= (slots[1].1 >> 16) {
-                    let hi: u64 = slots[1].1;
-                    let lo: u64 = slots[1].2;
-                    slots[1].2 = lo + 1;
-                    slots[1].3 -= 1;
-                    slots.swap(0, 1);
-                    return Some((hi, lo));
-                }
-                None
-            });
+        let hit: Option<(u64, u64)> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut (*cell.get()).ul_slots };
+            Self::take_lease_slot(slots, gen_id, ts_48)
+        });
         if let Some((hi, lo)) = hit {
             return Ulid::from_u128((u128::from(hi) << 64) | u128::from(lo));
         }
@@ -1531,8 +1661,8 @@ impl UlidGenerator {
     fn next_ulid_at_slow(&self, ts_48: u64, gen_id: u64) -> Ulid {
         let Self { seed, state, .. } = self;
         let (packed_hi, base_lo): (u64, u64) = Self::reserve_hi_atomic(&state.inner, *seed, ts_48);
-        THREAD_ULID_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64, u32); 2]>| {
-            let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut *cell.get() };
+        THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64, u32); 2] = unsafe { &mut (*cell.get()).ul_slots };
             let next_slot: (u64, u64, u64, u32) =
                 (gen_id, packed_hi, base_lo + 1, ULID_LEASE_BATCH - 1);
             if slots[0].0 != gen_id {
