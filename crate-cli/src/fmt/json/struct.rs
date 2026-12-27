@@ -14,6 +14,14 @@ pub(crate) struct FastJsonArena {
     pub(crate) items: [(u16, u32, u32); JSON_FAST_MAX_ITEMS],
     /// Number of valid items in `items`.
     pub(crate) item_len: usize,
+    /// LIFO recursion scratch stack for object entries avoiding per-frame stack arrays.
+    pub(crate) scratch_entries: [(u32, u32, u16); JSON_FAST_MAX_ENTRIES],
+    /// Active depth cursor into `scratch_entries`.
+    pub(crate) scratch_entry_len: usize,
+    /// LIFO recursion scratch stack for array items avoiding per-frame stack arrays.
+    pub(crate) scratch_items: [(u16, u32, u32); JSON_FAST_MAX_ITEMS],
+    /// Active depth cursor into `scratch_items`.
+    pub(crate) scratch_item_len: usize,
 }
 
 /// Namespace for Prettier-aligned JSON and JSONC formatting.

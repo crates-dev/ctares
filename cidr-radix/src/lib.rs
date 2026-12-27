@@ -39,5 +39,6 @@ use std::{
     fmt,
     mem::{self, MaybeUninit},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ptr::copy_nonoverlapping,
     str::{self, FromStr},
 };

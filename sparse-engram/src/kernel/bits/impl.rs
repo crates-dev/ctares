@@ -155,10 +155,19 @@ impl InvertedBitIndex {
                 continue;
             }
             let len: usize = list.len();
-            let mut write: usize = 0;
-            let mut read: usize = 0;
+            let first: usize = list.partition_point(|&val: &u32| val < min_id);
+            let mut write: usize = first;
+            let mut read: usize = first;
             let mut kill: usize = 0;
             while read < len {
+                if kill == klen {
+                    let tail: usize = len - read;
+                    if write != read {
+                        list.copy_within(read..len, write);
+                    }
+                    write += tail;
+                    break;
+                }
                 let val: u32 = list[read];
                 while kill < klen && id_list[kill] < val {
                     kill += 1;

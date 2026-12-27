@@ -10,6 +10,10 @@ thread_local! {
             entry_len: 0,
             items: [(0, 0, 0); JSON_FAST_MAX_ITEMS],
             item_len: 0,
+            scratch_entries: [(0, 0, 0); JSON_FAST_MAX_ENTRIES],
+            scratch_entry_len: 0,
+            scratch_items: [(0, 0, 0); JSON_FAST_MAX_ITEMS],
+            scratch_item_len: 0,
         })
     };
 }

@@ -676,6 +676,22 @@ impl JwtTlsScratch {
             verify_prefix_blocks: 0,
             json_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
             payload_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
+            fallback_hmac_slots: [FallbackHmacSlot {
+                key_inline: [0u8; INLINE_HMAC_KEY_CAP],
+                key_len: 0,
+                ready: false,
+                inner_state: [0u32; 8],
+                outer_state: [0u32; 8],
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_endian = "little")]
+                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                // SAFETY: Zero-initializing NEON `uint32x4_t` registers is always valid on aarch64.
+                hdr_w01_pre: unsafe {
+                    let z: uint32x4_t = vdupq_n_u32(0);
+                    (z, z, z, z)
+                },
+            }; FALLBACK_HMAC_CACHE_SLOTS],
+            fallback_hmac_next: 0,
         }
     }
 
@@ -1039,6 +1055,97 @@ impl JwtTlsScratch {
             return Ok(false);
         }
         Err(JwtValidationError::InvalidSignature)
+    }
+
+    /// Verifies `message` against `sig_b64` using a dedicated 4-slot fallback HMAC midstate cache without evicting the primary key cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Fallback secret key bytes.
+    /// - `&[u8]` - Signing input (`header_b64.payload_b64`).
+    /// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff the fallback key verifies the signature in constant time.
+    #[inline]
+    fn verify_hs256_fallback_key(
+        &mut self,
+        key_bytes: &[u8],
+        message: &[u8],
+        sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+    ) -> bool {
+        let len: usize = key_bytes.len();
+        if len <= INLINE_HMAC_KEY_CAP {
+            let Self {
+                fallback_hmac_slots,
+                fallback_hmac_next,
+                ..
+            } = self;
+            let mut slot_idx: usize = FALLBACK_HMAC_CACHE_SLOTS;
+            let mut i: usize = 0;
+            while i < FALLBACK_HMAC_CACHE_SLOTS {
+                let slot: &FallbackHmacSlot = &fallback_hmac_slots[i];
+                if slot.ready
+                    && slot.key_len == len
+                    && bytes_eq_inline(&slot.key_inline[..len], key_bytes)
+                {
+                    slot_idx = i;
+                    break;
+                }
+                i += 1;
+            }
+            if slot_idx == FALLBACK_HMAC_CACHE_SLOTS {
+                slot_idx = *fallback_hmac_next;
+                *fallback_hmac_next = (slot_idx + 1) % FALLBACK_HMAC_CACHE_SLOTS;
+                let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_midstate(key_bytes);
+                let slot: &mut FallbackHmacSlot = &mut fallback_hmac_slots[slot_idx];
+                slot.key_inline[..len].copy_from_slice(key_bytes);
+                slot.key_len = len;
+                slot.inner_state = inner;
+                slot.outer_state = outer;
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_endian = "little")]
+                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                // SAFETY: ARMv8 `sha2` is guaranteed on this target and `HS256_HEADER_PREFIX` has 37 >= 32 bytes.
+                unsafe {
+                    let in_abcd: uint32x4_t = vld1q_u32(slot.inner_state.as_ptr());
+                    let in_efgh: uint32x4_t = vld1q_u32(slot.inner_state.as_ptr().add(4));
+                    slot.hdr_w01_pre = sha256_precompute_w01_aarch64(
+                        (in_abcd, in_efgh),
+                        HS256_HEADER_PREFIX.as_ptr(),
+                        black_box(SHA256_K.as_ptr()),
+                    );
+                }
+                slot.ready = true;
+            }
+            let slot: &FallbackHmacSlot = &fallback_hmac_slots[slot_idx];
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            // SAFETY: ARMv8 `sha2` is guaranteed on this target and `message` starts with `HS256_HEADER_PREFIX`.
+            return unsafe {
+                hmac_sha256_verify_b64_hdr_aarch64(
+                    &slot.inner_state,
+                    &slot.hdr_w01_pre,
+                    &slot.outer_state,
+                    message,
+                    sig_b64,
+                )
+            };
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+            return hmac_sha256_verify_b64(&slot.inner_state, &slot.outer_state, message, sig_b64);
+        }
+        let (inner, outer): ([u32; 8], [u32; 8]) = hmac_sha256_midstate(key_bytes);
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+        // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+        return unsafe { hmac_sha256_verify_b64_raw_aarch64(&inner, &outer, message, sig_b64) };
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        hmac_sha256_verify_b64(&inner, &outer, message, sig_b64)
     }
 
     /// Encodes raw JSON `payload_json` into a signed HS256 JWT string.
@@ -4650,6 +4757,59 @@ impl JwtService {
         results
     }
 
+    /// Verifies `message` against HMAC `fallback_keys` inside an active TLS scratch borrow.
+    ///
+    /// Returns `Ok(true)` when a fallback HMAC key matched, `Ok(false)` when a non-HMAC key or
+    /// malformed signature/payload requires falling back to `jsonwebtoken::decode` (storing the
+    /// resume index in `fallback_resume_idx` when applicable), or `Err(InvalidSignature)` when all
+    /// fallback keys failed cleanly.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut JwtTlsScratch` - Active thread-local scratch instance.
+    /// - `&[DecodingKey]` - Fallback decoding keys to try in order.
+    /// - `&[u8]` - Signing input (`header_b64.payload_b64`).
+    /// - `&[u8]` - Payload Base64URL segment.
+    /// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature.
+    /// - `&mut Option<usize>` - Output slot populated with the first non-HMAC fallback key index.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, JwtValidationError>` - Verification outcome.
+    #[inline(never)]
+    fn verify_hs256_fallback_keys_slice(
+        scratch: &mut JwtTlsScratch,
+        fallback_keys: &[DecodingKey],
+        message: &[u8],
+        payload_b64: &[u8],
+        sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+        fallback_resume_idx: &mut Option<usize>,
+    ) -> Result<bool, JwtValidationError> {
+        let mut idx: usize = 0;
+        while idx < fallback_keys.len() {
+            let fb_key: &DecodingKey = &fallback_keys[idx];
+            if let (AlgorithmFamily::Hmac, DecodingKeyKind::SecretOrDer(fb_secret)) =
+                (fb_key.family(), fb_key.kind())
+            {
+                if scratch.verify_hs256_fallback_key(fb_secret.as_slice(), message, sig_b64) {
+                    return Ok(true);
+                }
+            } else {
+                if !is_valid_b64url_sig_43(sig_b64) || contains_byte_fast(payload_b64, JWT_DOT_BYTE)
+                {
+                    return Ok(false);
+                }
+                *fallback_resume_idx = Some(idx);
+                return Ok(false);
+            }
+            idx += 1;
+        }
+        if !is_valid_b64url_sig_43(sig_b64) || contains_byte_fast(payload_b64, JWT_DOT_BYTE) {
+            return Ok(false);
+        }
+        Err(JwtValidationError::InvalidSignature)
+    }
+
     /// Validates a JWT token against the service's primary key and falls back to `fallback_keys` on signature mismatch.
     ///
     /// # Arguments
@@ -4669,10 +4829,104 @@ impl JwtService {
         T: AsRef<str>,
     {
         let token_str: &str = token.as_ref();
+        let primary_key: &DecodingKey = self.get_decoding_key();
+        let validation: &Validation = self.get_validation();
+        let mut fallback_resume_idx: Option<usize> = None;
+        let fast_result: Option<Result<JwtExtraJwtClaims, JwtValidationError>> = JWT_TLS_SCRATCH
+            .with(|cell: &UnsafeCell<JwtTlsScratch>| {
+                let (AlgorithmFamily::Hmac, DecodingKeyKind::SecretOrDer(primary_secret)) =
+                    (primary_key.family(), primary_key.kind())
+                else {
+                    return None;
+                };
+                if !JwtTlsScratch::validation_supports_hs256_fast_ex(validation, false) {
+                    return None;
+                }
+                let token_bytes: &[u8] = token_str.as_bytes();
+                let (dot1, dot2, sig_b64): (usize, usize, &[u8; HS256_SIGNATURE_B64_LEN]) =
+                    JwtTlsScratch::split_hs256_parts(token_bytes)?;
+                let message: &[u8] = &token_bytes[..dot2];
+                let payload_b64: &[u8] = &token_bytes[dot1 + 1..dot2];
+                // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed.
+                let scratch: &mut JwtTlsScratch = unsafe { &mut *cell.get() };
+                let _: (&[u32; 8], &[u32; 8]) =
+                    scratch.get_or_init_hmac_states(primary_secret.as_slice());
+                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_endian = "little")]
+                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                // SAFETY: ARMv8 `sha2` is guaranteed on this target and `message` starts with `HS256_HEADER_PREFIX`.
+                let primary_ok: bool =
+                    unsafe { hmac_sha256_verify_b64_cached_aarch64(scratch, message, sig_b64) };
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+                let primary_ok: bool =
+                    hmac_sha256_verify_b64_cached_portable(scratch, message, sig_b64);
+                if !primary_ok {
+                    match Self::verify_hs256_fallback_keys_slice(
+                        scratch,
+                        fallback_keys,
+                        message,
+                        payload_b64,
+                        sig_b64,
+                        &mut fallback_resume_idx,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+                if payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
+                    let mut stack_buf: [MaybeUninit<u8>; STACK_JSON_BUF_LEN] =
+                        [MaybeUninit::uninit(); STACK_JSON_BUF_LEN];
+                    let stack_ptr: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+                    // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
+                    let decoded_len: usize =
+                        (unsafe { b64url_decode_raw(payload_b64, stack_ptr) })?;
+                    // SAFETY: `b64url_decode_raw` initialized exactly `decoded_len` bytes at `stack_ptr`.
+                    let payload_slice: &[u8] =
+                        unsafe { slice::from_raw_parts(stack_ptr, decoded_len) };
+                    if let Some((sub, iss, exp, iat, nbf)) =
+                        parse_standard_claims_fast(payload_slice)
+                    {
+                        let now: u64 = scratch.cached_unix_sec();
+                        return match Self::validate_standard_claims_hoisted(
+                            validation,
+                            now,
+                            exp,
+                            Some(nbf),
+                            sub,
+                            iss,
+                            Self::extract_single_iss(validation),
+                        ) {
+                            Ok(()) => Some(Ok(JwtExtraJwtClaims {
+                                sub: clone_short_str(sub),
+                                iss: clone_short_str(iss),
+                                exp,
+                                iat,
+                                nbf,
+                            })),
+                            Err(err) => Some(Err(err)),
+                        };
+                    }
+                }
+                Self::validate_token_payload_slow(scratch, payload_b64, validation)
+            });
+        if let Some(outcome) = fast_result {
+            return outcome;
+        }
+        if let Some(resume_idx) = fallback_resume_idx {
+            let mut last_err: JwtValidationError = JwtValidationError::InvalidSignature;
+            for key in &fallback_keys[resume_idx..] {
+                match Self::validate_token_str_with_key(token_str, key, validation) {
+                    Ok(claims) => return Ok(claims),
+                    Err(err) => last_err = err,
+                }
+            }
+            return Err(last_err);
+        }
         match self.validate_token_str(token_str) {
             Ok(claims) => Ok(claims),
             Err(JwtValidationError::InvalidSignature) => {
-                let validation: &Validation = self.get_validation();
                 let mut last_err: JwtValidationError = JwtValidationError::InvalidSignature;
                 for key in fallback_keys {
                     match Self::validate_token_str_with_key(token_str, key, validation) {

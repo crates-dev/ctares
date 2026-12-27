@@ -1244,3 +1244,48 @@ fn test_round78_rebuild_radix_and_replicas_coverage() {
         assert_eq!(out.len(), 4);
     }
 }
+
+#[test]
+fn test_round92_add_node_vnode_lengths_and_maglev_endgame_coverage() {
+    let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::new(5);
+    ring.add_node("", 0);
+    ring.add_node("ab", 1);
+    ring.add_node("abcde", 2);
+    ring.add_node("short-node-12", 3);
+    ring.add_node("medium-aes-node-20ch", 4);
+    ring.add_node("very-long-node-identifier-exceeding-32-bytes", 5);
+    assert_eq!(ring.len(), 6);
+    assert_eq!(ring.virtual_len(), 30);
+    let mut rebuild_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(
+        5,
+        [
+            ("", 0, 1),
+            ("ab", 1, 1),
+            ("abcde", 2, 1),
+            ("short-node-12", 3, 1),
+            ("medium-aes-node-20ch", 4, 1),
+            ("very-long-node-identifier-exceeding-32-bytes", 5, 1),
+        ],
+    );
+    for k in 0..64u32 {
+        let kb: [u8; 4] = k.to_le_bytes();
+        assert_eq!(ring.get(&kb), rebuild_ring.get(&kb));
+    }
+    rebuild_ring.add_node("extra-node", 6);
+    assert_eq!(rebuild_ring.len(), 7);
+    let mut bucket0_nodes: Vec<(String, usize, usize)> = Vec::with_capacity(26);
+    let mut cand: usize = 0;
+    while bucket0_nodes.len() < 26 {
+        let id: String = format!("b0-{cand}");
+        if (KetamaHasher::hash_bytes_seeded(id.as_bytes(), 1) >> 52) == 0 {
+            let idx: usize = bucket0_nodes.len();
+            bucket0_nodes.push((id, idx, 1));
+        }
+        cand += 1;
+    }
+    let dense_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(1, bucket0_nodes);
+    assert_eq!(dense_ring.virtual_len(), 26);
+    assert!(dense_ring.get_by_hash(0).is_some());
+    assert!(dense_ring.get_by_hash(1u64 << 52).is_some());
+    assert!(dense_ring.get_by_hash(u64::MAX).is_some());
+}
