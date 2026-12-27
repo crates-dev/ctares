@@ -357,7 +357,9 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_micros_cache(cache);
-            *dst = cache.rfc3339_micros_buf.bytes;
+            unsafe {
+                copy_non_overlapping_27(cache.rfc3339_micros_buf.bytes.as_ptr(), dst.as_mut_ptr());
+            }
         })
     }
 
@@ -371,16 +373,7 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_micros_cache(cache);
-            let mut vec: Vec<u8> = Vec::with_capacity(RFC3339_MICROS_BUF_LEN);
-            unsafe {
-                copy_nonoverlapping(
-                    cache.rfc3339_micros_buf.bytes.as_ptr(),
-                    vec.as_mut_ptr(),
-                    RFC3339_MICROS_BUF_LEN,
-                );
-                vec.set_len(RFC3339_MICROS_BUF_LEN);
-                String::from_utf8_unchecked(vec)
-            }
+            unsafe { alloc_ascii_string_27(cache.rfc3339_micros_buf.bytes.as_ptr()) }
         })
     }
 
@@ -532,16 +525,7 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_millis_cache(cache);
-            let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MILLIS_BUF_LEN);
-            unsafe {
-                copy_nonoverlapping(
-                    cache.datetime_millis_buf.bytes.as_ptr(),
-                    vec.as_mut_ptr(),
-                    DATETIME_MILLIS_BUF_LEN,
-                );
-                vec.set_len(DATETIME_MILLIS_BUF_LEN);
-                String::from_utf8_unchecked(vec)
-            }
+            unsafe { alloc_ascii_string_23(cache.datetime_millis_buf.bytes.as_ptr()) }
         })
     }
 
@@ -555,7 +539,9 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_millis_cache(cache);
-            *dst = cache.datetime_millis_buf.bytes;
+            unsafe {
+                copy_non_overlapping_23(cache.datetime_millis_buf.bytes.as_ptr(), dst.as_mut_ptr());
+            }
         })
     }
 
@@ -583,7 +569,9 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_micros_cache(cache);
-            *dst = cache.datetime_micros_buf.bytes;
+            unsafe {
+                copy_non_overlapping_26(cache.datetime_micros_buf.bytes.as_ptr(), dst.as_mut_ptr());
+            }
         })
     }
 
@@ -597,16 +585,7 @@ impl SystemClock {
         TIME_FORMAT_CACHE.with(|cell: &UnsafeCell<TimeFormatCache>| {
             let cache: &mut TimeFormatCache = unsafe { &mut *cell.get() };
             refresh_time_micros_cache(cache);
-            let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MICROS_BUF_LEN);
-            unsafe {
-                copy_nonoverlapping(
-                    cache.datetime_micros_buf.bytes.as_ptr(),
-                    vec.as_mut_ptr(),
-                    DATETIME_MICROS_BUF_LEN,
-                );
-                vec.set_len(DATETIME_MICROS_BUF_LEN);
-                String::from_utf8_unchecked(vec)
-            }
+            unsafe { alloc_ascii_string_26(cache.datetime_micros_buf.bytes.as_ptr()) }
         })
     }
 

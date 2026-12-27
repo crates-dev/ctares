@@ -26,6 +26,17 @@ unsafe impl Send for SingleProducerLane {}
 
 unsafe impl Sync for SingleProducerLane {}
 
+/// Writes back the register-resident resume index when leaving a `catch_unwind` frame.
+impl Drop for ResumeIndexGuard<'_> {
+    /// Persists the next resume index into the outer recovery cursor on normal exit or unwind.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn drop(&mut self) {
+        let Self { out, cur } = self;
+        **out = *cur;
+    }
+}
+
 /// Inherent implementation of [`SingleProducerLane`].
 impl SingleProducerLane {
     /// Creates an unclaimed single-producer dispatch lane.
@@ -36,7 +47,7 @@ impl SingleProducerLane {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            owner_tid: AtomicUsize::new(SP_LANE_UNCLAIMED),
+            owner_tid: CachePadded::new(AtomicUsize::new(SP_LANE_UNCLAIMED)),
             cursor: UnsafeCell::new(1),
             home: UnsafeCell::new(0),
         }
@@ -1536,7 +1547,7 @@ impl SharedQueue {
         let parked_atomic: &AtomicUsize = &parked_count.value;
         let len: usize = slots.len();
         let fast_tid: usize = SingleProducerLane::current_tid();
-        let sp_owner: usize = sp_lane.owner_tid.load(Ordering::Relaxed);
+        let sp_owner: usize = sp_lane.owner_tid.value.load(Ordering::Relaxed);
         let (ring_tid, slot_idx, home_idx): (usize, usize, usize) = if sp_owner == fast_tid {
             let cur: usize = unsafe { *sp_lane.cursor.get() };
             unsafe {
@@ -1571,7 +1582,8 @@ impl SharedQueue {
             (fast_tid, target, home)
         } else {
             let self_addr: usize = ptr::from_ref(self) as usize;
-            let is_mp: bool = multi_producer.load(Ordering::Relaxed);
+            let is_mp: bool =
+                sp_owner == SP_LANE_DISABLED || multi_producer.load(Ordering::Relaxed);
             let (is_worker, _tid, mut slot_idx, home_idx): (bool, usize, usize, usize) =
                 THREAD_DISPATCH.with(|cell: &Cell<(usize, usize, usize, usize)>| {
                     let (active_q, worker_idx, mut tid, mut cur): (usize, usize, usize, usize) =
@@ -1615,14 +1627,17 @@ impl SharedQueue {
             }
             if !is_mp {
                 if sp_owner == SP_LANE_UNCLAIMED {
-                    let _: Result<usize, usize> = sp_lane.owner_tid.compare_exchange(
+                    let _: Result<usize, usize> = sp_lane.owner_tid.value.compare_exchange(
                         SP_LANE_UNCLAIMED,
                         fast_tid,
                         Ordering::Relaxed,
                         Ordering::Relaxed,
                     );
                 } else {
-                    sp_lane.owner_tid.store(SP_LANE_DISABLED, Ordering::Relaxed);
+                    sp_lane
+                        .owner_tid
+                        .value
+                        .store(SP_LANE_DISABLED, Ordering::Relaxed);
                     multi_producer.store(true, Ordering::Relaxed);
                     slot_idx = home_idx;
                 }
@@ -1953,7 +1968,7 @@ impl SharedQueue {
         let mut cursor: usize = 0;
         while cursor < count {
             let rem: usize = count - cursor;
-            let wave: usize = rem.min(BATCH_STREAM_CHUNK * 4);
+            let wave: usize = rem.min(PRODUCER_BATCH_DEFAULT_CHUNK * 4);
             let quads: usize = wave >> 2;
             let tail: usize = wave & 3;
             let cap0: usize = quads + usize::from(tail >= 1);
@@ -2042,20 +2057,25 @@ impl SharedQueue {
         let mut i: usize = start;
         loop {
             let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-                let mut cur: usize = i;
+                let start_cur: usize = i;
+                let mut guard: ResumeIndexGuard<'_> = ResumeIndexGuard {
+                    out: &mut i,
+                    cur: start_cur,
+                };
+                let mut cur: usize = start_cur;
                 while cur + 12 < count {
-                    i = cur + 4;
+                    guard.cur = cur + 4;
                     f(cur);
-                    i = cur + 8;
+                    guard.cur = cur + 8;
                     f(cur + 4);
-                    i = cur + 12;
+                    guard.cur = cur + 12;
                     f(cur + 8);
-                    i = cur + 16;
+                    guard.cur = cur + 16;
                     f(cur + 12);
                     cur += 16;
                 }
                 while cur < count {
-                    i = cur + 4;
+                    guard.cur = cur + 4;
                     f(cur);
                     cur += 4;
                 }
@@ -2257,11 +2277,22 @@ impl SharedQueue {
             let mut idx: usize = 0;
             loop {
                 let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-                    while idx < batch_len {
-                        let cur: usize = idx;
-                        idx = cur + 1;
+                    let start_cur: usize = idx;
+                    let mut guard: ResumeIndexGuard<'_> = ResumeIndexGuard {
+                        out: &mut idx,
+                        cur: start_cur,
+                    };
+                    let mut cur: usize = start_cur;
+                    while cur < batch_len {
+                        guard.cur = cur + 1;
                         let child: InlineTask = unsafe { ptr::read(batch_ptr.add(cur)) };
                         child.run();
+                        cur += 1;
+                    }
+                    if batch_len == 1 {
+                        while let Some(tail_child) = own.deque.pop_bottom() {
+                            tail_child.run();
+                        }
                     }
                 }));
                 if res.is_ok() {

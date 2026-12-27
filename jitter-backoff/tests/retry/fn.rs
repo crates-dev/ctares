@@ -546,6 +546,20 @@ fn test_delay_batch_into_all_modes_and_benchmark() {
     let mut slow_grow_s: RetrySchedule = slow_grow_p.start_with_seed(77);
     slow_grow_s.delay_batch_into(36, &mut dur_out);
     assert_eq!(dur_out.len(), 36);
+    let mut slow_short_s: RetrySchedule = slow_grow_p.start_with_seed(78);
+    slow_short_s.delay_batch_into(3, &mut dur_out);
+    assert_eq!(dur_out.len(), 3);
+    let double_long_p: RetryPolicy =
+        RetryPolicy::new(40, 1, u64::MAX - 1).with_jitter(JitterMode::Full);
+    let mut double_long_s: RetrySchedule = double_long_p.start_with_seed(79);
+    double_long_s.delay_batch_into(36, &mut dur_out);
+    assert_eq!(dur_out.len(), 36);
+    let dec_zero_p: RetryPolicy = RetryPolicy::new(8, 0, 500).with_jitter(JitterMode::Decorrelated);
+    dec_zero_p.delay_batch_into(0, 81, 9, &mut out);
+    assert_eq!(out.len(), 9);
+    for &ms in &out {
+        assert!(ms <= 500);
+    }
     let rounds: usize = 50_000;
     let batch_len: usize = 64;
     let mut acc: u64 = 0;

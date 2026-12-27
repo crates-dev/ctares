@@ -554,21 +554,20 @@ pub(crate) unsafe fn copy_non_overlapping_10(src: *const u8, dst: *mut u8) {
     }
 }
 
-/// Copies 19 bytes from 16-byte aligned `src` into `dst` using non-overlapping `u128` + `u16` + `u8` writes.
+/// Copies 19 bytes from 16-byte aligned `src` into `dst` using two overlapping `u128` + `u32` writes.
 ///
 /// # Arguments
 ///
 /// - `*const u8` - 16-byte aligned source pointer (`>= 19` readable bytes).
 /// - `*mut u8` - Destination pointer (`>= 19` writable bytes).
 #[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn copy_non_overlapping_19(src: *const u8, dst: *mut u8) {
     unsafe {
         let w0: u128 = src.cast::<u128>().read();
-        let w1: u16 = src.add(16).cast::<u16>().read();
-        let w2: u8 = src.add(18).read();
+        let w1: u32 = src.add(15).cast::<u32>().read_unaligned();
         dst.cast::<u128>().write_unaligned(w0);
-        dst.add(16).cast::<u16>().write_unaligned(w1);
-        dst.add(18).write(w2);
+        dst.add(15).cast::<u32>().write_unaligned(w1);
     }
 }
 
@@ -579,6 +578,7 @@ pub(crate) unsafe fn copy_non_overlapping_19(src: *const u8, dst: *mut u8) {
 /// - `*const u8` - 16-byte aligned source pointer (`>= 20` readable bytes).
 /// - `*mut u8` - Destination pointer (`>= 20` writable bytes).
 #[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn copy_non_overlapping_20(src: *const u8, dst: *mut u8) {
     unsafe {
         let w0: u128 = src.cast::<u128>().read();
@@ -588,23 +588,71 @@ pub(crate) unsafe fn copy_non_overlapping_20(src: *const u8, dst: *mut u8) {
     }
 }
 
-/// Copies 29 bytes from 16-byte aligned `src` into `dst` using non-overlapping `u128` + `u64` + `u32` + `u8` writes.
+/// Copies 23 bytes from 16-byte aligned `src` into `dst` using two overlapping `u128` + `u64` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 16-byte aligned source pointer (`>= 23` readable bytes).
+/// - `*mut u8` - Destination pointer (`>= 23` writable bytes).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn copy_non_overlapping_23(src: *const u8, dst: *mut u8) {
+    unsafe {
+        let w0: u128 = src.cast::<u128>().read();
+        let w1: u64 = src.add(15).cast::<u64>().read_unaligned();
+        dst.cast::<u128>().write_unaligned(w0);
+        dst.add(15).cast::<u64>().write_unaligned(w1);
+    }
+}
+
+/// Copies 26 bytes from 16-byte aligned `src` into `dst` using two overlapping `u128` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 16-byte aligned source pointer (`>= 26` readable bytes).
+/// - `*mut u8` - Destination pointer (`>= 26` writable bytes).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn copy_non_overlapping_26(src: *const u8, dst: *mut u8) {
+    unsafe {
+        let w0: u128 = src.cast::<u128>().read();
+        let w1: u128 = src.add(10).cast::<u128>().read_unaligned();
+        dst.cast::<u128>().write_unaligned(w0);
+        dst.add(10).cast::<u128>().write_unaligned(w1);
+    }
+}
+
+/// Copies 27 bytes from 16-byte aligned `src` into `dst` using two overlapping `u128` writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 16-byte aligned source pointer (`>= 27` readable bytes).
+/// - `*mut u8` - Destination pointer (`>= 27` writable bytes).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn copy_non_overlapping_27(src: *const u8, dst: *mut u8) {
+    unsafe {
+        let w0: u128 = src.cast::<u128>().read();
+        let w1: u128 = src.add(11).cast::<u128>().read_unaligned();
+        dst.cast::<u128>().write_unaligned(w0);
+        dst.add(11).cast::<u128>().write_unaligned(w1);
+    }
+}
+
+/// Copies 29 bytes from 16-byte aligned `src` into `dst` using two overlapping `u128` writes.
 ///
 /// # Arguments
 ///
 /// - `*const u8` - 16-byte aligned source pointer (`>= 29` readable bytes).
 /// - `*mut u8` - Destination pointer (`>= 29` writable bytes).
 #[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn copy_non_overlapping_29(src: *const u8, dst: *mut u8) {
     unsafe {
         let w0: u128 = src.cast::<u128>().read();
-        let w1: u64 = src.add(16).cast::<u64>().read();
-        let w2: u32 = src.add(24).cast::<u32>().read();
-        let w3: u8 = src.add(28).read();
+        let w1: u128 = src.add(13).cast::<u128>().read_unaligned();
         dst.cast::<u128>().write_unaligned(w0);
-        dst.add(16).cast::<u64>().write_unaligned(w1);
-        dst.add(24).cast::<u32>().write_unaligned(w2);
-        dst.add(28).write(w3);
+        dst.add(13).cast::<u128>().write_unaligned(w1);
     }
 }
 
@@ -665,16 +713,77 @@ pub(crate) unsafe fn alloc_ascii_string_20(src: *const u8) -> String {
     }
 }
 
-/// Allocates a 29-byte ASCII `String` via non-overlapping aligned `u64` x 3 + `u32` + `u8` writes.
+/// Allocates a 23-byte ASCII `String` via two overlapping `u128` + `u64` spare-capacity writes.
 ///
 /// # Arguments
 ///
-/// - `*const u8` - 8-byte aligned source ASCII bytes pointer (`>= 29` bytes).
+/// - `*const u8` - 16-byte aligned source ASCII bytes pointer (`>= 23` bytes).
+///
+/// # Returns
+///
+/// - `String` - Newly allocated 23-byte ASCII string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn alloc_ascii_string_23(src: *const u8) -> String {
+    let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MILLIS_BUF_LEN);
+    unsafe {
+        copy_non_overlapping_23(src, vec.as_mut_ptr());
+        vec.set_len(DATETIME_MILLIS_BUF_LEN);
+        String::from_utf8_unchecked(vec)
+    }
+}
+
+/// Allocates a 26-byte ASCII `String` via two overlapping `u128` spare-capacity writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 16-byte aligned source ASCII bytes pointer (`>= 26` bytes).
+///
+/// # Returns
+///
+/// - `String` - Newly allocated 26-byte ASCII string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn alloc_ascii_string_26(src: *const u8) -> String {
+    let mut vec: Vec<u8> = Vec::with_capacity(DATETIME_MICROS_BUF_LEN);
+    unsafe {
+        copy_non_overlapping_26(src, vec.as_mut_ptr());
+        vec.set_len(DATETIME_MICROS_BUF_LEN);
+        String::from_utf8_unchecked(vec)
+    }
+}
+
+/// Allocates a 27-byte ASCII `String` via two overlapping `u128` spare-capacity writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 16-byte aligned source ASCII bytes pointer (`>= 27` bytes).
+///
+/// # Returns
+///
+/// - `String` - Newly allocated 27-byte ASCII string.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn alloc_ascii_string_27(src: *const u8) -> String {
+    let mut vec: Vec<u8> = Vec::with_capacity(RFC3339_MICROS_BUF_LEN);
+    unsafe {
+        copy_non_overlapping_27(src, vec.as_mut_ptr());
+        vec.set_len(RFC3339_MICROS_BUF_LEN);
+        String::from_utf8_unchecked(vec)
+    }
+}
+
+/// Allocates a 29-byte ASCII `String` via two overlapping `u128` spare-capacity writes.
+///
+/// # Arguments
+///
+/// - `*const u8` - 16-byte aligned source ASCII bytes pointer (`>= 29` bytes).
 ///
 /// # Returns
 ///
 /// - `String` - Newly allocated 29-byte ASCII string.
 #[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn alloc_ascii_string_29(src: *const u8) -> String {
     let mut vec: Vec<u8> = Vec::with_capacity(GMT_BUF_LEN);
     unsafe {

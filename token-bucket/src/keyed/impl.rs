@@ -4092,8 +4092,7 @@ where
         };
         let shard_idx: usize = ((hash >> KEYED_SHARD_SHIFT) as usize) & KEYED_SHARD_MASK;
         let shard: &KeyedShard<K> = unsafe { self.get_shards().get_unchecked(shard_idx) };
-        let multi_thread_lease: bool = (policy.limit() >= LEASE_MIN_CAPACITY)
-            & (self.get_claimed_readers().load(Ordering::Relaxed) > 1);
+        let use_lease: bool = policy.limit() >= LEASE_MIN_CAPACITY;
         if owns_slot && lease_mode == 0 && cost == 1 {
             let active: &AtomicU32 = reader_slot.get_active();
             let prev: u32 = active.load(Ordering::Relaxed);
@@ -4106,7 +4105,7 @@ where
                 };
                 let map_ref: &ShardMap<K> = unsafe { &*lock.get_data().get() };
                 if let Some(entry) = map_ref.get_by_hash_with(hash, key, eq_key) {
-                    if !multi_thread_lease
+                    if !use_lease
                         && let Some(decision) =
                             policy.try_check_one_uncontended(entry.get_state(), now_ns)
                     {
@@ -4154,7 +4153,7 @@ where
                 if cost == 1 {
                     if guard.get_owned_prev() != GUARD_SHARED_OVERFLOW {
                         if lease_mode == 0
-                            && !multi_thread_lease
+                            && !use_lease
                             && let Some(decision) =
                                 policy.try_check_one_uncontended(entry.get_state(), now_ns)
                         {
@@ -5907,7 +5906,7 @@ where
         out.reserve(len);
         let Self { inner, .. } = self;
         let cur_ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
-        let self_inner: *const KeyedLimiterInner<K> = Arc::as_ptr(inner);
+        let self_addr: usize = Arc::as_ptr(inner) as usize;
         let dst: *mut RateLimitDecision = out.as_mut_ptr();
         let mut i: usize = 0;
         while i + 3 < len {
@@ -5923,23 +5922,19 @@ where
             let e1: u64 = now_ns.wrapping_sub(h1.anchor_ns.get());
             let e2: u64 = now_ns.wrapping_sub(h2.anchor_ns.get());
             let e3: u64 = now_ns.wrapping_sub(h3.anchor_ns.get());
-            let ok0: bool = (r0 > 0)
-                & (h0.global_epoch.get() == cur_ge)
-                & ptr::eq(h0.inner_ptr, self_inner)
-                & (e0 < h0.valid_span_ns.get());
-            let ok1: bool = (r1 > 0)
-                & (h1.global_epoch.get() == cur_ge)
-                & ptr::eq(h1.inner_ptr, self_inner)
-                & (e1 < h1.valid_span_ns.get());
-            let ok2: bool = (r2 > 0)
-                & (h2.global_epoch.get() == cur_ge)
-                & ptr::eq(h2.inner_ptr, self_inner)
-                & (e2 < h2.valid_span_ns.get());
-            let ok3: bool = (r3 > 0)
-                & (h3.global_epoch.get() == cur_ge)
-                & ptr::eq(h3.inner_ptr, self_inner)
+            let meta_diff: usize = (((h0.global_epoch.get() ^ cur_ge)
+                | (h1.global_epoch.get() ^ cur_ge)
+                | (h2.global_epoch.get() ^ cur_ge)
+                | (h3.global_epoch.get() ^ cur_ge)) as usize)
+                | ((h0.inner_ptr as usize) ^ self_addr)
+                | ((h1.inner_ptr as usize) ^ self_addr)
+                | ((h2.inner_ptr as usize) ^ self_addr)
+                | ((h3.inner_ptr as usize) ^ self_addr);
+            let spans_ok: bool = (e0 < h0.valid_span_ns.get())
+                & (e1 < h1.valid_span_ns.get())
+                & (e2 < h2.valid_span_ns.get())
                 & (e3 < h3.valid_span_ns.get());
-            if ok0 & ok1 & ok2 & ok3 {
+            if (meta_diff == 0) & (r0.min(r1).min(r2).min(r3) > 0) & spans_ok {
                 let d0: RateLimitDecision = h0.consume_hot_lease_unchecked(e0, r0);
                 let d1: RateLimitDecision = h1.consume_hot_lease_unchecked(e1, r1);
                 let d2: RateLimitDecision = h2.consume_hot_lease_unchecked(e2, r2);
@@ -6001,7 +5996,7 @@ where
         out.reserve(len);
         let Self { inner, .. } = self;
         let cur_ge: u32 = self.get_global_epoch().load(Ordering::Relaxed) as u32;
-        let self_inner: *const KeyedLimiterInner<K> = Arc::as_ptr(inner);
+        let self_addr: usize = Arc::as_ptr(inner) as usize;
         let dst: *mut bool = out.as_mut_ptr();
         let mut i: usize = 0;
         while i + 3 < len {
@@ -6013,23 +6008,19 @@ where
             let r1: u32 = h1.remaining_lease.get();
             let r2: u32 = h2.remaining_lease.get();
             let r3: u32 = h3.remaining_lease.get();
-            let ok0: bool = (r0 > 0)
-                & (h0.global_epoch.get() == cur_ge)
-                & ptr::eq(h0.inner_ptr, self_inner)
-                & (now_ns.wrapping_sub(h0.anchor_ns.get()) < h0.valid_span_ns.get());
-            let ok1: bool = (r1 > 0)
-                & (h1.global_epoch.get() == cur_ge)
-                & ptr::eq(h1.inner_ptr, self_inner)
-                & (now_ns.wrapping_sub(h1.anchor_ns.get()) < h1.valid_span_ns.get());
-            let ok2: bool = (r2 > 0)
-                & (h2.global_epoch.get() == cur_ge)
-                & ptr::eq(h2.inner_ptr, self_inner)
-                & (now_ns.wrapping_sub(h2.anchor_ns.get()) < h2.valid_span_ns.get());
-            let ok3: bool = (r3 > 0)
-                & (h3.global_epoch.get() == cur_ge)
-                & ptr::eq(h3.inner_ptr, self_inner)
+            let meta_diff: usize = (((h0.global_epoch.get() ^ cur_ge)
+                | (h1.global_epoch.get() ^ cur_ge)
+                | (h2.global_epoch.get() ^ cur_ge)
+                | (h3.global_epoch.get() ^ cur_ge)) as usize)
+                | ((h0.inner_ptr as usize) ^ self_addr)
+                | ((h1.inner_ptr as usize) ^ self_addr)
+                | ((h2.inner_ptr as usize) ^ self_addr)
+                | ((h3.inner_ptr as usize) ^ self_addr);
+            let spans_ok: bool = (now_ns.wrapping_sub(h0.anchor_ns.get()) < h0.valid_span_ns.get())
+                & (now_ns.wrapping_sub(h1.anchor_ns.get()) < h1.valid_span_ns.get())
+                & (now_ns.wrapping_sub(h2.anchor_ns.get()) < h2.valid_span_ns.get())
                 & (now_ns.wrapping_sub(h3.anchor_ns.get()) < h3.valid_span_ns.get());
-            if ok0 & ok1 & ok2 & ok3 {
+            if (meta_diff == 0) & (r0.min(r1).min(r2).min(r3) > 0) & spans_ok {
                 h0.remaining_lease.set(r0 - 1);
                 h1.remaining_lease.set(r1 - 1);
                 h2.remaining_lease.set(r2 - 1);

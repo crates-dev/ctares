@@ -52,10 +52,24 @@ impl CircuitBreaker {
                 .min(u128::from(u64::MAX)) as u64
         });
         let fast_no_trip_limit: u64 = consec_lim.min(fail_lim).min(rate_lim);
+        let fast_no_trip_lane_limit: u64 = fast_no_trip_limit / (OWNER_ILP_LANES as u64);
+        #[cfg(target_arch = "aarch64")]
+        let first_bucket_ticks: u64 = {
+            let scale: u64 = clock.get_scale_q32();
+            if scale != 0 {
+                ((u128::from(window.get_bucket_ns()) << CLOCK_Q32_SHIFT) / u128::from(scale))
+                    .min(u128::from(u64::MAX)) as u64
+            } else {
+                0
+            }
+        };
         Ok(Self {
             config,
             fast_no_trip_limit,
+            fast_no_trip_lane_limit,
             clock,
+            #[cfg(target_arch = "aarch64")]
+            first_bucket_ticks,
             state_word: CachePadded::new(AtomicU64::new(Self::pack_state(STATE_CLOSED, 0, 0, 0))),
             opened_at_slots: CachePadded::new(opened_at_slots),
             window,
@@ -84,6 +98,27 @@ impl CircuitBreaker {
     #[inline(always)]
     pub(crate) fn get_fast_no_trip_limit(&self) -> u64 {
         self.fast_no_trip_limit
+    }
+
+    /// Returns the precomputed per-lane owner failure bound guaranteeing total failures stay below `fast_no_trip_limit`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Per-lane failure upper bound (`fast_no_trip_limit / OWNER_ILP_LANES`).
+    #[inline(always)]
+    pub(crate) fn get_fast_no_trip_lane_limit(&self) -> u64 {
+        self.fast_no_trip_lane_limit
+    }
+
+    /// Returns the maximum ARM64 hardware tick delta guaranteed to fall in bucket epoch `0`.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Tick threshold for epoch `0` (`0` when `Instant` fallback is active).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub(crate) fn get_first_bucket_ticks(&self) -> u64 {
+        self.first_bucket_ticks
     }
 
     /// Returns a reference to the embedded monotonic clock.
@@ -791,6 +826,20 @@ impl CircuitBreaker {
     /// - `&Self` - The circuit breaker.
     #[inline(always)]
     pub fn record_success(&self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+            if (current >> STATE_SHIFT) == STATE_CLOSED {
+                let delta_ticks: u64 =
+                    CircuitClock::read_cntvct().wrapping_sub(self.get_clock().get_origin_ticks());
+                if delta_ticks < self.get_first_bucket_ticks() {
+                    let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                    self.get_window()
+                        .record_success_epoch0_and_clear_consec(generation);
+                    return;
+                }
+            }
+        }
         self.record_success_at_ns(self.get_clock().now_ns());
     }
 
@@ -1231,8 +1280,14 @@ impl CircuitBreaker {
         if tag == STATE_CLOSED {
             let window: &SlidingWindow = self.get_window();
             let epoch: u64 = window.epoch_of(now_ns);
-            let (new_consec, fast_failures): (u16, Option<u64>) =
-                window.record_failure_at_epoch(generation, epoch);
+            let Some((new_consec, fast_failures)) = window.record_failure_at_epoch(
+                generation,
+                epoch,
+                now_ns,
+                self.get_fast_no_trip_lane_limit(),
+            ) else {
+                return;
+            };
             if let Some(f) = fast_failures
                 && f.max(u64::from(new_consec)) < self.get_fast_no_trip_limit()
             {
