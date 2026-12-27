@@ -65,6 +65,30 @@ impl SignedTokenCodec {
         if len == 0 {
             return None;
         }
+        if len == 10 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let w: u64 = u64::from_le(unsafe { read_unaligned(ptr.cast::<u64>()) });
+            let d8: u8 = unsafe { *ptr.add(8) }.wrapping_sub(ASCII_ZERO_BYTE);
+            let d9: u8 = unsafe { *ptr.add(9) }.wrapping_sub(ASCII_ZERO_BYTE);
+            let bad8: u64 = (w.wrapping_sub(0x3030_3030_3030_3030)
+                | w.wrapping_add(0x4646_4646_4646_4646))
+                & 0x8080_8080_8080_8080;
+            let tail_bad: u64 = u64::from(d8 > 9) + u64::from(d9 > 9);
+            if (bad8 + tail_bad) != 0 {
+                return None;
+            }
+            let mut v: u64 = w.wrapping_sub(0x3030_3030_3030_3030);
+            v = (v & 0x00FF_00FF_00FF_00FF)
+                .wrapping_mul(10)
+                .wrapping_add((v >> 8) & 0x00FF_00FF_00FF_00FF);
+            v = (v & 0x0000_FFFF_0000_FFFF)
+                .wrapping_mul(100)
+                .wrapping_add((v >> 16) & 0x0000_FFFF_0000_FFFF);
+            v = (v & 0x0000_0000_FFFF_FFFF)
+                .wrapping_mul(10_000)
+                .wrapping_add(v >> 32);
+            return Some(v * 100 + u64::from(d8) * 10 + u64::from(d9));
+        }
         if len <= 19 {
             let mut val: u64 = 0;
             for &b in bytes {

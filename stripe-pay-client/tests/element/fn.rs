@@ -212,3 +212,36 @@ fn test_stripe_pay_client_options_benchmark() {
         "[bench stripe-pay-client] json_owned={json_owned_ns:.2}ns/op json_into={json_into_ns:.2}ns/op opts_into={opts_into_ns:.2}ns/op"
     );
 }
+
+#[test]
+fn test_build_options_presized_and_empty_r87() {
+    let empty_cfg: ElementConfig = ElementConfig::new(String::new());
+    assert_eq!(
+        empty_cfg.build_options(),
+        Err(ElementError::MissingClientSecret)
+    );
+    assert_eq!(
+        empty_cfg.build_options_json(),
+        Err(ElementError::MissingClientSecret)
+    );
+    let blank_cfg: ElementConfig = ElementConfig::new(String::from("   "));
+    assert_eq!(
+        blank_cfg.build_options(),
+        Err(ElementError::MissingClientSecret)
+    );
+    assert_eq!(
+        blank_cfg.build_options_json(),
+        Err(ElementError::MissingClientSecret)
+    );
+    let ok_cfg: ElementConfig =
+        ElementConfig::new(String::from("pi_123_secret_456")).with_locale(String::from("en-US"));
+    let mut fresh: String = String::new();
+    ok_cfg.build_options_into(&mut fresh).unwrap();
+    assert_eq!(fresh, ok_cfg.build_options().unwrap());
+    let mut reused: String = String::with_capacity(256);
+    ok_cfg.build_options_into(&mut reused).unwrap();
+    assert_eq!(reused, fresh);
+    let mut fresh_json: String = String::new();
+    ok_cfg.build_options_json_into(&mut fresh_json).unwrap();
+    assert_eq!(fresh_json, ok_cfg.build_options_json().unwrap());
+}

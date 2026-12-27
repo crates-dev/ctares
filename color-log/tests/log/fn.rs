@@ -1007,3 +1007,77 @@ fn test_common_log_wide_lines_92_to_192b_pairs_and_fixed_r81() {
         assert_eq!(out.lines().count(), 4);
     }
 }
+
+#[test]
+fn test_short_fixed_width_and_single_line_fused_neon_r87() {
+    for len in [16usize, 24, 28, 31, 32, 40, 44, 47, 48, 56, 60, 63, 68, 96] {
+        let line: String = "x".repeat(len);
+        let mut fresh: String = String::new();
+        FileLogger::common_log_into(line.as_str(), &mut fresh);
+        assert_eq!(fresh.len(), len + 21);
+        assert!(fresh.ends_with('\n'));
+        let mut reused: String = String::with_capacity(256);
+        FileLogger::common_log_into(line.as_str(), &mut reused);
+        assert_eq!(reused.len(), len + 21);
+        let mut cr_line: String = "y".repeat(len - 1);
+        cr_line.push('\r');
+        FileLogger::common_log_into(cr_line.as_str(), &mut reused);
+        assert_eq!(reused.len(), (len - 1) + 21);
+        let mut nl_line: String = "z".repeat(len - 1);
+        nl_line.push('\n');
+        FileLogger::common_log_into(nl_line.as_str(), &mut reused);
+        assert_eq!(reused.len(), (len - 1) + 21);
+    }
+    let mut mixed_out: String = String::new();
+    let mixed: Vec<String> = vec![
+        String::new(),
+        String::from("ab"),
+        String::from("abcd"),
+        String::from("abcdefghij"),
+        String::from("abc\r"),
+        "a".repeat(20),
+        "b".repeat(36),
+        "c".repeat(52),
+        "d".repeat(68),
+        "e".repeat(84),
+        "f".repeat(104),
+    ];
+    let mixed_refs: Vec<&str> = mixed.iter().map(|s: &String| s.as_str()).collect();
+    FileLogger::common_log_lines_into(&mixed_refs, &mut mixed_out);
+    assert_eq!(mixed_out.lines().count(), mixed_refs.len());
+    for width in [8usize, 10, 12, 15] {
+        let base: String = "k".repeat(width);
+        let short_line: String = "s".repeat(width - 1);
+        let mut cr_line: String = "r".repeat(width - 1);
+        cr_line.push('\r');
+        let five: Vec<&str> = vec![
+            base.as_str(),
+            base.as_str(),
+            base.as_str(),
+            base.as_str(),
+            base.as_str(),
+        ];
+        let mut fresh: String = String::new();
+        FileLogger::common_log_lines_fixed_width_into(&five, &mut fresh);
+        assert_eq!(fresh.len(), 5 * (width + 21));
+        let mut reused: String = String::with_capacity(512);
+        FileLogger::common_log_lines_fixed_width_into(&five, &mut reused);
+        assert_eq!(reused.len(), 5 * (width + 21));
+        for bad_idx in 0..4usize {
+            let mut bad_len: Vec<&str> = vec![base.as_str(); 4];
+            bad_len[bad_idx] = short_line.as_str();
+            FileLogger::common_log_lines_fixed_width_into(&bad_len, &mut reused);
+            assert_eq!(reused.lines().count(), 4);
+            let mut bad_cr: Vec<&str> = vec![base.as_str(); 4];
+            bad_cr[bad_idx] = cr_line.as_str();
+            FileLogger::common_log_lines_fixed_width_into(&bad_cr, &mut reused);
+            assert_eq!(reused.lines().count(), 4);
+        }
+        let tail_bad_len: Vec<&str> = vec![base.as_str(), short_line.as_str()];
+        FileLogger::common_log_lines_fixed_width_into(&tail_bad_len, &mut reused);
+        assert_eq!(reused.lines().count(), 2);
+        let tail_bad_cr: Vec<&str> = vec![base.as_str(), cr_line.as_str()];
+        FileLogger::common_log_lines_fixed_width_into(&tail_bad_cr, &mut reused);
+        assert_eq!(reused.lines().count(), 2);
+    }
+}

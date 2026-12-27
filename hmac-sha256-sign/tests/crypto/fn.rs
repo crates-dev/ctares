@@ -1126,3 +1126,39 @@ fn test_b64url_12_to_31_neon_and_decode32_r84() {
         assert_eq!(codec.verify(&bad_str, 1_800_000_000), None);
     }
 }
+
+#[test]
+fn test_hex_decode_neon_arith_and_swar_exp_r87() {
+    let hex64: &str = "0123456789abcdefABCDEF0123456789deadbeefcafe1234567890abcdef0123";
+    let mut out: Vec<u8> = Vec::new();
+    assert!(Sha256::hex_decode_into(hex64, &mut out));
+    assert_eq!(out.len(), 32);
+    let mut bad64: Vec<u8> = hex64.as_bytes().to_vec();
+    bad64[63] = b'g';
+    let bad64_str: String = String::from_utf8(bad64).unwrap();
+    assert!(!Sha256::hex_decode_into(&bad64_str, &mut out));
+    let hex96: String = format!("{hex64}0123456789ABCDEFabcdef0123456789");
+    assert!(Sha256::hex_decode_into(&hex96, &mut out));
+    assert_eq!(out.len(), 48);
+    let mut bad96_hi: Vec<u8> = hex96.as_bytes().to_vec();
+    bad96_hi[10] = b'Z';
+    let bad96_hi_str: String = String::from_utf8(bad96_hi).unwrap();
+    assert!(!Sha256::hex_decode_into(&bad96_hi_str, &mut out));
+    let mut bad96_tail: Vec<u8> = hex96.as_bytes().to_vec();
+    bad96_tail[80] = b':';
+    let bad96_tail_str: String = String::from_utf8(bad96_tail).unwrap();
+    assert!(!Sha256::hex_decode_into(&bad96_tail_str, &mut out));
+    let key: HmacSha256Key = HmacSha256Key::new(b"wave26-swar-exp-key");
+    let keys: [HmacSha256Key; 1] = [key];
+    for bad_exp in ["190000000a", "19000000a0", "190a000000"] {
+        let payload_b64: String = Base64Url::encode(b"payload");
+        let signed: String = format!("{payload_b64}.{bad_exp}");
+        let mut sig_b64: String = String::new();
+        keys[0].sign_base64url_into(signed.as_bytes(), &mut sig_b64);
+        let tok: String = format!("{signed}.{sig_b64}");
+        assert_eq!(
+            SignedTokenCodec::verify_any(&keys, &tok, 1_700_000_000),
+            None
+        );
+    }
+}

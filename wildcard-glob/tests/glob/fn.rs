@@ -2587,3 +2587,59 @@ fn test_fixed_ascii_ops_and_anchored_tokens_batch_r84() {
         .collect();
     assert_eq!(out, exp_utf8);
 }
+
+#[test]
+fn test_ci_direct_batch_and_is_match_bytes_anchors_r87() {
+    let pat_single_ci: GlobPattern =
+        GlobPattern::compile_case_insensitive("workspace/**/*.tsx").unwrap();
+    let pat_multi_ci: GlobPattern =
+        GlobPattern::compile_case_insensitive("workspace/**/*_view.{tsx,jsx}").unwrap();
+    let pat_complex_ci: GlobPattern =
+        GlobPattern::compile_case_insensitive("workspace/*a*b*.tsx").unwrap();
+    let long_hit: String = format!("Workspace/{}/a_mid_b_View.TSX", "d/".repeat(140));
+    let long_miss: String = format!("Workspace/{}/no_match.RS", "d/".repeat(140));
+    let cands: Vec<&str> = vec![
+        "Workspace/Src/Panel_View.TSX",
+        "Workspace/Src/Panel_View.JSX",
+        "Workspace/Src/a_mid_b.TSX",
+        "Workspace/Src/Other.RS",
+        "Other/Src/Panel_View.TSX",
+        long_hit.as_str(),
+        long_miss.as_str(),
+    ];
+    let mut out: Vec<bool> = Vec::new();
+    for pat in [&pat_single_ci, &pat_multi_ci, &pat_complex_ci] {
+        pat.match_batch_into(&cands, &mut out);
+        let exp: Vec<bool> = cands.iter().map(|s: &&str| pat.is_match(s)).collect();
+        assert_eq!(out, exp);
+    }
+    let pat_empty: GlobPattern = GlobPattern::compile("").unwrap();
+    assert!(pat_empty.is_match_bytes(b""));
+    assert!(!pat_empty.is_match_bytes(b"a"));
+    let pat_cs_hi: GlobPattern = GlobPattern::compile("src/*.rs").unwrap();
+    assert!(!pat_cs_hi.is_match_bytes(b"s"));
+    assert!(!pat_cs_hi.is_match_bytes(b"0rc/a.rs"));
+    assert!(!pat_cs_hi.is_match_bytes(b"xrc/a.rs"));
+    assert!(!pat_cs_hi.is_match_bytes(b"\xC3\xA9rc/a.rs"));
+    assert!(!pat_cs_hi.is_match_bytes(b"src/a.r0"));
+    assert!(!pat_cs_hi.is_match_bytes(b"src/a.rx"));
+    assert!(!pat_cs_hi.is_match_bytes(b"src/a.r\xC3\xA9"));
+    assert!(!pat_cs_hi.is_match_bytes(b"src/\xFF.rs"));
+    assert!(pat_cs_hi.is_match_bytes(b"src/lib.rs"));
+    let pat_cs_lo: GlobPattern = GlobPattern::compile("0*/9").unwrap();
+    assert!(pat_cs_lo.is_match_bytes(b"0abc/9"));
+    assert!(!pat_cs_lo.is_match_bytes(b"1abc/9"));
+    assert!(!pat_cs_lo.is_match_bytes(b"0abc/8"));
+    let pat_ci_lo: GlobPattern = GlobPattern::compile_case_insensitive("0*9").unwrap();
+    assert!(pat_ci_lo.is_match_bytes(b"0abc9"));
+    assert!(!pat_ci_lo.is_match_bytes(b"Aabc9"));
+    assert!(!pat_ci_lo.is_match_bytes(b"0abcZ"));
+    let pat_ci_hi: GlobPattern = GlobPattern::compile_case_insensitive("a*z").unwrap();
+    assert!(pat_ci_hi.is_match_bytes(b"AbcZ"));
+    assert!(!pat_ci_hi.is_match_bytes(b"BbcZ"));
+    assert!(!pat_ci_hi.is_match_bytes(b"AbcY"));
+    assert!(!pat_ci_hi.is_match_bytes(b"Abc\xFFZ"));
+    let pat_non_ascii: GlobPattern = GlobPattern::compile("*\u{00E9}*").unwrap();
+    assert!(pat_non_ascii.is_match_bytes("\u{00E9}x\u{00E9}".as_bytes()));
+    assert!(!pat_non_ascii.is_match_bytes(b"\xFF\xFF"));
+}

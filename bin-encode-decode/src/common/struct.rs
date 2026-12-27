@@ -94,12 +94,18 @@ pub(crate) struct UnicodeCharsetCache {
     pub(crate) decode_table: [(u32, u32); UNICODE_HASH_SLOTS],
 }
 
-/// Cached non-64 ASCII charset validation (`len <= 255`), decode LUT, and NEON shifted lookup tables.
+/// Cached non-64 ASCII charset validation (`len <= 255`), encode LUT, decode LUT, and NEON shifted lookup tables.
 pub(crate) struct Non64AsciiCache {
     /// Cached raw ASCII charset bytes for slice equality checks.
     pub(crate) raw: Vec<u8>,
     /// First charset byte (`charset[0]`) corresponding to symbol index `0`.
     pub(crate) c0: u8,
+    /// Whether `charset[0..4]` consists of four consecutive ASCII byte values (`c0, c0+1, c0+2, c0+3`).
+    pub(crate) c2_contiguous: bool,
+    /// Whether all 64 encoding symbols form a single contiguous ASCII range (`charset[i] == c0 + i`).
+    pub(crate) all_contiguous: bool,
+    /// Precomputed 256-entry 4-byte `u32` encode table (`[c0, c0, b2, b3]` per input byte).
+    pub(crate) encode_lut: [u32; DECODE_LUT_LEN],
     /// Precomputed 256-entry ASCII decode lookup table.
     pub(crate) decode_lut: [u8; DECODE_LUT_LEN],
     /// Precomputed 64-byte NEON table for ASCII `0..64` (`idx + 1` when `< 64`, `0` otherwise).

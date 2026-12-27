@@ -2009,6 +2009,9 @@ pub(crate) fn bytes_eq_ci_lower(raw: &[u8], lower_lit: &[u8]) -> bool {
             );
         }
     }
+    if len == 0 {
+        return true;
+    }
     let b: u8 = unsafe { *rp };
     let low: u8 = if b.wrapping_sub(b'A') <= 25 {
         b | 0x20

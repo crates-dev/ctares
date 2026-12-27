@@ -1075,15 +1075,26 @@ impl Encode {
             }
         } else if charset.is_ascii() {
             if table.len() <= 255 {
-                let valid: bool = NON64_ASCII_CACHE.with(|cell: &UnsafeCell<Non64AsciiCache>| {
-                    let cache: &mut Non64AsciiCache = unsafe { &mut *cell.get() };
-                    cache.raw.as_slice() == table
-                        || Charset::populate_non64_ascii_cache(cache, table)
-                });
-                if !valid {
-                    return Err(EncodeError::CharsetError);
-                }
-            } else if !Charset::validate_ascii_charset(table) {
+                let res: Result<(), EncodeError> = NON64_ASCII_CACHE.with(
+                    |cell: &UnsafeCell<Non64AsciiCache>| -> Result<(), EncodeError> {
+                        let cache: &mut Non64AsciiCache = unsafe { &mut *cell.get() };
+                        if cache.raw.as_slice() != table
+                            && !Charset::populate_non64_ascii_cache(cache, table)
+                        {
+                            return Err(EncodeError::CharsetError);
+                        }
+                        let out_len: usize = input.len() * 4;
+                        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+                        if out.capacity() < out_len {
+                            out.reserve_exact(out_len);
+                        }
+                        Self::encode_non64_ascii_cached(cache, input, out);
+                        Ok(())
+                    },
+                );
+                return res;
+            }
+            if !Charset::validate_ascii_charset(table) {
                 return Err(EncodeError::CharsetError);
             }
             let out_len: usize = input.len() * 4;
@@ -1396,6 +1407,153 @@ impl Encode {
         )
     }
 
+    /// Encodes `input` into `out` using a populated [`Non64AsciiCache`] with 4x NEON/SSE2 fast paths and `encode_lut`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Non64AsciiCache` - Populated non-64 ASCII charset cache (`raw.len() >= 64`).
+    /// - `&[u8]` - Raw input bytes to encode.
+    /// - `&mut Vec<u8>` - Destination byte vector with capacity `>= input.len() * 4`.
+    #[inline(always)]
+    fn encode_non64_ascii_cached(cache: &Non64AsciiCache, input: &[u8], out: &mut Vec<u8>) {
+        let len: usize = input.len();
+        let out_len: usize = len * 4;
+        let in_ptr: *const u8 = input.as_ptr();
+        let out_ptr: *mut u8 = out.as_mut_ptr();
+        let table_ptr: *const u8 = cache.raw.as_ptr();
+        let c0: u8 = cache.c0;
+        #[cfg(target_arch = "aarch64")]
+        if len >= 16 {
+            if cache.all_contiguous {
+                unsafe {
+                    Self::encode_neon_contiguous(c0, in_ptr, len, out_ptr);
+                    out.set_len(out_len);
+                }
+                return;
+            }
+            unsafe {
+                let tbl: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(table_ptr),
+                    vld1q_u8(table_ptr.add(16)),
+                    vld1q_u8(table_ptr.add(32)),
+                    vld1q_u8(table_ptr.add(48)),
+                );
+                let vc0: uint8x16_t = vdupq_n_u8(c0);
+                let vmask: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+                let mut idx: usize = 0;
+                if cache.c2_contiguous {
+                    while idx + 64 <= len {
+                        let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                        let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                        let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
+                        let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
+                        let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, vmask));
+                        let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, vmask));
+                        let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, vmask));
+                        let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, vmask));
+                        let b2_0: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw0), vc0);
+                        let b2_1: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw1), vc0);
+                        let b2_2: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw2), vc0);
+                        let b2_3: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw3), vc0);
+                        let dst0: *mut u8 = out_ptr.add(idx * 4);
+                        vst4q_u8(dst0, uint8x16x4_t(vc0, vc0, b2_0, b3_0));
+                        vst4q_u8(dst0.add(64), uint8x16x4_t(vc0, vc0, b2_1, b3_1));
+                        vst4q_u8(dst0.add(128), uint8x16x4_t(vc0, vc0, b2_2, b3_2));
+                        vst4q_u8(dst0.add(192), uint8x16x4_t(vc0, vc0, b2_3, b3_3));
+                        idx += 64;
+                    }
+                    while idx + 16 <= len {
+                        let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                        let b2: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw), vc0);
+                        let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, vmask));
+                        vst4q_u8(out_ptr.add(idx * 4), uint8x16x4_t(vc0, vc0, b2, b3));
+                        idx += 16;
+                    }
+                    if idx < len {
+                        let tail: usize = len - 16;
+                        let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
+                        let b2: uint8x16_t = vaddq_u8(vshrq_n_u8::<6>(raw), vc0);
+                        let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, vmask));
+                        vst4q_u8(out_ptr.add(tail * 4), uint8x16x4_t(vc0, vc0, b2, b3));
+                    }
+                } else {
+                    while idx + 64 <= len {
+                        let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                        let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                        let raw2: uint8x16_t = vld1q_u8(in_ptr.add(idx + 32));
+                        let raw3: uint8x16_t = vld1q_u8(in_ptr.add(idx + 48));
+                        let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, vmask));
+                        let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, vmask));
+                        let b3_2: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw2, vmask));
+                        let b3_3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw3, vmask));
+                        let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw0));
+                        let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw1));
+                        let b2_2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw2));
+                        let b2_3: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw3));
+                        let dst0: *mut u8 = out_ptr.add(idx * 4);
+                        vst4q_u8(dst0, uint8x16x4_t(vc0, vc0, b2_0, b3_0));
+                        vst4q_u8(dst0.add(64), uint8x16x4_t(vc0, vc0, b2_1, b3_1));
+                        vst4q_u8(dst0.add(128), uint8x16x4_t(vc0, vc0, b2_2, b3_2));
+                        vst4q_u8(dst0.add(192), uint8x16x4_t(vc0, vc0, b2_3, b3_3));
+                        idx += 64;
+                    }
+                    while idx + 16 <= len {
+                        let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                        let b2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw));
+                        let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, vmask));
+                        vst4q_u8(out_ptr.add(idx * 4), uint8x16x4_t(vc0, vc0, b2, b3));
+                        idx += 16;
+                    }
+                    if idx < len {
+                        let tail: usize = len - 16;
+                        let raw: uint8x16_t = vld1q_u8(in_ptr.add(tail));
+                        let b2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw));
+                        let b3: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw, vmask));
+                        vst4q_u8(out_ptr.add(tail * 4), uint8x16x4_t(vc0, vc0, b2, b3));
+                    }
+                }
+                out.set_len(out_len);
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 && cache.all_contiguous {
+            unsafe {
+                Self::encode_sse2_contiguous(c0, in_ptr, len, out_ptr);
+                out.set_len(out_len);
+            }
+            return;
+        }
+        let _: *const u8 = table_ptr;
+        let _: u8 = c0;
+        let enc_lut_ptr: *const u32 = cache.encode_lut.as_ptr();
+        let out_u32: *mut u32 = out_ptr.cast::<u32>();
+        let mut idx: usize = 0;
+        while idx + 4 <= len {
+            unsafe {
+                let x0: usize = *in_ptr.add(idx) as usize;
+                let x1: usize = *in_ptr.add(idx + 1) as usize;
+                let x2: usize = *in_ptr.add(idx + 2) as usize;
+                let x3: usize = *in_ptr.add(idx + 3) as usize;
+                out_u32.add(idx).write_unaligned(*enc_lut_ptr.add(x0));
+                out_u32.add(idx + 1).write_unaligned(*enc_lut_ptr.add(x1));
+                out_u32.add(idx + 2).write_unaligned(*enc_lut_ptr.add(x2));
+                out_u32.add(idx + 3).write_unaligned(*enc_lut_ptr.add(x3));
+            }
+            idx += 4;
+        }
+        while idx < len {
+            unsafe {
+                let x: usize = *in_ptr.add(idx) as usize;
+                out_u32.add(idx).write_unaligned(*enc_lut_ptr.add(x));
+            }
+            idx += 1;
+        }
+        unsafe {
+            out.set_len(out_len);
+        }
+    }
+
     /// Encodes input string using specified character set.
     ///
     /// Processes 3-byte chunks to produce 4-character encoded segments.
@@ -1429,6 +1587,20 @@ impl Encode {
             if let Some(res) = cached_res {
                 return res;
             }
+        } else if charset.is_ascii() && table.len() <= 255 {
+            return NON64_ASCII_CACHE.with(
+                |cell: &UnsafeCell<Non64AsciiCache>| -> Result<String, EncodeError> {
+                    let cache: &mut Non64AsciiCache = unsafe { &mut *cell.get() };
+                    if cache.raw.as_slice() != table
+                        && !Charset::populate_non64_ascii_cache(cache, table)
+                    {
+                        return Err(EncodeError::CharsetError);
+                    }
+                    let mut out: Vec<u8> = Vec::with_capacity(input.len() * 4);
+                    Self::encode_non64_ascii_cached(cache, input, &mut out);
+                    Ok(unsafe { String::from_utf8_unchecked(out) })
+                },
+            );
         }
         let mut out: String = String::new();
         Self::execute_into(charset, encode_str, &mut out)?;

@@ -1491,3 +1491,36 @@ fn test_json_simd_escape_carry_and_compound_open_str_r67() {
         (None, None)
     );
 }
+
+#[test]
+fn test_encode_create_pi_direct_and_into_capacity_r87() {
+    let money: Money = Money::from_minor(4999, Currency::Usd);
+    let no_cust: String = FormParams::encode_create_payment_intent(money, None);
+    assert_eq!(no_cust, "amount=4999&currency=USD");
+    let mut fresh: String = String::new();
+    FormParams::encode_create_payment_intent_into(money, None, &mut fresh);
+    assert_eq!(fresh, no_cust);
+    let mut reused: String = String::with_capacity(128);
+    FormParams::encode_create_payment_intent_into(money, Some("cus_123"), &mut reused);
+    assert_eq!(reused, "amount=4999&currency=USD&customer=cus_123");
+    let mut refund_fresh: String = String::new();
+    FormParams::encode_create_refund_into(
+        "ch_123",
+        Some(money),
+        RefundReason::RequestedByCustomer,
+        &mut refund_fresh,
+    );
+    let mut refund_reused: String = String::with_capacity(128);
+    FormParams::encode_create_refund_into(
+        "ch_123",
+        Some(money),
+        RefundReason::RequestedByCustomer,
+        &mut refund_reused,
+    );
+    assert_eq!(refund_fresh, refund_reused);
+    let mut confirm_fresh: String = String::new();
+    FormParams::encode_confirm_payment_intent_into("pi_1", "pm_1", None, &mut confirm_fresh);
+    let mut confirm_reused: String = String::with_capacity(128);
+    FormParams::encode_confirm_payment_intent_into("pi_1", "pm_1", None, &mut confirm_reused);
+    assert_eq!(confirm_fresh, confirm_reused);
+}

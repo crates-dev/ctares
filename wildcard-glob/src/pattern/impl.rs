@@ -1173,6 +1173,9 @@ impl GlobPattern {
             } else {
                 None
             };
+            let all_ci_direct: bool = branches
+                .iter()
+                .all(|b: &CompiledBranch| try_match_branch_ci(b, "").is_some());
             let mut i: usize = 0;
             while i < len {
                 let s: &str = unsafe { candidates.get_unchecked(i) }.as_ref();
@@ -1210,7 +1213,18 @@ impl GlobPattern {
                         }
                     }
                     if anchor_ok {
-                        if blen <= 256 {
+                        if let Some(branch) = single_branch
+                            && let Some(matched) = try_match_branch_ci(branch, s)
+                        {
+                            hit = matched;
+                        } else if all_ci_direct {
+                            for branch in branches {
+                                if let Some(true) = try_match_branch_ci(branch, s) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                        } else if blen <= 256 {
                             unsafe {
                                 ascii_lowercase_simd_into(bytes, stack_ptr);
                                 let lowered: &str = from_utf8_unchecked(from_raw_parts(
@@ -1222,10 +1236,6 @@ impl GlobPattern {
                                     None => self.is_match_branches(lowered),
                                 };
                             }
-                        } else if let Some(branch) = single_branch
-                            && let Some(matched) = try_match_branch_ci(branch, s)
-                        {
-                            hit = matched;
                         } else {
                             let lowered: String = s.to_ascii_lowercase();
                             hit = match single_branch {
@@ -1321,6 +1331,53 @@ impl GlobPattern {
     /// - `bool` - `true` if valid UTF-8 and matched by any compiled branch.
     #[inline]
     pub fn is_match_bytes(&self, candidate: &[u8]) -> bool {
+        let &Self {
+            min_len,
+            case_insensitive,
+            first_ascii_lo,
+            first_ascii_hi,
+            last_ascii_lo,
+            last_ascii_hi,
+            ..
+        } = self;
+        let blen: usize = candidate.len();
+        if blen < min_len {
+            return false;
+        }
+        if blen > 0 {
+            let f_raw: u8 = unsafe { *candidate.get_unchecked(0) };
+            let f_chk: u8 = if case_insensitive && f_raw.wrapping_sub(b'A') <= 25 {
+                f_raw | 0x20
+            } else {
+                f_raw
+            };
+            if f_chk < 128 {
+                let fw: u64 = if f_chk < 64 {
+                    first_ascii_lo
+                } else {
+                    first_ascii_hi
+                };
+                if ((fw >> (f_chk & 63)) & 1) == 0 {
+                    return false;
+                }
+            }
+            let l_raw: u8 = unsafe { *candidate.get_unchecked(blen - 1) };
+            let l_chk: u8 = if case_insensitive && l_raw.wrapping_sub(b'A') <= 25 {
+                l_raw | 0x20
+            } else {
+                l_raw
+            };
+            if l_chk < 128 {
+                let lw: u64 = if l_chk < 64 {
+                    last_ascii_lo
+                } else {
+                    last_ascii_hi
+                };
+                if ((lw >> (l_chk & 63)) & 1) == 0 {
+                    return false;
+                }
+            }
+        }
         from_utf8(candidate).is_ok_and(|text: &str| self.is_match(text))
     }
 
