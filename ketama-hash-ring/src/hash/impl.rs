@@ -173,6 +173,97 @@ impl KetamaHasher {
         }
     }
 
+    /// Appends `vcount` consecutive seeded digests (`seeds = 1..=vcount`) for one node ID directly into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Node identifier bytes.
+    /// - `usize` - Number of virtual-node points (`seeds 1..=vcount`).
+    /// - `&mut Vec<u64>` - Destination hash buffer with at least `vcount` spare capacity.
+    pub(crate) fn append_vnode_hashes_only(bytes: &[u8], vcount: usize, out: &mut Vec<u64>) {
+        let len: usize = bytes.len();
+        if len <= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let (a, b): (u64, u64) = if len >= 8 {
+                unsafe { (read_u64_le(ptr), read_u64_le(ptr.add(len - 8))) }
+            } else if len >= 4 {
+                unsafe { (read_u32_le(ptr), read_u32_le(ptr.add(len - 4))) }
+            } else if len > 0 {
+                let v: u64 = ((bytes[0] as u64) << 16)
+                    | ((bytes[len >> 1] as u64) << 8)
+                    | (bytes[len - 1] as u64);
+                (v, 0)
+            } else {
+                (0, 0)
+            };
+            let a_x: u64 = a ^ WYHASH_S1;
+            let b_base: u64 = b ^ WYHASH_S0 ^ WYHASH_S2;
+            let len_x: u64 = WYHASH_S0 ^ (len as u64);
+            unsafe {
+                let mut dst: *mut u64 = out.as_mut_ptr().add(out.len());
+                let mut v: usize = 0;
+                while v + 4 <= vcount {
+                    let s0: u64 = (v as u64).wrapping_add(1);
+                    let s1: u64 = (v as u64).wrapping_add(2);
+                    let s2: u64 = (v as u64).wrapping_add(3);
+                    let s3: u64 = (v as u64).wrapping_add(4);
+                    dst.write(wymix(len_x, wymix(a_x, b_base ^ s0)));
+                    dst.add(1).write(wymix(len_x, wymix(a_x, b_base ^ s1)));
+                    dst.add(2).write(wymix(len_x, wymix(a_x, b_base ^ s2)));
+                    dst.add(3).write(wymix(len_x, wymix(a_x, b_base ^ s3)));
+                    dst = dst.add(4);
+                    v += 4;
+                }
+                while v < vcount {
+                    let s: u64 = (v as u64).wrapping_add(1);
+                    dst.write(wymix(len_x, wymix(a_x, b_base ^ s)));
+                    dst = dst.add(1);
+                    v += 1;
+                }
+                out.set_len(out.len() + vcount);
+            }
+            return;
+        }
+        if len <= 32 {
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_feature = "aes", target_os = "macos"))]
+            {
+                unsafe {
+                    append_aes_17_32_seeded_only_aarch64(bytes, vcount, out);
+                }
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[cfg(target_feature = "aes")]
+            {
+                unsafe {
+                    append_aes_17_32_seeded_only_x86(bytes, vcount, out);
+                }
+                return;
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "aes")))]
+            {
+                #[cfg(target_arch = "x86_64")]
+                #[cfg(not(debug_assertions))]
+                if has_x86_aes() {
+                    unsafe {
+                        append_aes_17_32_seeded_only_x86(bytes, vcount, out);
+                    }
+                    return;
+                }
+                for v in 0..vcount {
+                    out.push(hash_aes_17_32(bytes, (v as u64).wrapping_add(1)));
+                }
+                return;
+            }
+        }
+        for v in 0..vcount {
+            out.push(Self::hash_bytes_seeded(bytes, (v as u64).wrapping_add(1)));
+        }
+    }
+
     /// Computes a fast 64-bit hash of a byte slice with zero seed.
     ///
     /// # Arguments

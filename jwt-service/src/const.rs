@@ -14,6 +14,7 @@ pub(crate) const HS256_SIGNATURE_B64_LEN: usize = 43;
 pub(crate) const INITIAL_SCRATCH_CAPACITY: usize = 256;
 pub(crate) const MAX_RETAINED_SCRATCH_CAPACITY: usize = 4096;
 pub(crate) const INLINE_HMAC_KEY_CAP: usize = 64;
+pub(crate) const FALLBACK_HMAC_CACHE_SLOTS: usize = 4;
 pub(crate) const JSON_TS_TAIL_BUF_LEN: usize = 96;
 pub(crate) const STACK_JSON_BUF_LEN: usize = 256;
 pub(crate) const STACK_PAYLOAD_B64_MAX: usize = 340;

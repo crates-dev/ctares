@@ -1117,3 +1117,40 @@ fn test_round83_hll_uniform_batch_and_counting_neon_coverage() {
     }
     assert!(bf.count_ones() > 0);
 }
+
+#[test]
+fn test_round92_hll_estimate_fixed_point_lut_and_high_registers() {
+    let regs_low: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let hll_low: HyperLogLog = HyperLogLog::from_registers(4, &regs_low).unwrap();
+    let est_low: f64 = hll_low.estimate();
+    let mut sum_low: f64 = 0.0;
+    for &r in &regs_low {
+        sum_low += 2.0_f64.powi(-i32::from(r));
+    }
+    let raw_low: f64 = 0.673 * 16.0 * 16.0 / sum_low;
+    assert!((est_low - raw_low).abs() < 1e-9);
+    let mut regs_mid: [u8; 32] = [0u8; 32];
+    for (i, slot) in regs_mid.iter_mut().enumerate() {
+        *slot = (i as u8) % 32;
+    }
+    let hll_mid: HyperLogLog = HyperLogLog::from_registers(5, &regs_mid).unwrap();
+    let mut sum_mid: f64 = 0.0;
+    for &r in &regs_mid {
+        sum_mid += 2.0_f64.powi(-i32::from(r));
+    }
+    let exp_mid: f64 = 0.697 * 32.0 * 32.0 / sum_mid;
+    assert!((hll_mid.estimate() - exp_mid).abs() < 1e-6);
+    let mut regs_hi: [u8; 64] = [20u8; 64];
+    regs_hi[0] = 32;
+    regs_hi[1] = 48;
+    regs_hi[2] = 64;
+    regs_hi[3] = 75;
+    regs_hi[4] = 5;
+    let hll_hi: HyperLogLog = HyperLogLog::from_registers(6, &regs_hi).unwrap();
+    let mut sum_hi: f64 = 0.0;
+    for &r in &regs_hi {
+        sum_hi += 2.0_f64.powi(-i32::from(r.min(64)));
+    }
+    let exp_hi: f64 = 0.709 * 64.0 * 64.0 / sum_hi;
+    assert!((hll_hi.estimate() - exp_hi).abs() < 1e-3);
+}

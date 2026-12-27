@@ -269,6 +269,37 @@ impl Sdr {
         ((shared * u64::from(BPS_SCALE)) / denom) as u16
     }
 
+    /// Computes an 8-bit lane match mask where lane `k` is set iff `va[k]` equals any of the 8 lanes of `vb`.
+    ///
+    /// # Arguments
+    ///
+    /// - `__m128i` - Eight sorted `u16` lanes from the left SDR.
+    /// - `__m128i` - Eight sorted `u16` lanes from the right SDR.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Low 8 bits indicating matching lanes of `va`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    unsafe fn match_8x8_u16_sse2(va: __m128i, vb: __m128i) -> u32 {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe {
+            let vb_r1: __m128i = _mm_shufflehi_epi16::<0x39>(_mm_shufflelo_epi16::<0x39>(vb));
+            let vb_r2: __m128i = _mm_shufflehi_epi16::<0x4E>(_mm_shufflelo_epi16::<0x4E>(vb));
+            let vb_r3: __m128i = _mm_shufflehi_epi16::<0x93>(_mm_shufflelo_epi16::<0x93>(vb));
+            let m0: __m128i = _mm_or_si128(_mm_cmpeq_epi16(va, vb), _mm_cmpeq_epi16(va, vb_r1));
+            let m1: __m128i = _mm_or_si128(_mm_cmpeq_epi16(va, vb_r2), _mm_cmpeq_epi16(va, vb_r3));
+            let vb_sw: __m128i = _mm_shuffle_epi32::<0x4E>(vb);
+            let vb_s1: __m128i = _mm_shufflehi_epi16::<0x39>(_mm_shufflelo_epi16::<0x39>(vb_sw));
+            let vb_s2: __m128i = _mm_shufflehi_epi16::<0x4E>(_mm_shufflelo_epi16::<0x4E>(vb_sw));
+            let vb_s3: __m128i = _mm_shufflehi_epi16::<0x93>(_mm_shufflelo_epi16::<0x93>(vb_sw));
+            let m2: __m128i = _mm_or_si128(_mm_cmpeq_epi16(va, vb_sw), _mm_cmpeq_epi16(va, vb_s1));
+            let m3: __m128i = _mm_or_si128(_mm_cmpeq_epi16(va, vb_s2), _mm_cmpeq_epi16(va, vb_s3));
+            let hit: __m128i = _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3));
+            (_mm_movemask_epi8(_mm_packs_epi16(hit, _mm_setzero_si128())) as u32) & 0xFF
+        }
+    }
+
     /// Returns the sorted set union of two equal-width SDRs, or empty on width mismatch.
     ///
     /// # Arguments
@@ -282,26 +313,47 @@ impl Sdr {
         }
         let left: &[u16] = self.get_bits().as_slice();
         let right: &[u16] = other.get_bits().as_slice();
-        let mut bits: Vec<u16> = Vec::with_capacity(left.len() + right.len());
+        let a_len: usize = left.len();
+        let b_len: usize = right.len();
+        let mut bits: Vec<u16> = Vec::with_capacity(a_len + b_len);
+        let a_ptr: *const u16 = left.as_ptr();
+        let b_ptr: *const u16 = right.as_ptr();
+        let out_ptr: *mut u16 = bits.as_mut_ptr();
         let mut i: usize = 0;
         let mut j: usize = 0;
-        while i < left.len() && j < right.len() {
-            let a: u16 = left[i];
-            let b: u16 = right[j];
-            if a == b {
-                bits.push(a);
-                i += 1;
-                j += 1;
-            } else if a < b {
-                bits.push(a);
-                i += 1;
-            } else {
-                bits.push(b);
-                j += 1;
+        let mut out_len: usize = 0;
+        // SAFETY: `bits` has capacity `a_len + b_len` and each iteration consumes at least one input element.
+        unsafe {
+            while i < a_len && j < b_len {
+                let a: u16 = *a_ptr.add(i);
+                let b: u16 = *b_ptr.add(j);
+                if a < b {
+                    out_ptr.add(out_len).write(a);
+                    out_len += 1;
+                    i += 1;
+                } else if b < a {
+                    out_ptr.add(out_len).write(b);
+                    out_len += 1;
+                    j += 1;
+                } else {
+                    out_ptr.add(out_len).write(a);
+                    out_len += 1;
+                    i += 1;
+                    j += 1;
+                }
             }
+            let rem_a: usize = a_len - i;
+            if rem_a > 0 {
+                copy_nonoverlapping(a_ptr.add(i), out_ptr.add(out_len), rem_a);
+                out_len += rem_a;
+            }
+            let rem_b: usize = b_len - j;
+            if rem_b > 0 {
+                copy_nonoverlapping(b_ptr.add(j), out_ptr.add(out_len), rem_b);
+                out_len += rem_b;
+            }
+            bits.set_len(out_len);
         }
-        bits.extend_from_slice(&left[i..]);
-        bits.extend_from_slice(&right[j..]);
         Self { width, bits }
     }
 
@@ -327,7 +379,8 @@ impl Sdr {
         let mut i: usize = 0;
         let mut j: usize = 0;
         let mut out_len: usize = 0;
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
         if a_len >= 8 && b_len >= 8 {
             let a_end: usize = a_len - 7;
             let b_end: usize = b_len - 7;
@@ -366,7 +419,30 @@ impl Sdr {
                 }
             }
         }
-        // SAFETY: `bits` has capacity `min(a_len, b_len)` and every element written is a unique match from `left`.
+        #[cfg(target_arch = "x86_64")]
+        if a_len >= 8 && b_len >= 8 {
+            let a_end: usize = a_len - 7;
+            let b_end: usize = b_len - 7;
+            // SAFETY: SSE2 is baseline on x86_64; `i < a_end` and `j < b_end` guarantee 8 readable `u16` elements.
+            unsafe {
+                while i < a_end && j < b_end {
+                    let va: __m128i = _mm_loadu_si128(a_ptr.add(i).cast::<__m128i>());
+                    let vb: __m128i = _mm_loadu_si128(b_ptr.add(j).cast::<__m128i>());
+                    let a_max: u16 = *a_ptr.add(i + 7);
+                    let b_max: u16 = *b_ptr.add(j + 7);
+                    let mut mask: u32 = Self::match_8x8_u16_sse2(va, vb);
+                    while mask != 0 {
+                        let lane: usize = mask.trailing_zeros() as usize;
+                        out_ptr.add(out_len).write(*a_ptr.add(i + lane));
+                        out_len += 1;
+                        mask &= mask - 1;
+                    }
+                    i += usize::from(a_max <= b_max) << 3;
+                    j += usize::from(b_max <= a_max) << 3;
+                }
+            }
+        }
+        // SAFETY: `bits` has capacity `min(a_len, b_len) + 8` and every element written is a unique match from `left`.
         unsafe {
             while i < a_len && j < b_len {
                 let a: u16 = *a_ptr.add(i);
@@ -396,23 +472,198 @@ impl Sdr {
         }
         let left: &[u16] = self.get_bits().as_slice();
         let right: &[u16] = other.get_bits().as_slice();
-        let mut bits: Vec<u16> = Vec::with_capacity(left.len());
+        let a_len: usize = left.len();
+        let b_len: usize = right.len();
+        let mut bits: Vec<u16> = Vec::with_capacity(a_len + 8);
+        let a_ptr: *const u16 = left.as_ptr();
+        let b_ptr: *const u16 = right.as_ptr();
+        let out_ptr: *mut u16 = bits.as_mut_ptr();
         let mut i: usize = 0;
         let mut j: usize = 0;
-        while i < left.len() && j < right.len() {
-            let a: u16 = left[i];
-            let b: u16 = right[j];
-            if a == b {
-                i += 1;
-                j += 1;
-            } else if a < b {
-                bits.push(a);
-                i += 1;
-            } else {
-                j += 1;
+        let mut out_len: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
+        if a_len >= 8 && b_len >= 8 {
+            let a_end: usize = a_len - 7;
+            let b_end: usize = b_len - 7;
+            let mut kept_mask: u32 = 0xFF;
+            // SAFETY: NEON is baseline on little-endian aarch64; `i < a_end` and `j < b_end` guarantee 8 readable `u16` elements, and `bits` has capacity `a_len + 8` for safe 16-byte compress stores.
+            unsafe {
+                let bit_weights: uint16x8_t = vld1q_u16(SDR_LANE_BITS_8.as_ptr());
+                while i < a_end && j < b_end {
+                    let va: uint16x8_t = vld1q_u16(a_ptr.add(i));
+                    let a_min: u16 = *a_ptr.add(i);
+                    let a_max: u16 = *a_ptr.add(i + 7);
+                    let b_min: u16 = *b_ptr.add(j);
+                    let b_max: u16 = *b_ptr.add(j + 7);
+                    if b_max < a_min {
+                        j += 8;
+                        continue;
+                    }
+                    if a_max < b_min {
+                        let shuf: uint8x16_t = vld1q_u8(
+                            SDR_COMPRESS_U16_LUT
+                                .get_unchecked(kept_mask as usize)
+                                .as_ptr(),
+                        );
+                        let packed: uint8x16_t = vqtbl1q_u8(vreinterpretq_u8_u16(va), shuf);
+                        vst1q_u8(out_ptr.add(out_len).cast::<u8>(), packed);
+                        out_len += kept_mask.count_ones() as usize;
+                        i += 8;
+                        kept_mask = 0xFF;
+                        continue;
+                    }
+                    let vb: uint16x8_t = vld1q_u16(b_ptr.add(j));
+                    let m0: uint16x8_t =
+                        vorrq_u16(vceqq_u16(va, vb), vceqq_u16(va, vextq_u16::<1>(vb, vb)));
+                    let m1: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<2>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<3>(vb, vb)),
+                    );
+                    let m2: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<4>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<5>(vb, vb)),
+                    );
+                    let m3: uint16x8_t = vorrq_u16(
+                        vceqq_u16(va, vextq_u16::<6>(vb, vb)),
+                        vceqq_u16(va, vextq_u16::<7>(vb, vb)),
+                    );
+                    let hit: uint16x8_t = vorrq_u16(vorrq_u16(m0, m1), vorrq_u16(m2, m3));
+                    let hit_mask: u32 = u32::from(vaddvq_u16(vandq_u16(hit, bit_weights)));
+                    kept_mask &= !hit_mask;
+                    if a_max <= b_max {
+                        if kept_mask != 0 {
+                            let shuf: uint8x16_t = vld1q_u8(
+                                SDR_COMPRESS_U16_LUT
+                                    .get_unchecked(kept_mask as usize)
+                                    .as_ptr(),
+                            );
+                            let packed: uint8x16_t = vqtbl1q_u8(vreinterpretq_u8_u16(va), shuf);
+                            vst1q_u8(out_ptr.add(out_len).cast::<u8>(), packed);
+                            out_len += kept_mask.count_ones() as usize;
+                        }
+                        i += 8;
+                        kept_mask = 0xFF;
+                        if b_max == a_max {
+                            j += 8;
+                        }
+                    } else {
+                        j += 8;
+                    }
+                }
+                if kept_mask != 0xFF {
+                    let mut km: u32 = kept_mask;
+                    while km != 0 {
+                        let lane: usize = km.trailing_zeros() as usize;
+                        let a_val: u16 = *a_ptr.add(i + lane);
+                        while j < b_len && *b_ptr.add(j) < a_val {
+                            j += 1;
+                        }
+                        if j < b_len && *b_ptr.add(j) == a_val {
+                            j += 1;
+                        } else {
+                            out_ptr.add(out_len).write(a_val);
+                            out_len += 1;
+                        }
+                        km &= km - 1;
+                    }
+                    i += 8;
+                }
             }
         }
-        bits.extend_from_slice(&left[i..]);
+        #[cfg(target_arch = "x86_64")]
+        if a_len >= 8 && b_len >= 8 {
+            let a_end: usize = a_len - 7;
+            let b_end: usize = b_len - 7;
+            let mut kept_mask: u32 = 0xFF;
+            // SAFETY: SSE2 is baseline on x86_64; `i < a_end` and `j < b_end` guarantee 8 readable `u16` elements.
+            unsafe {
+                while i < a_end && j < b_end {
+                    let a_min: u16 = *a_ptr.add(i);
+                    let a_max: u16 = *a_ptr.add(i + 7);
+                    let b_min: u16 = *b_ptr.add(j);
+                    let b_max: u16 = *b_ptr.add(j + 7);
+                    if b_max < a_min {
+                        j += 8;
+                        continue;
+                    }
+                    if a_max < b_min {
+                        if kept_mask == 0xFF {
+                            copy_nonoverlapping(a_ptr.add(i), out_ptr.add(out_len), 8);
+                            out_len += 8;
+                        } else {
+                            let mut km: u32 = kept_mask;
+                            while km != 0 {
+                                let lane: usize = km.trailing_zeros() as usize;
+                                out_ptr.add(out_len).write(*a_ptr.add(i + lane));
+                                out_len += 1;
+                                km &= km - 1;
+                            }
+                        }
+                        i += 8;
+                        kept_mask = 0xFF;
+                        continue;
+                    }
+                    let va: __m128i = _mm_loadu_si128(a_ptr.add(i).cast::<__m128i>());
+                    let vb: __m128i = _mm_loadu_si128(b_ptr.add(j).cast::<__m128i>());
+                    let hit_mask: u32 = Self::match_8x8_u16_sse2(va, vb);
+                    kept_mask &= !hit_mask;
+                    if a_max <= b_max {
+                        let mut km: u32 = kept_mask;
+                        while km != 0 {
+                            let lane: usize = km.trailing_zeros() as usize;
+                            out_ptr.add(out_len).write(*a_ptr.add(i + lane));
+                            out_len += 1;
+                            km &= km - 1;
+                        }
+                        i += 8;
+                        kept_mask = 0xFF;
+                        if b_max == a_max {
+                            j += 8;
+                        }
+                    } else {
+                        j += 8;
+                    }
+                }
+                if kept_mask != 0xFF {
+                    let mut km: u32 = kept_mask;
+                    while km != 0 {
+                        let lane: usize = km.trailing_zeros() as usize;
+                        let a_val: u16 = *a_ptr.add(i + lane);
+                        while j < b_len && *b_ptr.add(j) < a_val {
+                            j += 1;
+                        }
+                        if j < b_len && *b_ptr.add(j) == a_val {
+                            j += 1;
+                        } else {
+                            out_ptr.add(out_len).write(a_val);
+                            out_len += 1;
+                        }
+                        km &= km - 1;
+                    }
+                    i += 8;
+                }
+            }
+        }
+        // SAFETY: `bits` has capacity `a_len` and every written element is a distinct element of `left`.
+        unsafe {
+            while i < a_len && j < b_len {
+                let a: u16 = *a_ptr.add(i);
+                let b: u16 = *b_ptr.add(j);
+                if a < b {
+                    out_ptr.add(out_len).write(a);
+                    out_len += 1;
+                }
+                i += usize::from(a <= b);
+                j += usize::from(b <= a);
+            }
+            let rem_a: usize = a_len - i;
+            if rem_a > 0 {
+                copy_nonoverlapping(a_ptr.add(i), out_ptr.add(out_len), rem_a);
+                out_len += rem_a;
+            }
+            bits.set_len(out_len);
+        }
         Self { width, bits }
     }
 

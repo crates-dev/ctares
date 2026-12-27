@@ -3181,3 +3181,99 @@ async fn test_round88_plain_text_simd_and_derive_overflow_coverage() {
     assert!(after.contains("Z01, Z02, Z03"));
     let _: Result<(), io::Error> = remove_dir_all(&root).await;
 }
+
+#[test]
+fn test_round92_json_large_arena_spaces_and_toml_quote_coverage() {
+    let mut large_obj: String = String::from("{");
+    for i in 0..1030usize {
+        if i > 0 {
+            large_obj.push(',');
+        }
+        large_obj.push_str(&format!("\"k{i}\":{i}"));
+    }
+    large_obj.push('}');
+    let formatted_obj: String = JsonFormatter::format_json(&large_obj).unwrap();
+    assert!(formatted_obj.contains("\"k1029\": 1029"));
+    let mut large_arr: String = String::from("[");
+    for i in 0..1030usize {
+        if i > 0 {
+            large_arr.push(',');
+        }
+        large_arr.push_str(&format!("\"v{i}\""));
+    }
+    large_arr.push(']');
+    let formatted_arr: String = JsonFormatter::format_json(&large_arr).unwrap();
+    assert!(formatted_arr.contains("\"v1029\""));
+    let mut nested_overflow_obj: String = String::from("{\"a\":{");
+    for i in 0..520usize {
+        if i > 0 {
+            nested_overflow_obj.push(',');
+        }
+        nested_overflow_obj.push_str(&format!("\"x{i}\":1"));
+    }
+    nested_overflow_obj.push_str("},\"b\":{");
+    for i in 0..520usize {
+        if i > 0 {
+            nested_overflow_obj.push(',');
+        }
+        nested_overflow_obj.push_str(&format!("\"y{i}\":2"));
+    }
+    nested_overflow_obj.push_str("}}");
+    let formatted_nested_obj: String = JsonFormatter::format_json(&nested_overflow_obj).unwrap();
+    assert!(formatted_nested_obj.contains("\"y519\": 2"));
+    let mut nested_overflow_arr: String = String::from("[[");
+    for i in 0..520usize {
+        if i > 0 {
+            nested_overflow_arr.push(',');
+        }
+        nested_overflow_arr.push_str(&format!("\"p{i}\""));
+    }
+    nested_overflow_arr.push_str("],[");
+    for i in 0..520usize {
+        if i > 0 {
+            nested_overflow_arr.push(',');
+        }
+        nested_overflow_arr.push_str(&format!("\"q{i}\""));
+    }
+    nested_overflow_arr.push_str("]]");
+    let formatted_nested_arr: String = JsonFormatter::format_json(&nested_overflow_arr).unwrap();
+    assert!(formatted_nested_arr.contains("\"q519\""));
+    let deep_canon: &str = "{\n  \"a\": {\n    \"b\": {\n      \"c\": {\n        \"d\": {\n          \"e\": \"1234567890123456789012345678901234567890123456789012345678901234567890\"\n        }\n      }\n    }\n  }\n}\n";
+    assert_eq!(JsonFormatter::format_json(deep_canon).unwrap(), deep_canon);
+    let bad_indent_8: &str =
+        "{\n  \"a\": {\n    \"b\": {\n      \"c\": {\n      \t\"d\": 1\n      }\n    }\n  }\n}\n";
+    assert!(JsonFormatter::format_json(bad_indent_8).is_ok());
+    let bad_indent_2: &str = "{\n \t\"a\": 1\n}\n";
+    assert!(JsonFormatter::format_json(bad_indent_2).is_ok());
+    let truncated_spaces: &str = "{\n  \"a\": {\n    \"b\": {\n      \"c\": {\n    ";
+    assert!(JsonFormatter::format_json(truncated_spaces).is_err());
+    assert!(JsonFormatter::format_json("{ \"a\"\n").is_err());
+    let mut exact_obj: String = String::from("{");
+    for i in 0..1024usize {
+        if i > 0 {
+            exact_obj.push(',');
+        }
+        exact_obj.push_str(&format!("\"e{i}\":{i}"));
+    }
+    exact_obj.push('}');
+    assert!(
+        JsonFormatter::format_json(&exact_obj)
+            .unwrap()
+            .contains("\"e1023\": 1023")
+    );
+    let mut exact_arr: String = String::from("[");
+    for i in 0..1024usize {
+        if i > 0 {
+            exact_arr.push(',');
+        }
+        exact_arr.push_str(&format!("{i}"));
+    }
+    exact_arr.push(']');
+    assert!(
+        JsonFormatter::format_json(&exact_arr)
+            .unwrap()
+            .contains("1023")
+    );
+    let bad_toml_unclosed: &str = "key = \"unclosed\n";
+    let _: String = TomlFormatter::format_toml(bad_toml_unclosed);
+}

@@ -3140,3 +3140,126 @@ fn test_round88_cidr_set_gallop_and_subtable_span_coverage() {
     let full_end_v6_gen_set: IpCidrSet = IpCidrSet::from_cidrs(&partial_v6_gen);
     assert!(full_end_v6_gen_set.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0x7fff, 0, 0, 0, 0, 1)));
 }
+
+#[test]
+fn test_round92_union_galloping_and_coalescing_edge_cases() {
+    let empty: IpCidrSet = IpCidrSet::new();
+    let a_v4: IpCidrSet = IpCidrSet::parse_list([
+        "10.0.0.0/24",
+        "10.0.2.0/24",
+        "10.0.4.0/24",
+        "10.0.6.0/24",
+        "10.0.8.0/24",
+        "10.0.10.0/24",
+        "10.0.20.0/22",
+        "10.0.30.0/24",
+        "10.0.40.0/24",
+        "10.0.42.0/24",
+    ])
+    .unwrap();
+    let b_v4: IpCidrSet = IpCidrSet::parse_list([
+        "10.0.1.0/24",
+        "10.0.10.0/25",
+        "10.0.11.0/24",
+        "10.0.13.0/24",
+        "10.0.15.0/24",
+        "10.0.17.0/24",
+        "10.0.19.0/24",
+        "10.0.21.0/24",
+        "10.0.24.0/24",
+        "10.0.30.0/23",
+        "10.0.32.0/24",
+        "10.0.41.0/24",
+        "10.0.50.0/24",
+        "10.0.52.0/24",
+    ])
+    .unwrap();
+    assert_eq!(empty.union(&a_v4), a_v4);
+    assert_eq!(a_v4.union(&empty), a_v4);
+    let u_ab_v4: IpCidrSet = a_v4.union(&b_v4);
+    let u_ba_v4: IpCidrSet = b_v4.union(&a_v4);
+    assert_eq!(u_ab_v4, u_ba_v4);
+    assert!(u_ab_v4.contains_v4(Ipv4Addr::new(10, 0, 1, 5)));
+    assert!(u_ab_v4.contains_v4(Ipv4Addr::new(10, 0, 22, 5)));
+    assert!(u_ab_v4.contains_v4(Ipv4Addr::new(10, 0, 41, 5)));
+    assert!(u_ab_v4.contains_v4(Ipv4Addr::new(10, 0, 52, 5)));
+    assert!(!u_ab_v4.contains_v4(Ipv4Addr::new(10, 0, 51, 5)));
+    let low_v4: IpCidrSet = IpCidrSet::parse_list(["10.0.0.0/24", "10.0.2.0/24"]).unwrap();
+    let high_v4: IpCidrSet = IpCidrSet::parse_list(["10.0.10.0/24", "10.0.12.0/24"]).unwrap();
+    assert_eq!(low_v4.union(&high_v4), high_v4.union(&low_v4));
+    let wide_v4: IpCidrSet = IpCidrSet::parse_list(["10.0.0.0/20"]).unwrap();
+    let inside_v4: IpCidrSet = IpCidrSet::parse_list(["10.0.2.0/24", "10.0.4.0/24"]).unwrap();
+    assert_eq!(wide_v4.union(&inside_v4), wide_v4);
+    assert_eq!(inside_v4.union(&wide_v4), wide_v4);
+    let touch_a_v4: IpCidrSet = IpCidrSet::parse_list(["10.0.0.0/24", "10.0.10.0/24"]).unwrap();
+    let touch_b_v4: IpCidrSet = IpCidrSet::parse_list(["10.0.11.0/24"]).unwrap();
+    assert_eq!(touch_a_v4.union(&touch_b_v4).v4_range_count(), 2);
+    assert_eq!(touch_b_v4.union(&touch_a_v4).v4_range_count(), 2);
+    let gap_a_v4: IpCidrSet =
+        IpCidrSet::parse_list(["10.0.0.0/24", "10.0.2.0/24", "10.0.20.0/24"]).unwrap();
+    let gap_b_v4: IpCidrSet = IpCidrSet::parse_list(["10.0.10.0/24"]).unwrap();
+    assert_eq!(gap_a_v4.union(&gap_b_v4).v4_range_count(), 4);
+    assert_eq!(gap_b_v4.union(&gap_a_v4).v4_range_count(), 4);
+    let a_v6: IpCidrSet = IpCidrSet::parse_list([
+        "2001:db8:0:0::/64",
+        "2001:db8:0:2::/64",
+        "2001:db8:0:4::/64",
+        "2001:db8:0:6::/64",
+        "2001:db8:0:8::/64",
+        "2001:db8:0:a::/64",
+        "2001:db8:0:14::/62",
+        "2001:db8:0:20::/64",
+        "2001:db8:0:28::/64",
+        "2001:db8:0:2a::/64",
+    ])
+    .unwrap();
+    let b_v6: IpCidrSet = IpCidrSet::parse_list([
+        "2001:db8:0:1::/64",
+        "2001:db8:0:a::/65",
+        "2001:db8:0:b::/64",
+        "2001:db8:0:d::/64",
+        "2001:db8:0:f::/64",
+        "2001:db8:0:11::/64",
+        "2001:db8:0:13::/64",
+        "2001:db8:0:15::/64",
+        "2001:db8:0:18::/64",
+        "2001:db8:0:20::/63",
+        "2001:db8:0:22::/64",
+        "2001:db8:0:29::/64",
+        "2001:db8:0:32::/64",
+        "2001:db8:0:34::/64",
+    ])
+    .unwrap();
+    assert_eq!(empty.union(&a_v6), a_v6);
+    assert_eq!(a_v6.union(&empty), a_v6);
+    let u_ab_v6: IpCidrSet = a_v6.union(&b_v6);
+    let u_ba_v6: IpCidrSet = b_v6.union(&a_v6);
+    assert_eq!(u_ab_v6, u_ba_v6);
+    assert!(u_ab_v6.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 0, 0, 0, 1)));
+    assert!(u_ab_v6.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0x34, 0, 0, 0, 1)));
+    assert!(!u_ab_v6.contains_v6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0x33, 0, 0, 0, 1)));
+    let low_v6: IpCidrSet =
+        IpCidrSet::parse_list(["2001:db8:0:0::/64", "2001:db8:0:2::/64"]).unwrap();
+    let high_v6: IpCidrSet =
+        IpCidrSet::parse_list(["2001:db8:0:10::/64", "2001:db8:0:12::/64"]).unwrap();
+    assert_eq!(low_v6.union(&high_v6), high_v6.union(&low_v6));
+    let wide_v6: IpCidrSet = IpCidrSet::parse_list(["2001:db8:0:0::/60"]).unwrap();
+    let inside_v6: IpCidrSet =
+        IpCidrSet::parse_list(["2001:db8:0:2::/64", "2001:db8:0:4::/64"]).unwrap();
+    assert_eq!(wide_v6.union(&inside_v6), wide_v6);
+    assert_eq!(inside_v6.union(&wide_v6), wide_v6);
+    let touch_a_v6: IpCidrSet =
+        IpCidrSet::parse_list(["2001:db8:0:0::/64", "2001:db8:0:10::/64"]).unwrap();
+    let touch_b_v6: IpCidrSet = IpCidrSet::parse_list(["2001:db8:0:11::/64"]).unwrap();
+    assert_eq!(touch_a_v6.union(&touch_b_v6).v6_range_count(), 2);
+    assert_eq!(touch_b_v6.union(&touch_a_v6).v6_range_count(), 2);
+    let gap_a_v6: IpCidrSet = IpCidrSet::parse_list([
+        "2001:db8:0:0::/64",
+        "2001:db8:0:2::/64",
+        "2001:db8:0:20::/64",
+    ])
+    .unwrap();
+    let gap_b_v6: IpCidrSet = IpCidrSet::parse_list(["2001:db8:0:10::/64"]).unwrap();
+    assert_eq!(gap_a_v6.union(&gap_b_v6).v6_range_count(), 4);
+    assert_eq!(gap_b_v6.union(&gap_a_v6).v6_range_count(), 4);
+}

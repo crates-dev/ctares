@@ -222,6 +222,26 @@ pub(crate) struct StackJsonWriter {
 }
 
 /// Thread-local reusable HMAC-SHA256 midstate cache and encoding/decoding buffers.
+/// Cached HMAC-SHA256 midstate slot for fallback verification keys during key rotation.
+#[derive(Clone, Copy)]
+pub(crate) struct FallbackHmacSlot {
+    /// Inline secret bytes for HS256 fallback keys up to `INLINE_HMAC_KEY_CAP` bytes.
+    pub(crate) key_inline: [u8; INLINE_HMAC_KEY_CAP],
+    /// Byte length of the cached fallback key.
+    pub(crate) key_len: usize,
+    /// Whether `inner_state` and `outer_state` are populated for this slot.
+    pub(crate) ready: bool,
+    /// Precomputed inner `SHA256(key ^ ipad)` 8-word midstate.
+    pub(crate) inner_state: [u32; 8],
+    /// Precomputed outer `SHA256(key ^ opad)` 8-word midstate.
+    pub(crate) outer_state: [u32; 8],
+    /// Precomputed 8-round SHA-256 state for the constant 32-byte HS256 header prefix (`aarch64`).
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_endian = "little")]
+    #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+    pub(crate) hdr_w01_pre: Sha256W01Pre,
+}
+
 pub(crate) struct JwtTlsScratch {
     /// Hardware counter anchor captured at last wall-clock calibration (`aarch64`).
     #[cfg(target_arch = "aarch64")]
@@ -297,6 +317,10 @@ pub(crate) struct JwtTlsScratch {
     pub(crate) json_buf: Vec<u8>,
     /// Reusable base64url-decoded payload scratch buffer.
     pub(crate) payload_buf: Vec<u8>,
+    /// Four-slot round-robin HMAC midstate cache for fallback verification keys.
+    pub(crate) fallback_hmac_slots: [FallbackHmacSlot; FALLBACK_HMAC_CACHE_SLOTS],
+    /// Next eviction slot index into `fallback_hmac_slots`.
+    pub(crate) fallback_hmac_next: usize,
 }
 
 /// Learned per-batch standard-prefix layout cache for zero-scan extra-claims validation.

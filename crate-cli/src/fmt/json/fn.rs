@@ -192,13 +192,12 @@ pub(crate) fn parse_fast_json_value(
                 arena.node_len = idx + 1;
                 return Some((idx as u16, 2, false));
             }
-            let mut local_entries: [MaybeUninit<(u32, u32, u16)>; JSON_FAST_MAX_ENTRIES] =
-                [MaybeUninit::uninit(); JSON_FAST_MAX_ENTRIES];
+            let scratch_base: usize = arena.scratch_entry_len;
             let mut local_count: usize = 0;
             let mut flat_len: u32 = 4;
             let mut force_break: bool = saw_nl_open;
             loop {
-                if local_count >= JSON_FAST_MAX_ENTRIES {
+                if scratch_base + local_count >= JSON_FAST_MAX_ENTRIES {
                     return None;
                 }
                 let (k_start, k_end): (u32, u32) = parse_fast_json_string(bytes, pos)?;
@@ -208,6 +207,7 @@ pub(crate) fn parse_fast_json_value(
                 }
                 *pos += 1;
                 let _: bool = skip_fast_json_ws(bytes, pos)?;
+                arena.scratch_entry_len = scratch_base + local_count;
                 let (val_idx, val_flat, val_break): (u16, u32, bool) =
                     parse_fast_json_value(bytes, pos, depth + 1, arena)?;
                 if local_count > 0 {
@@ -215,7 +215,7 @@ pub(crate) fn parse_fast_json_value(
                 }
                 flat_len = flat_len.saturating_add((k_end - k_start) + 2 + val_flat);
                 force_break |= val_break;
-                local_entries[local_count].write((k_start, k_end, val_idx));
+                arena.scratch_entries[scratch_base + local_count] = (k_start, k_end, val_idx);
                 local_count += 1;
                 let _: bool = skip_fast_json_ws(bytes, pos)?;
                 if *pos >= len {
@@ -235,14 +235,18 @@ pub(crate) fn parse_fast_json_value(
                 }
                 return None;
             }
+            arena.scratch_entry_len = scratch_base;
             if arena.node_len >= JSON_FAST_MAX_NODES {
                 return None;
             }
             let first_entry: usize = arena.entry_len;
-            for copy_idx in 0..local_count {
-                // SAFETY: `local_entries[0..local_count]` were initialized in the loop above.
-                arena.entries[first_entry + copy_idx] =
-                    unsafe { local_entries[copy_idx].assume_init() };
+            // SAFETY: Each entry owns a unique child node, so `entry_len + local_count <= node_len < JSON_FAST_MAX_NODES == JSON_FAST_MAX_ENTRIES`.
+            unsafe {
+                copy_nonoverlapping(
+                    arena.scratch_entries.as_ptr().add(scratch_base),
+                    arena.entries.as_mut_ptr().add(first_entry),
+                    local_count,
+                );
             }
             arena.entry_len = first_entry + local_count;
             let idx: usize = arena.node_len;
@@ -274,8 +278,7 @@ pub(crate) fn parse_fast_json_value(
                 arena.node_len = idx + 1;
                 return Some((idx as u16, 2, false));
             }
-            let mut local_items: [MaybeUninit<(u16, u32, u32)>; JSON_FAST_MAX_ITEMS] =
-                [MaybeUninit::uninit(); JSON_FAST_MAX_ITEMS];
+            let scratch_base: usize = arena.scratch_item_len;
             let mut local_count: usize = 0;
             let mut flat_len: u32 = 2;
             let mut force_break: bool = false;
@@ -283,9 +286,10 @@ pub(crate) fn parse_fast_json_value(
             let mut all_multi_arr: bool = true;
             let mut all_numbers: bool = true;
             loop {
-                if local_count >= JSON_FAST_MAX_ITEMS {
+                if scratch_base + local_count >= JSON_FAST_MAX_ITEMS {
                     return None;
                 }
+                arena.scratch_item_len = scratch_base + local_count;
                 let (val_idx, val_flat, val_break): (u16, u32, bool) =
                     parse_fast_json_value(bytes, pos, depth + 1, arena)?;
                 let (span_s, span_e): (u32, u32) = match arena.nodes[val_idx as usize] {
@@ -313,7 +317,7 @@ pub(crate) fn parse_fast_json_value(
                 }
                 flat_len = flat_len.saturating_add(val_flat);
                 force_break |= val_break;
-                local_items[local_count].write((val_idx, span_s, span_e));
+                arena.scratch_items[scratch_base + local_count] = (val_idx, span_s, span_e);
                 local_count += 1;
                 let _: bool = skip_fast_json_ws(bytes, pos)?;
                 if *pos >= len {
@@ -333,6 +337,7 @@ pub(crate) fn parse_fast_json_value(
                 }
                 return None;
             }
+            arena.scratch_item_len = scratch_base;
             if arena.node_len >= JSON_FAST_MAX_NODES {
                 return None;
             }
@@ -340,9 +345,13 @@ pub(crate) fn parse_fast_json_value(
                 force_break = true;
             }
             let first_item: usize = arena.item_len;
-            for copy_idx in 0..local_count {
-                // SAFETY: `local_items[0..local_count]` were initialized in the loop above.
-                arena.items[first_item + copy_idx] = unsafe { local_items[copy_idx].assume_init() };
+            // SAFETY: Each item owns a unique child node, so `item_len + local_count <= node_len < JSON_FAST_MAX_NODES == JSON_FAST_MAX_ITEMS`.
+            unsafe {
+                copy_nonoverlapping(
+                    arena.scratch_items.as_ptr().add(scratch_base),
+                    arena.items.as_mut_ptr().add(first_item),
+                    local_count,
+                );
             }
             arena.item_len = first_item + local_count;
             let flags: u8 = u8::from(force_break) | (u8::from(all_numbers) << 1);
@@ -531,10 +540,13 @@ pub(crate) fn write_fast_json_node(
 /// # Returns
 ///
 /// - `bool` - `true` when both bytes matched and `*pos` advanced.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn match_json_pair(bytes: &[u8], pos: &mut usize, expected: [u8; 2]) -> bool {
     let start: usize = *pos;
-    if bytes.get(start..start + 2) == Some(expected.as_slice()) {
+    if start + 2 <= bytes.len()
+        && unsafe { *bytes.get_unchecked(start) == expected[0] }
+        && unsafe { *bytes.get_unchecked(start + 1) == expected[1] }
+    {
         *pos = start + 2;
         return true;
     }
@@ -552,17 +564,33 @@ fn match_json_pair(bytes: &[u8], pos: &mut usize, expected: [u8; 2]) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when `count` spaces were matched and consumed.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn match_json_spaces(bytes: &[u8], pos: &mut usize, count: usize) -> bool {
     let start: usize = *pos;
-    let Some(slice) = bytes.get(start..start + count) else {
+    let end: usize = start + count;
+    if end > bytes.len() {
         return false;
-    };
-    if slice.iter().all(|&b: &u8| b == JSON_BYTE_SPACE) {
-        *pos = start + count;
-        return true;
     }
-    false
+    let ptr: *const u8 = unsafe { bytes.as_ptr().add(start) };
+    let mut i: usize = 0;
+    while i + 8 <= count {
+        // SAFETY: `start + i + 8 <= end <= bytes.len()`.
+        let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        if word != 0x2020_2020_2020_2020u64 {
+            return false;
+        }
+        i += 8;
+    }
+    while i + 2 <= count {
+        // SAFETY: `start + i + 2 <= end <= bytes.len()`.
+        let pair: u16 = unsafe { ptr.add(i).cast::<u16>().read_unaligned() };
+        if pair != 0x2020u16 {
+            return false;
+        }
+        i += 2;
+    }
+    *pos = end;
+    true
 }
 
 /// Checks whether a validated child layout matches Prettier 3.7.4 wrapping rules at `(col, avail_width)`.
@@ -895,6 +923,8 @@ pub(crate) fn try_format_json_fast_cow<'a>(
         arena.node_len = 0;
         arena.entry_len = 0;
         arena.item_len = 0;
+        arena.scratch_entry_len = 0;
+        arena.scratch_item_len = 0;
         let (root_idx, _, _): (u16, u32, bool) =
             parse_fast_json_value(bytes, &mut pos, 0, &mut arena)?;
         let _: bool = skip_fast_json_ws(bytes, &mut pos)?;

@@ -388,6 +388,114 @@ pub(crate) unsafe fn append_aes_17_32_seeded_x86(
     }
 }
 
+/// Appends `vcount` consecutive seeded ARMv8 `aes` digests (`seeds = 1..=vcount`) for one `17..=32`-byte node ID into `out`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Node ID bytes with length in `17..=32`.
+/// - `usize` - Number of virtual-node points (`seeds 1..=vcount`).
+/// - `&mut Vec<u64>` - Destination hash buffer with at least `vcount` spare capacity.
+#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_feature = "aes", target_os = "macos"))]
+#[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
+pub(crate) unsafe fn append_aes_17_32_seeded_only_aarch64(
+    bytes: &[u8],
+    vcount: usize,
+    out: &mut Vec<u64>,
+) {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let lo: uint8x16_t = vld1q_u8(ptr);
+        let hi: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+        let key0: uint64x2_t = vld1q_u64(AES_HASH_KEY0.as_ptr().cast::<u64>());
+        let key1: uint8x16_t = vld1q_u8(AES_HASH_KEY1.as_ptr());
+        let b: uint8x16_t = vaesmcq_u8(vaeseq_u8(hi, key1));
+        let base_lo: uint64x2_t = vdupq_n_u64(len as u64);
+        let mut dst: *mut u64 = out.as_mut_ptr().add(out.len());
+        let mut v: usize = 0;
+        while v + 4 <= vcount {
+            let s0: u64 = (v as u64).wrapping_add(1);
+            let s1: u64 = (v as u64).wrapping_add(2);
+            let s2: u64 = (v as u64).wrapping_add(3);
+            let s3: u64 = (v as u64).wrapping_add(4);
+            let rk0: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(s0, base_lo, 1)));
+            let rk1: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(s1, base_lo, 1)));
+            let rk2: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(s2, base_lo, 1)));
+            let rk3: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(s3, base_lo, 1)));
+            let a0: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo, rk0));
+            let a1: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo, rk1));
+            let a2: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo, rk2));
+            let a3: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo, rk3));
+            let h0: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a0, b))), 0);
+            let h1: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a1, b))), 0);
+            let h2: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b))), 0);
+            let h3: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b))), 0);
+            dst.write(h0);
+            dst.add(1).write(h1);
+            dst.add(2).write(h2);
+            dst.add(3).write(h3);
+            dst = dst.add(4);
+            v += 4;
+        }
+        while v < vcount {
+            let s: u64 = (v as u64).wrapping_add(1);
+            let rk: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(s, base_lo, 1)));
+            let a: uint8x16_t = vaesmcq_u8(vaeseq_u8(lo, rk));
+            let h: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a, b))), 0);
+            dst.write(h);
+            dst = dst.add(1);
+            v += 1;
+        }
+        out.set_len(out.len() + vcount);
+    }
+}
+
+/// Appends `vcount` consecutive seeded x86_64 `aes` digests (`seeds = 1..=vcount`) for one `17..=32`-byte node ID into `out`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Node ID bytes with length in `17..=32`.
+/// - `usize` - Number of virtual-node points (`seeds 1..=vcount`).
+/// - `&mut Vec<u64>` - Destination hash buffer with at least `vcount` spare capacity.
+#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_feature = "aes", not(debug_assertions)))]
+#[target_feature(enable = "aes")]
+pub(crate) unsafe fn append_aes_17_32_seeded_only_x86(
+    bytes: &[u8],
+    vcount: usize,
+    out: &mut Vec<u64>,
+) {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let zero: __m128i = _mm_setzero_si128();
+        let lo: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let hi: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+        let key0: __m128i = _mm_loadu_si128(AES_HASH_KEY0.as_ptr().cast::<__m128i>());
+        let key1: __m128i = _mm_loadu_si128(AES_HASH_KEY1.as_ptr().cast::<__m128i>());
+        let lo_k0: __m128i = _mm_xor_si128(lo, key0);
+        let b: __m128i = _mm_aesenc_si128(_mm_xor_si128(hi, key1), zero);
+        let mut dst: *mut u64 = out.as_mut_ptr().add(out.len());
+        let mut v: usize = 0;
+        while v < vcount {
+            let s: u64 = (v as u64).wrapping_add(1);
+            let salt: __m128i = _mm_set_epi64x(s as i64, len as i64);
+            let a: __m128i = _mm_aesenc_si128(_mm_xor_si128(lo_k0, salt), zero);
+            let h: u64 = _mm_cvtsi128_si64(_mm_aesenc_si128(_mm_xor_si128(a, b), zero)) as u64;
+            dst.write(h);
+            dst = dst.add(1);
+            v += 1;
+        }
+        out.set_len(out.len() + vcount);
+    }
+}
+
 /// Computes four zero-seed 64-bit ARMv8 `aes` digests for four `17..=32`-byte keys sharing one length `len`.
 ///
 /// # Arguments

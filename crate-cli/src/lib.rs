@@ -39,10 +39,11 @@ pub(crate) use std::{
     fs::{self, DirEntry, File, FileType},
     hash::{BuildHasherDefault, Hasher},
     io::{self, BufRead, BufReader, ErrorKind, Read},
-    mem::{MaybeUninit, swap},
+    mem::swap,
     num::NonZeroUsize,
     path::{Component, Path, PathBuf},
     process::{self, Child, ExitStatus, Output, Stdio},
+    ptr::copy_nonoverlapping,
     str::{Split, SplitWhitespace, from_utf8},
     sync::{
         LazyLock,

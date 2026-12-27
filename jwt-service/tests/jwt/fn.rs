@@ -4749,3 +4749,218 @@ fn test_round88_custom_claims_stack_writer_heap_and_error_coverage() {
             .is_err()
     );
 }
+
+#[test]
+fn test_round92_validate_token_with_keys_cache_and_fallback_edges() {
+    let primary_svc: JwtService = JwtService::from(JwtConfig::new(
+        "round92-primary-secret-key",
+        3600,
+        "auth.round92.dev",
+    ));
+    let fb_secrets: [&str; 5] = [
+        "round92-fallback-secret-01",
+        "round92-fallback-secret-02",
+        "round92-fallback-secret-03",
+        "round92-fallback-secret-longer-04",
+        "round92-fallback-secret-05",
+    ];
+    let long_secret: String = "L".repeat(80);
+    let mut fb_keys: Vec<DecodingKey> = fb_secrets
+        .iter()
+        .map(|s: &&str| DecodingKey::from_secret(s.as_bytes()).unwrap())
+        .collect();
+    fb_keys.push(DecodingKey::from_secret(long_secret.as_bytes()).unwrap());
+    let tok_primary: JwtToken = primary_svc.generate_token("u-primary").unwrap();
+    assert_eq!(
+        primary_svc
+            .validate_token_with_keys(tok_primary.get_token(), &fb_keys)
+            .unwrap()
+            .get_sub(),
+        "u-primary"
+    );
+    for (idx, sec) in fb_secrets.iter().enumerate() {
+        let svc_i: JwtService = JwtService::from(JwtConfig::new(*sec, 3600, "auth.round92.dev"));
+        let tok_i: JwtToken = svc_i.generate_token(format!("u-fb-{idx}")).unwrap();
+        let c1: JwtExtraJwtClaims = primary_svc
+            .validate_token_with_keys(tok_i.get_token(), &fb_keys)
+            .unwrap();
+        let c2: JwtExtraJwtClaims = primary_svc
+            .validate_token_with_keys(tok_i.get_token(), &fb_keys)
+            .unwrap();
+        assert_eq!(c1.get_sub().as_str(), format!("u-fb-{idx}"));
+        assert_eq!(c2.get_sub().as_str(), format!("u-fb-{idx}"));
+    }
+    let long_svc: JwtService = JwtService::from(JwtConfig::new(
+        long_secret.as_str(),
+        3600,
+        "auth.round92.dev",
+    ));
+    let tok_long: JwtToken = long_svc.generate_token("u-long-key").unwrap();
+    assert_eq!(
+        primary_svc
+            .validate_token_with_keys(tok_long.get_token(), &fb_keys)
+            .unwrap()
+            .get_sub(),
+        "u-long-key"
+    );
+    let wrong_svc: JwtService = JwtService::from(JwtConfig::new(
+        "round92-unknown-secret",
+        3600,
+        "auth.round92.dev",
+    ));
+    let tok_wrong: JwtToken = wrong_svc.generate_token("u-wrong").unwrap();
+    assert_eq!(
+        primary_svc
+            .validate_token_with_keys(tok_wrong.get_token(), &fb_keys)
+            .unwrap_err(),
+        JwtValidationError::InvalidSignature
+    );
+    let bad_sig_tok: String = format!(
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.{}",
+        "!".repeat(43)
+    );
+    assert!(
+        primary_svc
+            .validate_token_with_keys(&bad_sig_tok, &fb_keys)
+            .is_err()
+    );
+    let extra_dot_tok: String = format!(
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.a.b.{}",
+        "A".repeat(43)
+    );
+    assert!(
+        primary_svc
+            .validate_token_with_keys(&extra_dot_tok, &fb_keys)
+            .is_err()
+    );
+    let ec_key: DecodingKey = DecodingKey::from_ec_der(&[1u8; 32]);
+    let mixed_keys: [DecodingKey; 2] = [
+        ec_key.clone(),
+        DecodingKey::from_secret(fb_secrets[0].as_bytes()).unwrap(),
+    ];
+    let fb0_svc: JwtService =
+        JwtService::from(JwtConfig::new(fb_secrets[0], 3600, "auth.round92.dev"));
+    let tok_fb0: JwtToken = fb0_svc.generate_token("u-after-ec").unwrap();
+    assert_eq!(
+        primary_svc
+            .validate_token_with_keys(tok_fb0.get_token(), &mixed_keys)
+            .unwrap()
+            .get_sub(),
+        "u-after-ec"
+    );
+    let ec_slice: [DecodingKey; 1] = [ec_key.clone()];
+    assert!(
+        primary_svc
+            .validate_token_with_keys(tok_wrong.get_token(), &ec_slice)
+            .is_err()
+    );
+    assert!(
+        primary_svc
+            .validate_token_with_keys(&bad_sig_tok, &ec_slice)
+            .is_err()
+    );
+    assert!(
+        primary_svc
+            .validate_token_with_keys(&extra_dot_tok, &ec_slice)
+            .is_err()
+    );
+    let non_hmac_svc: JwtService = JwtService::new(
+        JwtConfig::new("x", 3600, "auth.round92.dev"),
+        EncodingKey::from_secret(b"x").unwrap(),
+        ec_key,
+        Validation::new(Algorithm::HS256),
+    );
+    assert!(
+        non_hmac_svc
+            .validate_token_with_keys(tok_fb0.get_token(), &fb_keys)
+            .is_err()
+    );
+    let mut nbf_val: Validation = Validation::new(Algorithm::HS256);
+    nbf_val.validate_nbf = true;
+    nbf_val.set_issuer(&["auth.round92.dev"]);
+    let nbf_svc: JwtService = JwtService::new(
+        JwtConfig::new("round92-primary-secret-key", 3600, "auth.round92.dev"),
+        EncodingKey::from_secret(b"round92-primary-secret-key").unwrap(),
+        DecodingKey::from_secret(b"round92-primary-secret-key").unwrap(),
+        nbf_val,
+    );
+    assert_eq!(
+        nbf_svc
+            .validate_token_with_keys(tok_fb0.get_token(), &fb_keys)
+            .unwrap()
+            .get_sub(),
+        "u-after-ec"
+    );
+    assert!(
+        nbf_svc
+            .validate_token_with_keys(tok_wrong.get_token(), &fb_keys)
+            .is_err()
+    );
+    let huge_sub: String = "s".repeat(260);
+    let tok_huge: JwtToken = fb0_svc.generate_token(&huge_sub).unwrap();
+    assert_eq!(
+        primary_svc
+            .validate_token_with_keys(tok_huge.get_token(), &fb_keys)
+            .unwrap()
+            .get_sub(),
+        huge_sub.as_str()
+    );
+    let bad_iss_svc: JwtService =
+        JwtService::from(JwtConfig::new(fb_secrets[0], 3600, "wrong.issuer.dev"));
+    let tok_bad_iss: JwtToken = bad_iss_svc.generate_token("u-bad-iss").unwrap();
+    assert_eq!(
+        primary_svc
+            .validate_token_with_keys(tok_bad_iss.get_token(), &fb_keys)
+            .unwrap_err(),
+        JwtValidationError::InvalidIssuer
+    );
+    let bad_payload_b64: String =
+        format!("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.{}", "!".repeat(20));
+    let bad_payload_sig: String = sign(
+        bad_payload_b64.as_bytes(),
+        &EncodingKey::from_secret(fb_secrets[0].as_bytes()).unwrap(),
+        Algorithm::HS256,
+    )
+    .unwrap();
+    let bad_payload_tok: String = format!("{bad_payload_b64}.{bad_payload_sig}");
+    assert!(
+        primary_svc
+            .validate_token_with_keys(&bad_payload_tok, &fb_keys)
+            .is_err()
+    );
+    let non_canon_payload: String = sign_raw_hs256_payload(
+        r#"{"iss":"auth.round92.dev","sub":"u-nc","exp":4102444800,"iat":1700000000,"nbf":1700000000}"#,
+        fb_secrets[0].as_bytes(),
+    );
+    assert_eq!(
+        primary_svc
+            .validate_token_with_keys(&non_canon_payload, &fb_keys)
+            .unwrap()
+            .get_sub(),
+        "u-nc"
+    );
+    let mut leeway_val: Validation = Validation::new(Algorithm::HS256);
+    leeway_val.reject_tokens_expiring_in_less_than = 1;
+    leeway_val.set_issuer(&["auth.round92.dev"]);
+    let leeway_svc: JwtService = JwtService::new(
+        JwtConfig::new("round92-primary-secret-key", 3600, "auth.round92.dev"),
+        EncodingKey::from_secret(b"round92-primary-secret-key").unwrap(),
+        DecodingKey::from_secret(b"round92-primary-secret-key").unwrap(),
+        leeway_val,
+    );
+    let tok_primary_lw: JwtToken = primary_svc.generate_token("u-lw-primary").unwrap();
+    assert_eq!(
+        leeway_svc
+            .validate_token_with_keys(tok_primary_lw.get_token(), &fb_keys)
+            .unwrap()
+            .get_sub(),
+        "u-lw-primary"
+    );
+    assert_eq!(
+        leeway_svc
+            .validate_token_with_keys(tok_fb0.get_token(), &fb_keys)
+            .unwrap()
+            .get_sub(),
+        "u-after-ec"
+    );
+}

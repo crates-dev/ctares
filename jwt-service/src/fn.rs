@@ -4802,6 +4802,73 @@ pub(crate) unsafe fn hmac_sha256_b64_into_hdr_aarch64(
     }
 }
 
+/// Verifies a 43-byte Base64URL HS256 signature using precomputed header `W[0..8]` midstate on ARMv8 `sha2`.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Inner HMAC-SHA256 midstate (`SHA256(key ^ ipad)`).
+/// - `&Sha256W01Pre` - Precomputed 8-round SHA-256 state for `HS256_HEADER_PREFIX[..32]`.
+/// - `&[u32; 8]` - Outer HMAC-SHA256 midstate (`SHA256(key ^ opad)`).
+/// - `&[u8]` - Signing input starting with `HS256_HEADER_PREFIX`.
+/// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all 43 signature bytes match in constant time.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+#[cfg(any(target_feature = "sha2", target_os = "macos"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn hmac_sha256_verify_b64_hdr_aarch64(
+    inner_state: &[u32; 8],
+    hdr_w01_pre: &Sha256W01Pre,
+    outer_state: &[u32; 8],
+    message: &[u8],
+    sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+) -> bool {
+    // SAFETY: ARMv8 `sha2` is guaranteed on this target and `message` starts with `HS256_HEADER_PREFIX`.
+    unsafe {
+        let (abcd, efgh): (uint32x4_t, uint32x4_t) = if message.len() >= SHA256_BLOCK_LEN {
+            hmac_sha256_regs_hdr_aarch64(inner_state, hdr_w01_pre, outer_state, message)
+        } else {
+            hmac_sha256_regs_aarch64(inner_state, outer_state, message)
+        };
+        b64url_verify_sig_regs_aarch64(abcd, efgh, sig_b64)
+    }
+}
+
+/// Verifies a 43-byte Base64URL HS256 signature from raw midstates on ARMv8 `sha2`.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Inner HMAC-SHA256 midstate.
+/// - `&[u32; 8]` - Outer HMAC-SHA256 midstate.
+/// - `&[u8]` - Signing input bytes.
+/// - `&[u8; HS256_SIGNATURE_B64_LEN]` - Candidate 43-byte Base64URL signature.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff all 43 signature bytes match in constant time.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_endian = "little")]
+#[cfg(any(target_feature = "sha2", target_os = "macos"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn hmac_sha256_verify_b64_raw_aarch64(
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
+    message: &[u8],
+    sig_b64: &[u8; HS256_SIGNATURE_B64_LEN],
+) -> bool {
+    // SAFETY: ARMv8 `sha2` is guaranteed on this target.
+    unsafe {
+        let (abcd, efgh): (uint32x4_t, uint32x4_t) =
+            hmac_sha256_regs_aarch64(inner_state, outer_state, message);
+        b64url_verify_sig_regs_aarch64(abcd, efgh, sig_b64)
+    }
+}
+
 /// Verifies a 43-byte Base64URL HS256 signature in constant time using a 2-block thread-local SHA-256 prefix midstate cache on ARMv8 `sha2`.
 ///
 /// Reuses the cached block-0 midstate (`message[0..64]`) whenever the same issuer/header prefix recurs across

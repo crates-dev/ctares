@@ -370,3 +370,131 @@ fn sdr_round88_intersection_simd_and_tail_coverage() {
         &[3, 24, 46]
     );
 }
+
+#[test]
+fn sdr_round92_union_difference_simd_and_tail_coverage() {
+    let a_main: Sdr = Sdr::from_bits(
+        512,
+        vec![
+            10, 12, 14, 16, 18, 20, 22, 24, 30, 32, 34, 36, 38, 40, 42, 44, 60, 62, 64, 66, 68, 70,
+            72, 74, 100, 102, 104, 106, 108, 110, 112, 114, 150, 152, 154,
+        ],
+    )
+    .unwrap();
+    let b_main: Sdr = Sdr::from_bits(
+        512,
+        vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 18, 20, 21, 22, 23, 24, 30, 32, 34, 36, 38, 40, 42, 44,
+            80, 82, 84, 86, 88, 90, 92, 94, 102, 106, 108, 152,
+        ],
+    )
+    .unwrap();
+    let diff_ab: Sdr = a_main.difference(&b_main);
+    let mut expected_diff: Vec<u16> = Vec::new();
+    for &bit in a_main.get_bits() {
+        if !b_main.contains(bit) {
+            expected_diff.push(bit);
+        }
+    }
+    assert_eq!(diff_ab.get_bits().as_slice(), expected_diff.as_slice());
+    let partial_a: Sdr = Sdr::from_bits(
+        256,
+        vec![
+            10, 12, 14, 16, 18, 20, 22, 24, 30, 32, 34, 36, 38, 40, 42, 44, 46,
+        ],
+    )
+    .unwrap();
+    let partial_b: Sdr = Sdr::from_bits(
+        256,
+        vec![
+            10, 11, 13, 15, 17, 19, 21, 23, 80, 82, 84, 86, 88, 90, 92, 94,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        partial_a.difference(&partial_b).get_bits().as_slice(),
+        &[
+            12, 14, 16, 18, 20, 22, 24, 30, 32, 34, 36, 38, 40, 42, 44, 46
+        ]
+    );
+    let partial_end_a: Sdr = Sdr::from_bits(256, vec![10, 20, 30, 40, 50, 60, 70, 80, 90]).unwrap();
+    let partial_end_b: Sdr =
+        Sdr::from_bits(256, vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 30, 55, 80]).unwrap();
+    assert_eq!(
+        partial_end_a
+            .difference(&partial_end_b)
+            .get_bits()
+            .as_slice(),
+        &[20, 40, 50, 60, 70, 90]
+    );
+    let exact_same: Sdr = Sdr::from_bits(256, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert!(exact_same.difference(&exact_same).is_empty());
+    assert_eq!(exact_same.union(&exact_same), exact_same);
+    let short_a: Sdr = Sdr::from_bits(256, vec![2, 5, 9]).unwrap();
+    let short_b: Sdr = Sdr::from_bits(256, vec![1, 5, 8, 12]).unwrap();
+    assert_eq!(
+        short_a.union(&short_b).get_bits().as_slice(),
+        &[1, 2, 5, 8, 9, 12]
+    );
+    assert_eq!(
+        short_b.union(&short_a).get_bits().as_slice(),
+        &[1, 2, 5, 8, 9, 12]
+    );
+    assert_eq!(short_a.difference(&short_b).get_bits().as_slice(), &[2, 9]);
+    let long_a: Sdr = Sdr::from_bits(256, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
+    assert_eq!(
+        long_a.difference(&short_a).get_bits().as_slice(),
+        &[1, 3, 4, 6, 7, 8, 10]
+    );
+    let eq_max_a: Sdr = Sdr::from_bits(
+        256,
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 25, 26, 27],
+    )
+    .unwrap();
+    let eq_max_b: Sdr = Sdr::from_bits(
+        256,
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 30, 31, 32, 33, 34, 35, 36, 37],
+    )
+    .unwrap();
+    assert_eq!(
+        eq_max_a.difference(&eq_max_b).get_bits().as_slice(),
+        &[20, 21, 22, 23, 24, 25, 26, 27]
+    );
+    let drain_end_a: Sdr = Sdr::from_bits(256, vec![0, 1, 2, 3, 4, 5, 6, 100]).unwrap();
+    let drain_end_b: Sdr = Sdr::from_bits(256, vec![0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    assert_eq!(
+        drain_end_a.difference(&drain_end_b).get_bits().as_slice(),
+        &[100]
+    );
+    let lt_max_a: Sdr = Sdr::from_bits(256, vec![0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    let lt_max_b: Sdr = Sdr::from_bits(256, vec![5, 6, 7, 8, 9, 10, 11, 12]).unwrap();
+    assert_eq!(
+        lt_max_a.difference(&lt_max_b).get_bits().as_slice(),
+        &[0, 1, 2, 3, 4]
+    );
+    let mut brain: EngramBrain = EngramBrain::new();
+    let mut ids: Vec<u32> = Vec::new();
+    for i in 0..8usize {
+        let rep: ObservationReport = brain
+            .observe_text(&format!("shared token cluster item_{i}"))
+            .unwrap();
+        if let Some(ep_id) = rep.get_episode_id() {
+            ids.push(ep_id);
+        }
+    }
+    assert!(ids.len() >= 4);
+    assert!(brain.forget_episode(ids[1]));
+    let _: SleepReport = brain.sleep(SleepConfig::default()).unwrap();
+    let mut router: TextSparseRouter = TextSparseRouter::new();
+    for doc_id in 0..6u32 {
+        let text: &str = if doc_id == 2 {
+            "disjoint_unique_quantum_marker"
+        } else {
+            "shared posting tail move cluster"
+        };
+        router.upsert(&format!("tail.doc.{doc_id}"), text);
+    }
+    assert_eq!(router.remove_batch(&["tail.doc.1"]), 1);
+    assert_eq!(router.remove_batch(&["tail.doc.2"]), 1);
+    assert_eq!(router.len(), 4);
+}

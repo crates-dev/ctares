@@ -31,7 +31,7 @@ use std::arch::aarch64::{
     vandq_u64, vbslq_u32, vbslq_u64, vceqq_u16, vcgeq_u8, vcgtq_u32, vdupq_n_u8, vdupq_n_u16,
     vdupq_n_u32, vdupq_n_u64, veorq_u64, vextq_u16, vgetq_lane_u64, vld1q_u8, vld1q_u16, vld1q_u32,
     vmaxq_u8, vmaxq_u16, vmaxvq_u8, vmaxvq_u16, vmaxvq_u32, vorrq_u8, vorrq_u16, vorrq_u64,
-    vpaddq_u8, vreinterpretq_u8_u16, vreinterpretq_u32_u8, vreinterpretq_u32_u64,
+    vpaddq_u8, vqtbl1q_u8, vreinterpretq_u8_u16, vreinterpretq_u32_u8, vreinterpretq_u32_u64,
     vreinterpretq_u64_u8, vreinterpretq_u64_u32, vst1q_u8, vst1q_u16, vst1q_u32, vsubq_u16,
     vuzp1q_u8,
 };
@@ -40,8 +40,8 @@ use std::arch::asm;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128i, _mm_cmpeq_epi16, _mm_extract_epi16, _mm_loadu_si128, _mm_max_epi16, _mm_movemask_epi8,
-    _mm_packs_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_shuffle_epi32, _mm_shufflelo_epi16,
-    _mm_storeu_si128,
+    _mm_or_si128, _mm_packs_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_shuffle_epi32,
+    _mm_shufflehi_epi16, _mm_shufflelo_epi16, _mm_storeu_si128,
 };
 #[cfg(target_arch = "x86_64")]
 #[cfg(any(target_feature = "avx2", not(debug_assertions)))]
@@ -61,10 +61,6 @@ use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
 use std::mem::MaybeUninit;
 #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
 use std::mem::MaybeUninit;
-#[cfg(target_endian = "little")]
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[cfg(any(target_arch = "aarch64", not(debug_assertions)))]
-use std::ptr::copy_nonoverlapping;
 use std::{
     borrow::Cow,
     cell::{RefCell, RefMut},
@@ -79,6 +75,7 @@ use std::{
     mem::{size_of, take},
     num::ParseIntError,
     path::Path,
+    ptr::copy_nonoverlapping,
     str::{self, FromStr, from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock,

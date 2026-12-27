@@ -664,50 +664,80 @@ impl HyperLogLog {
             64 => 0.709,
             _ => 0.7213 / (1.0 + 1.079 / mf),
         };
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_endian = "little")]
         let (sum, zeros): (f64, usize) = unsafe {
             let ptr: *const u8 = registers.as_ptr();
             let vzero8: uint8x16_t = vdupq_n_u8(0);
-            let vzero16: uint16x8_t = vdupq_n_u16(0);
-            let vzero32: uint32x4_t = vdupq_n_u32(0);
-            let v64: uint8x16_t = vdupq_n_u8(64);
-            let v1023: uint16x8_t = vdupq_n_u16(1023);
-            let mut acc0: float64x2_t = vdupq_n_f64(0.0);
-            let mut acc1: float64x2_t = vdupq_n_f64(0.0);
-            let mut acc2: float64x2_t = vdupq_n_f64(0.0);
-            let mut acc3: float64x2_t = vdupq_n_f64(0.0);
+            let v16: uint8x16_t = vdupq_n_u8(16);
+            let lut_hi: uint8x16_t = vld1q_u8(HLL_LUT_HI.as_ptr());
+            let lut_lo: uint8x16_t = vld1q_u8(HLL_LUT_LO.as_ptr());
             let mut total_zeros: usize = 0;
+            let mut total_hi: u64 = 0;
+            let mut total_lo: u64 = 0;
+            let mut total_hi2: u64 = 0;
+            let mut total_lo2: u64 = 0;
+            let mut tail_sum: f64 = 0.0;
             let mut chunk_start: usize = 0;
             while chunk_start < m {
                 let chunk_end: usize = (chunk_start + 2048).min(m);
                 let mut z_acc: uint8x16_t = vzero8;
+                let mut max_v: uint8x16_t = vzero8;
+                let mut hi_acc: uint16x8_t = vdupq_n_u16(0);
+                let mut lo_acc: uint16x8_t = vdupq_n_u16(0);
                 let mut idx: usize = chunk_start;
-                while idx < chunk_end {
-                    let v: uint8x16_t = vld1q_u8(ptr.add(idx));
-                    z_acc = vsubq_u8(z_acc, vceqq_u8(v, vzero8));
-                    let r: uint8x16_t = vminq_u8(v, v64);
-                    let e_lo: uint16x8_t = vshlq_n_u16::<4>(vsubw_u8(v1023, vget_low_u8(r)));
-                    let e_hi: uint16x8_t = vshlq_n_u16::<4>(vsubw_u8(v1023, vget_high_u8(r)));
-                    let z0: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(vzero16, e_lo));
-                    let z1: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(vzero16, e_lo));
-                    let z2: uint32x4_t = vreinterpretq_u32_u16(vzip1q_u16(vzero16, e_hi));
-                    let z3: uint32x4_t = vreinterpretq_u32_u16(vzip2q_u16(vzero16, e_hi));
-                    acc0 = vaddq_f64(acc0, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z0)));
-                    acc1 = vaddq_f64(acc1, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z0)));
-                    acc2 = vaddq_f64(acc2, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z1)));
-                    acc3 = vaddq_f64(acc3, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z1)));
-                    acc0 = vaddq_f64(acc0, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z2)));
-                    acc1 = vaddq_f64(acc1, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z2)));
-                    acc2 = vaddq_f64(acc2, vreinterpretq_f64_u32(vzip1q_u32(vzero32, z3)));
-                    acc3 = vaddq_f64(acc3, vreinterpretq_f64_u32(vzip2q_u32(vzero32, z3)));
-                    idx += 16;
+                while idx + 32 <= chunk_end {
+                    let v0: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let v1: uint8x16_t = vld1q_u8(ptr.add(idx + 16));
+                    z_acc = vsubq_u8(z_acc, vceqq_u8(v0, vzero8));
+                    z_acc = vsubq_u8(z_acc, vceqq_u8(v1, vzero8));
+                    max_v = vmaxq_u8(max_v, vmaxq_u8(v0, v1));
+                    hi_acc = vpadalq_u8(hi_acc, vqtbl1q_u8(lut_hi, v0));
+                    lo_acc = vpadalq_u8(lo_acc, vqtbl1q_u8(lut_lo, v0));
+                    hi_acc = vpadalq_u8(hi_acc, vqtbl1q_u8(lut_hi, v1));
+                    lo_acc = vpadalq_u8(lo_acc, vqtbl1q_u8(lut_lo, v1));
+                    idx += 32;
+                }
+                if idx < chunk_end {
+                    let v0: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    z_acc = vsubq_u8(z_acc, vceqq_u8(v0, vzero8));
+                    max_v = vmaxq_u8(max_v, v0);
+                    hi_acc = vpadalq_u8(hi_acc, vqtbl1q_u8(lut_hi, v0));
+                    lo_acc = vpadalq_u8(lo_acc, vqtbl1q_u8(lut_lo, v0));
                 }
                 total_zeros += usize::from(vaddlvq_u8(z_acc));
+                total_hi += u64::from(vaddlvq_u16(hi_acc));
+                total_lo += u64::from(vaddlvq_u16(lo_acc));
+                let chunk_max: u8 = vmaxvq_u8(max_v);
+                if chunk_max >= 16 {
+                    let mut hi2_acc: uint16x8_t = vdupq_n_u16(0);
+                    let mut lo2_acc: uint16x8_t = vdupq_n_u16(0);
+                    let mut tidx: usize = chunk_start;
+                    while tidx < chunk_end {
+                        let v: uint8x16_t = vld1q_u8(ptr.add(tidx));
+                        let vs: uint8x16_t = vsubq_u8(v, v16);
+                        hi2_acc = vpadalq_u8(hi2_acc, vqtbl1q_u8(lut_hi, vs));
+                        lo2_acc = vpadalq_u8(lo2_acc, vqtbl1q_u8(lut_lo, vs));
+                        tidx += 16;
+                    }
+                    total_hi2 += u64::from(vaddlvq_u16(hi2_acc));
+                    total_lo2 += u64::from(vaddlvq_u16(lo2_acc));
+                    if chunk_max >= 32 {
+                        let mut ridx: usize = chunk_start;
+                        while ridx < chunk_end {
+                            let reg: u8 = *ptr.add(ridx);
+                            if reg >= 32 {
+                                tail_sum += *HLL_POW2_NEG.get_unchecked(usize::from(reg).min(64));
+                            }
+                            ridx += 1;
+                        }
+                    }
+                }
                 chunk_start = chunk_end;
             }
-            let total_sum: f64 =
-                vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
-            (total_sum, total_zeros)
+            let main_sum: f64 = (((total_hi << 8) + total_lo) as f64) * (1.0 / 32_768.0);
+            let mid_sum: f64 = (((total_hi2 << 8) + total_lo2) as f64) * (1.0 / 2_147_483_648.0);
+            (main_sum + mid_sum + tail_sum, total_zeros)
         };
         #[cfg(target_arch = "x86_64")]
         let (sum, zeros): (f64, usize) = {

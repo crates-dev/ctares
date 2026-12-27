@@ -427,14 +427,11 @@ fn validate_toml_fast_primitive(line: &[u8], pos: &mut usize) -> bool {
             {
                 return false;
             }
-            let mut i: usize = start + 1;
-            while i < len && line[i] != TOML_BYTE_DQUOTE {
-                i += 1;
-            }
-            if i >= len {
+            let end_quote: usize = find_byte_simd(line, start + 1, TOML_BYTE_DQUOTE);
+            if end_quote >= len {
                 return false;
             }
-            *pos = i + 1;
+            *pos = end_quote + 1;
             true
         }
         TOML_BYTE_LOWER_T => {

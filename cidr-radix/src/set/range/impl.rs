@@ -1217,7 +1217,7 @@ impl IpCidrSet {
         }
     }
 
-    /// Merges and coalesces two sorted disjoint IPv4 interval slices in `O(len(a) + len(b))`.
+    /// Merges and coalesces two sorted disjoint IPv4 interval slices using galloping disjoint-run and tail bulk copies.
     ///
     /// # Arguments
     ///
@@ -1228,33 +1228,124 @@ impl IpCidrSet {
     ///
     /// - `Vec<(u32, u32)>` - Coalesced sorted disjoint IPv4 intervals.
     fn merge_coalesce_v4(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
-        let mut out: Vec<(u32, u32)> = Vec::with_capacity(a.len() + b.len());
+        let a_len: usize = a.len();
+        let b_len: usize = b.len();
+        if a_len == 0 {
+            return b.to_vec();
+        }
+        if b_len == 0 {
+            return a.to_vec();
+        }
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(a_len + b_len);
+        let a_ptr: *const (u32, u32) = a.as_ptr();
+        let b_ptr: *const (u32, u32) = b.as_ptr();
+        let out_ptr: *mut (u32, u32) = out.as_mut_ptr();
+        let mut out_len: usize = 0;
         let mut i: usize = 0;
         let mut j: usize = 0;
-        while i < a.len() || j < b.len() {
-            let next: (u32, u32) = if j == b.len() || (i < a.len() && a[i].0 <= b[j].0) {
-                let item: (u32, u32) = a[i];
-                i += 1;
-                item
-            } else {
-                let item: (u32, u32) = b[j];
-                j += 1;
-                item
-            };
-            if let Some(last) = out.last_mut()
-                && next.0 <= last.1.saturating_add(1)
-            {
-                if next.1 > last.1 {
-                    last.1 = next.1;
+        let (mut cur_start, mut cur_end): (u32, u32) = if unsafe { (*a_ptr).0 <= (*b_ptr).0 } {
+            i = 1;
+            unsafe { *a_ptr }
+        } else {
+            j = 1;
+            unsafe { *b_ptr }
+        };
+        unsafe {
+            while i < a_len && j < b_len {
+                let a_item: (u32, u32) = *a_ptr.add(i);
+                let b_item: (u32, u32) = *b_ptr.add(j);
+                if a_item.0 <= b_item.0 {
+                    if a_item.0 <= cur_end.saturating_add(1) {
+                        if a_item.1 > cur_end {
+                            cur_end = a_item.1;
+                        }
+                        i += 1;
+                    } else {
+                        out_ptr.add(out_len).write((cur_start, cur_end));
+                        out_len += 1;
+                        if a_item.1.saturating_add(1) < b_item.0 {
+                            let run_end: usize =
+                                Self::advance_sorted_end_lt(a, i + 1, b_item.0 - 1);
+                            let run_len: usize = run_end - i;
+                            copy_nonoverlapping(a_ptr.add(i), out_ptr.add(out_len), run_len);
+                            out_len += run_len;
+                            i = run_end;
+                            if i < a_len && (*a_ptr.add(i)).0 <= b_item.0 {
+                                let next_a: (u32, u32) = *a_ptr.add(i);
+                                cur_start = next_a.0;
+                                cur_end = next_a.1;
+                                i += 1;
+                            } else {
+                                cur_start = b_item.0;
+                                cur_end = b_item.1;
+                                j += 1;
+                            }
+                        } else {
+                            cur_start = a_item.0;
+                            cur_end = a_item.1;
+                            i += 1;
+                        }
+                    }
+                } else if b_item.0 <= cur_end.saturating_add(1) {
+                    if b_item.1 > cur_end {
+                        cur_end = b_item.1;
+                    }
+                    j += 1;
+                } else {
+                    out_ptr.add(out_len).write((cur_start, cur_end));
+                    out_len += 1;
+                    if b_item.1.saturating_add(1) < a_item.0 {
+                        let run_end: usize = Self::advance_sorted_end_lt(b, j + 1, a_item.0 - 1);
+                        let run_len: usize = run_end - j;
+                        copy_nonoverlapping(b_ptr.add(j), out_ptr.add(out_len), run_len);
+                        out_len += run_len;
+                        j = run_end;
+                        if j < b_len && (*b_ptr.add(j)).0 < a_item.0 {
+                            let next_b: (u32, u32) = *b_ptr.add(j);
+                            cur_start = next_b.0;
+                            cur_end = next_b.1;
+                            j += 1;
+                        } else {
+                            cur_start = a_item.0;
+                            cur_end = a_item.1;
+                            i += 1;
+                        }
+                    } else {
+                        cur_start = b_item.0;
+                        cur_end = b_item.1;
+                        j += 1;
+                    }
                 }
-            } else {
-                out.push(next);
             }
+            let (rem_ptr, mut rem_i, rem_len): (*const (u32, u32), usize, usize) = if i < a_len {
+                (a_ptr, i, a_len)
+            } else {
+                (b_ptr, j, b_len)
+            };
+            while rem_i < rem_len {
+                let item: (u32, u32) = *rem_ptr.add(rem_i);
+                if item.0 <= cur_end.saturating_add(1) {
+                    if item.1 > cur_end {
+                        cur_end = item.1;
+                    }
+                    rem_i += 1;
+                } else {
+                    break;
+                }
+            }
+            out_ptr.add(out_len).write((cur_start, cur_end));
+            out_len += 1;
+            let tail: usize = rem_len - rem_i;
+            if tail > 0 {
+                copy_nonoverlapping(rem_ptr.add(rem_i), out_ptr.add(out_len), tail);
+                out_len += tail;
+            }
+            out.set_len(out_len);
         }
         out
     }
 
-    /// Merges and coalesces two sorted disjoint IPv6 interval slices in `O(len(a) + len(b))`.
+    /// Merges and coalesces two sorted disjoint IPv6 interval slices using galloping disjoint-run and tail bulk copies.
     ///
     /// # Arguments
     ///
@@ -1265,28 +1356,119 @@ impl IpCidrSet {
     ///
     /// - `Vec<(u128, u128)>` - Coalesced sorted disjoint IPv6 intervals.
     fn merge_coalesce_v6(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-        let mut out: Vec<(u128, u128)> = Vec::with_capacity(a.len() + b.len());
+        let a_len: usize = a.len();
+        let b_len: usize = b.len();
+        if a_len == 0 {
+            return b.to_vec();
+        }
+        if b_len == 0 {
+            return a.to_vec();
+        }
+        let mut out: Vec<(u128, u128)> = Vec::with_capacity(a_len + b_len);
+        let a_ptr: *const (u128, u128) = a.as_ptr();
+        let b_ptr: *const (u128, u128) = b.as_ptr();
+        let out_ptr: *mut (u128, u128) = out.as_mut_ptr();
+        let mut out_len: usize = 0;
         let mut i: usize = 0;
         let mut j: usize = 0;
-        while i < a.len() || j < b.len() {
-            let next: (u128, u128) = if j == b.len() || (i < a.len() && a[i].0 <= b[j].0) {
-                let item: (u128, u128) = a[i];
-                i += 1;
-                item
-            } else {
-                let item: (u128, u128) = b[j];
-                j += 1;
-                item
-            };
-            if let Some(last) = out.last_mut()
-                && next.0 <= last.1.saturating_add(1)
-            {
-                if next.1 > last.1 {
-                    last.1 = next.1;
+        let (mut cur_start, mut cur_end): (u128, u128) = if unsafe { (*a_ptr).0 <= (*b_ptr).0 } {
+            i = 1;
+            unsafe { *a_ptr }
+        } else {
+            j = 1;
+            unsafe { *b_ptr }
+        };
+        unsafe {
+            while i < a_len && j < b_len {
+                let a_item: (u128, u128) = *a_ptr.add(i);
+                let b_item: (u128, u128) = *b_ptr.add(j);
+                if a_item.0 <= b_item.0 {
+                    if a_item.0 <= cur_end.saturating_add(1) {
+                        if a_item.1 > cur_end {
+                            cur_end = a_item.1;
+                        }
+                        i += 1;
+                    } else {
+                        out_ptr.add(out_len).write((cur_start, cur_end));
+                        out_len += 1;
+                        if a_item.1.saturating_add(1) < b_item.0 {
+                            let run_end: usize =
+                                Self::advance_sorted_end_lt(a, i + 1, b_item.0 - 1);
+                            let run_len: usize = run_end - i;
+                            copy_nonoverlapping(a_ptr.add(i), out_ptr.add(out_len), run_len);
+                            out_len += run_len;
+                            i = run_end;
+                            if i < a_len && (*a_ptr.add(i)).0 <= b_item.0 {
+                                let next_a: (u128, u128) = *a_ptr.add(i);
+                                cur_start = next_a.0;
+                                cur_end = next_a.1;
+                                i += 1;
+                            } else {
+                                cur_start = b_item.0;
+                                cur_end = b_item.1;
+                                j += 1;
+                            }
+                        } else {
+                            cur_start = a_item.0;
+                            cur_end = a_item.1;
+                            i += 1;
+                        }
+                    }
+                } else if b_item.0 <= cur_end.saturating_add(1) {
+                    if b_item.1 > cur_end {
+                        cur_end = b_item.1;
+                    }
+                    j += 1;
+                } else {
+                    out_ptr.add(out_len).write((cur_start, cur_end));
+                    out_len += 1;
+                    if b_item.1.saturating_add(1) < a_item.0 {
+                        let run_end: usize = Self::advance_sorted_end_lt(b, j + 1, a_item.0 - 1);
+                        let run_len: usize = run_end - j;
+                        copy_nonoverlapping(b_ptr.add(j), out_ptr.add(out_len), run_len);
+                        out_len += run_len;
+                        j = run_end;
+                        if j < b_len && (*b_ptr.add(j)).0 < a_item.0 {
+                            let next_b: (u128, u128) = *b_ptr.add(j);
+                            cur_start = next_b.0;
+                            cur_end = next_b.1;
+                            j += 1;
+                        } else {
+                            cur_start = a_item.0;
+                            cur_end = a_item.1;
+                            i += 1;
+                        }
+                    } else {
+                        cur_start = b_item.0;
+                        cur_end = b_item.1;
+                        j += 1;
+                    }
                 }
-            } else {
-                out.push(next);
             }
+            let (rem_ptr, mut rem_i, rem_len): (*const (u128, u128), usize, usize) = if i < a_len {
+                (a_ptr, i, a_len)
+            } else {
+                (b_ptr, j, b_len)
+            };
+            while rem_i < rem_len {
+                let item: (u128, u128) = *rem_ptr.add(rem_i);
+                if item.0 <= cur_end.saturating_add(1) {
+                    if item.1 > cur_end {
+                        cur_end = item.1;
+                    }
+                    rem_i += 1;
+                } else {
+                    break;
+                }
+            }
+            out_ptr.add(out_len).write((cur_start, cur_end));
+            out_len += 1;
+            let tail: usize = rem_len - rem_i;
+            if tail > 0 {
+                copy_nonoverlapping(rem_ptr.add(rem_i), out_ptr.add(out_len), tail);
+                out_len += tail;
+            }
+            out.set_len(out_len);
         }
         out
     }
