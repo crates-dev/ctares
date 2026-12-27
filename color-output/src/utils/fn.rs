@@ -70,37 +70,6 @@ pub(crate) fn find_esc_simd(bytes: &[u8], start: usize) -> usize {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe {
         let v_esc: uint8x16_t = vdupq_n_u8(ESC_BYTE);
-        while i + 64 <= len {
-            let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i)), v_esc);
-            let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i + 16)), v_esc);
-            let e2: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i + 32)), v_esc);
-            let e3: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i + 48)), v_esc);
-            if vmaxvq_u8(vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3))) != 0 {
-                let m0: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(e0),
-                )));
-                if m0 != 0 {
-                    return i + ((m0.trailing_zeros() as usize) >> 2);
-                }
-                let m1: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(e1),
-                )));
-                if m1 != 0 {
-                    return i + 16 + ((m1.trailing_zeros() as usize) >> 2);
-                }
-                let m2: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(e2),
-                )));
-                if m2 != 0 {
-                    return i + 32 + ((m2.trailing_zeros() as usize) >> 2);
-                }
-                let m3: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(e3),
-                )));
-                return i + 48 + ((m3.trailing_zeros() as usize) >> 2);
-            }
-            i += 64;
-        }
         while i + 32 <= len {
             let e0: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i)), v_esc);
             let e1: uint8x16_t = vceqq_u8(vld1q_u8(ptr.add(i + 16)), v_esc);
@@ -132,32 +101,6 @@ pub(crate) fn find_esc_simd(bytes: &[u8], start: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let v_esc: __m128i = _mm_set1_epi8(ESC_BYTE as i8);
-        while i + 64 <= len {
-            let e0: __m128i = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i).cast::<__m128i>()), v_esc);
-            let e1: __m128i =
-                _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i + 16).cast::<__m128i>()), v_esc);
-            let e2: __m128i =
-                _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i + 32).cast::<__m128i>()), v_esc);
-            let e3: __m128i =
-                _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i + 48).cast::<__m128i>()), v_esc);
-            if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3))) != 0 {
-                let m0: i32 = _mm_movemask_epi8(e0);
-                if m0 != 0 {
-                    return i + (m0.trailing_zeros() as usize);
-                }
-                let m1: i32 = _mm_movemask_epi8(e1);
-                if m1 != 0 {
-                    return i + 16 + (m1.trailing_zeros() as usize);
-                }
-                let m2: i32 = _mm_movemask_epi8(e2);
-                if m2 != 0 {
-                    return i + 32 + (m2.trailing_zeros() as usize);
-                }
-                let m3: i32 = _mm_movemask_epi8(e3);
-                return i + 48 + (m3.trailing_zeros() as usize);
-            }
-            i += 64;
-        }
         while i + 32 <= len {
             let m0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(
                 _mm_loadu_si128(ptr.add(i).cast::<__m128i>()),

@@ -1219,77 +1219,60 @@ where
 {
     let bytes: &[u8] = raw.as_bytes();
     let len: usize = bytes.len();
-    let ptr: *const u8 = bytes.as_ptr();
     let mut lit_start: usize = 0;
     let mut i: usize = first_dollar;
     while i < len {
-        #[cfg(target_endian = "little")]
-        while i + 8 <= len {
-            let word: u64 = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
-            let xd: u64 = word ^ SWAR_DOLLAR;
-            let has_dollar: u64 = xd.wrapping_sub(SWAR_LO) & !xd & SWAR_HI;
-            if has_dollar == 0 {
-                i += 8;
-                continue;
-            }
-            i += (has_dollar.trailing_zeros() as usize) >> 3;
-            break;
-        }
+        i = find_byte_simd(bytes, i, BYTE_DOLLAR, SWAR_DOLLAR);
         if i >= len {
             break;
         }
-        if unsafe { *bytes.get_unchecked(i) } == BYTE_DOLLAR {
-            if i + 1 < len && unsafe { *bytes.get_unchecked(i + 1) } == BYTE_LBRACE {
-                let mut end_brace: usize = i + 2;
-                while end_brace < len && unsafe { *bytes.get_unchecked(end_brace) } != BYTE_RBRACE {
-                    end_brace += 1;
+        if i + 1 < len && unsafe { *bytes.get_unchecked(i + 1) } == BYTE_LBRACE {
+            let end_brace: usize = find_byte_simd(bytes, i + 2, BYTE_RBRACE, SWAR_RBRACE);
+            if end_brace < len {
+                sink.push_expanded_str(unsafe { raw.get_unchecked(lit_start..i) });
+                let inner: &str = unsafe { raw.get_unchecked(i + 2..end_brace) };
+                let inner_bytes: &[u8] = inner.as_bytes();
+                let inner_len: usize = inner_bytes.len();
+                let mut split: usize = 0;
+                while split < inner_len
+                    && inner_bytes[split] != BYTE_COLON
+                    && inner_bytes[split] != BYTE_DASH
+                {
+                    split += 1;
                 }
-                if end_brace < len {
-                    sink.push_expanded_str(unsafe { raw.get_unchecked(lit_start..i) });
-                    let inner: &str = unsafe { raw.get_unchecked(i + 2..end_brace) };
-                    let inner_bytes: &[u8] = inner.as_bytes();
-                    let inner_len: usize = inner_bytes.len();
-                    let mut split: usize = 0;
-                    while split < inner_len
-                        && inner_bytes[split] != BYTE_COLON
-                        && inner_bytes[split] != BYTE_DASH
-                    {
-                        split += 1;
+                if split < inner_len && inner_bytes[split] == BYTE_DASH {
+                    let var_name: &str = unsafe { inner.get_unchecked(..split) };
+                    let default_val: &str = unsafe { inner.get_unchecked(split + 1..) };
+                    if !sink.append_var(var_name, false) {
+                        sink.push_expanded_str(default_val);
                     }
-                    if split < inner_len && inner_bytes[split] == BYTE_DASH {
-                        let var_name: &str = unsafe { inner.get_unchecked(..split) };
-                        let default_val: &str = unsafe { inner.get_unchecked(split + 1..) };
-                        if !sink.append_var(var_name, false) {
-                            sink.push_expanded_str(default_val);
-                        }
-                    } else if split + 1 < inner_len && inner_bytes[split + 1] == BYTE_DASH {
-                        let var_name: &str = unsafe { inner.get_unchecked(..split) };
-                        let default_val: &str = unsafe { inner.get_unchecked(split + 2..) };
-                        if !sink.append_var(var_name, true) {
-                            sink.push_expanded_str(default_val);
-                        }
-                    } else {
-                        let _: bool = sink.append_var(inner, false);
+                } else if split + 1 < inner_len && inner_bytes[split + 1] == BYTE_DASH {
+                    let var_name: &str = unsafe { inner.get_unchecked(..split) };
+                    let default_val: &str = unsafe { inner.get_unchecked(split + 2..) };
+                    if !sink.append_var(var_name, true) {
+                        sink.push_expanded_str(default_val);
                     }
-                    i = end_brace + 1;
-                    lit_start = i;
-                    continue;
+                } else {
+                    let _: bool = sink.append_var(inner, false);
                 }
-            } else if i + 1 < len {
-                let next_b: u8 = unsafe { *bytes.get_unchecked(i + 1) };
-                if next_b.is_ascii_alphabetic() || next_b == BYTE_UNDERSCORE {
-                    sink.push_expanded_str(unsafe { raw.get_unchecked(lit_start..i) });
-                    let start: usize = i + 1;
-                    let mut end: usize = start + 1;
-                    while end < len && KEY_CONT_LUT[unsafe { *bytes.get_unchecked(end) } as usize] {
-                        end += 1;
-                    }
-                    let var_name: &str = unsafe { raw.get_unchecked(start..end) };
-                    let _: bool = sink.append_var(var_name, false);
-                    i = end;
-                    lit_start = i;
-                    continue;
+                i = end_brace + 1;
+                lit_start = i;
+                continue;
+            }
+        } else if i + 1 < len {
+            let next_b: u8 = unsafe { *bytes.get_unchecked(i + 1) };
+            if next_b.is_ascii_alphabetic() || next_b == BYTE_UNDERSCORE {
+                sink.push_expanded_str(unsafe { raw.get_unchecked(lit_start..i) });
+                let start: usize = i + 1;
+                let mut end: usize = start + 1;
+                while end < len && KEY_CONT_LUT[unsafe { *bytes.get_unchecked(end) } as usize] {
+                    end += 1;
                 }
+                let var_name: &str = unsafe { raw.get_unchecked(start..end) };
+                let _: bool = sink.append_var(var_name, false);
+                i = end;
+                lit_start = i;
+                continue;
             }
         }
         i += 1;
@@ -1299,10 +1282,10 @@ where
     }
 }
 
-/// Single-pass SIMD unescaper for a double-quoted `.env` value once the first `\` is encountered at `first_bslash`.
+/// Fused single-pass SIMD unescaper for a double-quoted `.env` value once the first `\` is encountered at `first_bslash`.
 ///
-/// Copies `rest[..first_bslash]` verbatim and continues scanning with `find_dq_special_simd` until the
-/// closing unescaped `"` is reached, eliminating a separate pre-scan pass over escaped strings.
+/// Copies `rest[..first_bslash]` verbatim and streams clean 16-byte SIMD chunks directly to `dst`
+/// while handling escapes until the closing unescaped `"` is reached.
 ///
 /// # Arguments
 ///
@@ -1331,6 +1314,22 @@ unsafe fn unescape_dq_single_pass(
             copy_nonoverlapping(src, dst, first_bslash);
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let (vq, vb, vd): (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+        (
+            vdupq_n_u8(BYTE_DQUOTE),
+            vdupq_n_u8(BYTE_BSLASH),
+            vdupq_n_u8(BYTE_DOLLAR),
+        )
+    };
+    #[cfg(target_arch = "x86_64")]
+    let (vq, vb, vd): (__m128i, __m128i, __m128i) = unsafe {
+        (
+            _mm_set1_epi8(BYTE_DQUOTE as i8),
+            _mm_set1_epi8(BYTE_BSLASH as i8),
+            _mm_set1_epi8(BYTE_DOLLAR as i8),
+        )
+    };
     let mut unesc_first_dollar: usize = init_dollar;
     let mut hit: usize = first_bslash;
     loop {
@@ -1338,7 +1337,7 @@ unsafe fn unescape_dq_single_pass(
         if b == BYTE_DQUOTE {
             return Some((written, unesc_first_dollar));
         }
-        let next_i: usize = if b == BYTE_BSLASH {
+        let mut cur: usize = if b == BYTE_BSLASH {
             if hit + 1 >= len {
                 return None;
             }
@@ -1414,25 +1413,85 @@ unsafe fn unescape_dq_single_pass(
             written += 1;
             hit + 1
         };
-        let mut next_hit: usize = find_dq_special_simd(bytes, next_i);
-        while next_hit < len {
-            let nb: u8 = unsafe { *src.add(next_hit) };
+        let mut found_hit: bool = false;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        while cur + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(src.add(cur)) };
+            let mask: u64 = unsafe {
+                let h: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vq), vceqq_u8(chunk, vb)),
+                    vceqq_u8(chunk, vd),
+                );
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+                    h,
+                ))))
+            };
+            if mask == 0 {
+                unsafe {
+                    vst1q_u8(dst.add(written), chunk);
+                }
+                written += 16;
+                cur += 16;
+                continue;
+            }
+            let lane: usize = (mask.trailing_zeros() as usize) >> 2;
+            if lane > 0 {
+                unsafe {
+                    copy_nonoverlapping(src.add(cur), dst.add(written), lane);
+                }
+                written += lane;
+            }
+            hit = cur + lane;
+            found_hit = true;
+            break;
+        }
+        #[cfg(target_arch = "x86_64")]
+        while cur + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(src.add(cur).cast::<__m128i>()) };
+            let mask: i32 = unsafe {
+                _mm_movemask_epi8(_mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vq), _mm_cmpeq_epi8(chunk, vb)),
+                    _mm_cmpeq_epi8(chunk, vd),
+                ))
+            };
+            if mask == 0 {
+                unsafe {
+                    _mm_storeu_si128(dst.add(written).cast::<__m128i>(), chunk);
+                }
+                written += 16;
+                cur += 16;
+                continue;
+            }
+            let lane: usize = mask.trailing_zeros() as usize;
+            if lane > 0 {
+                unsafe {
+                    copy_nonoverlapping(src.add(cur), dst.add(written), lane);
+                }
+                written += lane;
+            }
+            hit = cur + lane;
+            found_hit = true;
+            break;
+        }
+        if found_hit {
+            continue;
+        }
+        while cur < len {
+            let nb: u8 = unsafe { *src.add(cur) };
             if nb == BYTE_DQUOTE || nb == BYTE_BSLASH || nb == BYTE_DOLLAR {
+                hit = cur;
+                found_hit = true;
                 break;
             }
-            next_hit += 1;
-        }
-        let span: usize = next_hit - next_i;
-        if span > 0 {
             unsafe {
-                copy_nonoverlapping(src.add(next_i), dst.add(written), span);
+                *dst.add(written) = nb;
             }
-            written += span;
+            written += 1;
+            cur += 1;
         }
-        if next_hit >= len {
+        if !found_hit {
             return None;
         }
-        hit = next_hit;
     }
 }
 

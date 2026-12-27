@@ -1074,7 +1074,16 @@ impl Encode {
                 return res;
             }
         } else if charset.is_ascii() {
-            if !Charset::validate_ascii_charset(table) {
+            if table.len() <= 255 {
+                let valid: bool = NON64_ASCII_CACHE.with(|cell: &UnsafeCell<Non64AsciiCache>| {
+                    let cache: &mut Non64AsciiCache = unsafe { &mut *cell.get() };
+                    cache.raw.as_slice() == table
+                        || Charset::populate_non64_ascii_cache(cache, table)
+                });
+                if !valid {
+                    return Err(EncodeError::CharsetError);
+                }
+            } else if !Charset::validate_ascii_charset(table) {
                 return Err(EncodeError::CharsetError);
             }
             let out_len: usize = input.len() * 4;
@@ -1099,6 +1108,20 @@ impl Encode {
                     );
                     let vc0: uint8x16_t = vdupq_n_u8(c0);
                     let vmask: uint8x16_t = vdupq_n_u8(SIX_BIT_MASK);
+                    while idx + 32 <= in_len {
+                        let raw0: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                        let raw1: uint8x16_t = vld1q_u8(in_ptr.add(idx + 16));
+                        let b2_0: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw0));
+                        let b3_0: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw0, vmask));
+                        let b2_1: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw1));
+                        let b3_1: uint8x16_t = vqtbl4q_u8(tbl, vandq_u8(raw1, vmask));
+                        vst4q_u8(out_ptr.add(idx * 4), uint8x16x4_t(vc0, vc0, b2_0, b3_0));
+                        vst4q_u8(
+                            out_ptr.add((idx + 16) * 4),
+                            uint8x16x4_t(vc0, vc0, b2_1, b3_1),
+                        );
+                        idx += 32;
+                    }
                     while idx + 16 <= in_len {
                         let raw: uint8x16_t = vld1q_u8(in_ptr.add(idx));
                         let b2: uint8x16_t = vqtbl1q_u8(tbl.0, vshrq_n_u8::<6>(raw));

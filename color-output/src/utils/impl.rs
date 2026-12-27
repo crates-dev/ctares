@@ -548,6 +548,12 @@ impl ColorPrinter {
         if len == 0 {
             return String::new();
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if len >= 64 {
+            let mut out: String = String::with_capacity(len);
+            Self::strip_ansi_from_esc(input, 0, &mut out);
+            return out;
+        }
         let first_esc: usize = if unsafe { *bytes.get_unchecked(0) } == ESC_BYTE {
             0
         } else {

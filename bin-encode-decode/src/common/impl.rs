@@ -85,9 +85,6 @@ impl<'a> Charset<'a> {
     /// - `bool` - `true` if the charset contains exactly 64 unique bytes.
     #[inline(always)]
     pub(crate) fn validate_ascii_charset(bytes: &[u8]) -> bool {
-        if bytes.len() < CHARSET_LEN {
-            return false;
-        }
         let mut seen: [u64; 2] = [0u64; 2];
         for &byte in bytes {
             let word: usize = (byte >> 6) as usize;
@@ -274,9 +271,6 @@ impl<'a> Charset<'a> {
     ///
     /// - `Option<[usize; DECODE_LUT_LEN]>` - Byte-to-first-index table if exactly 64 unique bytes exist.
     pub(crate) fn build_ascii_decode_lut_general(bytes: &[u8]) -> Option<[usize; DECODE_LUT_LEN]> {
-        if bytes.len() < CHARSET_LEN {
-            return None;
-        }
         let mut lut: [usize; DECODE_LUT_LEN] = [INVALID_DECODE_INDEX; DECODE_LUT_LEN];
         let mut unique_count: usize = 0;
         for (idx, &byte) in bytes.iter().enumerate() {
@@ -514,6 +508,40 @@ impl<'a> Charset<'a> {
         cache.raw.clear();
         cache.raw.extend_from_slice(raw_bytes);
         Some(())
+    }
+
+    /// Populates `cache` for a validated non-64 ASCII charset (`bytes.len() <= 255`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Non64AsciiCache` - Thread-local cache entry to populate.
+    /// - `&[u8]` - Candidate non-64 ASCII charset bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `bytes` is a valid ASCII charset, `false` otherwise.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn populate_non64_ascii_cache(cache: &mut Non64AsciiCache, bytes: &[u8]) -> bool {
+        let Some(lut) = Self::build_ascii_decode_lut_u8_general(bytes) else {
+            return false;
+        };
+        cache.raw.clear();
+        cache.raw.extend_from_slice(bytes);
+        cache.c0 = bytes[0];
+        cache.decode_lut = lut;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut idx: usize = 0;
+            while idx < 64 {
+                let lo: u8 = lut[idx];
+                cache.neon_tbl_lo[idx] = if lo < CHARSET_LEN as u8 { lo + 1 } else { 0 };
+                let hi: u8 = lut[idx + 64];
+                cache.neon_tbl_hi[idx] = if hi < CHARSET_LEN as u8 { hi + 1 } else { 0 };
+                idx += 1;
+            }
+        }
+        true
     }
 
     /// Sets the character set for encoding/decoding operations.

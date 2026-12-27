@@ -2125,10 +2125,119 @@ impl CronSchedule {
         }
     }
 
-    /// Fills `dst[1..count]` for high-frequency weekday schedules (`per_hour > 144`) via SIMD per-minute streaming.
+    /// Returns whether all set bits in `mask` form one contiguous bit run.
     ///
-    /// Precomputes the `<= 60` ascending second offsets once and streams each matching minute across
-    /// 8 lanes per SIMD iteration.
+    /// # Arguments
+    ///
+    /// - `u64` - Non-zero bitmask.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff `mask` has a single contiguous run of set bits.
+    #[inline(always)]
+    fn is_contiguous_mask(mask: u64) -> bool {
+        let shifted: u64 = mask >> mask.trailing_zeros();
+        (shifted & (shifted + 1)) == 0
+    }
+
+    /// Fills `take` timestamps for one hour using periodic minute SIMD streaming when `min_contig` holds.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Hour base timestamp (`day_base + hour * 3600`).
+    /// - `(*const i64, usize, bool, i64)` - `(min_ptr, min_count, min_contig, min_step)`.
+    /// - `(*const i64, usize)` - `(sec_ptr, per_min)`.
+    /// - `usize` - Number of timestamps to write (`<= min_count * per_min`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= take`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn fill_minutely_hour_simd(
+        hr_base: i64,
+        mins: (*const i64, usize, bool, i64),
+        secs: (*const i64, usize),
+        take: usize,
+        dst: *mut i64,
+    ) {
+        let (min_ptr, min_count, min_contig, min_step): (*const i64, usize, bool, i64) = mins;
+        let (sec_ptr, per_min): (*const i64, usize) = secs;
+        if min_contig && min_count >= 2 {
+            let (run_period, run_stride): (usize, i64) =
+                Self::periodic_simd_params(per_min, min_step);
+            if take > run_period {
+                let seed_mins: usize = run_period / per_min;
+                let mut sm: usize = 0;
+                let mut seeded: usize = 0;
+                while sm < seed_mins {
+                    let min_base: i64 = hr_base + unsafe { *min_ptr.add(sm) };
+                    unsafe {
+                        Self::add_day_offsets_simd(min_base, sec_ptr, per_min, dst.add(seeded));
+                    }
+                    seeded += per_min;
+                    sm += 1;
+                }
+                unsafe {
+                    Self::stream_periodic_general_simd(dst, run_period, run_stride, take);
+                }
+                return;
+            }
+        }
+        let mut out_i: usize = 0;
+        let mut m_idx: usize = 0;
+        while m_idx < min_count && out_i < take {
+            let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
+            let chunk: usize = per_min.min(take - out_i);
+            unsafe {
+                Self::add_day_offsets_simd(min_base, sec_ptr, chunk, dst.add(out_i));
+            }
+            out_i += chunk;
+            m_idx += 1;
+        }
+    }
+
+    /// Fills `take` timestamps across `hr_count` hours of one day using periodic hour SIMD streaming when `hr_contig` holds.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Midnight base timestamp of the day.
+    /// - `(*const i64, usize, bool, i64)` - `(hr_ptr, hr_count, hr_contig, hr_step)`.
+    /// - `(*const i64, usize, bool, i64)` - `(min_ptr, min_count, min_contig, min_step)`.
+    /// - `(*const i64, usize)` - `(sec_ptr, per_min)`.
+    /// - `usize` - Number of timestamps to write (`<= hr_count * min_count * per_min`).
+    /// - `*mut i64` - Writable destination pointer with capacity `>= take`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn fill_minutely_day_simd(
+        day_base: i64,
+        hrs: (*const i64, usize, bool, i64),
+        mins: (*const i64, usize, bool, i64),
+        secs: (*const i64, usize),
+        take: usize,
+        dst: *mut i64,
+    ) {
+        let (hr_ptr, hr_count, hr_contig, hr_step): (*const i64, usize, bool, i64) = hrs;
+        let per_hour: usize = mins.1 * secs.1;
+        if hr_contig && take > per_hour {
+            let first_hr_base: i64 = day_base + unsafe { *hr_ptr };
+            unsafe {
+                Self::fill_minutely_hour_simd(first_hr_base, mins, secs, per_hour, dst);
+                Self::stream_periodic_general_simd(dst, per_hour, hr_step, take);
+            }
+            return;
+        }
+        let mut out_i: usize = 0;
+        let mut h_idx: usize = 0;
+        while h_idx < hr_count && out_i < take {
+            let hr_base: i64 = day_base + unsafe { *hr_ptr.add(h_idx) };
+            let chunk: usize = per_hour.min(take - out_i);
+            unsafe {
+                Self::fill_minutely_hour_simd(hr_base, mins, secs, chunk, dst.add(out_i));
+            }
+            out_i += chunk;
+            h_idx += 1;
+        }
+    }
+
+    /// Fills `dst[1..count]` for high-frequency weekday schedules (`per_hour > 360`) via hierarchical SIMD per-minute streaming.
     ///
     /// # Arguments
     ///
@@ -2190,6 +2299,13 @@ impl CronSchedule {
         let sec_ptr: *const i64 = sec_offsets.as_ptr().cast::<i64>();
         let min_ptr: *const i64 = hour_mins.as_ptr().cast::<i64>();
         let hr_ptr: *const i64 = day_hours.as_ptr().cast::<i64>();
+        let min_contig: bool = Self::is_contiguous_mask(minutes_mask);
+        let hr_contig: bool = Self::is_contiguous_mask(hours_mask);
+        let mins_cfg: (*const i64, usize, bool, i64) = (min_ptr, min_count, min_contig, 60);
+        let hrs_cfg: (*const i64, usize, bool, i64) = (hr_ptr, hr_count, hr_contig, 3_600);
+        let secs_cfg: (*const i64, usize) = (sec_ptr, per_min);
+        let per_hour: usize = min_count * per_min;
+        let per_day: usize = hr_count * per_hour;
         let mut written: usize = 1;
         let rem_first: usize = (per_min - (first_s_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -2209,32 +2325,40 @@ impl CronSchedule {
                 return;
             }
         }
-        let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
-        let mut mi: usize = first_m_idx + 1;
-        while mi < min_count && written < count {
-            let min_base: i64 = first_hr_base + unsafe { *min_ptr.add(mi) };
-            let take: usize = per_min.min(count - written);
+        let rem_m: usize = min_count - (first_m_idx + 1);
+        if rem_m > 0 {
+            let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
+            let take: usize = (rem_m * per_min).min(count - written);
             unsafe {
-                Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
+                Self::fill_minutely_hour_simd(
+                    first_hr_base,
+                    (min_ptr.add(first_m_idx + 1), rem_m, min_contig, 60),
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
             }
             written += take;
-            mi += 1;
-        }
-        let mut hi: usize = first_h_idx + 1;
-        while hi < hr_count && written < count {
-            let hr_base: i64 = day_base + unsafe { *hr_ptr.add(hi) };
-            let mut m_idx: usize = 0;
-            while m_idx < min_count && written < count {
-                let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                let take: usize = per_min.min(count - written);
-                unsafe {
-                    Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                }
-                written += take;
-                m_idx += 1;
+            if written >= count {
+                return;
             }
-            hi += 1;
         }
+        let rem_h: usize = hr_count - (first_h_idx + 1);
+        if rem_h > 0 {
+            let take: usize = (rem_h * per_hour).min(count - written);
+            unsafe {
+                Self::fill_minutely_day_simd(
+                    day_base,
+                    (hr_ptr.add(first_h_idx + 1), rem_h, hr_contig, 3_600),
+                    mins_cfg,
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
+            }
+            written += take;
+        }
+        let all_weekdays: bool = (w14 & ALL_WEEKDAYS_MASK) == ALL_WEEKDAYS_MASK;
         while written < count {
             let delta: u32 = (w14 >> (dow + 1)).trailing_zeros() + 1;
             day_base += i64::from(delta) * 86_400;
@@ -2244,20 +2368,40 @@ impl CronSchedule {
             } else {
                 next_dow
             };
-            let mut h_idx: usize = 0;
-            while h_idx < hr_count && written < count {
-                let hr_base: i64 = day_base + unsafe { *hr_ptr.add(h_idx) };
-                let mut m_idx: usize = 0;
-                while m_idx < min_count && written < count {
-                    let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                    let take: usize = per_min.min(count - written);
-                    unsafe {
-                        Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                    }
-                    written += take;
-                    m_idx += 1;
+            let rem_entries: usize = count - written;
+            let run_entries: usize = if all_weekdays {
+                rem_entries
+            } else {
+                let run_days: usize = (w14 >> dow).trailing_ones() as usize;
+                (run_days * per_day).min(rem_entries)
+            };
+            if run_entries > per_day {
+                let run_dst: *mut i64 = unsafe { dst.add(written) };
+                unsafe {
+                    Self::fill_minutely_day_simd(
+                        day_base, hrs_cfg, mins_cfg, secs_cfg, per_day, run_dst,
+                    );
+                    Self::stream_periodic_general_simd(run_dst, per_day, 86_400, run_entries);
                 }
-                h_idx += 1;
+                written += run_entries;
+                if written >= count {
+                    return;
+                }
+                let advance_days: usize = (run_entries / per_day) - 1;
+                day_base += (advance_days as i64) * 86_400;
+                dow = (dow + (advance_days as u8)) % 7;
+            } else {
+                unsafe {
+                    Self::fill_minutely_day_simd(
+                        day_base,
+                        hrs_cfg,
+                        mins_cfg,
+                        secs_cfg,
+                        run_entries,
+                        dst.add(written),
+                    );
+                }
+                written += run_entries;
             }
         }
     }
@@ -2324,6 +2468,13 @@ impl CronSchedule {
         let sec_ptr: *const i64 = sec_offsets.as_ptr().cast::<i64>();
         let min_ptr: *const i64 = hour_mins.as_ptr().cast::<i64>();
         let hr_ptr: *const i64 = day_hours.as_ptr().cast::<i64>();
+        let min_contig: bool = Self::is_contiguous_mask(minutes_mask);
+        let hr_contig: bool = Self::is_contiguous_mask(hours_mask);
+        let mins_cfg: (*const i64, usize, bool, i64) = (min_ptr, min_count, min_contig, -60);
+        let hrs_cfg: (*const i64, usize, bool, i64) = (hr_ptr, hr_count, hr_contig, -3_600);
+        let secs_cfg: (*const i64, usize) = (sec_ptr, per_min);
+        let per_hour: usize = min_count * per_min;
+        let per_day: usize = hr_count * per_hour;
         let mut written: usize = 1;
         let rem_first: usize = (per_min - (first_s_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -2343,32 +2494,40 @@ impl CronSchedule {
                 return;
             }
         }
-        let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
-        let mut mi: usize = first_m_idx + 1;
-        while mi < min_count && written < count {
-            let min_base: i64 = first_hr_base + unsafe { *min_ptr.add(mi) };
-            let take: usize = per_min.min(count - written);
+        let rem_m: usize = min_count - (first_m_idx + 1);
+        if rem_m > 0 {
+            let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
+            let take: usize = (rem_m * per_min).min(count - written);
             unsafe {
-                Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
+                Self::fill_minutely_hour_simd(
+                    first_hr_base,
+                    (min_ptr.add(first_m_idx + 1), rem_m, min_contig, -60),
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
             }
             written += take;
-            mi += 1;
-        }
-        let mut hi: usize = first_h_idx + 1;
-        while hi < hr_count && written < count {
-            let hr_base: i64 = day_base + unsafe { *hr_ptr.add(hi) };
-            let mut m_idx: usize = 0;
-            while m_idx < min_count && written < count {
-                let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                let take: usize = per_min.min(count - written);
-                unsafe {
-                    Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                }
-                written += take;
-                m_idx += 1;
+            if written >= count {
+                return;
             }
-            hi += 1;
         }
+        let rem_h: usize = hr_count - (first_h_idx + 1);
+        if rem_h > 0 {
+            let take: usize = (rem_h * per_hour).min(count - written);
+            unsafe {
+                Self::fill_minutely_day_simd(
+                    day_base,
+                    (hr_ptr.add(first_h_idx + 1), rem_h, hr_contig, -3_600),
+                    mins_cfg,
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
+            }
+            written += take;
+        }
+        let all_weekdays: bool = (w14 & ALL_WEEKDAYS_MASK) == ALL_WEEKDAYS_MASK;
         while written < count {
             let prev_w: u64 = w14 & ((1u64 << (dow + 7)) - 1);
             let hi_bit: u32 = 63 - prev_w.leading_zeros();
@@ -2379,20 +2538,41 @@ impl CronSchedule {
             } else {
                 dow + 7 - (delta as u8)
             };
-            let mut h_idx: usize = 0;
-            while h_idx < hr_count && written < count {
-                let hr_base: i64 = day_base + unsafe { *hr_ptr.add(h_idx) };
-                let mut m_idx: usize = 0;
-                while m_idx < min_count && written < count {
-                    let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                    let take: usize = per_min.min(count - written);
-                    unsafe {
-                        Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                    }
-                    written += take;
-                    m_idx += 1;
+            let rem_entries: usize = count - written;
+            let run_entries: usize = if all_weekdays {
+                rem_entries
+            } else {
+                let run_days: usize =
+                    (!w14 << (63 - (u32::from(dow) + 7))).leading_zeros() as usize;
+                (run_days * per_day).min(rem_entries)
+            };
+            if run_entries > per_day {
+                let run_dst: *mut i64 = unsafe { dst.add(written) };
+                unsafe {
+                    Self::fill_minutely_day_simd(
+                        day_base, hrs_cfg, mins_cfg, secs_cfg, per_day, run_dst,
+                    );
+                    Self::stream_periodic_general_simd(run_dst, per_day, -86_400, run_entries);
                 }
-                h_idx += 1;
+                written += run_entries;
+                if written >= count {
+                    return;
+                }
+                let advance_days: usize = (run_entries / per_day) - 1;
+                day_base -= (advance_days as i64) * 86_400;
+                dow = (dow + 7 - (advance_days as u8)) % 7;
+            } else {
+                unsafe {
+                    Self::fill_minutely_day_simd(
+                        day_base,
+                        hrs_cfg,
+                        mins_cfg,
+                        secs_cfg,
+                        run_entries,
+                        dst.add(written),
+                    );
+                }
+                written += run_entries;
             }
         }
     }
@@ -2468,6 +2648,13 @@ impl CronSchedule {
         let sec_ptr: *const i64 = sec_offsets.as_ptr().cast::<i64>();
         let min_ptr: *const i64 = hour_mins.as_ptr().cast::<i64>();
         let hr_ptr: *const i64 = day_hours.as_ptr().cast::<i64>();
+        let min_contig: bool = Self::is_contiguous_mask(minutes_mask);
+        let hr_contig: bool = Self::is_contiguous_mask(hours_mask);
+        let mins_cfg: (*const i64, usize, bool, i64) = (min_ptr, min_count, min_contig, 60);
+        let hrs_cfg: (*const i64, usize, bool, i64) = (hr_ptr, hr_count, hr_contig, 3_600);
+        let secs_cfg: (*const i64, usize) = (sec_ptr, per_min);
+        let per_hour: usize = min_count * per_min;
+        let per_day: usize = hr_count * per_hour;
         let mut written: usize = 1;
         let rem_first: usize = (per_min - (first_s_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -2487,31 +2674,38 @@ impl CronSchedule {
                 return;
             }
         }
-        let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
-        let mut mi: usize = first_m_idx + 1;
-        while mi < min_count && written < count {
-            let min_base: i64 = first_hr_base + unsafe { *min_ptr.add(mi) };
-            let take: usize = per_min.min(count - written);
+        let rem_m: usize = min_count - (first_m_idx + 1);
+        if rem_m > 0 {
+            let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
+            let take: usize = (rem_m * per_min).min(count - written);
             unsafe {
-                Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
+                Self::fill_minutely_hour_simd(
+                    first_hr_base,
+                    (min_ptr.add(first_m_idx + 1), rem_m, min_contig, 60),
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
             }
             written += take;
-            mi += 1;
-        }
-        let mut hi: usize = first_h_idx + 1;
-        while hi < hr_count && written < count {
-            let hr_base: i64 = day_base + unsafe { *hr_ptr.add(hi) };
-            let mut m_idx: usize = 0;
-            while m_idx < min_count && written < count {
-                let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                let take: usize = per_min.min(count - written);
-                unsafe {
-                    Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                }
-                written += take;
-                m_idx += 1;
+            if written >= count {
+                return;
             }
-            hi += 1;
+        }
+        let rem_h: usize = hr_count - (first_h_idx + 1);
+        if rem_h > 0 {
+            let take: usize = (rem_h * per_hour).min(count - written);
+            unsafe {
+                Self::fill_minutely_day_simd(
+                    day_base,
+                    (hr_ptr.add(first_h_idx + 1), rem_h, hr_contig, 3_600),
+                    mins_cfg,
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
+            }
+            written += take;
         }
         if written >= count {
             return;
@@ -2520,25 +2714,52 @@ impl CronSchedule {
         let mut month_start_days: i64 =
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
         loop {
+            if rem_days != 0 {
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let total_days: usize = shifted.trailing_ones() as usize;
+                    let run_entries: usize = (total_days * per_day).min(count - written);
+                    if run_entries > per_day {
+                        let run_dst: *mut i64 = unsafe { dst.add(written) };
+                        let first_day_base: i64 = (month_start_days + i64::from(lo - 1)) * 86_400;
+                        unsafe {
+                            Self::fill_minutely_day_simd(
+                                first_day_base,
+                                hrs_cfg,
+                                mins_cfg,
+                                secs_cfg,
+                                per_day,
+                                run_dst,
+                            );
+                            Self::stream_periodic_general_simd(
+                                run_dst,
+                                per_day,
+                                86_400,
+                                run_entries,
+                            );
+                        }
+                        written += run_entries;
+                        rem_days = 0;
+                    }
+                }
+            }
             while rem_days != 0 && written < count {
                 let next_day: u32 = rem_days.trailing_zeros();
                 rem_days &= rem_days - 1;
                 day_base = (month_start_days + i64::from(next_day - 1)) * 86_400;
-                let mut h_idx: usize = 0;
-                while h_idx < hr_count && written < count {
-                    let hr_base: i64 = day_base + unsafe { *hr_ptr.add(h_idx) };
-                    let mut m_idx: usize = 0;
-                    while m_idx < min_count && written < count {
-                        let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                        let take: usize = per_min.min(count - written);
-                        unsafe {
-                            Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                        }
-                        written += take;
-                        m_idx += 1;
-                    }
-                    h_idx += 1;
+                let take: usize = per_day.min(count - written);
+                unsafe {
+                    Self::fill_minutely_day_simd(
+                        day_base,
+                        hrs_cfg,
+                        mins_cfg,
+                        secs_cfg,
+                        take,
+                        dst.add(written),
+                    );
                 }
+                written += take;
             }
             if written >= count {
                 return;
@@ -2644,6 +2865,13 @@ impl CronSchedule {
         let sec_ptr: *const i64 = sec_offsets.as_ptr().cast::<i64>();
         let min_ptr: *const i64 = hour_mins.as_ptr().cast::<i64>();
         let hr_ptr: *const i64 = day_hours.as_ptr().cast::<i64>();
+        let min_contig: bool = Self::is_contiguous_mask(minutes_mask);
+        let hr_contig: bool = Self::is_contiguous_mask(hours_mask);
+        let mins_cfg: (*const i64, usize, bool, i64) = (min_ptr, min_count, min_contig, -60);
+        let hrs_cfg: (*const i64, usize, bool, i64) = (hr_ptr, hr_count, hr_contig, -3_600);
+        let secs_cfg: (*const i64, usize) = (sec_ptr, per_min);
+        let per_hour: usize = min_count * per_min;
+        let per_day: usize = hr_count * per_hour;
         let mut written: usize = 1;
         let rem_first: usize = (per_min - (first_s_idx + 1)).min(count - 1);
         if rem_first > 0 {
@@ -2663,31 +2891,38 @@ impl CronSchedule {
                 return;
             }
         }
-        let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
-        let mut mi: usize = first_m_idx + 1;
-        while mi < min_count && written < count {
-            let min_base: i64 = first_hr_base + unsafe { *min_ptr.add(mi) };
-            let take: usize = per_min.min(count - written);
+        let rem_m: usize = min_count - (first_m_idx + 1);
+        if rem_m > 0 {
+            let first_hr_base: i64 = day_base + unsafe { *hr_ptr.add(first_h_idx) };
+            let take: usize = (rem_m * per_min).min(count - written);
             unsafe {
-                Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
+                Self::fill_minutely_hour_simd(
+                    first_hr_base,
+                    (min_ptr.add(first_m_idx + 1), rem_m, min_contig, -60),
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
             }
             written += take;
-            mi += 1;
-        }
-        let mut hi: usize = first_h_idx + 1;
-        while hi < hr_count && written < count {
-            let hr_base: i64 = day_base + unsafe { *hr_ptr.add(hi) };
-            let mut m_idx: usize = 0;
-            while m_idx < min_count && written < count {
-                let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                let take: usize = per_min.min(count - written);
-                unsafe {
-                    Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                }
-                written += take;
-                m_idx += 1;
+            if written >= count {
+                return;
             }
-            hi += 1;
+        }
+        let rem_h: usize = hr_count - (first_h_idx + 1);
+        if rem_h > 0 {
+            let take: usize = (rem_h * per_hour).min(count - written);
+            unsafe {
+                Self::fill_minutely_day_simd(
+                    day_base,
+                    (hr_ptr.add(first_h_idx + 1), rem_h, hr_contig, -3_600),
+                    mins_cfg,
+                    secs_cfg,
+                    take,
+                    dst.add(written),
+                );
+            }
+            written += take;
         }
         if written >= count {
             return;
@@ -2696,25 +2931,54 @@ impl CronSchedule {
         let mut month_start_days: i64 =
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
         loop {
+            if rem_days != 0 {
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let total_days: usize = shifted.trailing_ones() as usize;
+                    let run_entries: usize = (total_days * per_day).min(count - written);
+                    if run_entries > per_day {
+                        let run_dst: *mut i64 = unsafe { dst.add(written) };
+                        let hi_day: u32 = lo + (total_days as u32) - 1;
+                        let first_day_base: i64 =
+                            (month_start_days + i64::from(hi_day - 1)) * 86_400;
+                        unsafe {
+                            Self::fill_minutely_day_simd(
+                                first_day_base,
+                                hrs_cfg,
+                                mins_cfg,
+                                secs_cfg,
+                                per_day,
+                                run_dst,
+                            );
+                            Self::stream_periodic_general_simd(
+                                run_dst,
+                                per_day,
+                                -86_400,
+                                run_entries,
+                            );
+                        }
+                        written += run_entries;
+                        rem_days = 0;
+                    }
+                }
+            }
             while rem_days != 0 && written < count {
                 let prev_day: u32 = 63 - rem_days.leading_zeros();
                 rem_days ^= 1u64 << prev_day;
                 day_base = (month_start_days + i64::from(prev_day - 1)) * 86_400;
-                let mut h_idx: usize = 0;
-                while h_idx < hr_count && written < count {
-                    let hr_base: i64 = day_base + unsafe { *hr_ptr.add(h_idx) };
-                    let mut m_idx: usize = 0;
-                    while m_idx < min_count && written < count {
-                        let min_base: i64 = hr_base + unsafe { *min_ptr.add(m_idx) };
-                        let take: usize = per_min.min(count - written);
-                        unsafe {
-                            Self::add_day_offsets_simd(min_base, sec_ptr, take, dst.add(written));
-                        }
-                        written += take;
-                        m_idx += 1;
-                    }
-                    h_idx += 1;
+                let take: usize = per_day.min(count - written);
+                unsafe {
+                    Self::fill_minutely_day_simd(
+                        day_base,
+                        hrs_cfg,
+                        mins_cfg,
+                        secs_cfg,
+                        take,
+                        dst.add(written),
+                    );
                 }
+                written += take;
             }
             if written >= count {
                 return;

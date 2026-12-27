@@ -138,6 +138,42 @@ fn build_options_escapes_json_special_characters() {
 }
 
 #[test]
+fn test_json_escape_simd_all_lengths_and_growth_r84() {
+    let mut out: String = String::new();
+    let tiny_cases: [(&str, &str); 4] =
+        [("a\"", "x"), ("\\b", "y\""), ("\nc", "\\z"), ("ok", "en")];
+    for (sec, loc) in tiny_cases {
+        let cfg: ElementConfig = ElementConfig::new(sec.to_owned()).with_locale(loc.to_owned());
+        cfg.build_options_json_into(&mut out).unwrap();
+        assert_eq!(out, cfg.build_options_json().unwrap());
+    }
+    let exact16_edges: ElementConfig = ElementConfig::new(String::from("\"bcdefghijklmno\""))
+        .with_locale(String::from("ab\"cd\\ef"));
+    exact16_edges.build_options_json_into(&mut out).unwrap();
+    assert_eq!(
+        out,
+        r#"{"clientSecret":"\"bcdefghijklmno\"","locale":"ab\"cd\\ef"}"#
+    );
+    let consec_16: ElementConfig = ElementConfig::new(String::from("\"\"\\\\\n\r\t\x01abcdefgh"))
+        .with_locale(String::from("0123456789abcdefg\"hi"));
+    consec_16.build_options_json_into(&mut out).unwrap();
+    assert_eq!(
+        out,
+        r#"{"clientSecret":"\"\"\\\\\n\r\t\u0001abcdefgh","locale":"0123456789abcdefg\"hi"}"#
+    );
+    let ctrl_heavy: ElementConfig = ElementConfig::new("\x01".repeat(48))
+        .with_locale(String::from("0123456789abcdef0123456789abcdef"));
+    ctrl_heavy.build_options_json_into(&mut out).unwrap();
+    assert!(out.contains(&"\\u0001".repeat(48)));
+    let tail_clean: ElementConfig = ElementConfig::new(String::from("\"123456789abcdefTAIL_CLEAN"));
+    tail_clean.build_options_json_into(&mut out).unwrap();
+    assert_eq!(
+        out,
+        r#"{"clientSecret":"\"123456789abcdefTAIL_CLEAN","locale":"en"}"#
+    );
+}
+
+#[test]
 fn test_stripe_pay_client_options_benchmark() {
     let config: ElementConfig =
         ElementConfig::new(String::from("pi_3Qxyz987654321_secret_abcdefgh12345678"))
