@@ -1137,3 +1137,50 @@ fn test_dotenv_duration_u64_lengths_and_simd_get_list_r56() {
     assert!(cfg.get_list("LIST_EMPTY").is_empty());
     assert!(cfg.get_list("LIST_MISSING").is_empty());
 }
+
+#[test]
+fn test_dotenv_single_pass_dq_unescape_stack_heap_and_errors_r59() {
+    let base_doc: &str = "NAME=world\n";
+    let long_esc_plain: String = format!(
+        "{base_doc}LONG_PLAIN=\"{}\\n\\r\\t\\\"\\\\\\x\\é{}\"\n",
+        "a".repeat(300),
+        "b".repeat(250)
+    );
+    let cfg_plain: EnvConfig = EnvConfig::from_dotenv_str(&long_esc_plain).unwrap();
+    assert_eq!(
+        cfg_plain.get("LONG_PLAIN"),
+        Some(format!("{}\n\r\t\"\\xé{}", "a".repeat(300), "b".repeat(250)).as_str())
+    );
+    let long_esc_var: String = format!(
+        "{base_doc}LONG_VAR=\"{}\\n${{NAME}}\\$100{}\"\n",
+        "c".repeat(300),
+        "d".repeat(250)
+    );
+    let cfg_var: EnvConfig = EnvConfig::from_dotenv_str(&long_esc_var).unwrap();
+    assert_eq!(
+        cfg_var.get("LONG_VAR"),
+        Some(format!("{}\nworld\\$100{}", "c".repeat(300), "d".repeat(250)).as_str())
+    );
+    let stack_esc_var: &str = "NAME=world\nSHORT=\"\\n$NAME\\$5\"\nLEAD_BSLASH=\"\\nhello\"\n";
+    let cfg_stack: EnvConfig = EnvConfig::from_dotenv_str(stack_esc_var).unwrap();
+    assert_eq!(cfg_stack.get("SHORT"), Some("\nworld\\$5"));
+    assert_eq!(cfg_stack.get("LEAD_BSLASH"), Some("\nhello"));
+    assert!(EnvConfig::from_dotenv_str("BAD_EOF=\"abc\\").is_err());
+    assert!(EnvConfig::from_dotenv_str("BAD_AFTER_ESC=\"abc\\n").is_err());
+    assert!(EnvConfig::from_dotenv_str("BAD_UNCLOSED=\"abc\\ndef").is_err());
+    let long_unclosed: String = format!("BAD_LONG=\"{}\\n{}", "e".repeat(300), "f".repeat(250));
+    assert!(EnvConfig::from_dotenv_str(&long_unclosed).is_err());
+    let view_plain: EnvView<'_> = EnvView::parse(&long_esc_plain).unwrap();
+    assert_eq!(
+        view_plain.get("LONG_PLAIN"),
+        Some(format!("{}\n\r\t\"\\xé{}", "a".repeat(300), "b".repeat(250)).as_str())
+    );
+    let view_var: EnvView<'_> = EnvView::parse(&long_esc_var).unwrap();
+    assert_eq!(
+        view_var.get("LONG_VAR"),
+        Some(format!("{}\nworld\\$100{}", "c".repeat(300), "d".repeat(250)).as_str())
+    );
+    let view_stack: EnvView<'_> = EnvView::parse(stack_esc_var).unwrap();
+    assert_eq!(view_stack.get("SHORT"), Some("\nworld\\$5"));
+    assert_eq!(view_stack.get("LEAD_BSLASH"), Some("\nhello"));
+}

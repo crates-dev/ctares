@@ -1330,9 +1330,147 @@ where
     }
 }
 
+/// Single-pass SIMD unescaper for a double-quoted `.env` value once the first `\` is encountered at `first_bslash`.
+///
+/// Copies `rest[..first_bslash]` verbatim and continues scanning with `find_dq_special_simd` until the
+/// closing unescaped `"` is reached, eliminating a separate pre-scan pass over escaped strings.
+///
+/// # Arguments
+///
+/// - `&str` - Slice starting after the opening `"`.
+/// - `usize` - Offset of the first `\` byte inside `rest`.
+/// - `usize` - Earliest `$` offset seen before `first_bslash`, or `usize::MAX`.
+/// - `*mut u8` - Destination pointer with at least `rest.len()` writable bytes.
+///
+/// # Returns
+///
+/// - `Option<(usize, usize)>` - `Some((written_len, first_dollar_or_max))` if closed by `"`, else `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn unescape_dq_single_pass(
+    rest: &str,
+    first_bslash: usize,
+    init_dollar: usize,
+    dst: *mut u8,
+) -> Option<(usize, usize)> {
+    let bytes: &[u8] = rest.as_bytes();
+    let len: usize = bytes.len();
+    let src: *const u8 = bytes.as_ptr();
+    let mut written: usize = first_bslash;
+    if first_bslash > 0 {
+        unsafe {
+            copy_nonoverlapping(src, dst, first_bslash);
+        }
+    }
+    let mut unesc_first_dollar: usize = init_dollar;
+    let mut hit: usize = first_bslash;
+    loop {
+        let b: u8 = unsafe { *src.add(hit) };
+        if b == BYTE_DQUOTE {
+            return Some((written, unesc_first_dollar));
+        }
+        let next_i: usize = if b == BYTE_BSLASH {
+            if hit + 1 >= len {
+                return None;
+            }
+            let esc_b: u8 = unsafe { *src.add(hit + 1) };
+            if esc_b < BYTE_UTF8_MIN {
+                match esc_b {
+                    b'n' => {
+                        unsafe {
+                            *dst.add(written) = BYTE_LF;
+                        }
+                        written += 1;
+                    }
+                    b'r' => {
+                        unsafe {
+                            *dst.add(written) = BYTE_CR;
+                        }
+                        written += 1;
+                    }
+                    b't' => {
+                        unsafe {
+                            *dst.add(written) = b'\t';
+                        }
+                        written += 1;
+                    }
+                    b'"' => {
+                        unsafe {
+                            *dst.add(written) = BYTE_DQUOTE;
+                        }
+                        written += 1;
+                    }
+                    b'\\' => {
+                        unsafe {
+                            *dst.add(written) = BYTE_BSLASH;
+                        }
+                        written += 1;
+                    }
+                    b'$' => {
+                        unsafe {
+                            *dst.add(written) = BYTE_BSLASH;
+                        }
+                        written += 1;
+                        unesc_first_dollar = unesc_first_dollar.min(written);
+                        unsafe {
+                            *dst.add(written) = BYTE_DOLLAR;
+                        }
+                        written += 1;
+                    }
+                    other => {
+                        unsafe {
+                            *dst.add(written) = other;
+                        }
+                        written += 1;
+                    }
+                }
+                hit + 2
+            } else {
+                let esc_ch: char = unsafe { rest.get_unchecked(hit + 1..) }
+                    .chars()
+                    .next()
+                    .unwrap_or_default();
+                let ch_len: usize = esc_ch.len_utf8();
+                unsafe {
+                    copy_nonoverlapping(src.add(hit + 1), dst.add(written), ch_len);
+                }
+                written += ch_len;
+                hit + 1 + ch_len
+            }
+        } else {
+            unesc_first_dollar = unesc_first_dollar.min(written);
+            unsafe {
+                *dst.add(written) = b;
+            }
+            written += 1;
+            hit + 1
+        };
+        let mut next_hit: usize = find_dq_special_simd(bytes, next_i);
+        while next_hit < len {
+            let nb: u8 = unsafe { *src.add(next_hit) };
+            if nb == BYTE_DQUOTE || nb == BYTE_BSLASH || nb == BYTE_DOLLAR {
+                break;
+            }
+            next_hit += 1;
+        }
+        let span: usize = next_hit - next_i;
+        if span > 0 {
+            unsafe {
+                copy_nonoverlapping(src.add(next_i), dst.add(written), span);
+            }
+            written += span;
+        }
+        if next_hit >= len {
+            return None;
+        }
+        hit = next_hit;
+    }
+}
+
 /// Parses a double-quoted value supporting `\n`, `\r`, `\t`, `\"`, `\\`, and `$VAR` interpolation.
 ///
-/// Returns zero-copy range `(val_start, val_end)` when no escapes or `$` are present.
+/// Returns zero-copy range `(val_start, val_end)` when no escapes or `$` are present, and switches
+/// immediately to single-pass stack-buffered SIMD unescaping on the first `\` byte.
 ///
 /// # Arguments
 ///
@@ -1357,9 +1495,7 @@ where
     let bytes: &[u8] = rest.as_bytes();
     let len: usize = bytes.len();
     let mut scan: usize = 0;
-    let mut has_escape: bool = false;
     let mut first_dollar: usize = usize::MAX;
-    let mut close_idx: Option<usize> = None;
     while scan < len {
         scan = find_dq_special_simd(bytes, scan);
         if scan >= len {
@@ -1367,94 +1503,65 @@ where
         }
         let b: u8 = unsafe { *bytes.get_unchecked(scan) };
         if b == BYTE_DQUOTE {
-            close_idx = Some(scan);
-            break;
+            if first_dollar == usize::MAX {
+                return Ok((rest_off, rest_off + scan));
+            }
+            let val_start: usize = sink.expanded_pos();
+            interpolate_into_sink(unsafe { rest.get_unchecked(..scan) }, first_dollar, sink);
+            return Ok((val_start, sink.expanded_pos()));
         }
         if b == BYTE_BSLASH {
-            has_escape = true;
-            scan += 1;
-            if scan >= len {
-                return Err(EnvError::InvalidSyntax {
-                    line: line_no,
-                    detail: ERR_UNCLOSED_QUOTE.to_owned(),
-                });
-            }
-            let esc_b: u8 = unsafe { *bytes.get_unchecked(scan) };
-            if esc_b < BYTE_UTF8_MIN {
-                if esc_b == BYTE_DOLLAR {
-                    first_dollar = first_dollar.min(scan);
+            let val_start: usize = sink.expanded_pos();
+            if len <= 512 {
+                let mut stack_buf: [MaybeUninit<u8>; 512] = [MaybeUninit::uninit(); 512];
+                let stack_ptr: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+                let Some((written, unesc_first_dollar)) =
+                    (unsafe { unescape_dq_single_pass(rest, scan, first_dollar, stack_ptr) })
+                else {
+                    return Err(EnvError::InvalidSyntax {
+                        line: line_no,
+                        detail: ERR_UNCLOSED_QUOTE.to_owned(),
+                    });
+                };
+                let unescaped: &str = unsafe {
+                    str::from_utf8_unchecked(from_raw_parts(stack_ptr.cast_const(), written))
+                };
+                if unesc_first_dollar != usize::MAX {
+                    interpolate_into_sink(unescaped, unesc_first_dollar, sink);
+                } else {
+                    sink.push_expanded_str(unescaped);
                 }
-                scan += 1;
             } else {
-                let next_ch: char = rest[scan..].chars().next().unwrap_or_default();
-                scan += next_ch.len_utf8();
+                let mut heap_buf: Vec<u8> = Vec::with_capacity(len);
+                let Some((written, unesc_first_dollar)) = (unsafe {
+                    unescape_dq_single_pass(rest, scan, first_dollar, heap_buf.as_mut_ptr())
+                }) else {
+                    return Err(EnvError::InvalidSyntax {
+                        line: line_no,
+                        detail: ERR_UNCLOSED_QUOTE.to_owned(),
+                    });
+                };
+                unsafe {
+                    heap_buf.set_len(written);
+                }
+                let unescaped: &str = unsafe { str::from_utf8_unchecked(&heap_buf) };
+                if unesc_first_dollar != usize::MAX {
+                    interpolate_into_sink(unescaped, unesc_first_dollar, sink);
+                } else {
+                    sink.push_expanded_str(unescaped);
+                }
             }
-            continue;
+            return Ok((val_start, sink.expanded_pos()));
         }
         if b == BYTE_DOLLAR {
             first_dollar = first_dollar.min(scan);
         }
         scan += 1;
     }
-    let Some(end) = close_idx else {
-        return Err(EnvError::InvalidSyntax {
-            line: line_no,
-            detail: ERR_UNCLOSED_QUOTE.to_owned(),
-        });
-    };
-    if !has_escape {
-        if first_dollar == usize::MAX {
-            return Ok((rest_off, rest_off + end));
-        }
-        let val_start: usize = sink.expanded_pos();
-        interpolate_into_sink(unsafe { rest.get_unchecked(..end) }, first_dollar, sink);
-        return Ok((val_start, sink.expanded_pos()));
-    }
-    let inner: &str = unsafe { rest.get_unchecked(..end) };
-    let mut unescaped: String = String::with_capacity(end);
-    let inner_bytes: &[u8] = inner.as_bytes();
-    let mut lit_start: usize = 0;
-    let mut i: usize = 0;
-    let mut unesc_first_dollar: usize = usize::MAX;
-    while i < end {
-        let b: u8 = inner_bytes[i];
-        if b == BYTE_BSLASH {
-            if lit_start < i {
-                unescaped.push_str(&inner[lit_start..i]);
-            }
-            let esc_ch: char = inner[i + 1..].chars().next().unwrap_or_default();
-            match esc_ch {
-                'n' => unescaped.push('\n'),
-                'r' => unescaped.push('\r'),
-                't' => unescaped.push('\t'),
-                '"' => unescaped.push('"'),
-                '\\' => unescaped.push('\\'),
-                '$' => {
-                    unescaped.push('\\');
-                    unesc_first_dollar = unesc_first_dollar.min(unescaped.len());
-                    unescaped.push('$');
-                }
-                other => unescaped.push(other),
-            }
-            i += 1 + esc_ch.len_utf8();
-            lit_start = i;
-            continue;
-        }
-        if b == BYTE_DOLLAR {
-            unesc_first_dollar = unesc_first_dollar.min(unescaped.len() + (i - lit_start));
-        }
-        i += 1;
-    }
-    if lit_start < end {
-        unescaped.push_str(&inner[lit_start..end]);
-    }
-    let val_start: usize = sink.expanded_pos();
-    if unesc_first_dollar != usize::MAX {
-        interpolate_into_sink(&unescaped, unesc_first_dollar, sink);
-    } else {
-        sink.push_expanded_str(&unescaped);
-    }
-    Ok((val_start, sink.expanded_pos()))
+    Err(EnvError::InvalidSyntax {
+        line: line_no,
+        detail: ERR_UNCLOSED_QUOTE.to_owned(),
+    })
 }
 
 /// Scans an unquoted `.env` value in one SWAR-accelerated pass for `" #"` comments and `$`.

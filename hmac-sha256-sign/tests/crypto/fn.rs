@@ -777,3 +777,39 @@ fn test_signed_token_verify_dots_and_u64_lengths_r56() {
         None
     );
 }
+
+#[test]
+fn test_sha256_hex_decode_64_and_large_simd_paths_r59() {
+    let raw_96: Vec<u8> = (0..96u8).collect();
+    let hex_192: String = Sha256::hex_encode(&raw_96);
+    assert_eq!(
+        Sha256::hex_decode(&hex_192).as_deref(),
+        Some(raw_96.as_slice())
+    );
+    let mut upper_192: String = hex_192.to_ascii_uppercase();
+    assert_eq!(
+        Sha256::hex_decode(&upper_192).as_deref(),
+        Some(raw_96.as_slice())
+    );
+    upper_192.replace_range(10..11, "G");
+    assert_eq!(Sha256::hex_decode(&upper_192), None);
+    let raw_50: Vec<u8> = (0..50u8).collect();
+    let hex_100: String = Sha256::hex_encode(&raw_50);
+    assert_eq!(
+        Sha256::hex_decode(&hex_100).as_deref(),
+        Some(raw_50.as_slice())
+    );
+    let raw_32: [u8; 32] = Sha256::digest(b"exact-32-byte-digest");
+    let mut hex_buf: String = String::new();
+    Sha256::hex_encode_into(&raw_32, &mut hex_buf);
+    assert_eq!(
+        Sha256::hex_decode(&hex_buf).as_deref(),
+        Some(raw_32.as_slice())
+    );
+    let mut bad_64: String = hex_buf.clone();
+    bad_64.replace_range(5..6, "!");
+    assert_eq!(Sha256::hex_decode(&bad_64), None);
+    let mut bad_64_hi: String = hex_buf;
+    bad_64_hi.replace_range(60..61, "z");
+    assert_eq!(Sha256::hex_decode(&bad_64_hi), None);
+}

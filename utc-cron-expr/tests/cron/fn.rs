@@ -978,3 +978,89 @@ fn test_cron_swar_short_parse_eaf_calendar_and_uniform_matches_r56() {
         wday_5f.matches_unix_secs(UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 9 * 3600)
     );
 }
+
+#[test]
+fn test_cron_calendar_simd_streaming_and_general_fallback_r59() {
+    let base_2024: i64 = UtcDateTime::days_from_civil(2024, 1, 1) * 86_400;
+    let base_2028: i64 = UtcDateTime::days_from_civil(2028, 12, 31) * 86_400;
+    let cases: [(&str, usize); 9] = [
+        ("0 9 1,15 * *", 40),
+        ("0 9 29 2 *", 6),
+        ("0 9 30 2,4 *", 12),
+        ("0 9 15 1,4,7,10 MON", 40),
+        ("0 9 * 1,6 MON", 40),
+        ("*/30 9-11 1,15 * *", 48),
+        ("0,30 15,45 9,10 15 1,4,7,10 MON", 96),
+        ("0,30 15,45 9,10 30 2,4 *", 40),
+        ("0,30 15,45 9,10 15 * *", 8),
+    ];
+    let mut out_fwd: Vec<i64> = Vec::new();
+    let mut out_bwd: Vec<i64> = Vec::new();
+    for (expr, count) in cases {
+        let sched: CronSchedule = CronSchedule::parse(expr).unwrap();
+        sched.next_n_after_into(base_2024, count, &mut out_fwd);
+        assert_eq!(out_fwd.len(), count);
+        let mut expected_fwd: Vec<i64> = Vec::with_capacity(count);
+        let mut cur: i64 = base_2024;
+        for _ in 0..count {
+            let nxt: i64 = sched.next_after(cur).unwrap();
+            expected_fwd.push(nxt);
+            cur = nxt;
+        }
+        assert_eq!(out_fwd, expected_fwd);
+        sched.prev_n_before_into(base_2028, count, &mut out_bwd);
+        assert_eq!(out_bwd.len(), count);
+        let mut expected_bwd: Vec<i64> = Vec::with_capacity(count);
+        let mut pcur: i64 = base_2028;
+        for _ in 0..count {
+            let prv: i64 = sched.prev_before(pcur).unwrap();
+            expected_bwd.push(prv);
+            pcur = prv;
+        }
+        assert_eq!(out_bwd, expected_bwd);
+    }
+    let small_multi_dom: CronSchedule = CronSchedule::parse("0,30 9,10 30 2,4 *").unwrap();
+    let mut small_out: Vec<i64> = Vec::new();
+    small_multi_dom.next_n_after_into(base_2024, 12, &mut small_out);
+    assert_eq!(small_out.len(), 12);
+    small_multi_dom.prev_n_before_into(base_2028, 12, &mut small_out);
+    assert_eq!(small_out.len(), 12);
+    let small_multi_wd: CronSchedule = CronSchedule::parse("0,30 9,10 15 1,4 MON").unwrap();
+    small_multi_wd.next_n_after_into(base_2024, 12, &mut small_out);
+    assert_eq!(small_out.len(), 12);
+    small_multi_wd.prev_n_before_into(base_2028, 12, &mut small_out);
+    assert_eq!(small_out.len(), 12);
+    let small_multi_6f: CronSchedule = CronSchedule::parse("0,30 0,30 9,10 15 1,12 *").unwrap();
+    small_multi_6f.next_n_after_into(base_2024, 14, &mut small_out);
+    assert_eq!(small_out.len(), 14);
+    small_multi_6f.prev_n_before_into(base_2028, 14, &mut small_out);
+    assert_eq!(small_out.len(), 14);
+    let mid_day_start: i64 = UtcDateTime::days_from_civil(2024, 1, 15) * 86_400 + 9 * 3600 + 1800;
+    let multi_mid: CronSchedule = CronSchedule::parse("*/30 9-11 1,15 * *").unwrap();
+    multi_mid.next_n_after_into(mid_day_start, 20, &mut out_fwd);
+    assert_eq!(out_fwd.len(), 20);
+    multi_mid.prev_n_before_into(mid_day_start, 20, &mut out_bwd);
+    assert_eq!(out_bwd.len(), 20);
+    let last_slot_fwd: i64 = UtcDateTime::days_from_civil(2024, 1, 15) * 86_400 + 11 * 3600 + 60;
+    multi_mid.next_n_after_into(last_slot_fwd, 20, &mut out_fwd);
+    assert_eq!(out_fwd.len(), 20);
+    let first_slot_bwd: i64 = UtcDateTime::days_from_civil(2024, 1, 15) * 86_400 + 9 * 3600 + 60;
+    multi_mid.prev_n_before_into(first_slot_bwd, 20, &mut out_bwd);
+    assert_eq!(out_bwd.len(), 20);
+    let same_day_fill: CronSchedule = CronSchedule::parse("*/30 0-15 1 * *").unwrap();
+    same_day_fill.next_n_after_into(base_2024 - 1, 16, &mut out_fwd);
+    assert_eq!(out_fwd.len(), 16);
+    same_day_fill.prev_n_before_into(
+        UtcDateTime::days_from_civil(2024, 1, 1) * 86_400 + 20 * 3600,
+        16,
+        &mut out_bwd,
+    );
+    assert_eq!(out_bwd.len(), 16);
+    let dense_cal: CronSchedule = CronSchedule::parse("*/5 * 1 1,4,7,10 MON").unwrap();
+    let jan_last_mon: i64 = UtcDateTime::days_from_civil(2024, 1, 29) * 86_400 + 22 * 3600;
+    dense_cal.next_n_after_into(jan_last_mon, 320, &mut out_fwd);
+    assert_eq!(out_fwd.len(), 320);
+    let oct_first_mon: i64 = UtcDateTime::days_from_civil(2028, 10, 2) * 86_400 + 2 * 3600;
+    dense_cal.prev_n_before_into(oct_first_mon, 320, &mut out_bwd);
+    assert_eq!(out_bwd.len(), 320);
+}

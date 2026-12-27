@@ -625,3 +625,30 @@ fn test_sort_versions_in_place_radix_paths() {
         );
     }
 }
+
+#[test]
+fn test_matches_range_batch_4way_fallback_and_lazy_base_r59() {
+    let mut out: Vec<bool> = Vec::new();
+    let mixed_4way: [&str; 6] = [
+        "1.2.3",
+        "1.3.0-alpha",
+        "2.0.0",
+        "1.2.4",
+        "1.2.5-rc1",
+        "1.4.0",
+    ];
+    CompareVersion::matches_range_batch_into(&mixed_4way, "^1.2.3", &mut out).unwrap();
+    assert_eq!(out, vec![true, true, false, true, true, true]);
+    let tail_fallback: [&str; 5] = ["1.2.3", "1.2.4", "1.2.5", "1.2.6", "1.2.7-beta"];
+    CompareVersion::matches_range_batch_into(&tail_fallback, "~1.2.3", &mut out).unwrap();
+    assert_eq!(out, vec![true, true, true, true, true]);
+    let err_in_4way: [&str; 4] = ["1.2.3", "1.bad.0", "1.2.5", "1.2.6"];
+    assert!(CompareVersion::matches_range_batch_into(&err_in_4way, "^1.2.0", &mut out).is_err());
+    let err_in_tail: [&str; 5] = ["1.2.3", "1.2.4", "1.2.5", "1.2.6", "1.bad.0"];
+    assert!(CompareVersion::matches_range_batch_into(&err_in_tail, "^1.2.0", &mut out).is_err());
+    let all_fallback_quad: [&str; 8] = [
+        "1.2.3-a", "1.2.4", "1.2.5", "1.2.6", "1.2.7-b", "1.2.8", "1.2.9", "1.2.10-c",
+    ];
+    CompareVersion::matches_range_batch_into(&all_fallback_quad, "^1.2.3", &mut out).unwrap();
+    assert_eq!(out, vec![true; 8]);
+}

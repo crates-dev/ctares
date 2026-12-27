@@ -768,8 +768,11 @@ impl CompareVersion {
         let is_caret: bool = first_byte == CARET_BYTE;
         let range_body: &str = unsafe { range.get_unchecked(1..) };
         let base_packed: Option<u64> = Version::try_parse_packed_u64(range_body);
-        let base_parsed: Version<'_> =
-            Version::parse_fast(range_body).map_err(Version::tag_to_error)?;
+        let mut base_parsed: Option<Version<'_>> = if base_packed.is_none() {
+            Some(Version::parse_fast(range_body).map_err(Version::tag_to_error)?)
+        } else {
+            None
+        };
         let len: usize = versions.len();
         if len == 0 {
             return Ok(());
@@ -784,14 +787,67 @@ impl CompareVersion {
             };
             let b_prefix: u64 = b >> shift;
             let mut i: usize = 0;
+            while i + 4 <= len {
+                let s0: &str = unsafe { versions.get_unchecked(i) }.as_ref();
+                let s1: &str = unsafe { versions.get_unchecked(i + 1) }.as_ref();
+                let s2: &str = unsafe { versions.get_unchecked(i + 2) }.as_ref();
+                let s3: &str = unsafe { versions.get_unchecked(i + 3) }.as_ref();
+                if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (
+                    Version::try_parse_packed_u64(s0),
+                    Version::try_parse_packed_u64(s1),
+                    Version::try_parse_packed_u64(s2),
+                    Version::try_parse_packed_u64(s3),
+                ) {
+                    unsafe {
+                        *dst.add(i) = ((t0 >> shift) == b_prefix) & (t0 >= b);
+                        *dst.add(i + 1) = ((t1 >> shift) == b_prefix) & (t1 >= b);
+                        *dst.add(i + 2) = ((t2 >> shift) == b_prefix) & (t2 >= b);
+                        *dst.add(i + 3) = ((t3 >> shift) == b_prefix) & (t3 >= b);
+                    }
+                    i += 4;
+                    continue;
+                }
+                let base_ref: &Version<'_> = match base_parsed {
+                    Some(ref v) => v,
+                    None => {
+                        let parsed: Version<'_> =
+                            Version::parse_fast(range_body).map_err(Version::tag_to_error)?;
+                        base_parsed.insert(parsed)
+                    }
+                };
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    let ver: &str = unsafe { versions.get_unchecked(i + lane) }.as_ref();
+                    let matched: bool = if let Some(t) = Version::try_parse_packed_u64(ver) {
+                        ((t >> shift) == b_prefix) & (t >= b)
+                    } else {
+                        let target: Version<'_> =
+                            Version::parse_fast(ver).map_err(Version::tag_to_error)?;
+                        Self::matches_parsed_against_base(&target, base_ref, is_caret)
+                    };
+                    unsafe {
+                        *dst.add(i + lane) = matched;
+                    }
+                    lane += 1;
+                }
+                i += 4;
+            }
             while i < len {
                 let ver: &str = unsafe { versions.get_unchecked(i) }.as_ref();
                 let matched: bool = if let Some(t) = Version::try_parse_packed_u64(ver) {
-                    (t >> shift) == b_prefix && t >= b
+                    ((t >> shift) == b_prefix) & (t >= b)
                 } else {
+                    let base_ref: &Version<'_> = match base_parsed {
+                        Some(ref v) => v,
+                        None => {
+                            let parsed: Version<'_> =
+                                Version::parse_fast(range_body).map_err(Version::tag_to_error)?;
+                            base_parsed.insert(parsed)
+                        }
+                    };
                     let target: Version<'_> =
                         Version::parse_fast(ver).map_err(Version::tag_to_error)?;
-                    Self::matches_parsed_against_base(&target, &base_parsed, is_caret)
+                    Self::matches_parsed_against_base(&target, base_ref, is_caret)
                 };
                 unsafe {
                     *dst.add(i) = matched;
@@ -799,14 +855,14 @@ impl CompareVersion {
                 i += 1;
             }
         } else {
+            let base_ref: &Version<'_> = unsafe { base_parsed.as_ref().unwrap_unchecked() };
             let mut i: usize = 0;
             while i < len {
                 let ver: &str = unsafe { versions.get_unchecked(i) }.as_ref();
                 let target: Version<'_> =
                     Version::parse_fast(ver).map_err(Version::tag_to_error)?;
                 unsafe {
-                    *dst.add(i) =
-                        Self::matches_parsed_against_base(&target, &base_parsed, is_caret);
+                    *dst.add(i) = Self::matches_parsed_against_base(&target, base_ref, is_caret);
                 }
                 i += 1;
             }

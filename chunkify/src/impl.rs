@@ -1144,6 +1144,41 @@ impl Utf8Chunker {
         }
         out.reserve(len.div_ceil(max_bytes));
         let mut pos: usize = 0;
+        let stride4: usize = max_bytes.saturating_mul(4);
+        if max_bytes >= 4 && stride4 < len {
+            let ptr: *const u8 = bytes.as_ptr();
+            let step2: usize = max_bytes * 2;
+            let step3: usize = max_bytes * 3;
+            while pos + stride4 < len {
+                let b1: u8 = unsafe { *ptr.add(pos + max_bytes) };
+                let b2: u8 = unsafe { *ptr.add(pos + step2) };
+                let b3: u8 = unsafe { *ptr.add(pos + step3) };
+                let b4: u8 = unsafe { *ptr.add(pos + stride4) };
+                if ((b1 | b2) | (b3 | b4)) < 0x80 {
+                    out.reserve(4);
+                    let cur_len: usize = out.len();
+                    let dst: *mut &'a str = unsafe { out.as_mut_ptr().add(cur_len) };
+                    unsafe {
+                        dst.write(input.get_unchecked(pos..pos + max_bytes));
+                        dst.add(1)
+                            .write(input.get_unchecked(pos + max_bytes..pos + step2));
+                        dst.add(2)
+                            .write(input.get_unchecked(pos + step2..pos + step3));
+                        dst.add(3)
+                            .write(input.get_unchecked(pos + step3..pos + stride4));
+                        out.set_len(cur_len + 4);
+                    }
+                    pos += stride4;
+                    continue;
+                }
+                let mut end: usize = pos + max_bytes;
+                while (unsafe { *ptr.add(end) } as i8) < UTF8_LEAD_MIN_I8 {
+                    end -= 1;
+                }
+                out.push(unsafe { input.get_unchecked(pos..end) });
+                pos = end;
+            }
+        }
         while pos < len {
             let limit: usize = pos.saturating_add(max_bytes);
             if limit >= len {
@@ -1312,14 +1347,15 @@ impl GearChunker {
         let threshold: u64 = (!mask).wrapping_add(1);
         unsafe {
             while pos + 8 <= limit {
-                let g0: u64 = *t0.add(usize::from(*ptr.add(pos)));
-                let g1: u64 = *t0.add(usize::from(*ptr.add(pos + 1)));
-                let g2: u64 = *t0.add(usize::from(*ptr.add(pos + 2)));
-                let g3: u64 = *t0.add(usize::from(*ptr.add(pos + 3)));
-                let g4: u64 = *t0.add(usize::from(*ptr.add(pos + 4)));
-                let g5: u64 = *t0.add(usize::from(*ptr.add(pos + 5)));
-                let g6: u64 = *t0.add(usize::from(*ptr.add(pos + 6)));
-                let g7: u64 = *t0.add(usize::from(*ptr.add(pos + 7)));
+                let w: u64 = u64::from_le(read_unaligned(ptr.add(pos).cast::<u64>()));
+                let g0: u64 = *t0.add((w & 0xFF) as usize);
+                let g1: u64 = *t0.add(((w >> 8) & 0xFF) as usize);
+                let g2: u64 = *t0.add(((w >> 16) & 0xFF) as usize);
+                let g3: u64 = *t0.add(((w >> 24) & 0xFF) as usize);
+                let g4: u64 = *t0.add(((w >> 32) & 0xFF) as usize);
+                let g5: u64 = *t0.add(((w >> 40) & 0xFF) as usize);
+                let g6: u64 = *t0.add(((w >> 48) & 0xFF) as usize);
+                let g7: u64 = *t0.add((w >> 56) as usize);
                 let p01: u64 = (g0 << 1).wrapping_add(g1);
                 let p23: u64 = (g2 << 1).wrapping_add(g3);
                 let q03: u64 = (p01 << 2).wrapping_add(p23);
@@ -1335,9 +1371,13 @@ impl GearChunker {
                 let fp6: u64 = (fp4 << 2).wrapping_add(p45);
                 let fp7: u64 = (fp6 << 1).wrapping_add(g6);
                 let fp8: u64 = (fp << 8).wrapping_add(oct);
-                let min_lo: u64 = fp1.min(fp2).min(fp3.min(fp4));
-                let min_hi: u64 = fp5.min(fp6).min(fp7.min(fp8));
-                if min_lo.min(min_hi) < threshold {
+                let h12: bool = (fp1 < threshold) | (fp2 < threshold);
+                let h34: bool = (fp3 < threshold) | (fp4 < threshold);
+                let h56: bool = (fp5 < threshold) | (fp6 < threshold);
+                let h78: bool = (fp7 < threshold) | (fp8 < threshold);
+                let hit_lo: bool = h12 | h34;
+                let hit_hi: bool = h56 | h78;
+                if hit_lo | hit_hi {
                     if fp1 < threshold {
                         *fp_ref = fp1;
                         return Some(pos + 1);
