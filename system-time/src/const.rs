@@ -211,6 +211,12 @@ pub(crate) const FAST_1968_BIAS_Q32: u64 =
 /// Inclusive upper bound (`2100-02-28`) where every 4-year cycle from `1968-03-01` has exactly 1,461 days.
 pub(crate) const FAST_2100_MAX_DAYS: u64 = 47_540;
 
+/// Exact Ben Joffe 64-bit fixed-point year slope (`floor(2^66 / 1461) + 1`) for century-adjusted Julian days.
+pub(crate) const JOFFE_YEAR_MUL: u64 = 50_504_432_782_230_121;
+
+/// Exact Ben Joffe 64-bit fixed-point year bias (`floor(3 * 2^64 / 1461) + 1`).
+pub(crate) const JOFFE_YEAR_BIAS: u64 = 37_878_324_586_672_591;
+
 /// Precomputed `(month << 8) | day` lookup table indexed by shifted March-based day-of-year (`0..=365`).
 pub(crate) const DOY_MONTH_DAY_LUT: [u16; 366] = {
     let mut table: [u16; 366] = [0u16; 366];

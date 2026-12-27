@@ -137,6 +137,14 @@ pub(super) struct BroadcastWriteGuard<'a, T: BroadcastTrait> {
     pub(super) shard: &'a BroadcastShard<T>,
 }
 
+/// Panic-safe RAII batch write guard releasing a bitmask of locked shard `writer_flag`s on drop.
+pub(super) struct BroadcastBatchWriteGuard<'a, T: BroadcastTrait> {
+    /// Owning shard slice indexed by bit positions in `mask`.
+    pub(super) shards: &'a [BroadcastShard<T>; MAP_SHARD_COUNT],
+    /// Bitmask of currently locked shard indices (`bit i` = shard `i`).
+    pub(super) mask: u128,
+}
+
 /// Panic-safe RAII amortized batch reader guard holding an owned `ReaderSlot` across multiple sends.
 pub(super) struct BroadcastBatchGuard<'a> {
     /// Owned thread-private atomic reader nesting counter.

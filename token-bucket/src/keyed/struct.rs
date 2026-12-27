@@ -172,6 +172,14 @@ pub(crate) struct ShardWriteGuard<'a, T> {
     pub(crate) lock: &'a ShardRwLock<T>,
 }
 
+/// Panic-safe RAII batch write guard releasing a bitmask of locked shard `writer_flag`s on drop.
+pub(crate) struct BatchShardWriteGuard<'a, K> {
+    /// Owning shard slice indexed by bit positions in `mask`.
+    pub(crate) shards: &'a [KeyedShard<K>],
+    /// Bitmask of currently locked shard indices (`bit i` = shard `i`).
+    pub(crate) mask: u64,
+}
+
 /// Panic-safe RAII batch reader-slot guard amortizing `SeqCst` fencing across `check_batch_at_ns`.
 pub(crate) struct BatchReaderGuard<'a> {
     /// Owned thread-private atomic reader counter.

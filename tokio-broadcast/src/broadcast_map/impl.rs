@@ -2005,6 +2005,54 @@ where
         }
     }
 
+    /// Acquires `writer_flag` for this shard without draining active reader slots yet.
+    #[inline(always)]
+    pub(super) fn acquire_write_flag(&self) {
+        let Self { writer_flag, .. } = self;
+        let mut spins: u32 = 0;
+        while writer_flag
+            .compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            Self::backoff_spin(&mut spins);
+        }
+    }
+
+    /// Drains all per-thread reader slots and overflow readers via asymmetric Dekker ordering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[ReaderSlot]` - All per-thread reader slots belonging to the parent map.
+    /// - `&OverflowReaders` - Shared overflow reader counter belonging to the parent map.
+    #[inline]
+    pub(super) fn drain_all_readers(reader_slots: &[ReaderSlot], overflow: &OverflowReaders) {
+        Self::issue_asymmetric_writer_barrier();
+        let len: usize = reader_slots.len();
+        let mut idx: usize = 0;
+        while idx + 3 < len {
+            let s0: &AtomicU32 = &unsafe { reader_slots.get_unchecked(idx) }.active;
+            let s1: &AtomicU32 = &unsafe { reader_slots.get_unchecked(idx + 1) }.active;
+            let s2: &AtomicU32 = &unsafe { reader_slots.get_unchecked(idx + 2) }.active;
+            let s3: &AtomicU32 = &unsafe { reader_slots.get_unchecked(idx + 3) }.active;
+            let mut drain_spins: u32 = 0;
+            loop {
+                let lo: u32 = s0.load(Ordering::Relaxed) | s1.load(Ordering::Relaxed);
+                let hi: u32 = s2.load(Ordering::Relaxed) | s3.load(Ordering::Relaxed);
+                if (lo | hi) == 0 {
+                    break;
+                }
+                Self::backoff_spin(&mut drain_spins);
+            }
+            idx += 4;
+        }
+        let OverflowReaders { readers } = overflow;
+        let mut overflow_spins: u32 = 0;
+        while readers.load(Ordering::Relaxed) != 0 {
+            Self::backoff_spin(&mut overflow_spins);
+        }
+        Self::issue_asymmetric_writer_barrier();
+    }
+
     /// Acquires an exclusive write guard and drains all reader slots and overflow readers via Dekker ordering.
     ///
     /// # Arguments
@@ -2021,28 +2069,8 @@ where
         reader_slots: &[ReaderSlot],
         overflow: &OverflowReaders,
     ) -> BroadcastWriteGuard<'_, T> {
-        let Self { writer_flag, .. } = self;
-        let mut spins: u32 = 0;
-        while writer_flag
-            .compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed)
-            .is_err()
-        {
-            Self::backoff_spin(&mut spins);
-        }
-        Self::issue_asymmetric_writer_barrier();
-        for slot in reader_slots {
-            let ReaderSlot { active, .. } = slot;
-            let mut drain_spins: u32 = 0;
-            while active.load(Ordering::SeqCst) != 0 {
-                Self::backoff_spin(&mut drain_spins);
-            }
-        }
-        let OverflowReaders { readers } = overflow;
-        let mut overflow_spins: u32 = 0;
-        while readers.load(Ordering::SeqCst) != 0 {
-            Self::backoff_spin(&mut overflow_spins);
-        }
-        Self::issue_asymmetric_writer_barrier();
+        self.acquire_write_flag();
+        Self::drain_all_readers(reader_slots, overflow);
         BroadcastWriteGuard { shard: self }
     }
 }
@@ -2175,6 +2203,26 @@ where
     fn drop(&mut self) {
         let Self { shard } = self;
         shard.writer_flag.store(0, Ordering::Release);
+    }
+}
+
+/// Release on drop for `BroadcastBatchWriteGuard`.
+impl<T> Drop for BroadcastBatchWriteGuard<'_, T>
+where
+    T: BroadcastTrait,
+{
+    /// Clears every locked shard's `writer_flag` with `Release` ordering.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { shards, mask } = self;
+        let mut bits: u128 = *mask;
+        while bits != 0 {
+            let idx: usize = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            unsafe { shards.get_unchecked(idx) }
+                .writer_flag
+                .store(0, Ordering::Release);
+        }
     }
 }
 
@@ -4336,23 +4384,41 @@ where
         result
     }
 
-    /// Removes all channels across all shards.
+    /// Removes all channels across all shards using a single amortized Dekker reader drain.
     pub fn clear(&self) {
         if self.is_empty() {
             return;
         }
         let map: &BroadcastMapStorage<T> = self.get();
-        for shard in map.shards.iter() {
-            if shard.count.load(Ordering::Relaxed) == 0 {
-                continue;
+        let mut guard: BroadcastBatchWriteGuard<'_, T> = BroadcastBatchWriteGuard {
+            shards: &map.shards,
+            mask: 0,
+        };
+        let mut idx: usize = 0;
+        while idx < MAP_SHARD_COUNT {
+            let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(idx) };
+            if shard.count.load(Ordering::Relaxed) != 0 {
+                shard.acquire_write_flag();
+                guard.mask |= 1u128 << idx;
             }
-            let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
-            let prev_len: usize = guard.len();
-            guard.clear();
+            idx += 1;
+        }
+        let mut bits: u128 = guard.mask;
+        BroadcastShard::<T>::drain_all_readers(map.reader_slots.as_slice(), &map.overflow_readers);
+        let mut cleared: usize = 0;
+        while bits != 0 {
+            let shard_idx: usize = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(shard_idx) };
+            let storage: &mut ShardStorage<T> = unsafe { &mut *shard.storage.get() };
+            let prev_len: usize = storage.len();
+            storage.clear();
             shard.bump_epoch();
             shard.count.store(0, Ordering::Relaxed);
-            map.total_len.fetch_sub(prev_len, Ordering::Relaxed);
+            cleared += prev_len;
         }
+        drop(guard);
+        map.total_len.fetch_sub(cleared, Ordering::Relaxed);
     }
 
     /// Atomically removes all channels with zero active receivers across all shards.
@@ -4365,58 +4431,74 @@ where
             return 0;
         }
         let map: &BroadcastMapStorage<T> = self.get();
-        let mut removed: usize = 0;
+        let mut dirty_mask: u128 = 0;
         if let Some((_, slot)) = self.try_claim_batch_slot() {
             let mut batch_guard: BroadcastBatchGuard<'_> = BroadcastBatchGuard::enter(&slot.active);
-            for shard in map.shards.iter() {
-                let shard_len: usize = shard.count.load(Ordering::Relaxed);
-                if shard_len == 0 {
-                    continue;
-                }
-                let has_empty: bool = if shard.writer_flag.load(Ordering::Relaxed) == 0 {
-                    let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
-                    table.has_empty_channels()
-                } else {
-                    batch_guard.pause();
-                    let found: bool = {
-                        let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
-                        read_guard.has_empty_channels()
+            let mut idx: usize = 0;
+            while idx < MAP_SHARD_COUNT {
+                let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(idx) };
+                if shard.count.load(Ordering::Relaxed) != 0 {
+                    let has_empty: bool = if shard.writer_flag.load(Ordering::Relaxed) == 0 {
+                        let table: &ShardStorage<T> = unsafe { &*shard.storage.get() };
+                        table.has_empty_channels()
+                    } else {
+                        batch_guard.pause();
+                        let found: bool = {
+                            let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+                            read_guard.has_empty_channels()
+                        };
+                        batch_guard.resume();
+                        found
                     };
-                    batch_guard.resume();
-                    found
-                };
-                if !has_empty {
-                    continue;
+                    if has_empty {
+                        dirty_mask |= 1u128 << idx;
+                    }
                 }
-                batch_guard.pause();
-                let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
-                let evicted: usize = guard.prune_empty();
-                shard.bump_epoch();
-                shard.count.store(guard.len(), Ordering::Relaxed);
-                map.total_len.fetch_sub(evicted, Ordering::Relaxed);
-                removed += evicted;
-                drop(guard);
-                batch_guard.resume();
+                idx += 1;
             }
-            return removed;
+            drop(batch_guard);
+        } else {
+            let mut idx: usize = 0;
+            while idx < MAP_SHARD_COUNT {
+                let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(idx) };
+                if shard.count.load(Ordering::Relaxed) != 0 {
+                    let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
+                    if read_guard.has_empty_channels() {
+                        dirty_mask |= 1u128 << idx;
+                    }
+                }
+                idx += 1;
+            }
         }
-        for shard in map.shards.iter() {
-            let shard_len: usize = shard.count.load(Ordering::Relaxed);
-            if shard_len == 0 {
-                continue;
-            }
-            let read_guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
-            if !read_guard.has_empty_channels() {
-                continue;
-            }
-            drop(read_guard);
-            let mut guard: BroadcastWriteGuard<'_, T> = map.write_shard(shard);
-            let evicted: usize = guard.prune_empty();
+        if dirty_mask == 0 {
+            return 0;
+        }
+        let mut write_guard: BroadcastBatchWriteGuard<'_, T> = BroadcastBatchWriteGuard {
+            shards: &map.shards,
+            mask: 0,
+        };
+        let mut lock_bits: u128 = dirty_mask;
+        while lock_bits != 0 {
+            let shard_idx: usize = lock_bits.trailing_zeros() as usize;
+            lock_bits &= lock_bits - 1;
+            unsafe { map.shards.get_unchecked(shard_idx) }.acquire_write_flag();
+            write_guard.mask |= 1u128 << shard_idx;
+        }
+        BroadcastShard::<T>::drain_all_readers(map.reader_slots.as_slice(), &map.overflow_readers);
+        let mut removed: usize = 0;
+        let mut sweep_bits: u128 = dirty_mask;
+        while sweep_bits != 0 {
+            let shard_idx: usize = sweep_bits.trailing_zeros() as usize;
+            sweep_bits &= sweep_bits - 1;
+            let shard: &BroadcastShard<T> = unsafe { map.shards.get_unchecked(shard_idx) };
+            let storage: &mut ShardStorage<T> = unsafe { &mut *shard.storage.get() };
+            let evicted: usize = storage.prune_empty();
             shard.bump_epoch();
-            shard.count.store(guard.len(), Ordering::Relaxed);
-            map.total_len.fetch_sub(evicted, Ordering::Relaxed);
+            shard.count.store(storage.len(), Ordering::Relaxed);
             removed += evicted;
         }
+        drop(write_guard);
+        map.total_len.fetch_sub(removed, Ordering::Relaxed);
         removed
     }
 

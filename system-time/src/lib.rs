@@ -34,5 +34,5 @@ use std::{
     mem::MaybeUninit,
     str::FromStr,
     sync::OnceLock,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };

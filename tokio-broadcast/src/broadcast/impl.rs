@@ -1918,6 +1918,78 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
         self.recv_slow().await
     }
 
+    /// Reads one pending broadcast item while mutual exclusion over `tail` and `slots` is held.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - Shared ring state locked or biased-owned by the caller.
+    /// - `&mut u64` - Receiver cursor advanced on read or lag.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<T, TryRecvError>` - Cloned message or lag error.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn read_one_locked(inner: &BroadcastInner<T>, next: &mut u64) -> Result<T, TryRecvError> {
+        let tail: u64 = inner.tail.load(Ordering::Relaxed);
+        let earliest: u64 = tail.saturating_sub(inner.cap as u64);
+        if *next < earliest {
+            let skipped: u64 = earliest - *next;
+            *next = earliest;
+            return Err(TryRecvError::Lagged(skipped));
+        }
+        let pos: u64 = *next;
+        *next = pos + 1;
+        let slot_ptr: *const MaybeUninit<T> =
+            unsafe { inner.slots.get_unchecked((pos as usize) & inner.mask).get() };
+        Ok(unsafe { (*slot_ptr).assume_init_ref().clone() })
+    }
+
+    /// Drains up to `max` pending messages into `out` while mutual exclusion over `tail` and `slots` is held.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - Shared ring state locked or biased-owned by the caller.
+    /// - `&mut u64` - Receiver cursor advanced by the drained count or lag skip.
+    /// - `&mut Vec<T>` - Pre-reserved destination buffer appended with cloned messages.
+    /// - `usize` - Positive maximum number of messages to drain.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, TryRecvError>` - Number of messages appended or lag error.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn drain_batch_locked(
+        inner: &BroadcastInner<T>,
+        next: &mut u64,
+        out: &mut Vec<T>,
+        max: usize,
+    ) -> Result<usize, TryRecvError> {
+        let tail: u64 = inner.tail.load(Ordering::Relaxed);
+        let earliest: u64 = tail.saturating_sub(inner.cap as u64);
+        if *next < earliest {
+            let skipped: u64 = earliest - *next;
+            *next = earliest;
+            return Err(TryRecvError::Lagged(skipped));
+        }
+        let take: usize = ((tail - *next) as usize).min(max);
+        let cap: usize = inner.cap;
+        let start_idx: usize = (*next as usize) & inner.mask;
+        let first_len: usize = take.min(cap - start_idx);
+        let second_len: usize = take - first_len;
+        let base_ptr: *const T = inner.slots.as_ptr().cast::<T>();
+        let first_slice: &[T] =
+            unsafe { slice::from_raw_parts(base_ptr.add(start_idx), first_len) };
+        out.extend_from_slice(first_slice);
+        *next += first_len as u64;
+        if second_len > 0 {
+            let second_slice: &[T] = unsafe { slice::from_raw_parts(base_ptr, second_len) };
+            out.extend_from_slice(second_slice);
+            *next += second_len as u64;
+        }
+        Ok(take)
+    }
+
     /// Attempts to return a pending broadcast value without awaiting.
     ///
     /// # Returns
@@ -1932,19 +2004,17 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
             }
             return Err(TryRecvError::Empty);
         }
-        let _guard: TailLockGuard<'_> = inner.lock_tail();
-        let tail: u64 = inner.tail.load(Ordering::Relaxed);
-        let earliest: u64 = tail.saturating_sub(inner.cap as u64);
-        if *next < earliest {
-            let skipped: u64 = earliest - *next;
-            *next = earliest;
-            return Err(TryRecvError::Lagged(skipped));
+        let tid: u64 = current_thread_token();
+        if inner.owner_tid.load(Ordering::Relaxed) == tid {
+            let flags: u32 = inner.enter_biased_owner();
+            let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
+            if (flags & FAST_BLOCK_MASK) == 0 {
+                return Self::read_one_locked(inner, next);
+            }
+            drop(guard);
         }
-        let pos: u64 = *next;
-        *next = pos + 1;
-        let slot_ptr: *const MaybeUninit<T> =
-            unsafe { inner.slots.get_unchecked((pos as usize) & inner.mask).get() };
-        Ok(unsafe { (*slot_ptr).assume_init_ref().clone() })
+        let _guard: TailLockGuard<'_> = inner.lock_tail();
+        Self::read_one_locked(inner, next)
     }
 
     /// Attempts to drain up to `max` pending messages into `out` under a single ring lock acquisition.
@@ -1979,29 +2049,7 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
         let avail_est: usize = (tail_peek.saturating_sub(*next) as usize).min(max);
         out.reserve(avail_est);
         let _guard: TailLockGuard<'_> = inner.lock_tail();
-        let tail: u64 = inner.tail.load(Ordering::Relaxed);
-        let earliest: u64 = tail.saturating_sub(inner.cap as u64);
-        if *next < earliest {
-            let skipped: u64 = earliest - *next;
-            *next = earliest;
-            return Err(TryRecvError::Lagged(skipped));
-        }
-        let take: usize = ((tail - *next) as usize).min(max);
-        let cap: usize = inner.cap;
-        let start_idx: usize = (*next as usize) & inner.mask;
-        let first_len: usize = take.min(cap - start_idx);
-        let second_len: usize = take - first_len;
-        let base_ptr: *const T = inner.slots.as_ptr().cast::<T>();
-        let first_slice: &[T] =
-            unsafe { slice::from_raw_parts(base_ptr.add(start_idx), first_len) };
-        out.extend_from_slice(first_slice);
-        *next += first_len as u64;
-        if second_len > 0 {
-            let second_slice: &[T] = unsafe { slice::from_raw_parts(base_ptr, second_len) };
-            out.extend_from_slice(second_slice);
-            *next += second_len as u64;
-        }
-        Ok(take)
+        Self::drain_batch_locked(inner, next, out, max)
     }
 
     /// Receives the next value for this receiver, blocking the current thread until available.

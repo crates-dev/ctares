@@ -22,6 +22,8 @@ pub struct RetryPolicy {
 pub struct RetrySchedule {
     /// Policy governing delays and limits.
     pub(crate) policy: RetryPolicy,
+    /// Precomputed effective upper delay cap (`max_delay_ms.max(initial_delay_ms)`).
+    pub(crate) cap_ms: u64,
     /// Completed retry count so far.
     pub(crate) attempts_used: u32,
     /// Previous delay in milliseconds (used by [`JitterMode::Decorrelated`]).

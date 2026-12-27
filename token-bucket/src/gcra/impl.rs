@@ -374,9 +374,12 @@ impl GcraCell {
         let burst_offset_u128: u128 = config.get_burst_offset_ns();
         let burst: u64 = config.get_burst();
         if burst_offset_u128 <= u64::MAX as u128 {
-            let burst_offset: u64 = burst_offset_u128 as u64;
             let tat: u64 = tat_atomic.load(Ordering::Relaxed);
-            let used_ns: u64 = tat.saturating_sub(now_ns);
+            if tat <= now_ns {
+                return RateLimitDecision::new(true, burst, 0, 0, burst);
+            }
+            let burst_offset: u64 = burst_offset_u128 as u64;
+            let used_ns: u64 = tat - now_ns;
             let remaining: u64 = config.div_interval(burst_offset.saturating_sub(used_ns));
             let allowed: bool = remaining >= 1;
             let retry_after_ns: u64 = if allowed {

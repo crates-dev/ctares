@@ -440,6 +440,7 @@ impl RetryPolicy {
     pub fn start_with_seed(&self, seed: u64) -> RetrySchedule {
         let Self {
             initial_delay_ms,
+            max_delay_ms,
             total_timeout_ms,
             ..
         } = self;
@@ -450,10 +451,68 @@ impl RetryPolicy {
         };
         RetrySchedule {
             policy: *self,
+            cap_ms: (*max_delay_ms).max(*initial_delay_ms),
             attempts_used: 0,
             prev_delay_ms: *initial_delay_ms,
             rng_state: seed,
             started_at,
+        }
+    }
+
+    /// Cold retry loop entered only after the initial attempt in [`RetryPolicy::execute_sync`] fails with a retryable error.
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Fallible operation invoked for subsequent attempts.
+    /// - `P` - Predicate returning `true` when an error is retryable.
+    /// - `E` - Initial retryable error returned by attempt 0.
+    /// - `Option<Instant>` - Pre-captured start instant when `total_timeout_ms > 0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<T, E>` - First `Ok(value)` or the final error when exhausted or non-retryable.
+    #[cold]
+    #[inline(never)]
+    fn execute_sync_retry<T, E, F, P>(
+        &self,
+        mut operation: F,
+        mut is_retryable: P,
+        mut last_error: E,
+        started_at: Option<Instant>,
+    ) -> Result<T, E>
+    where
+        F: FnMut() -> Result<T, E>,
+        P: FnMut(&E) -> bool,
+    {
+        let Self {
+            initial_delay_ms,
+            max_delay_ms,
+            ..
+        } = self;
+        let mut schedule: RetrySchedule = RetrySchedule {
+            policy: *self,
+            cap_ms: (*max_delay_ms).max(*initial_delay_ms),
+            attempts_used: 0,
+            prev_delay_ms: *initial_delay_ms,
+            rng_state: next_thread_seed(),
+            started_at,
+        };
+        loop {
+            let Some(delay) = schedule.next_delay() else {
+                return Err(last_error);
+            };
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            match operation() {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    if !is_retryable(&error) {
+                        return Err(error);
+                    }
+                    last_error = error;
+                }
+            }
         }
     }
 
@@ -467,26 +526,27 @@ impl RetryPolicy {
     /// # Returns
     ///
     /// - `Result<T, E>` - First `Ok(value)` or the final error when exhausted or non-retryable.
+    #[inline(always)]
     pub fn execute_sync<T, E, F, P>(&self, mut operation: F, mut is_retryable: P) -> Result<T, E>
     where
         F: FnMut() -> Result<T, E>,
         P: FnMut(&E) -> bool,
     {
-        let mut schedule: RetrySchedule = self.start();
-        loop {
-            match operation() {
-                Ok(value) => return Ok(value),
-                Err(error) => {
-                    if !is_retryable(&error) {
-                        return Err(error);
-                    }
-                    let Some(delay) = schedule.next_delay() else {
-                        return Err(error);
-                    };
-                    if !delay.is_zero() {
-                        thread::sleep(delay);
-                    }
+        let Self {
+            total_timeout_ms, ..
+        } = self;
+        let started_at: Option<Instant> = if *total_timeout_ms > 0 {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        match operation() {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if !is_retryable(&error) {
+                    return Err(error);
                 }
+                self.execute_sync_retry(operation, is_retryable, error, started_at)
             }
         }
     }
@@ -504,6 +564,7 @@ impl RetrySchedule {
     fn step_jittered_ms_unchecked(&mut self) -> u64 {
         let Self {
             policy,
+            cap_ms,
             attempts_used,
             prev_delay_ms,
             rng_state,
@@ -511,11 +572,11 @@ impl RetrySchedule {
         } = self;
         let attempt: u32 = *attempts_used;
         *attempts_used = attempt + 1;
+        let cap: u64 = *cap_ms;
         match policy.jitter {
             JitterMode::Full => {
                 let base_ms: u64 = *prev_delay_ms;
                 if attempt < 31 {
-                    let cap: u64 = policy.max_delay_ms.max(policy.initial_delay_ms);
                     *prev_delay_ms = advance_delay_ms(base_ms, policy.multiplier_tenths, cap);
                 }
                 let next_state: u64 = (*rng_state).wrapping_add(JITTER_MIX_INC);
@@ -526,7 +587,6 @@ impl RetrySchedule {
             JitterMode::None => {
                 let base_ms: u64 = *prev_delay_ms;
                 if attempt < 31 {
-                    let cap: u64 = policy.max_delay_ms.max(policy.initial_delay_ms);
                     *prev_delay_ms = advance_delay_ms(base_ms, policy.multiplier_tenths, cap);
                 }
                 base_ms
@@ -534,7 +594,6 @@ impl RetrySchedule {
             JitterMode::Equal => {
                 let base_ms: u64 = *prev_delay_ms;
                 if attempt < 31 {
-                    let cap: u64 = policy.max_delay_ms.max(policy.initial_delay_ms);
                     *prev_delay_ms = advance_delay_ms(base_ms, policy.multiplier_tenths, cap);
                 }
                 let next_state: u64 = (*rng_state).wrapping_add(JITTER_MIX_INC);
@@ -551,7 +610,6 @@ impl RetrySchedule {
                 let hi: u64 = (*prev_delay_ms).saturating_mul(3);
                 let span: u64 = hi - lo;
                 let sampled: u64 = lo.saturating_add(rand_inclusive(entropy, span));
-                let cap: u64 = policy.max_delay_ms.max(lo);
                 let val: u64 = sampled.min(cap);
                 *prev_delay_ms = val;
                 val

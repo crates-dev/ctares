@@ -1603,3 +1603,48 @@ fn test_wave30_uuidv7_write_uuid_run_parity_and_short_batch_coverage() {
         assert!(pair[1] > pair[0]);
     }
 }
+
+#[test]
+fn test_wave31_live_batch_fused_tls_all_paths_coverage() {
+    let sf_gen: SnowflakeGenerator = SnowflakeGenerator::new(11).unwrap();
+    let mut sf_out: Vec<SnowflakeId> = Vec::with_capacity(64);
+    sf_gen.next_batch_into(0, &mut sf_out);
+    assert!(sf_out.is_empty());
+    sf_gen.next_batch_into(8, &mut sf_out);
+    assert_eq!(sf_out.len(), 8);
+    let first_last: SnowflakeId = *sf_out.last().unwrap();
+    sf_gen.next_batch_into(8, &mut sf_out);
+    assert_eq!(sf_out.len(), 8);
+    assert!(sf_out[0] > first_last);
+    let sf_vec: Vec<SnowflakeId> = sf_gen.next_batch(8);
+    assert_eq!(sf_vec.len(), 8);
+    assert!(sf_vec[0] > *sf_out.last().unwrap());
+    sf_gen.next_batch_into(5_000, &mut sf_out);
+    assert_eq!(sf_out.len(), 5_000);
+    sf_gen.next_batch_into(4, &mut sf_out);
+    assert_eq!(sf_out.len(), 4);
+    thread::sleep(Duration::from_millis(10));
+    sf_gen.next_batch_into(4, &mut sf_out);
+    assert_eq!(sf_out.len(), 4);
+
+    let uv_gen: UuidV7Generator = UuidV7Generator::with_seed(0x1122_3344_5566_7788);
+    let mut uv_out: Vec<UuidV7> = Vec::with_capacity(64);
+    uv_gen.next_batch_into(0, &mut uv_out);
+    assert!(uv_out.is_empty());
+    uv_gen.next_batch_into(8, &mut uv_out);
+    assert_eq!(uv_out.len(), 8);
+    let uv_last: UuidV7 = *uv_out.last().unwrap();
+    uv_gen.next_batch_into(8, &mut uv_out);
+    assert_eq!(uv_out.len(), 8);
+    assert!(uv_out[0] > uv_last);
+    let uv_vec: Vec<UuidV7> = uv_gen.next_batch(8);
+    assert_eq!(uv_vec.len(), 8);
+    assert!(uv_vec[0] > *uv_out.last().unwrap());
+    uv_gen.next_batch_into(5_000, &mut uv_out);
+    assert_eq!(uv_out.len(), 5_000);
+    uv_gen.next_batch_into(4, &mut uv_out);
+    assert_eq!(uv_out.len(), 4);
+    thread::sleep(Duration::from_millis(10));
+    uv_gen.next_batch_into(4, &mut uv_out);
+    assert_eq!(uv_out.len(), 4);
+}

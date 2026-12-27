@@ -1941,10 +1941,7 @@ impl SharedQueue {
             return total;
         }
         if len == 4 {
-            if (8..=256).contains(&lower) {
-                return self.enqueue_batch_iter_4w_pipelined(tid, chunk_size, iter);
-            }
-            return self.enqueue_batch_iter_4w(tid, chunk_size, iter);
+            return self.enqueue_batch_iter_4w_pipelined(tid, chunk_size, iter);
         }
         let wave_cap: usize = chunk_size * len;
         loop {
@@ -2012,7 +2009,7 @@ impl SharedQueue {
     ///
     /// - `usize` - Non-zero calling producer thread token.
     /// - `usize` - Maximum jobs per worker chunk (`>= 2`).
-    /// - `I` - Remaining iterator with `size_hint().0 >= 8`.
+    /// - `I` - Remaining iterator of homogeneous jobs.
     ///
     /// # Returns
     ///
@@ -2065,152 +2062,6 @@ impl SharedQueue {
                 break;
             }
             worker = (worker + 1) & 3;
-        }
-        total
-    }
-
-    /// Zero-outer-alloc 4-worker unrolled raw-pointer batch packer writing 4 interleaved jobs per loop iteration.
-    ///
-    /// # Arguments
-    ///
-    /// - `usize` - Non-zero calling producer thread token.
-    /// - `usize` - Maximum jobs per worker chunk (`>= 2`).
-    /// - `I` - Remaining iterator of homogeneous jobs.
-    ///
-    /// # Returns
-    ///
-    /// - `usize` - Total number of jobs enqueued.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    fn enqueue_batch_iter_4w<I, F>(&self, tid: usize, chunk_size: usize, mut iter: I) -> usize
-    where
-        I: Iterator<Item = F>,
-        F: RecoverableFunction,
-    {
-        let mut total: usize = 0;
-        loop {
-            let Some(j0) = iter.next() else {
-                break;
-            };
-            let Some(j1) = iter.next() else {
-                total += 1;
-                self.push_batch_task(tid, 0, InlineTask::new_raw(j0));
-                break;
-            };
-            let mut b0: Vec<F> = Vec::with_capacity(chunk_size);
-            let mut b1: Vec<F> = Vec::with_capacity(chunk_size);
-            let mut b2: Vec<F> = Vec::with_capacity(chunk_size);
-            let mut b3: Vec<F> = Vec::with_capacity(chunk_size);
-            let p0: *mut F = b0.as_mut_ptr();
-            let p1: *mut F = b1.as_mut_ptr();
-            let p2: *mut F = b2.as_mut_ptr();
-            let p3: *mut F = b3.as_mut_ptr();
-            unsafe {
-                p0.write(j0);
-                p1.write(j1);
-            }
-            let mut c0: usize = 1;
-            let mut c1: usize = 1;
-            let mut c2: usize = 0;
-            let mut c3: usize = 0;
-            let mut exhausted: bool = false;
-            if let Some(j2) = iter.next() {
-                unsafe {
-                    p2.write(j2);
-                }
-                c2 = 1;
-                if let Some(j3) = iter.next() {
-                    unsafe {
-                        p3.write(j3);
-                    }
-                    let mut row: usize = 1;
-                    while row < chunk_size {
-                        let Some(k0) = iter.next() else {
-                            c0 = row;
-                            c1 = row;
-                            c2 = row;
-                            c3 = row;
-                            exhausted = true;
-                            break;
-                        };
-                        unsafe {
-                            p0.add(row).write(k0);
-                        }
-                        let Some(k1) = iter.next() else {
-                            c0 = row + 1;
-                            c1 = row;
-                            c2 = row;
-                            c3 = row;
-                            exhausted = true;
-                            break;
-                        };
-                        unsafe {
-                            p1.add(row).write(k1);
-                        }
-                        let Some(k2) = iter.next() else {
-                            c0 = row + 1;
-                            c1 = row + 1;
-                            c2 = row;
-                            c3 = row;
-                            exhausted = true;
-                            break;
-                        };
-                        unsafe {
-                            p2.add(row).write(k2);
-                        }
-                        let Some(k3) = iter.next() else {
-                            c0 = row + 1;
-                            c1 = row + 1;
-                            c2 = row + 1;
-                            c3 = row;
-                            exhausted = true;
-                            break;
-                        };
-                        unsafe {
-                            p3.add(row).write(k3);
-                        }
-                        row += 1;
-                    }
-                    if !exhausted {
-                        c0 = row;
-                        c1 = row;
-                        c2 = row;
-                        c3 = row;
-                    }
-                } else {
-                    exhausted = true;
-                }
-            } else {
-                exhausted = true;
-            }
-            unsafe {
-                b0.set_len(c0);
-                b1.set_len(c1);
-                b2.set_len(c2);
-                b3.set_len(c3);
-            }
-            total += c0 + c1 + c2 + c3;
-            if !exhausted {
-                self.push_batch_task(tid, 0, InlineTask::new_chunk(b0));
-                self.push_batch_task(tid, 1, InlineTask::new_chunk(b1));
-                self.push_batch_task(tid, 2, InlineTask::new_chunk(b2));
-                self.push_batch_task(tid, 3, InlineTask::new_chunk(b3));
-                continue;
-            }
-            for (idx, mut bucket) in [b0, b1, b2, b3].into_iter().enumerate() {
-                let b_len: usize = bucket.len();
-                if b_len == 1 {
-                    let single: F = unsafe {
-                        let item: F = ptr::read(bucket.as_ptr());
-                        bucket.set_len(0);
-                        item
-                    };
-                    self.push_batch_task(tid, idx, InlineTask::new_raw(single));
-                } else if b_len > 1 {
-                    self.push_batch_task(tid, idx, InlineTask::new_chunk(bucket));
-                }
-            }
-            break;
         }
         total
     }
@@ -2835,7 +2686,7 @@ where
         *fast_limit4 = cap * 4;
     }
 
-    /// Out-of-line general fallback for `push()` on non-4-worker pools or disarmed 4-worker batches.
+    /// General fallback for `push()` on non-4-worker pools or disarmed 4-worker batches.
     ///
     /// # Arguments
     ///
@@ -2844,8 +2695,7 @@ where
     /// # Returns
     ///
     /// - `bool` - `true` when accepted, or `false` if the owning pool has zero workers.
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn push_general(&mut self, job: F) -> bool {
         let workers: usize = {
             let Self { worker_count, .. } = self;
@@ -3062,6 +2912,24 @@ where
         if limit4 == 0 {
             if workers == 0 {
                 return 0;
+            }
+            let (chunk_sz, buckets_empty): (usize, bool) = {
+                let Self {
+                    chunk_size,
+                    buckets,
+                    ..
+                } = self;
+                (*chunk_size, buckets.is_empty())
+            };
+            if buckets_empty
+                && (count <= chunk_sz * workers || chunk_sz == PRODUCER_BATCH_DEFAULT_CHUNK)
+            {
+                let Self {
+                    queue, submitted, ..
+                } = self;
+                let pushed: usize = queue.enqueue_many(count, make_job);
+                *submitted += pushed;
+                return pushed;
             }
             let mut idx: usize = 0;
             while idx < count {
