@@ -45,32 +45,13 @@ impl RateLimitPolicy {
     ///
     /// # Returns
     ///
-    /// - `u64` - Hoisted time unit passed to [`Self::is_idle_atomic_precomputed`].
+    /// - `u64` - Hoisted time unit passed to per-policy idle predicates.
     #[inline(always)]
     pub(crate) fn precompute_idle_unit(&self, now_ns: u64) -> u64 {
         match self {
             Self::Gcra(_) => now_ns,
             Self::FixedWindow(cfg) => cfg.div_window(now_ns) & cfg.get_window_mask(),
             Self::TokenBucket(cfg) => cfg.div_step_ns(now_ns) & cfg.get_step_mask(),
-        }
-    }
-
-    /// Checks whether a key entry's atomic state is currently idle using a hoisted time unit.
-    ///
-    /// # Arguments
-    ///
-    /// - `&AtomicU64` - Per-key atomic state storage.
-    /// - `u64` - Precomputed time unit from [`Self::precompute_idle_unit`].
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when the key has zero active debt or usage.
-    #[inline(always)]
-    pub(crate) fn is_idle_atomic_precomputed(&self, atomic: &AtomicU64, unit: u64) -> bool {
-        match self {
-            Self::Gcra(_) => GcraCell::is_idle_atomic(atomic, unit),
-            Self::FixedWindow(cfg) => FixedWindowCell::is_idle_atomic_at(atomic, cfg, unit),
-            Self::TokenBucket(cfg) => TokenBucketCell::is_idle_atomic_at(atomic, cfg, unit),
         }
     }
 
@@ -2031,42 +2012,131 @@ impl<K> ShardMap<K> {
         unit: u64,
     ) -> usize {
         let mut removed: usize = 0;
-        let mut i: usize = 0;
-        while i < self.get_inline_len() {
-            let is_idle: bool = {
-                let Self { inline_slots, .. } = self;
-                let slot: &ShardSlot<K> =
-                    unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
-                policy.is_idle_atomic_precomputed(slot.entry.get_state(), unit)
-            };
-            if is_idle {
-                self.remove_inline_at(i);
-                removed += 1;
-            } else {
-                i += 1;
-            }
-        }
         let cap: usize = self.get_ctrl().len();
         let mut table_removed: usize = 0;
-        let mut group: usize = 0;
-        while group < cap {
-            let group_vec: CtrlGroup =
-                unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
-            let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
-            while occ != 0 {
-                let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
-                if policy.is_idle_atomic_precomputed(self.entry_at(idx).get_state(), unit) {
-                    self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
-                    unsafe {
-                        self.get_mut_slots()
-                            .get_unchecked_mut(idx)
-                            .assume_init_drop();
+        match policy {
+            RateLimitPolicy::Gcra(_) => {
+                let mut i: usize = 0;
+                while i < self.get_inline_len() {
+                    let is_idle: bool = {
+                        let Self { inline_slots, .. } = self;
+                        let slot: &ShardSlot<K> =
+                            unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+                        slot.entry.get_state().load(Ordering::Relaxed) <= unit
+                    };
+                    if is_idle {
+                        self.remove_inline_at(i);
+                        removed += 1;
+                    } else {
+                        i += 1;
                     }
-                    table_removed += 1;
                 }
-                occ &= occ - 1;
+                let ctrl_ptr: *mut u8 = self.get_mut_ctrl_slice().as_mut_ptr();
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        if self.entry_at(idx).get_state().load(Ordering::Relaxed) <= unit {
+                            unsafe {
+                                *ctrl_ptr.add(idx) = SLOT_TOMBSTONE;
+                                self.get_mut_slots()
+                                    .get_unchecked_mut(idx)
+                                    .assume_init_drop();
+                            }
+                            table_removed += 1;
+                        }
+                        occ &= occ - 1;
+                    }
+                    group += CTRL_GROUP_WIDTH;
+                }
             }
-            group += CTRL_GROUP_WIDTH;
+            RateLimitPolicy::FixedWindow(cfg) => {
+                let mut i: usize = 0;
+                while i < self.get_inline_len() {
+                    let is_idle: bool = {
+                        let Self { inline_slots, .. } = self;
+                        let slot: &ShardSlot<K> =
+                            unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+                        FixedWindowCell::is_idle_atomic_at(slot.entry.get_state(), cfg, unit)
+                    };
+                    if is_idle {
+                        self.remove_inline_at(i);
+                        removed += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let ctrl_ptr: *mut u8 = self.get_mut_ctrl_slice().as_mut_ptr();
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        if FixedWindowCell::is_idle_atomic_at(
+                            self.entry_at(idx).get_state(),
+                            cfg,
+                            unit,
+                        ) {
+                            unsafe {
+                                *ctrl_ptr.add(idx) = SLOT_TOMBSTONE;
+                                self.get_mut_slots()
+                                    .get_unchecked_mut(idx)
+                                    .assume_init_drop();
+                            }
+                            table_removed += 1;
+                        }
+                        occ &= occ - 1;
+                    }
+                    group += CTRL_GROUP_WIDTH;
+                }
+            }
+            RateLimitPolicy::TokenBucket(cfg) => {
+                let mut i: usize = 0;
+                while i < self.get_inline_len() {
+                    let is_idle: bool = {
+                        let Self { inline_slots, .. } = self;
+                        let slot: &ShardSlot<K> =
+                            unsafe { inline_slots.get_unchecked(i).assume_init_ref() };
+                        TokenBucketCell::is_idle_atomic_at(slot.entry.get_state(), cfg, unit)
+                    };
+                    if is_idle {
+                        self.remove_inline_at(i);
+                        removed += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let ctrl_ptr: *mut u8 = self.get_mut_ctrl_slice().as_mut_ptr();
+                let mut group: usize = 0;
+                while group < cap {
+                    let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
+                    let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
+                    while occ != 0 {
+                        let idx: usize =
+                            group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
+                        if TokenBucketCell::is_idle_atomic_at(
+                            self.entry_at(idx).get_state(),
+                            cfg,
+                            unit,
+                        ) {
+                            unsafe {
+                                *ctrl_ptr.add(idx) = SLOT_TOMBSTONE;
+                                self.get_mut_slots()
+                                    .get_unchecked_mut(idx)
+                                    .assume_init_drop();
+                            }
+                            table_removed += 1;
+                        }
+                        occ &= occ - 1;
+                    }
+                    group += CTRL_GROUP_WIDTH;
+                }
+            }
         }
         if table_removed > 0 {
             let next_len: usize = self.len() - table_removed;
@@ -2125,16 +2195,16 @@ impl<K> ShardMap<K> {
         }
         let cap: usize = self.get_ctrl().len();
         let mut table_removed: usize = 0;
+        let ctrl_ptr: *mut u8 = self.get_mut_ctrl_slice().as_mut_ptr();
         let mut group: usize = 0;
         while group < cap {
-            let group_vec: CtrlGroup =
-                unsafe { Self::load_ctrl_group(self.get_ctrl().as_ptr(), group) };
+            let group_vec: CtrlGroup = unsafe { Self::load_ctrl_group(ctrl_ptr, group) };
             let mut occ: CtrlMask = Self::match_occupied_group(group_vec);
             while occ != 0 {
                 let idx: usize = group + ((occ.trailing_zeros() >> CTRL_LANE_SHIFT) as usize);
                 if self.entry_at(idx).load_last_seen_ns() < cutoff_ns {
-                    self.get_mut_ctrl_slice()[idx] = SLOT_TOMBSTONE;
                     unsafe {
+                        *ctrl_ptr.add(idx) = SLOT_TOMBSTONE;
                         self.get_mut_slots()
                             .get_unchecked_mut(idx)
                             .assume_init_drop();
@@ -2561,22 +2631,6 @@ impl<K> Drop for LeaseState<K> {
 
 /// Accessors and way-indexed helpers for `LeaseCache`.
 impl<K> LeaseCache<K> {
-    /// Creates an empty 4-way lease cache with all ways inactive and no extended table allocated.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Inactive lease cache.
-    #[inline(always)]
-    pub(crate) const fn empty() -> Self {
-        Self {
-            active_mask: 0,
-            hashes: [0; LEASE_CACHE_WAYS],
-            slots: [const { LeaseState::empty() }; LEASE_CACHE_WAYS],
-            ext: None,
-            ext_hashes: None,
-        }
-    }
-
     /// Returns the raw single-byte lease activity state (`0` = none, `1..=15` = inline mask, `LEASE_MODE_EXT` = extended).
     ///
     /// # Returns
@@ -2984,20 +3038,6 @@ impl<K> LeaseCache<K> {
 
 /// Accessors for `ReaderSlot`.
 impl<K> ReaderSlot<K> {
-    /// Creates an unclaimed zeroed cache-line-isolated reader slot.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Unclaimed reader slot.
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
-        Self {
-            owner_tid: AtomicU64::new(0),
-            active: AtomicU32::new(0),
-            leases: UnsafeCell::new(LeaseCache::empty()),
-        }
-    }
-
     /// Returns a reference to the owner thread token cell.
     ///
     /// # Returns
@@ -3880,12 +3920,8 @@ where
         let per_shard_capacity: usize = max_entries.div_ceil(KEYED_SHARD_COUNT).max(1);
         let seq_entropy: u64 = NEXT_LIMITER_SEED.fetch_add(1, Ordering::Relaxed);
         let hasher: FastBuildHasher = FastBuildHasher::new(seq_entropy.wrapping_mul(SEED_MIX_SALT));
-        let mut reader_vec: Vec<ReaderSlot<K>> = Vec::with_capacity(READER_SLOT_COUNT);
-        let mut slot_idx: usize = 0;
-        while slot_idx < READER_SLOT_COUNT {
-            reader_vec.push(ReaderSlot::new());
-            slot_idx += 1;
-        }
+        let reader_slots: Box<[ReaderSlot<K>]> =
+            unsafe { Box::<[ReaderSlot<K>]>::new_zeroed_slice(READER_SLOT_COUNT).assume_init() };
         let mut shard_vec: Vec<KeyedShard<K>> = Vec::with_capacity(KEYED_SHARD_COUNT);
         let mut idx: usize = 0;
         while idx < KEYED_SHARD_COUNT {
@@ -3901,7 +3937,7 @@ where
             total_len: AtomicUsize::new(0),
             global_epoch: AtomicU64::new(1),
             claimed_readers: AtomicU32::new(0),
-            reader_slots: reader_vec.into_boxed_slice(),
+            reader_slots,
             overflow_readers: OverflowReaders::new(),
             shards: shard_vec.into_boxed_slice(),
         });

@@ -31,16 +31,17 @@ use std::{
         _mm_srli_si128, _rdtsc,
     },
     cell::UnsafeCell,
-    sync::OnceLock,
 };
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+use std::{cell::Cell, sync::atomic::AtomicUsize};
 use std::{
-    array::from_fn,
     error::Error,
     fmt,
     future::Future,
     mem,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    },
     time::{Duration, Instant},
 };
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-use std::{cell::Cell, sync::atomic::AtomicUsize};

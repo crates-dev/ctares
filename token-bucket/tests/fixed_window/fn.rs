@@ -290,3 +290,36 @@ fn test_wave25_fixed_window_denied_tail_non_monotonic_coverage() {
         .collect();
     assert_eq!(out, exp_cross);
 }
+
+#[test]
+fn test_wave30_fixed_window_quad_unrolled_allow_deny_and_non_monotonic_coverage() {
+    let cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(5, 1_000).unwrap();
+    let lim_a: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let lim_b: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let mut out: Vec<RateLimitDecision> = Vec::new();
+    let mixed_ts: [u64; 10] = [100, 110, 120, 130, 140, 150, 160, 170, 180, 190];
+    lim_a.check_batch_at_ns_into(&mixed_ts, &mut out);
+    let exp_mixed: Vec<RateLimitDecision> = mixed_ts
+        .iter()
+        .map(|&t: &u64| lim_b.check_at_ns(t))
+        .collect();
+    assert_eq!(out, exp_mixed);
+    let lim_c: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let lim_d: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let non_mono_allow: [u64; 6] = [100, 120, 110, 130, 140, 150];
+    lim_c.check_batch_at_ns_into(&non_mono_allow, &mut out);
+    let exp_allow: Vec<RateLimitDecision> = non_mono_allow
+        .iter()
+        .map(|&t: &u64| lim_d.check_at_ns(t))
+        .collect();
+    assert_eq!(out, exp_allow);
+    let lim_e: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let lim_f: FixedWindowLimiter = FixedWindowLimiter::new(cfg);
+    let non_mono_deny: [u64; 10] = [100, 110, 120, 130, 140, 150, 170, 160, 180, 190];
+    lim_e.check_batch_at_ns_into(&non_mono_deny, &mut out);
+    let exp_deny: Vec<RateLimitDecision> = non_mono_deny
+        .iter()
+        .map(|&t: &u64| lim_f.check_at_ns(t))
+        .collect();
+    assert_eq!(out, exp_deny);
+}

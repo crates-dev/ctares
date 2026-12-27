@@ -1583,3 +1583,23 @@ fn test_wave29_base62_overflow_boundary_coverage() {
         IdError::InvalidSnowflakeString
     );
 }
+
+#[test]
+fn test_wave30_uuidv7_write_uuid_run_parity_and_short_batch_coverage() {
+    let batch_gen: UuidV7Generator = UuidV7Generator::with_seed(0x5eed_cafe_1234_5678);
+    let single_gen: UuidV7Generator = UuidV7Generator::with_seed(0x5eed_cafe_1234_5678);
+    let mut batch: Vec<UuidV7> = Vec::new();
+    batch_gen.next_batch_at_into(3, 77_000, &mut batch);
+    assert_eq!(batch.len(), 3);
+    for id in &batch {
+        assert_eq!(*id, single_gen.next_uuid_at(77_000));
+    }
+    batch_gen.next_batch_at_into(7, 77_001, &mut batch);
+    assert_eq!(batch.len(), 7);
+    for id in &batch {
+        assert_eq!(*id, single_gen.next_uuid_at(77_001));
+    }
+    for pair in batch.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+}

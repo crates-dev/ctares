@@ -1039,3 +1039,36 @@ fn test_wave29_owner_buckets_and_epoch0_shared_failure_coverage() {
     let snap_ep2_sh: CircuitSnapshot = shared_only_cb.snapshot_at_ns(2_000_000);
     assert_eq!(snap_ep2_sh.get_window_failures(), 2);
 }
+
+#[test]
+fn test_wave30_reset_multi_lane_and_shared_stripes_coverage() {
+    let cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(100))
+        .with_failure_rate_bps(None)
+        .with_window_ns(16_000_000)
+        .with_cooldown_ns(1_000_000);
+    let cb: Arc<CircuitBreaker> = Arc::new(CircuitBreaker::new(cfg).unwrap());
+    cb.record_success_at_ns(0);
+    cb.record_success_at_ns(4);
+    cb.record_failure_at_ns(0);
+    cb.record_failure_at_ns(4);
+    let peer: Arc<CircuitBreaker> = Arc::clone(&cb);
+    let handle: JoinHandle<()> = thread::spawn(move || {
+        peer.record_success_at_ns(0);
+        peer.record_failure_at_ns(0);
+    });
+    handle.join().unwrap();
+    let before: CircuitSnapshot = cb.snapshot_at_ns(8);
+    assert_eq!(before.get_window_successes(), 3);
+    assert_eq!(before.get_window_failures(), 3);
+    cb.reset();
+    let after: CircuitSnapshot = cb.snapshot_at_ns(8);
+    assert_eq!(after.get_window_successes(), 0);
+    assert_eq!(after.get_window_failures(), 0);
+    cb.record_success_batch_at_ns(1, 0);
+    cb.record_failure_batch_at_ns(1, 0);
+    cb.reset();
+    let after_single: CircuitSnapshot = cb.snapshot_at_ns(8);
+    assert_eq!(after_single.get_window_successes(), 0);
+    assert_eq!(after_single.get_window_failures(), 0);
+}

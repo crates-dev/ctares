@@ -1706,22 +1706,6 @@ where
     }
 }
 
-/// Constructors for `ReaderSlot`.
-impl ReaderSlot {
-    /// Creates an unclaimed zeroed cache-line-isolated reader slot.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - Unclaimed reader slot.
-    #[inline(always)]
-    pub(super) const fn new() -> Self {
-        Self {
-            owner_tid: AtomicU64::new(0),
-            active: AtomicU32::new(0),
-        }
-    }
-}
-
 /// Constructors for `OverflowReaders`.
 impl OverflowReaders {
     /// Creates a zeroed shared overflow reader counter.
@@ -2264,9 +2248,9 @@ where
         Self {
             map_id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
             total_len: AtomicUsize::new(0),
-            reader_slots: Box::new(array::from_fn(|_: usize| ReaderSlot::new())),
+            reader_slots: unsafe { Box::new_zeroed().assume_init() },
             overflow_readers: OverflowReaders::new(),
-            shards: Box::new(array::from_fn(|_: usize| BroadcastShard::new())),
+            shards: unsafe { Box::new_zeroed().assume_init() },
         }
     }
 
@@ -2403,7 +2387,7 @@ where
         Self {
             map_id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
             total_len: AtomicUsize::new(total),
-            reader_slots: Box::new(array::from_fn(|_: usize| ReaderSlot::new())),
+            reader_slots: unsafe { Box::new_zeroed().assume_init() },
             overflow_readers: OverflowReaders::new(),
             shards: cloned,
         }
@@ -2624,7 +2608,7 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
-        {
+        if shard.count.load(Ordering::Relaxed) != 0 {
             let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
             if let Some(sender) = guard.get_by_hash(hash, key_ref) {
                 return sender.subscribe();
@@ -2659,8 +2643,8 @@ where
         if let Some(sender) = guard.get_by_hash(hash, key_ref) {
             return sender.subscribe();
         }
-        let broadcast: Broadcast<T> = Broadcast::new(capacity);
-        let rx: BroadcastReceiver<T> = broadcast.subscribe();
+        let (broadcast, rx): (Broadcast<T>, BroadcastReceiver<T>) =
+            Broadcast::new_subscribed(capacity);
         let _: Option<Broadcast<T>> = guard.insert_with_hash(hash, key_ref, broadcast);
         shard.bump_epoch();
         shard.count.store(guard.len(), Ordering::Relaxed);
@@ -4195,7 +4179,7 @@ where
         let key_ref: &str = key.as_ref();
         let map: &BroadcastMapStorage<T> = self.get();
         let (hash, shard): (u64, &BroadcastShard<T>) = map.hash_and_shard(key_ref);
-        {
+        if shard.count.load(Ordering::Relaxed) != 0 {
             let guard: BroadcastReadGuard<'_, T> = map.read_shard(shard);
             if let Some(sender) = guard.get_by_hash(hash, key_ref) {
                 return sender.clone();

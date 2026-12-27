@@ -840,16 +840,16 @@ impl RetrySchedule {
                                     (u128::from(splitmix_rand(s2)).wrapping_mul(span) >> 64) as u64;
                                 let m7: u64 =
                                     (u128::from(splitmix_rand(s3)).wrapping_mul(span) >> 64) as u64;
+                                let (sb, nb): (uint32x4_t, uint32x4_t) = unsafe {
+                                    compute_durations_ms_quad_neon((m4, m5, m6, m7), neon_consts)
+                                };
                                 s0 = s0.wrapping_add(inc4);
                                 s1 = s1.wrapping_add(inc4);
                                 s2 = s2.wrapping_add(inc4);
                                 s3 = s3.wrapping_add(inc4);
                                 unsafe {
                                     write_durations_quad_neon(dst.add(idx), sa, na);
-                                    write_durations_ms_quad_scalar(
-                                        dst.add(idx + 4),
-                                        (m4, m5, m6, m7),
-                                    );
+                                    write_durations_quad_neon(dst.add(idx + 4), sb, nb);
                                 }
                                 idx += 8;
                             }
@@ -1191,13 +1191,16 @@ impl RetrySchedule {
                                 + (u128::from(splitmix_rand(s2)).wrapping_mul(span) >> 64) as u64;
                             let m7: u64 = half
                                 + (u128::from(splitmix_rand(s3)).wrapping_mul(span) >> 64) as u64;
+                            let (sb, nb): (uint32x4_t, uint32x4_t) = unsafe {
+                                compute_durations_ms_quad_neon((m4, m5, m6, m7), neon_consts)
+                            };
                             s0 = s0.wrapping_add(inc4);
                             s1 = s1.wrapping_add(inc4);
                             s2 = s2.wrapping_add(inc4);
                             s3 = s3.wrapping_add(inc4);
                             unsafe {
                                 write_durations_quad_neon(dst.add(idx), sa, na);
-                                write_durations_ms_quad_scalar(dst.add(idx + 4), (m4, m5, m6, m7));
+                                write_durations_quad_neon(dst.add(idx + 4), sb, nb);
                             }
                             idx += 8;
                         }
@@ -1367,13 +1370,16 @@ impl RetrySchedule {
                         let r7: u64 = (e7.wrapping_mul(u128::from(span)) >> 64) as u64;
                         let d7: u64 = r7.min(max_d);
                         span = r7.wrapping_mul(3).wrapping_add(c_bias).min(max_span);
+                        let (sb, nb): (uint32x4_t, uint32x4_t) = unsafe {
+                            compute_durations_ms_quad_neon(
+                                (lo + d4, lo + d5, lo + d6, lo + d7),
+                                neon_consts,
+                            )
+                        };
                         last_d = d7;
                         unsafe {
                             write_durations_quad_neon(dst.add(idx), sa, na);
-                            write_durations_ms_quad_scalar(
-                                dst.add(idx + 4),
-                                (lo + d4, lo + d5, lo + d6, lo + d7),
-                            );
+                            write_durations_quad_neon(dst.add(idx + 4), sb, nb);
                         }
                         idx += 8;
                     }

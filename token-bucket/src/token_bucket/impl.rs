@@ -853,26 +853,85 @@ impl TokenBucketCell {
                         let allow_n: usize = (sim_tokens as usize).min(len);
                         let mut rem_tokens: u64 = sim_tokens;
                         let mut extra_reset_ns: u64 = (capacity - sim_tokens) * step_ns;
-                        while i < allow_n {
-                            let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
-                            if ts < prev_ts || ts > last_ts {
+                        let step_ns2: u64 = step_ns.wrapping_mul(2);
+                        let step_ns3: u64 = step_ns.wrapping_mul(3);
+                        let step_ns4: u64 = step_ns.wrapping_mul(4);
+                        while i + 3 < allow_n {
+                            let t0: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                            let t1: u64 = unsafe { *timestamps_ns.get_unchecked(i + 1) };
+                            let t2: u64 = unsafe { *timestamps_ns.get_unchecked(i + 2) };
+                            let t3: u64 = unsafe { *timestamps_ns.get_unchecked(i + 3) };
+                            let mut bad: u8 = u8::from(t0 < prev_ts);
+                            bad |= u8::from(t1 < t0);
+                            bad |= u8::from(t2 < t1);
+                            bad |= u8::from(t3 < t2);
+                            bad |= u8::from(t3 > last_ts);
+                            if bad != 0 {
                                 monotonic = false;
                                 break;
                             }
-                            prev_ts = ts;
-                            rem_tokens -= 1;
-                            let reset_after_ns: u64 = (step_end_ns - ts) + extra_reset_ns;
-                            extra_reset_ns += step_ns;
+                            prev_ts = t3;
+                            let r0: u64 = rem_tokens - 1;
+                            let r1: u64 = rem_tokens - 2;
+                            let r2: u64 = rem_tokens - 3;
+                            let r3: u64 = rem_tokens - 4;
+                            rem_tokens = r3;
+                            let e0: u64 = extra_reset_ns;
+                            extra_reset_ns = e0 + step_ns4;
                             unsafe {
                                 dst.add(i).write(RateLimitDecision::new(
                                     true,
-                                    rem_tokens,
-                                    reset_after_ns,
+                                    r0,
+                                    (step_end_ns - t0) + e0,
+                                    0,
+                                    capacity,
+                                ));
+                                dst.add(i + 1).write(RateLimitDecision::new(
+                                    true,
+                                    r1,
+                                    (step_end_ns - t1) + e0 + step_ns,
+                                    0,
+                                    capacity,
+                                ));
+                                dst.add(i + 2).write(RateLimitDecision::new(
+                                    true,
+                                    r2,
+                                    (step_end_ns - t2) + e0 + step_ns2,
+                                    0,
+                                    capacity,
+                                ));
+                                dst.add(i + 3).write(RateLimitDecision::new(
+                                    true,
+                                    r3,
+                                    (step_end_ns - t3) + e0 + step_ns3,
                                     0,
                                     capacity,
                                 ));
                             }
-                            i += 1;
+                            i += 4;
+                        }
+                        if monotonic {
+                            while i < allow_n {
+                                let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                                if ts < prev_ts || ts > last_ts {
+                                    monotonic = false;
+                                    break;
+                                }
+                                prev_ts = ts;
+                                rem_tokens -= 1;
+                                let reset_after_ns: u64 = (step_end_ns - ts) + extra_reset_ns;
+                                extra_reset_ns += step_ns;
+                                unsafe {
+                                    dst.add(i).write(RateLimitDecision::new(
+                                        true,
+                                        rem_tokens,
+                                        reset_after_ns,
+                                        0,
+                                        capacity,
+                                    ));
+                                }
+                                i += 1;
+                            }
                         }
                         if monotonic {
                             if allow_n > 0 {
@@ -880,24 +939,77 @@ impl TokenBucketCell {
                                 last_committed_tokens = rem_tokens;
                                 mutated = true;
                             }
-                            while i < len {
-                                let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
-                                if ts < prev_ts || ts > last_ts {
+                            while i + 3 < len {
+                                let t0: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                                let t1: u64 = unsafe { *timestamps_ns.get_unchecked(i + 1) };
+                                let t2: u64 = unsafe { *timestamps_ns.get_unchecked(i + 2) };
+                                let t3: u64 = unsafe { *timestamps_ns.get_unchecked(i + 3) };
+                                let mut bad: u8 = u8::from(t0 < prev_ts);
+                                bad |= u8::from(t1 < t0);
+                                bad |= u8::from(t2 < t1);
+                                bad |= u8::from(t3 < t2);
+                                bad |= u8::from(t3 > last_ts);
+                                if bad != 0 {
                                     monotonic = false;
                                     break;
                                 }
-                                prev_ts = ts;
-                                let base_rem_ns: u64 = step_end_ns - ts;
+                                prev_ts = t3;
+                                let b0: u64 = step_end_ns - t0;
+                                let b1: u64 = step_end_ns - t1;
+                                let b2: u64 = step_end_ns - t2;
+                                let b3: u64 = step_end_ns - t3;
                                 unsafe {
                                     dst.add(i).write(RateLimitDecision::new(
                                         false,
                                         0,
-                                        base_rem_ns + empty_reset_extra,
-                                        base_rem_ns,
+                                        b0 + empty_reset_extra,
+                                        b0,
+                                        capacity,
+                                    ));
+                                    dst.add(i + 1).write(RateLimitDecision::new(
+                                        false,
+                                        0,
+                                        b1 + empty_reset_extra,
+                                        b1,
+                                        capacity,
+                                    ));
+                                    dst.add(i + 2).write(RateLimitDecision::new(
+                                        false,
+                                        0,
+                                        b2 + empty_reset_extra,
+                                        b2,
+                                        capacity,
+                                    ));
+                                    dst.add(i + 3).write(RateLimitDecision::new(
+                                        false,
+                                        0,
+                                        b3 + empty_reset_extra,
+                                        b3,
                                         capacity,
                                     ));
                                 }
-                                i += 1;
+                                i += 4;
+                            }
+                            if monotonic {
+                                while i < len {
+                                    let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
+                                    if ts < prev_ts || ts > last_ts {
+                                        monotonic = false;
+                                        break;
+                                    }
+                                    prev_ts = ts;
+                                    let base_rem_ns: u64 = step_end_ns - ts;
+                                    unsafe {
+                                        dst.add(i).write(RateLimitDecision::new(
+                                            false,
+                                            0,
+                                            base_rem_ns + empty_reset_extra,
+                                            base_rem_ns,
+                                            capacity,
+                                        ));
+                                    }
+                                    i += 1;
+                                }
                             }
                         }
                     } else {

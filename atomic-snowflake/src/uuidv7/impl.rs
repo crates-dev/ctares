@@ -1622,9 +1622,98 @@ impl UuidV7Generator {
     /// - `UuidV7` - Composed RFC 9562 UUIDv7.
     #[inline(always)]
     fn compose_uuid_from_hi(seed: u64, hi: u64) -> UuidV7 {
-        let entropy: u64 = (seed ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let entropy: u64 = seed.wrapping_add(hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let lo: u64 = UUID_VARIANT_RFC4122_HI | (entropy.rotate_left(29) & ((1u64 << 62) - 1));
         UuidV7::from_u128((u128::from(hi) << 64) | u128::from(lo))
+    }
+
+    /// Writes `chunk` sequential RFC 9562 [`UuidV7`] values starting at `base_hi` using additive Weyl stepping.
+    ///
+    /// # Arguments
+    ///
+    /// - `*mut UuidV7` - Destination pointer with capacity for at least `chunk` values.
+    /// - `u64` - Generator entropy salt.
+    /// - `u64` - Starting pre-composed 64-bit UUIDv7 upper word.
+    /// - `usize` - Number of sequential UUIDv7 values to write.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn write_uuid_run(dst: *mut UuidV7, salt: u64, base_hi: u64, chunk: usize) {
+        const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut k: usize = 0;
+        let mut e_base: u64 = salt.wrapping_add(base_hi).wrapping_mul(GOLDEN);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if chunk >= 4 {
+            unsafe {
+                let mut h0: uint64x2_t =
+                    vcombine_u64(vcreate_u64(base_hi), vcreate_u64(base_hi + 1));
+                let mut h1: uint64x2_t =
+                    vcombine_u64(vcreate_u64(base_hi + 2), vcreate_u64(base_hi + 3));
+                let mut e0: uint64x2_t = vcombine_u64(
+                    vcreate_u64(e_base),
+                    vcreate_u64(e_base.wrapping_add(GOLDEN)),
+                );
+                let mut e1: uint64x2_t = vcombine_u64(
+                    vcreate_u64(e_base.wrapping_add(GOLDEN.wrapping_mul(2))),
+                    vcreate_u64(e_base.wrapping_add(GOLDEN.wrapping_mul(3))),
+                );
+                let step_h: uint64x2_t = vdupq_n_u64(4);
+                let step_e: uint64x2_t = vdupq_n_u64(GOLDEN.wrapping_mul(4));
+                let mask62: uint64x2_t = vdupq_n_u64((1u64 << 62) - 1);
+                let variant: uint64x2_t = vdupq_n_u64(UUID_VARIANT_RFC4122_HI);
+                let out_u64: *mut u64 = dst.cast::<u64>();
+                while k + 3 < chunk {
+                    let r0: uint64x2_t = vsriq_n_u64::<35>(vshlq_n_u64::<29>(e0), e0);
+                    let r1: uint64x2_t = vsriq_n_u64::<35>(vshlq_n_u64::<29>(e1), e1);
+                    let l0: uint64x2_t = vbslq_u64(mask62, r0, variant);
+                    let l1: uint64x2_t = vbslq_u64(mask62, r1, variant);
+                    vst2q_u64(out_u64.add(k * 2), uint64x2x2_t(l0, h0));
+                    vst2q_u64(out_u64.add(k * 2 + 4), uint64x2x2_t(l1, h1));
+                    h0 = vaddq_u64(h0, step_h);
+                    h1 = vaddq_u64(h1, step_h);
+                    e0 = vaddq_u64(e0, step_e);
+                    e1 = vaddq_u64(e1, step_e);
+                    k += 4;
+                }
+                e_base = e_base.wrapping_add(GOLDEN.wrapping_mul(k as u64));
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        while k + 3 < chunk {
+            let h0: u64 = base_hi + (k as u64);
+            let h1: u64 = h0 + 1;
+            let h2: u64 = h0 + 2;
+            let h3: u64 = h0 + 3;
+            let e0: u64 = e_base;
+            let e1: u64 = e0.wrapping_add(GOLDEN);
+            let e2: u64 = e1.wrapping_add(GOLDEN);
+            let e3: u64 = e2.wrapping_add(GOLDEN);
+            e_base = e3.wrapping_add(GOLDEN);
+            let l0: u64 = UUID_VARIANT_RFC4122_HI | (e0.rotate_left(29) & ((1u64 << 62) - 1));
+            let l1: u64 = UUID_VARIANT_RFC4122_HI | (e1.rotate_left(29) & ((1u64 << 62) - 1));
+            let l2: u64 = UUID_VARIANT_RFC4122_HI | (e2.rotate_left(29) & ((1u64 << 62) - 1));
+            let l3: u64 = UUID_VARIANT_RFC4122_HI | (e3.rotate_left(29) & ((1u64 << 62) - 1));
+            unsafe {
+                dst.add(k)
+                    .write(UuidV7::from_u128((u128::from(h0) << 64) | u128::from(l0)));
+                dst.add(k + 1)
+                    .write(UuidV7::from_u128((u128::from(h1) << 64) | u128::from(l1)));
+                dst.add(k + 2)
+                    .write(UuidV7::from_u128((u128::from(h2) << 64) | u128::from(l2)));
+                dst.add(k + 3)
+                    .write(UuidV7::from_u128((u128::from(h3) << 64) | u128::from(l3)));
+            }
+            k += 4;
+        }
+        while k < chunk {
+            let h: u64 = base_hi + (k as u64);
+            let l: u64 = UUID_VARIANT_RFC4122_HI | (e_base.rotate_left(29) & ((1u64 << 62) - 1));
+            e_base = e_base.wrapping_add(GOLDEN);
+            unsafe {
+                dst.add(k)
+                    .write(UuidV7::from_u128((u128::from(h) << 64) | u128::from(l)));
+            }
+            k += 1;
+        }
     }
 
     /// Atomically reserves `count` consecutive `(ts_48 << 12) | seq_12` slots in one CAS.
@@ -1795,28 +1884,8 @@ impl UuidV7Generator {
         let dst: *mut UuidV7 = out.as_mut_ptr();
         let salt: u64 = *seed;
         if let Some(base_hi) = tls_base_hi {
-            let mut k: usize = 0;
-            while k + 3 < count {
-                let h0: u64 = base_hi + (k as u64);
-                let h1: u64 = h0 + 1;
-                let h2: u64 = h0 + 2;
-                let h3: u64 = h0 + 3;
-                unsafe {
-                    dst.add(k).write(Self::compose_uuid_from_hi(salt, h0));
-                    dst.add(k + 1).write(Self::compose_uuid_from_hi(salt, h1));
-                    dst.add(k + 2).write(Self::compose_uuid_from_hi(salt, h2));
-                    dst.add(k + 3).write(Self::compose_uuid_from_hi(salt, h3));
-                }
-                k += 4;
-            }
-            while k < count {
-                unsafe {
-                    dst.add(k)
-                        .write(Self::compose_uuid_from_hi(salt, base_hi + (k as u64)));
-                }
-                k += 1;
-            }
             unsafe {
+                Self::write_uuid_run(dst, salt, base_hi, count);
                 out.set_len(count);
             }
             return;
@@ -1849,41 +1918,8 @@ impl UuidV7Generator {
             let avail: usize = ((UUID_V7_SEQ_MASK + 1) - seq) as usize;
             let chunk: usize = (count - written).min(avail);
             let base_hi: u64 = ((ts << 16) | UUID_V7_VERSION_NIBBLE) | seq;
-            let mut k: usize = 0;
-            while k + 3 < chunk {
-                let h0: u64 = base_hi + (k as u64);
-                let h1: u64 = h0 + 1;
-                let h2: u64 = h0 + 2;
-                let h3: u64 = h0 + 3;
-                let e0: u64 = (salt ^ h0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let e1: u64 = (salt ^ h1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let e2: u64 = (salt ^ h2).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let e3: u64 = (salt ^ h3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let l0: u64 = UUID_VARIANT_RFC4122_HI | (e0.rotate_left(29) & ((1u64 << 62) - 1));
-                let l1: u64 = UUID_VARIANT_RFC4122_HI | (e1.rotate_left(29) & ((1u64 << 62) - 1));
-                let l2: u64 = UUID_VARIANT_RFC4122_HI | (e2.rotate_left(29) & ((1u64 << 62) - 1));
-                let l3: u64 = UUID_VARIANT_RFC4122_HI | (e3.rotate_left(29) & ((1u64 << 62) - 1));
-                unsafe {
-                    dst.add(written + k)
-                        .write(UuidV7::from_u128((u128::from(h0) << 64) | u128::from(l0)));
-                    dst.add(written + k + 1)
-                        .write(UuidV7::from_u128((u128::from(h1) << 64) | u128::from(l1)));
-                    dst.add(written + k + 2)
-                        .write(UuidV7::from_u128((u128::from(h2) << 64) | u128::from(l2)));
-                    dst.add(written + k + 3)
-                        .write(UuidV7::from_u128((u128::from(h3) << 64) | u128::from(l3)));
-                }
-                k += 4;
-            }
-            while k < chunk {
-                let h: u64 = base_hi + (k as u64);
-                let e: u64 = (salt ^ h).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let l: u64 = UUID_VARIANT_RFC4122_HI | (e.rotate_left(29) & ((1u64 << 62) - 1));
-                unsafe {
-                    dst.add(written + k)
-                        .write(UuidV7::from_u128((u128::from(h) << 64) | u128::from(l)));
-                }
-                k += 1;
+            unsafe {
+                Self::write_uuid_run(dst.add(written), salt, base_hi, chunk);
             }
             written += chunk;
             cur_slot = cur_slot.wrapping_add(chunk as u64);

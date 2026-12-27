@@ -149,16 +149,17 @@ impl Drop for WaiterGuard<'_> {
 
 /// Shared ring buffer synchronization and waiter notification operations for [`BroadcastInner`].
 impl<T: BroadcastTrait> BroadcastInner<T> {
-    /// Allocates a new power-of-two ring buffer with capacity `>= 1`.
+    /// Allocates a new power-of-two ring buffer with capacity `>= 1` and `initial_rx` initial receivers.
     ///
     /// # Arguments
     ///
     /// - `usize` - Requested message capacity (rounded up to a power of two).
+    /// - `usize` - Initial active receiver count (`0` standalone, `1` pre-subscribed).
     ///
     /// # Returns
     ///
     /// - `Self` - Initialized shared ring state.
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new_with_rx(capacity: usize, initial_rx: usize) -> Self {
         ensure_membarrier_registered();
         let cap: usize = capacity.next_power_of_two();
         let mut slots: Vec<UnsafeCell<MaybeUninit<T>>> = Vec::with_capacity(cap);
@@ -166,7 +167,7 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
             slots.set_len(cap);
         }
         Self {
-            rx_count: AtomicUsize::new(0),
+            rx_count: AtomicUsize::new(initial_rx),
             closed: AtomicBool::new(false),
             owner_active: AtomicU32::new(0),
             lock_flags: AtomicU32::new(0),
@@ -180,6 +181,19 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
             notify: Notify::new(),
             parked_threads: UnsafeCell::new(Vec::new()),
         }
+    }
+
+    /// Allocates a new power-of-two ring buffer with capacity `>= 1`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Requested message capacity (rounded up to a power of two).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized shared ring state.
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self::new_with_rx(capacity, 0)
     }
 
     /// Issues the eight-channel biased-owner entry sequence and returns the OR-ed `lock_flags` words.
@@ -764,6 +778,25 @@ impl<T: BroadcastTrait> Broadcast<T> {
         }
     }
 
+    /// Creates a new broadcast channel paired with its initial receiver without locking or extra atomic RMWs.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - The maximum number of messages that can be buffered.
+    ///
+    /// # Returns
+    ///
+    /// - `(Self, BroadcastReceiver<T>)` - Newly created channel and initial receiver at cursor `0`.
+    #[inline(always)]
+    pub(crate) fn new_subscribed(capacity: usize) -> (Self, BroadcastReceiver<T>) {
+        let inner: Arc<BroadcastInner<T>> = Arc::new(BroadcastInner::new_with_rx(capacity, 1));
+        let rx: BroadcastReceiver<T> = BroadcastReceiver {
+            inner: Arc::clone(&inner),
+            next: 0,
+        };
+        (Self { inner }, rx)
+    }
+
     /// Returns a reference to the shared ring buffer state.
     ///
     /// # Returns
@@ -792,6 +825,20 @@ impl<T: BroadcastTrait> Broadcast<T> {
     #[inline(always)]
     pub fn subscribe(&self) -> BroadcastReceiver<T> {
         let inner: &Arc<BroadcastInner<T>> = self.get_inner();
+        let tid: u64 = current_thread_token();
+        if inner.owner_tid.load(Ordering::Relaxed) == tid {
+            let flags: u32 = inner.enter_biased_owner();
+            if (flags & FAST_BLOCK_MASK) == 0 {
+                let _: usize = inner.rx_count.fetch_add(1, Ordering::AcqRel);
+                let next: u64 = inner.tail.load(Ordering::Relaxed);
+                inner.exit_biased_owner();
+                return BroadcastReceiver {
+                    inner: Arc::clone(inner),
+                    next,
+                };
+            }
+            inner.exit_biased_owner();
+        }
         let next: u64 = {
             let _guard: TailLockGuard<'_> = inner.lock_tail();
             let _: usize = inner.rx_count.fetch_add(1, Ordering::AcqRel);
@@ -1978,6 +2025,20 @@ impl<T: BroadcastTrait> BroadcastReceiver<T> {
     #[inline(always)]
     pub fn resubscribe(&self) -> Self {
         let inner: &Arc<BroadcastInner<T>> = self.get_inner();
+        let tid: u64 = current_thread_token();
+        if inner.owner_tid.load(Ordering::Relaxed) == tid {
+            let flags: u32 = inner.enter_biased_owner();
+            if (flags & FAST_BLOCK_MASK) == 0 {
+                let _: usize = inner.rx_count.fetch_add(1, Ordering::AcqRel);
+                let next: u64 = inner.tail.load(Ordering::Relaxed);
+                inner.exit_biased_owner();
+                return Self {
+                    inner: Arc::clone(inner),
+                    next,
+                };
+            }
+            inner.exit_biased_owner();
+        }
         let next: u64 = {
             let _guard: TailLockGuard<'_> = inner.lock_tail();
             let _: usize = inner.rx_count.fetch_add(1, Ordering::AcqRel);

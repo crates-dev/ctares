@@ -214,31 +214,16 @@ impl SlidingWindow {
         }
     }
 
-    /// Creates a zeroed 16-slot atomic counter array.
+    /// Lazily allocates a zeroed 32-way striped success counter table on first concurrent writer access.
     ///
     /// # Returns
     ///
-    /// - `[AtomicU64; SLIDING_WINDOW_BUCKETS]` - Array of 16 zeroed atomic counters.
-    #[inline(always)]
-    fn new_counter_array() -> [AtomicU64; SLIDING_WINDOW_BUCKETS] {
-        [
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-        ]
+    /// - `Box<[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES]>` - Zero-initialized striped success table.
+    #[cold]
+    #[inline(never)]
+    fn alloc_shared_successes()
+    -> Box<[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES]> {
+        unsafe { Box::new_zeroed().assume_init() }
     }
 
     /// Creates a new `SlidingWindow` covering at least `window_ns` across 16 ring buckets.
@@ -255,11 +240,10 @@ impl SlidingWindow {
         let bucket_ns: u64 = window_ns.div_ceil(SLIDING_WINDOW_BUCKETS as u64).max(1);
         let fast_div: FastDivU64 = FastDivU64::new(bucket_ns);
         let owner_successes: CachePadded<[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]> =
-            CachePadded::new(from_fn(|_: usize| from_fn(|_: usize| AtomicU64::new(0))));
+            unsafe { mem::zeroed() };
         let owner_failures: CachePadded<[[AtomicU64; OWNER_ILP_LANES]; SLIDING_WINDOW_BUCKETS]> =
-            CachePadded::new(from_fn(|_: usize| from_fn(|_: usize| AtomicU64::new(0))));
-        let successes: [CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES] =
-            from_fn(|_: usize| CachePadded::new(Self::new_counter_array()));
+            unsafe { mem::zeroed() };
+        let failures: CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]> = unsafe { mem::zeroed() };
         Self {
             fast_div,
             bucket_ns,
@@ -269,10 +253,10 @@ impl SlidingWindow {
             consec_reset_seq: AtomicU32::new(0),
             shared_consec: AtomicU64::new(0),
             owner_successes,
-            successes,
+            successes: OnceLock::new(),
             owner_consec: CachePadded::new(AtomicU64::new(0)),
             owner_failures,
-            failures: CachePadded::new(Self::new_counter_array()),
+            failures,
         }
     }
 
@@ -593,7 +577,7 @@ impl SlidingWindow {
     pub(crate) fn get_successes(
         &self,
     ) -> &[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES] {
-        &self.successes
+        self.successes.get_or_init(Self::alloc_shared_successes)
     }
 
     /// Returns the 16-slot atomic failure counter array.
@@ -628,33 +612,50 @@ impl SlidingWindow {
     pub(crate) fn clear(&self) {
         let prev_flags: u32 = self.get_window_flags().swap(0, Ordering::AcqRel);
         if (prev_flags & FLAG_OWNER_SUCCESSES) != 0 {
-            for stripe in self.get_owner_successes() {
-                for counter in stripe {
-                    counter.store(0, Ordering::Release);
+            if (prev_flags & FLAG_OWNER_SUCCESSES_MULTI_LANE) == 0 {
+                for stripe in self.get_owner_successes() {
+                    stripe[0].store(0, Ordering::Relaxed);
+                }
+            } else {
+                for stripe in self.get_owner_successes() {
+                    for counter in stripe {
+                        counter.store(0, Ordering::Relaxed);
+                    }
                 }
             }
         }
         let mut active_mask: u32 = self.get_active_stripes().swap(0, Ordering::AcqRel);
-        while active_mask != 0 {
-            let stripe_idx: usize = active_mask.trailing_zeros() as usize;
-            active_mask &= active_mask - 1;
-            for counter in unsafe { self.get_successes().get_unchecked(stripe_idx).get_value() } {
-                counter.store(0, Ordering::Release);
+        if active_mask != 0 {
+            let shared: &[CachePadded<[AtomicU64; SLIDING_WINDOW_BUCKETS]>; SUCCESS_TOTAL_STRIPES] =
+                self.get_successes();
+            while active_mask != 0 {
+                let stripe_idx: usize = active_mask.trailing_zeros() as usize;
+                active_mask &= active_mask - 1;
+                for counter in unsafe { shared.get_unchecked(stripe_idx).get_value() } {
+                    counter.store(0, Ordering::Relaxed);
+                }
             }
         }
         if (prev_flags & FLAG_OWNER_FAILURES) != 0 {
-            self.get_owner_consec().store(0, Ordering::Release);
-            for stripe in self.get_owner_failures() {
-                for counter in stripe {
-                    counter.store(0, Ordering::Release);
+            self.get_owner_consec().store(0, Ordering::Relaxed);
+            if (prev_flags & FLAG_OWNER_FAILURES_MULTI_LANE) == 0 {
+                for stripe in self.get_owner_failures() {
+                    stripe[0].store(0, Ordering::Relaxed);
+                }
+            } else {
+                for stripe in self.get_owner_failures() {
+                    for counter in stripe {
+                        counter.store(0, Ordering::Relaxed);
+                    }
                 }
             }
         }
         if (prev_flags & FLAG_SHARED_FAILURES) != 0 {
             for counter in self.get_failures() {
-                counter.store(0, Ordering::Release);
+                counter.store(0, Ordering::Relaxed);
             }
         }
+        fence(Ordering::Release);
     }
 
     /// Records a single epoch-0 success on the owner lane 0 and clears any active consecutive failure streak.
