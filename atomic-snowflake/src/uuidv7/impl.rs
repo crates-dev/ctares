@@ -1595,6 +1595,34 @@ impl UuidV7Generator {
         out_first
     }
 
+    /// Attempts to consume one UUIDv7 sequence slot from a 2-slot per-thread lease cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [(u64, u64, u64); 2]` - Thread-local 2-slot UUIDv7 lease cache.
+    /// - `u64` - Unique generator instance identity.
+    /// - `u64` - Masked 48-bit Unix millisecond timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Reserved packed `(ts_48 << 12) | seq_12` slot on hit, or `None` on miss.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn take_lease_slot(slots: &mut [(u64, u64, u64); 2], gen_id: u64, ts_48: u64) -> Option<u64> {
+        if slots[0].0 == gen_id && slots[0].1 < slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
+            let cur: u64 = slots[0].1;
+            slots[0].1 = cur + 1;
+            return Some(cur);
+        }
+        if slots[1].0 == gen_id && slots[1].1 < slots[1].2 && ts_48 <= (slots[1].1 >> 12) {
+            let cur: u64 = slots[1].1;
+            slots[1].1 = cur + 1;
+            slots.swap(0, 1);
+            return Some(cur);
+        }
+        None
+    }
+
     /// Generates the next strictly monotonic RFC 9562 [`UuidV7`] using wall-clock time.
     ///
     /// # Returns
@@ -1602,7 +1630,23 @@ impl UuidV7Generator {
     /// - `UuidV7` - A unique, time-ordered UUIDv7.
     #[inline(always)]
     pub fn next_uuid(&self) -> UuidV7 {
-        self.next_uuid_at(current_unix_ms())
+        let Self {
+            seed, instance_id, ..
+        } = self;
+        let gen_id: u64 = *instance_id;
+        let (hit, ts_48): (Option<u64>, u64) =
+            THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+                let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+                let ts_48: u64 = current_unix_ms_in_cache(cache) & ULID_TS_MASK_48;
+                (
+                    Self::take_lease_slot(&mut cache.uv_slots, gen_id, ts_48),
+                    ts_48,
+                )
+            });
+        if let Some(packed) = hit {
+            return Self::compose_uuid(*seed, packed);
+        }
+        self.next_uuid_at_slow(ts_48, gen_id)
     }
 
     /// Generates `count` strictly monotonic RFC 9562 [`UuidV7`] values using the current wall clock.
@@ -1651,22 +1695,21 @@ impl UuidV7Generator {
         } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
-        let tls_first: Option<u64> =
-            THREAD_UUIDV7_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
-                let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
-                if slots[0].0 == gen_id {
-                    let want_end: u64 = slots[0].1.saturating_add(count as u64);
-                    if want_end <= slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
-                        let first: u64 = slots[0].1;
-                        slots[0].1 = want_end;
-                        return Some(first);
-                    }
-                    slots[0].1 = slots[0].2;
-                } else if slots[1].0 == gen_id {
-                    slots[1].1 = slots[1].2;
+        let tls_first: Option<u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).uv_slots };
+            if slots[0].0 == gen_id {
+                let want_end: u64 = slots[0].1.saturating_add(count as u64);
+                if want_end <= slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
+                    let first: u64 = slots[0].1;
+                    slots[0].1 = want_end;
+                    return Some(first);
                 }
-                None
-            });
+                slots[0].1 = slots[0].2;
+            } else if slots[1].0 == gen_id {
+                slots[1].1 = slots[1].2;
+            }
+            None
+        });
         let first: u64 = match tls_first {
             Some(v) => v,
             None => Self::reserve_batch_atomic(&state.inner, ts_48, count as u64),
@@ -1742,22 +1785,10 @@ impl UuidV7Generator {
         } = self;
         let ts_48: u64 = now_unix_ms & ULID_TS_MASK_48;
         let gen_id: u64 = *instance_id;
-        let hit: Option<u64> =
-            THREAD_UUIDV7_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
-                let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
-                if slots[0].0 == gen_id && slots[0].1 < slots[0].2 && ts_48 <= (slots[0].1 >> 12) {
-                    let cur: u64 = slots[0].1;
-                    slots[0].1 = cur + 1;
-                    return Some(cur);
-                }
-                if slots[1].0 == gen_id && slots[1].1 < slots[1].2 && ts_48 <= (slots[1].1 >> 12) {
-                    let cur: u64 = slots[1].1;
-                    slots[1].1 = cur + 1;
-                    slots.swap(0, 1);
-                    return Some(cur);
-                }
-                None
-            });
+        let hit: Option<u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).uv_slots };
+            Self::take_lease_slot(slots, gen_id, ts_48)
+        });
         if let Some(packed) = hit {
             return Self::compose_uuid(*seed, packed);
         }
@@ -1802,8 +1833,8 @@ impl UuidV7Generator {
                 batch_len = count;
                 Some(first + count - 1)
             });
-        THREAD_UUIDV7_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
-            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
+        THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).uv_slots };
             let next_slot: (u64, u64, u64) = (gen_id, out_first + 1, out_first + batch_len);
             if slots[0].0 != gen_id {
                 slots[1] = slots[0];

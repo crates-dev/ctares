@@ -116,8 +116,8 @@ pub(crate) struct LeaseCache<K> {
     pub(crate) slots: [LeaseState<K>; LEASE_CACHE_WAYS],
     /// Lazily allocated 1024-set x 4-way extended lease table activated when >4 keys contend.
     pub(crate) ext: Option<Box<[LeaseState<K>]>>,
-    /// Compact 32 KiB per-set hash tag matrix mirroring `ext` for single-line 4-way lookup.
-    pub(crate) ext_hashes: Option<Box<[[u64; LEASE_CACHE_WAYS]]>>,
+    /// Compact 16 KiB per-set 32-bit hash tag matrix mirroring `ext` for half-footprint L1D lookups.
+    pub(crate) ext_hashes: Option<Box<[[u32; LEASE_CACHE_WAYS]]>>,
 }
 
 /// Cache-line-isolated per-thread reader slot eliminating cross-core RWLock bouncing and RMW ops.

@@ -1433,6 +1433,40 @@ impl SnowflakeGenerator {
         *node_id
     }
 
+    /// Attempts to consume one Snowflake sequence slot from a 2-slot per-thread lease cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [(u64, u64, u64); 2]` - Thread-local 2-slot Snowflake lease cache.
+    /// - `u64` - Unique generator instance identity.
+    /// - `u64` - Masked relative timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u64>` - Reserved packed `(ts << 12) | seq` slot on hit, or `None` on miss.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn take_lease_slot(slots: &mut [(u64, u64, u64); 2], gen_id: u64, rel_now: u64) -> Option<u64> {
+        if slots[0].0 == gen_id
+            && slots[0].1 < slots[0].2
+            && rel_now <= (slots[0].1 >> SEQUENCE_BITS)
+        {
+            let cur: u64 = slots[0].1;
+            slots[0].1 = cur + 1;
+            return Some(cur);
+        }
+        if slots[1].0 == gen_id
+            && slots[1].1 < slots[1].2
+            && rel_now <= (slots[1].1 >> SEQUENCE_BITS)
+        {
+            let cur: u64 = slots[1].1;
+            slots[1].1 = cur + 1;
+            slots.swap(0, 1);
+            return Some(cur);
+        }
+        None
+    }
+
     /// Generates the next strictly monotonic 64-bit Snowflake ID using wall-clock time.
     ///
     /// Uses a single lock-free `AtomicU64` compare-exchange loop; clock rollbacks or
@@ -1444,7 +1478,29 @@ impl SnowflakeGenerator {
     /// - `SnowflakeId` - A unique, strictly increasing Snowflake identifier.
     #[inline(always)]
     pub fn next_id(&self) -> SnowflakeId {
-        self.next_id_at(current_unix_ms())
+        let Self {
+            epoch_ms,
+            shifted_node,
+            instance_id,
+            ..
+        } = self;
+        let gen_id: u64 = *instance_id;
+        let (hit, rel_now): (Option<u64>, u64) =
+            THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+                let cache: &mut ThreadIdCache = unsafe { &mut *cell.get() };
+                let now_unix_ms: u64 = current_unix_ms_in_cache(cache);
+                let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
+                (
+                    Self::take_lease_slot(&mut cache.sf_slots, gen_id, rel_now),
+                    rel_now,
+                )
+            });
+        if let Some(cur) = hit {
+            let next_ts: u64 = (cur >> SEQUENCE_BITS) & TIMESTAMP_MASK;
+            let next_seq: u64 = cur & SEQUENCE_MASK;
+            return SnowflakeId::from_u64((next_ts << TIMESTAMP_SHIFT) | *shifted_node | next_seq);
+        }
+        self.next_id_at_slow(rel_now, gen_id)
     }
 
     /// Generates `count` strictly monotonic Snowflake IDs using the current wall clock.
@@ -1527,22 +1583,21 @@ impl SnowflakeGenerator {
         } = self;
         let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
         let gen_id: u64 = *instance_id;
-        let tls_first: Option<u64> =
-            THREAD_SNOWFLAKE_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
-                let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
-                if slots[0].0 == gen_id {
-                    let want_end: u64 = slots[0].1.saturating_add(count as u64);
-                    if want_end <= slots[0].2 && rel_now <= (slots[0].1 >> SEQUENCE_BITS) {
-                        let first: u64 = slots[0].1;
-                        slots[0].1 = want_end;
-                        return Some(first);
-                    }
-                    slots[0].1 = slots[0].2;
-                } else if slots[1].0 == gen_id {
-                    slots[1].1 = slots[1].2;
+        let tls_first: Option<u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).sf_slots };
+            if slots[0].0 == gen_id {
+                let want_end: u64 = slots[0].1.saturating_add(count as u64);
+                if want_end <= slots[0].2 && rel_now <= (slots[0].1 >> SEQUENCE_BITS) {
+                    let first: u64 = slots[0].1;
+                    slots[0].1 = want_end;
+                    return Some(first);
                 }
-                None
-            });
+                slots[0].1 = slots[0].2;
+            } else if slots[1].0 == gen_id {
+                slots[1].1 = slots[1].2;
+            }
+            None
+        });
         let first: u64 = match tls_first {
             Some(v) => v,
             None => Self::reserve_batch_atomic(&state.inner, rel_now, count as u64),
@@ -1632,28 +1687,10 @@ impl SnowflakeGenerator {
         } = self;
         let rel_now: u64 = now_unix_ms.saturating_sub(*epoch_ms) & TIMESTAMP_MASK;
         let gen_id: u64 = *instance_id;
-        let hit: Option<u64> =
-            THREAD_SNOWFLAKE_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
-                let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
-                if slots[0].0 == gen_id
-                    && slots[0].1 < slots[0].2
-                    && rel_now <= (slots[0].1 >> SEQUENCE_BITS)
-                {
-                    let cur: u64 = slots[0].1;
-                    slots[0].1 = cur + 1;
-                    return Some(cur);
-                }
-                if slots[1].0 == gen_id
-                    && slots[1].1 < slots[1].2
-                    && rel_now <= (slots[1].1 >> SEQUENCE_BITS)
-                {
-                    let cur: u64 = slots[1].1;
-                    slots[1].1 = cur + 1;
-                    slots.swap(0, 1);
-                    return Some(cur);
-                }
-                None
-            });
+        let hit: Option<u64> = THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).sf_slots };
+            Self::take_lease_slot(slots, gen_id, rel_now)
+        });
         if let Some(cur) = hit {
             let next_ts: u64 = (cur >> SEQUENCE_BITS) & TIMESTAMP_MASK;
             let next_seq: u64 = cur & SEQUENCE_MASK;
@@ -1704,8 +1741,8 @@ impl SnowflakeGenerator {
                 batch_len = count;
                 Some(first + count - 1)
             });
-        THREAD_SNOWFLAKE_LEASE.with(|cell: &UnsafeCell<[(u64, u64, u64); 2]>| {
-            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut *cell.get() };
+        THREAD_ID_CACHE.with(|cell: &UnsafeCell<ThreadIdCache>| {
+            let slots: &mut [(u64, u64, u64); 2] = unsafe { &mut (*cell.get()).sf_slots };
             let next_slot: (u64, u64, u64) = (gen_id, out_first + 1, out_first + batch_len);
             let backup: (u64, u64, u64) = if slots[0].0 == gen_id {
                 slots[1]

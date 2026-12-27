@@ -74,6 +74,9 @@ pub(crate) const SHARD_INLINE_CTRL_CAP: usize = 32;
 /// Number of `(key, entry)` slots stored inline on each shard cache line before touching overflow storage.
 pub(crate) const SHARD_INLINE_SLOTS: usize = 2;
 
+/// Non-zero tag bit set on bound inline lease hashes, orthogonal to `EXT_LEASE_SET_MASK` and `ext_tag`.
+pub(crate) const INLINE_TAG_BOUND_BIT: u64 = 1u64 << 16;
+
 /// Sentinel bit stored in `LeaseCache::active_mask` when the lazily allocated extended lease table is active.
 pub(crate) const LEASE_MODE_EXT: u8 = 0x80;
 

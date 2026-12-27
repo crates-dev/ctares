@@ -292,30 +292,31 @@ impl ChaseLevDeque {
         let b: isize = bottom.value.load(Ordering::Relaxed);
         let t_fast: isize = top.value.load(Ordering::Relaxed);
         let avail: isize = b - t_fast;
-        let guard_margin: isize = worker_count as isize;
+        let guard_margin: isize = (worker_count.saturating_sub(1)) as isize;
         if avail > guard_margin + 1 {
             let take: isize = (avail - guard_margin).min(max_batch as isize);
             let new_b: isize = b - take;
             let buf: *mut DequeBuffer = buffer.load(Ordering::Relaxed);
-            bottom.value.store(new_b, Ordering::Relaxed);
-            fence(Ordering::SeqCst);
-            let t_now: isize = top.value.load(Ordering::Relaxed);
+            bottom.value.store(new_b, Ordering::SeqCst);
+            let t_now: isize = top.value.load(Ordering::SeqCst);
             cached_top.set(t_now);
             if t_now + guard_margin <= new_b {
                 let take_usize: usize = take as usize;
                 let base_len: usize = dst.len();
                 dst.reserve(take_usize);
-                let mut out_ptr: *mut InlineTask = unsafe { dst.as_mut_ptr().add(base_len) };
-                let mut idx: isize = b - 1;
-                while idx >= new_b {
-                    let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(idx) };
-                    unsafe {
-                        out_ptr.write(raw.assume_init());
-                        out_ptr = out_ptr.add(1);
-                    }
-                    idx -= 1;
-                }
+                let out_ptr: *mut InlineTask = unsafe { dst.as_mut_ptr().add(base_len) };
+                let cap: usize = unsafe { (*buf).cap };
+                let mask: usize = unsafe { (*buf).mask };
+                let slots_ptr: *const InlineTask =
+                    unsafe { (*buf).slots.as_ptr().cast::<InlineTask>() };
+                let start_idx: usize = (new_b as usize) & mask;
+                let first_part: usize = take_usize.min(cap - start_idx);
                 unsafe {
+                    ptr::copy_nonoverlapping(slots_ptr.add(start_idx), out_ptr, first_part);
+                    let second_part: usize = take_usize - first_part;
+                    if second_part > 0 {
+                        ptr::copy_nonoverlapping(slots_ptr, out_ptr.add(first_part), second_part);
+                    }
                     dst.set_len(base_len + take_usize);
                 }
                 return true;
@@ -364,9 +365,8 @@ impl ChaseLevDeque {
         }
         let new_b: isize = b - 1;
         let buf: *mut DequeBuffer = buffer.load(Ordering::Relaxed);
-        bottom.value.store(new_b, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
-        let t: isize = top.value.load(Ordering::Relaxed);
+        bottom.value.store(new_b, Ordering::SeqCst);
+        let t: isize = top.value.load(Ordering::SeqCst);
         cached_top.set(t);
         if t < new_b {
             let raw: MaybeUninit<InlineTask> = unsafe { (*buf).read_uninit(new_b) };
@@ -405,9 +405,8 @@ impl ChaseLevDeque {
             if t_fast >= b_fast {
                 return None;
             }
-            let t: isize = top.value.load(Ordering::Acquire);
-            fence(Ordering::SeqCst);
-            let b: isize = bottom.value.load(Ordering::Acquire);
+            let t: isize = top.value.load(Ordering::SeqCst);
+            let b: isize = bottom.value.load(Ordering::SeqCst);
             if t >= b {
                 return None;
             }
@@ -2274,20 +2273,35 @@ impl SharedQueue {
             unsafe {
                 child_batch.set_len(0);
             }
-            let mut idx: usize = 0;
+            let mut rem: usize = batch_len;
             loop {
                 let res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
-                    let start_cur: usize = idx;
+                    let start_rem: usize = rem;
                     let mut guard: ResumeIndexGuard<'_> = ResumeIndexGuard {
-                        out: &mut idx,
-                        cur: start_cur,
+                        out: &mut rem,
+                        cur: start_rem,
                     };
-                    let mut cur: usize = start_cur;
-                    while cur < batch_len {
-                        guard.cur = cur + 1;
+                    let mut cur: usize = start_rem;
+                    while cur >= 4 {
+                        guard.cur = cur - 1;
+                        let c0: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 1)) };
+                        c0.run();
+                        guard.cur = cur - 2;
+                        let c1: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 2)) };
+                        c1.run();
+                        guard.cur = cur - 3;
+                        let c2: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 3)) };
+                        c2.run();
+                        guard.cur = cur - 4;
+                        let c3: InlineTask = unsafe { ptr::read(batch_ptr.add(cur - 4)) };
+                        c3.run();
+                        cur -= 4;
+                    }
+                    while cur > 0 {
+                        cur -= 1;
+                        guard.cur = cur;
                         let child: InlineTask = unsafe { ptr::read(batch_ptr.add(cur)) };
                         child.run();
-                        cur += 1;
                     }
                     if batch_len == 1 {
                         while let Some(tail_child) = own.deque.pop_bottom() {

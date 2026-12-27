@@ -1030,6 +1030,96 @@ impl SlidingWindow {
         }
     }
 
+    /// Records `count` epoch-0 successes on owner lane 0 and clears any consecutive streak with zero division.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Number of successes to add (`>= 1`).
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn record_success_batch_epoch0_and_clear_consec(&self, generation: u32, count: u64) {
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        let atomic: &AtomicU64 =
+            unsafe { self.get_owner_successes().get_unchecked(0).get_unchecked(0) };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = (generation as u64) << 54;
+        let cur_count: u64 = prev ^ cur_shifted_tag;
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (owner == tid) & ((flags & FLAG_OWNER_SUCCESSES) != 0) & (cur_count <= BUCKET_COUNT_MASK)
+        {
+            let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
+            atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+            if (flags & FLAG_NEEDS_CONSEC_CLEAR) != 0 {
+                self.clear_closed_consecutive(generation);
+            }
+            return;
+        }
+        self.record_success_batch_general(generation, tid, owner, (0, 0), count);
+        self.clear_closed_consecutive(generation);
+    }
+
+    /// Records `count` epoch-0 failures when guaranteed below `fast_no_trip_limit`, returning `true` if handled.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Number of failures to add (`>= 1`).
+    /// - `u64` - Universal lower bound below which closed-state trip cannot fire.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when recorded on the zero-trip owner fast path, `false` to run full evaluation.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn record_failure_batch_epoch0_no_trip(
+        &self,
+        generation: u32,
+        count: u64,
+        fast_no_trip_limit: u64,
+    ) -> bool {
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
+        let atomic: &AtomicU64 =
+            unsafe { self.get_owner_failures().get_unchecked(0).get_unchecked(0) };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = (generation as u64) << 54;
+        let delta: u64 = prev ^ cur_shifted_tag;
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (owner == tid) & (delta <= BUCKET_COUNT_MASK) {
+            if (flags == FLAG_OWNER_FAILURES) & (delta.saturating_add(count) < fast_no_trip_limit) {
+                let next_count: u64 = delta.saturating_add(count).min(BUCKET_COUNT_MASK);
+                atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+                return true;
+            }
+            let explicit_base: u32 = FLAG_EXPLICIT_OWNER_CONSEC | FLAG_SHARED_FAILURES;
+            let explicit_mask: u32 = explicit_base | FLAG_OWNER_FAILURES_MULTI_LANE;
+            if ((flags & explicit_mask) == FLAG_EXPLICIT_OWNER_CONSEC)
+                & ((flags & FLAG_CONSEC_DIRTY) != 0)
+            {
+                let next_count: u64 = delta.saturating_add(count).min(BUCKET_COUNT_MASK);
+                let tag: u64 = self.consec_tag(generation);
+                let tag_prefix: u64 = tag << 32;
+                let add_consec: u32 = count.min(u64::from(u16::MAX)) as u32;
+                let owner_consec: &AtomicU64 = self.get_owner_consec();
+                let prev_owner: u32 =
+                    Self::extract_tagged_u32(owner_consec.load(Ordering::Relaxed), tag);
+                let next_owner: u32 = prev_owner
+                    .saturating_add(add_consec)
+                    .min(u32::from(u16::MAX));
+                if next_count.max(u64::from(next_owner)) < fast_no_trip_limit {
+                    atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+                    owner_consec.store(tag_prefix | u64::from(next_owner), Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Records `count` successes and clears any active consecutive failure streak with zero RMWs on owner paths.
     ///
     /// # Arguments

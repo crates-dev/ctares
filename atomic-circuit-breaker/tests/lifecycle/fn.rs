@@ -587,3 +587,49 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     multi_lane_cb.record_failure_at_ns(1_700);
     assert_eq!(multi_lane_cb.snapshot_at_ns(1_700).get_window_failures(), 1);
 }
+
+#[test]
+fn test_live_epoch0_batch_and_open_tick_guard_fallbacks() {
+    for _ in 0..8usize {
+        let sub_coarse_cb: CircuitBreaker = CircuitBreaker::new(
+            CircuitBreakerConfig::new()
+                .with_consecutive_failure_threshold(Some(1))
+                .with_failure_rate_bps(None)
+                .with_cooldown_ns(35_000),
+        )
+        .unwrap();
+        sub_coarse_cb.force_open_at_ns(0);
+        if !sub_coarse_cb.allow() {
+            break;
+        }
+    }
+    let fail_only_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(5))
+            .with_failure_rate_bps(None)
+            .with_window_ns(10_000_000_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    fail_only_cb.record_failure_batch(1);
+    fail_only_cb.record_failure_batch(2);
+    assert_eq!(fail_only_cb.state(), CircuitState::Closed);
+    fail_only_cb.record_failure_batch(3);
+    assert_eq!(fail_only_cb.state(), CircuitState::Open);
+    fail_only_cb.record_success_batch(1);
+    fail_only_cb.record_failure_batch(1);
+    assert_eq!(fail_only_cb.state(), CircuitState::Open);
+    let short_bucket_cb: CircuitBreaker = CircuitBreaker::new(
+        CircuitBreakerConfig::new()
+            .with_consecutive_failure_threshold(Some(10))
+            .with_failure_rate_bps(None)
+            .with_window_ns(1_600_000)
+            .with_cooldown_ns(10_000_000),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(2));
+    assert_eq!(short_bucket_cb.allow_and_record_success_batch(2), 2);
+    short_bucket_cb.record_success_batch(2);
+    short_bucket_cb.record_failure_batch(1);
+    assert_eq!(short_bucket_cb.state(), CircuitState::Closed);
+}
