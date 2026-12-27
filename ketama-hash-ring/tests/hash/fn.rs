@@ -1289,3 +1289,43 @@ fn test_round92_add_node_vnode_lengths_and_maglev_endgame_coverage() {
     assert!(dense_ring.get_by_hash(1u64 << 52).is_some());
     assert!(dense_ring.get_by_hash(u64::MAX).is_some());
 }
+
+#[test]
+fn test_round94_remove_node_simd_compact_and_packed32_coverage() {
+    let mut ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(
+        13,
+        (0..15usize).map(|i: usize| (format!("r94-node-{i:02}"), i, 1)),
+    );
+    assert_eq!(ring.virtual_len(), 15 * 13);
+    assert_eq!(ring.remove_node("r94-node-07"), Some(7));
+    assert_eq!(ring.virtual_len(), 14 * 13);
+    assert_eq!(ring.remove_node("r94-node-13"), Some(13));
+    assert_eq!(ring.virtual_len(), 13 * 13);
+    assert_eq!(ring.remove_node("r94-node-00"), Some(0));
+    assert_eq!(ring.virtual_len(), 12 * 13);
+    let expected: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(
+        13,
+        (0..15usize)
+            .filter(|&i: &usize| i != 7 && i != 13 && i != 0)
+            .map(|i: usize| (format!("r94-node-{i:02}"), i, 1)),
+    );
+    for k in 0..256u32 {
+        let kb: [u8; 4] = k.to_le_bytes();
+        assert_eq!(ring.get(&kb), expected.get(&kb));
+    }
+    let mut tail_ring: ConsistentHashRing<usize> =
+        ConsistentHashRing::from_nodes(3, [("a", 0usize, 1), ("b", 1usize, 1), ("c", 2usize, 1)]);
+    assert_eq!(tail_ring.remove_node("b"), Some(1));
+    assert_eq!(tail_ring.virtual_len(), 6);
+    assert_eq!(tail_ring.remove_node("c"), Some(2));
+    assert_eq!(tail_ring.virtual_len(), 3);
+    assert_eq!(tail_ring.remove_node("a"), Some(0));
+    assert!(tail_ring.is_empty());
+    let mut big_ring: ConsistentHashRing<usize> = ConsistentHashRing::from_nodes(
+        100,
+        (0..12usize).map(|i: usize| (format!("big-r94-{i:02}"), i, 1)),
+    );
+    assert_eq!(big_ring.virtual_len(), 1200);
+    assert_eq!(big_ring.remove_node("big-r94-05"), Some(5));
+    assert_eq!(big_ring.virtual_len(), 1100);
+}

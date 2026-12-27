@@ -498,3 +498,76 @@ fn sdr_round92_union_difference_simd_and_tail_coverage() {
     assert_eq!(router.remove_batch(&["tail.doc.2"]), 1);
     assert_eq!(router.len(), 4);
 }
+
+#[test]
+fn sdr_round94_from_bits_bundle_thin_top_w_simd_coverage() {
+    let valid_25: Vec<u16> = (0..25u16).map(|i: u16| i * 3 + 1).collect();
+    let sdr_25: Sdr = Sdr::from_bits(128, valid_25.clone()).unwrap();
+    assert_eq!(sdr_25.get_bits().as_slice(), valid_25.as_slice());
+    let mut bad_boundary: Vec<u16> = (0..16u16).map(|i: u16| i * 2).collect();
+    bad_boundary[8] = bad_boundary[7];
+    assert_eq!(
+        Sdr::from_bits(128, bad_boundary),
+        Err(EngramError::UnsortedOrDuplicateBits)
+    );
+    let mut bad_inner_dup: Vec<u16> = (0..16u16).map(|i: u16| i * 2).collect();
+    bad_inner_dup[4] = bad_inner_dup[3];
+    assert_eq!(
+        Sdr::from_bits(128, bad_inner_dup),
+        Err(EngramError::UnsortedOrDuplicateBits)
+    );
+    let mut bad_oob_mid: Vec<u16> = (0..16u16).map(|i: u16| i * 2).collect();
+    bad_oob_mid[3] = 200;
+    assert_eq!(
+        Sdr::from_bits(128, bad_oob_mid),
+        Err(EngramError::BitOutOfRange {
+            bit: 200,
+            width: 128
+        })
+    );
+    let mut bad_oob_lane7: Vec<u16> = (0..16u16).map(|i: u16| i * 2).collect();
+    bad_oob_lane7[7] = 128;
+    assert_eq!(
+        Sdr::from_bits(128, bad_oob_lane7),
+        Err(EngramError::BitOutOfRange {
+            bit: 128,
+            width: 128
+        })
+    );
+    let mut scores_stack: Vec<(u16, u32)> = Vec::new();
+    for i in 0..20u16 {
+        scores_stack.push((i * 2, u32::from(i % 5) + 1));
+    }
+    scores_stack.push((38, 10));
+    scores_stack.push((39, 0));
+    scores_stack.push((99, 5));
+    let thinned_cut: Sdr = Sdr::thin_top_w(41, &scores_stack, 5);
+    assert_eq!(thinned_cut.len(), 5);
+    assert!(thinned_cut.contains(38));
+    let thinned_all: Sdr = Sdr::thin_top_w(41, &scores_stack, 100);
+    assert_eq!(thinned_all.len(), 20);
+    let all_zero_scores: Vec<(u16, u32)> = vec![(0, 0); 20];
+    assert!(Sdr::thin_top_w(32, &all_zero_scores, 4).is_empty());
+    let mut overflow_scores: Vec<(u16, u32)> = vec![(1, u32::MAX), (1, 1)];
+    for i in 2..18u16 {
+        overflow_scores.push((i, 1));
+    }
+    let thinned_ov: Sdr = Sdr::thin_top_w(64, &overflow_scores, 2);
+    assert!(thinned_ov.contains(1));
+    let s1: Sdr = Sdr::from_bits(88, vec![2, 41, 66]).unwrap();
+    let s2: Sdr = Sdr::from_bits(88, vec![2, 43, 66, 87]).unwrap();
+    let bundled_22: Sdr = Sdr::bundle_blocks(88, 22, &[(&s1, 2), (&s2, 3), (&s1, 0)]);
+    assert_eq!(bundled_22.get_bits().as_slice(), &[2, 43, 66]);
+    let s_tail_win: Sdr = Sdr::from_bits(44, vec![21, 43]).unwrap();
+    let bundled_tail: Sdr = Sdr::bundle_blocks(44, 22, &[(&s_tail_win, 5)]);
+    assert_eq!(bundled_tail.get_bits().as_slice(), &[21, 43]);
+    let s_narrow: Sdr = Sdr::from_bits(32, vec![1, 17]).unwrap();
+    let bundled_8: Sdr = Sdr::bundle_blocks(32, 8, &[(&s_narrow, 2)]);
+    assert_eq!(bundled_8.get_bits().as_slice(), &[1, 17]);
+    let wide_scores: Vec<(u16, u32)> = (0..20u16)
+        .map(|i: u16| (i * 100 + 3, u32::from(i) + 1))
+        .collect();
+    let thinned_wide: Sdr = Sdr::thin_top_w(8192, &wide_scores, 4);
+    assert_eq!(thinned_wide.len(), 4);
+    assert!(thinned_wide.contains(1903));
+}

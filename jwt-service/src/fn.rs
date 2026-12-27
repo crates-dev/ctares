@@ -11681,7 +11681,7 @@ fn scan_json_u64_delim(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
 ///
 /// - `Option<(&'a str, &'a str, usize, bool, Option<Value>)>` - `(sub, iss, exp, saw_aud, target)`.
 #[inline]
-pub(crate) fn extract_extra_claim_fast<'a>(
+pub(crate) fn extract_extra_claim_fast<'a, const PLAIN_ASCII: bool>(
     bytes: &'a [u8],
     target_key: &str,
 ) -> Option<(&'a str, &'a str, usize, bool, Option<Value>)> {
@@ -11700,31 +11700,83 @@ pub(crate) fn extract_extra_claim_fast<'a>(
     if idx == len - 1 {
         return None;
     }
+    if bytes.starts_with(JSON_ISS_FIRST_PREFIX)
+        && let Some((i_val, iss_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, JSON_ISS_FIRST_PREFIX.len())
+        && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
+        && let Some((exp_u64, exp_end)) =
+            scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
+        && bytes[exp_end..].starts_with(JSON_IAT_PREFIX)
+        && let Some((_, iat_end)) = scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())
+        && bytes[iat_end..].starts_with(JSON_SUB_LAST_PREFIX)
+        && let Some((s_val, sub_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, iat_end + JSON_SUB_LAST_PREFIX.len())
+    {
+        sub = Some(s_val);
+        iss = Some(i_val);
+        exp = usize::try_from(exp_u64).ok()?;
+        has_exp = true;
+        has_iat = true;
+        let sep: u8 = bytes[sub_end + 1];
+        if sep == JSON_CLOSE_BRACE && sub_end + 2 == len {
+            return Some((s_val, i_val, exp, false, None));
+        }
+        if sep != JSON_COMMA {
+            return None;
+        }
+        idx = sub_end + 2;
+    } else if bytes.starts_with(JSON_SUB_PREFIX)
+        && let Some((s_val, sub_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, JSON_SUB_PREFIX.len())
+        && bytes[sub_end..].starts_with(JSON_ISS_PREFIX)
+        && let Some((i_val, iss_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, sub_end + JSON_ISS_PREFIX.len())
+        && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
+        && let Some((exp_u64, exp_end)) =
+            scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
+        && bytes[exp_end..].starts_with(JSON_IAT_PREFIX)
+        && let Some((_, iat_end)) = scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())
+    {
+        sub = Some(s_val);
+        iss = Some(i_val);
+        exp = usize::try_from(exp_u64).ok()?;
+        has_exp = true;
+        has_iat = true;
+        let sep: u8 = bytes[iat_end];
+        if sep == JSON_CLOSE_BRACE && iat_end + 1 == len {
+            return Some((s_val, i_val, exp, false, None));
+        }
+        if sep != JSON_COMMA {
+            return None;
+        }
+        idx = iat_end + 1;
+    }
     loop {
         if bytes[idx] != JSON_QUOTE {
             return None;
         }
-        let (key_str, key_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+        let (key_str, key_end): (&'a str, usize) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, idx + 1)?;
         idx = key_end + 1;
         if bytes[idx] != JSON_COLON {
             return None;
         }
         idx += 1;
-        if key_str == CLAIM_SUB {
+        if key_str.len() == 3 && key_str == CLAIM_SUB {
             if sub.is_some() || bytes[idx] != JSON_QUOTE {
                 return None;
             }
-            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            let (s, s_end): (&'a str, usize) = scan_json_str_mode::<PLAIN_ASCII>(bytes, idx + 1)?;
             sub = Some(s);
             idx = s_end + 1;
-        } else if key_str == CLAIM_ISS {
+        } else if key_str.len() == 3 && key_str == CLAIM_ISS {
             if iss.is_some() || bytes[idx] != JSON_QUOTE {
                 return None;
             }
-            let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+            let (s, s_end): (&'a str, usize) = scan_json_str_mode::<PLAIN_ASCII>(bytes, idx + 1)?;
             iss = Some(s);
             idx = s_end + 1;
-        } else if key_str == CLAIM_EXP {
+        } else if key_str.len() == 3 && key_str == CLAIM_EXP {
             if has_exp {
                 return None;
             }
@@ -11732,7 +11784,7 @@ pub(crate) fn extract_extra_claim_fast<'a>(
             exp = usize::try_from(val).ok()?;
             idx = end_idx;
             has_exp = true;
-        } else if key_str == CLAIM_IAT {
+        } else if key_str.len() == 3 && key_str == CLAIM_IAT {
             if has_iat {
                 return None;
             }
@@ -11741,14 +11793,15 @@ pub(crate) fn extract_extra_claim_fast<'a>(
             has_iat = true;
         } else {
             let is_target: bool = key_str == target_key;
-            if key_str == CLAIM_AUD {
+            if key_str.len() == 3 && key_str == CLAIM_AUD {
                 saw_aud = true;
             }
             let vb: u8 = bytes[idx];
             if vb == JSON_QUOTE {
-                let (s, s_end): (&'a str, usize) = scan_plain_json_str(bytes, idx + 1)?;
+                let (s, s_end): (&'a str, usize) =
+                    scan_json_str_mode::<PLAIN_ASCII>(bytes, idx + 1)?;
                 if is_target {
-                    target_val = Some(Value::String(s.to_owned()));
+                    target_val = Some(Value::String(clone_short_str(s)));
                 }
                 idx = s_end + 1;
             } else if vb.is_ascii_digit() {

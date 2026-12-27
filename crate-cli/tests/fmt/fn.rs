@@ -3277,3 +3277,79 @@ fn test_round92_json_large_arena_spaces_and_toml_quote_coverage() {
     let bad_toml_unclosed: &str = "key = \"unclosed\n";
     let _: String = TomlFormatter::format_toml(bad_toml_unclosed);
 }
+
+#[tokio::test]
+async fn test_round94_jsonc_fast_path_and_string_simd_coverage() {
+    let canon_jsonc: &str = concat!(
+        "{\n",
+        "  \"a\": 1,\n",
+        "  \"nested\": {\n",
+        "    \"k\": \"v\",\n",
+        "  },\n",
+        "  \"items\": [\n",
+        "    \"alpha_item_0123456789\",\n",
+        "    \"beta_item_0123456789_0123456789_0123456789\",\n",
+        "    \"gamma_item_0123456789\",\n",
+        "  ],\n",
+        "  \"inlineObj\": { \"x\": 1, \"y\": 2 },\n",
+        "  \"inlineArr\": [1, 2, 3],\n",
+        "  \"emptyObj\": {},\n",
+        "  \"emptyArr\": [],\n",
+        "}\n",
+    );
+    assert_eq!(JsonFormatter::format_jsonc(canon_jsonc), canon_jsonc);
+    let dirty_jsonc_trailing: &str = "{\"a\":1,\"b\":[1,2,],\"c\":{\"k\":\"v\",},}";
+    let formatted_dirty: String = JsonFormatter::format_jsonc(dirty_jsonc_trailing);
+    assert_eq!(
+        JsonFormatter::format_jsonc(&formatted_dirty),
+        formatted_dirty
+    );
+    let missing_trailing_obj: &str = "{\n  \"a\": 1,\n  \"b\": 2\n}\n";
+    assert_eq!(
+        JsonFormatter::format_jsonc(missing_trailing_obj),
+        "{\n  \"a\": 1,\n  \"b\": 2,\n}\n"
+    );
+    let missing_trailing_arr: &str = "[\n  \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n  \"cccccccccccccccccccccccccccccc\"\n]\n";
+    assert_eq!(
+        JsonFormatter::format_jsonc(missing_trailing_arr),
+        "[\n  \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n  \"cccccccccccccccccccccccccccccc\",\n]\n"
+    );
+    let bad_wrap_obj: &str = "{\n  \"a\": {\n    \"x\": 1,\n  },\n  \"b\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\n}\n";
+    let fixed_wrap_obj: String = JsonFormatter::format_jsonc(bad_wrap_obj);
+    assert_eq!(JsonFormatter::format_jsonc(&fixed_wrap_obj), fixed_wrap_obj);
+    let bad_wrap_arr: &str = "[\n  [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\n  \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n]\n";
+    let fixed_wrap_arr: String = JsonFormatter::format_jsonc(bad_wrap_arr);
+    assert_eq!(JsonFormatter::format_jsonc(&fixed_wrap_arr), fixed_wrap_arr);
+    let numbers_jsonc: &str =
+        "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,]";
+    let formatted_nums: String = JsonFormatter::format_jsonc(numbers_jsonc);
+    assert!(formatted_nums.ends_with(",\n]\n"));
+    assert_eq!(JsonFormatter::format_jsonc(&formatted_nums), formatted_nums);
+    assert_eq!(JsonFormatter::format_jsonc("{\"a\":1,"), "{\"a\":1,");
+    assert_eq!(JsonFormatter::format_jsonc("[1,"), "[1,");
+    assert_eq!(
+        JsonFormatter::format_json("{\"a\":1,}").unwrap(),
+        "{ \"a\": 1 }\n"
+    );
+    assert_eq!(JsonFormatter::format_json("[1,]").unwrap(), "[1]\n");
+    let long_esc_json: &str = "{\"k\":\"0123456789abcdef0123456789abcdef\\\"tail\",\"m\":\"0123456789abcdef0123456789abcdef0123456789abcdef\\\\end\"}";
+    let long_esc_out: String = JsonFormatter::format_json(long_esc_json).unwrap();
+    assert!(long_esc_out.contains("\\\"tail"));
+    assert!(long_esc_out.contains("\\\\end"));
+    let root: PathBuf = temp_dir().join("crate_cli_round94_jsonc_cow_ws");
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    create_dir_all(&root).await.unwrap();
+    write(root.join("canon.jsonc"), canon_jsonc).await.unwrap();
+    write(root.join("comment.jsonc"), "// keep\n{\"a\": 1,}\n")
+        .await
+        .unwrap();
+    assert!(WorkspaceFormatter::format_workspace_text_files(&root, true).is_err());
+    let write_rep: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, false).unwrap();
+    assert_eq!(write_rep.get_files_scanned(), 2);
+    assert_eq!(write_rep.get_files_formatted(), 1);
+    let check_ok: UnifiedFmtReport =
+        WorkspaceFormatter::format_workspace_text_files(&root, true).unwrap();
+    assert_eq!(check_ok.get_files_formatted(), 0);
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}

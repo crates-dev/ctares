@@ -265,26 +265,58 @@ impl<N> ConsistentHashRing<N> {
                     ring_packed32.reserve(n + PACKED_PAD_WORDS);
                     let p32_ptr: *mut u32 = ring_packed32.as_mut_ptr();
                     let mut i: usize = 0;
-                    while i + 4 <= n {
-                        unsafe {
-                            let h0: u64 = *rh_ptr.add(i);
-                            let h1: u64 = *rh_ptr.add(i + 1);
-                            let h2: u64 = *rh_ptr.add(i + 2);
-                            let h3: u64 = *rh_ptr.add(i + 3);
-                            p32_ptr.add(i).write(
-                                (((h0 >> key20_shift) as u32) << RADIX_BITS) | *rn_ptr.add(i),
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    unsafe {
+                        let v_neg_shift: int64x2_t = vdupq_n_s64(-(key20_shift as i64));
+                        while i + 8 <= n {
+                            let s01: uint64x2_t = vshlq_u64(vld1q_u64(rh_ptr.add(i)), v_neg_shift);
+                            let s23: uint64x2_t =
+                                vshlq_u64(vld1q_u64(rh_ptr.add(i + 2)), v_neg_shift);
+                            let s45: uint64x2_t =
+                                vshlq_u64(vld1q_u64(rh_ptr.add(i + 4)), v_neg_shift);
+                            let s67: uint64x2_t =
+                                vshlq_u64(vld1q_u64(rh_ptr.add(i + 6)), v_neg_shift);
+                            let k03: uint32x4_t = vshlq_n_u32::<12>(vuzp1q_u32(
+                                vreinterpretq_u32_u64(s01),
+                                vreinterpretq_u32_u64(s23),
+                            ));
+                            let k47: uint32x4_t = vshlq_n_u32::<12>(vuzp1q_u32(
+                                vreinterpretq_u32_u64(s45),
+                                vreinterpretq_u32_u64(s67),
+                            ));
+                            vst1q_u32(p32_ptr.add(i), vorrq_u32(k03, vld1q_u32(rn_ptr.add(i))));
+                            vst1q_u32(
+                                p32_ptr.add(i + 4),
+                                vorrq_u32(k47, vld1q_u32(rn_ptr.add(i + 4))),
                             );
-                            p32_ptr.add(i + 1).write(
-                                (((h1 >> key20_shift) as u32) << RADIX_BITS) | *rn_ptr.add(i + 1),
-                            );
-                            p32_ptr.add(i + 2).write(
-                                (((h2 >> key20_shift) as u32) << RADIX_BITS) | *rn_ptr.add(i + 2),
-                            );
-                            p32_ptr.add(i + 3).write(
-                                (((h3 >> key20_shift) as u32) << RADIX_BITS) | *rn_ptr.add(i + 3),
-                            );
+                            i += 8;
                         }
-                        i += 4;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        let v_shift: __m128i = _mm_cvtsi64_si128(key20_shift as i64);
+                        while i + 4 <= n {
+                            let s01: __m128i = _mm_srl_epi64(
+                                _mm_loadu_si128(rh_ptr.add(i).cast::<__m128i>()),
+                                v_shift,
+                            );
+                            let s23: __m128i = _mm_srl_epi64(
+                                _mm_loadu_si128(rh_ptr.add(i + 2).cast::<__m128i>()),
+                                v_shift,
+                            );
+                            let p01: __m128i = _mm_shuffle_epi32::<0x08>(s01);
+                            let p23: __m128i = _mm_shuffle_epi32::<0x80>(s23);
+                            let k03: __m128i = _mm_slli_epi32::<12>(_mm_or_si128(
+                                _mm_and_si128(p01, _mm_cvtsi64_si128(-1i64)),
+                                _mm_andnot_si128(_mm_cvtsi64_si128(-1i64), p23),
+                            ));
+                            let nodes: __m128i = _mm_loadu_si128(rn_ptr.add(i).cast::<__m128i>());
+                            _mm_storeu_si128(
+                                p32_ptr.add(i).cast::<__m128i>(),
+                                _mm_or_si128(k03, nodes),
+                            );
+                            i += 4;
+                        }
                     }
                     while i < n {
                         unsafe {
@@ -846,10 +878,94 @@ impl<N> ConsistentHashRing<N> {
             ..
         } = self;
         let old_len: usize = ring_hashes.len();
+        let h_ptr: *mut u64 = ring_hashes.as_mut_ptr();
+        let n_ptr: *mut u32 = ring_nodes.as_mut_ptr();
         let mut write: usize = 0;
         let mut read: usize = 0;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        unsafe {
+            let v_rem: uint32x4_t = vdupq_n_u32(removed_idx);
+            let v_mov: uint32x4_t = vdupq_n_u32(moved_from);
+            while read + 8 <= old_len {
+                let n0: uint32x4_t = vld1q_u32(n_ptr.add(read));
+                let n1: uint32x4_t = vld1q_u32(n_ptr.add(read + 4));
+                let hit_rem: uint32x4_t = vorrq_u32(vceqq_u32(n0, v_rem), vceqq_u32(n1, v_rem));
+                if vmaxvq_u32(hit_rem) == 0 {
+                    let r0: uint32x4_t = vbslq_u32(vceqq_u32(n0, v_mov), v_rem, n0);
+                    let r1: uint32x4_t = vbslq_u32(vceqq_u32(n1, v_mov), v_rem, n1);
+                    vst1q_u32(n_ptr.add(write), r0);
+                    vst1q_u32(n_ptr.add(write + 4), r1);
+                    if write != read {
+                        let h0: uint64x2_t = vld1q_u64(h_ptr.add(read));
+                        let h1: uint64x2_t = vld1q_u64(h_ptr.add(read + 2));
+                        let h2: uint64x2_t = vld1q_u64(h_ptr.add(read + 4));
+                        let h3: uint64x2_t = vld1q_u64(h_ptr.add(read + 6));
+                        vst1q_u64(h_ptr.add(write), h0);
+                        vst1q_u64(h_ptr.add(write + 2), h1);
+                        vst1q_u64(h_ptr.add(write + 4), h2);
+                        vst1q_u64(h_ptr.add(write + 6), h3);
+                    }
+                    write += 8;
+                    read += 8;
+                } else {
+                    let block_end: usize = read + 8;
+                    while read < block_end {
+                        let node: u32 = *n_ptr.add(read);
+                        if node != removed_idx {
+                            let remapped: u32 = if node == moved_from {
+                                removed_idx
+                            } else {
+                                node
+                            };
+                            *h_ptr.add(write) = *h_ptr.add(read);
+                            *n_ptr.add(write) = remapped;
+                            write += 1;
+                        }
+                        read += 1;
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let v_rem: __m128i = _mm_set1_epi32(removed_idx as i32);
+            let v_mov: __m128i = _mm_set1_epi32(moved_from as i32);
+            while read + 4 <= old_len {
+                let n0: __m128i = _mm_loadu_si128(n_ptr.add(read).cast::<__m128i>());
+                if _mm_movemask_epi8(_mm_cmpeq_epi32(n0, v_rem)) == 0 {
+                    let m: __m128i = _mm_cmpeq_epi32(n0, v_mov);
+                    let remapped: __m128i =
+                        _mm_or_si128(_mm_and_si128(m, v_rem), _mm_andnot_si128(m, n0));
+                    _mm_storeu_si128(n_ptr.add(write).cast::<__m128i>(), remapped);
+                    if write != read {
+                        let h0: __m128i = _mm_loadu_si128(h_ptr.add(read).cast::<__m128i>());
+                        let h1: __m128i = _mm_loadu_si128(h_ptr.add(read + 2).cast::<__m128i>());
+                        _mm_storeu_si128(h_ptr.add(write).cast::<__m128i>(), h0);
+                        _mm_storeu_si128(h_ptr.add(write + 2).cast::<__m128i>(), h1);
+                    }
+                    write += 4;
+                    read += 4;
+                } else {
+                    let block_end: usize = read + 4;
+                    while read < block_end {
+                        let node: u32 = *n_ptr.add(read);
+                        if node != removed_idx {
+                            let remapped: u32 = if node == moved_from {
+                                removed_idx
+                            } else {
+                                node
+                            };
+                            *h_ptr.add(write) = *h_ptr.add(read);
+                            *n_ptr.add(write) = remapped;
+                            write += 1;
+                        }
+                        read += 1;
+                    }
+                }
+            }
+        }
         while read < old_len {
-            let node: u32 = unsafe { *ring_nodes.get_unchecked(read) };
+            let node: u32 = unsafe { *n_ptr.add(read) };
             if node != removed_idx {
                 let remapped: u32 = if node == moved_from {
                     removed_idx
@@ -857,8 +973,8 @@ impl<N> ConsistentHashRing<N> {
                     node
                 };
                 unsafe {
-                    *ring_hashes.get_unchecked_mut(write) = *ring_hashes.get_unchecked(read);
-                    *ring_nodes.get_unchecked_mut(write) = remapped;
+                    *h_ptr.add(write) = *h_ptr.add(read);
+                    *n_ptr.add(write) = remapped;
                 }
                 write += 1;
             }
@@ -3822,18 +3938,24 @@ impl<N> ConsistentHashRing<N> {
         }
         let hashes_dst: *mut u64 = ring_hashes.as_mut_ptr();
         let nodes_dst: *mut u32 = ring_nodes.as_mut_ptr();
+        let buckets_ptr: *mut (u64, u32) = buckets.as_mut_ptr();
         let mut bi: usize = 0;
         while bi < RING_REBUILD_RADIX_BUCKETS {
             let start: usize = offsets[bi];
             let end: usize = cursors[bi];
-            let slice: &mut [(u64, u32)] = &mut buckets[start..end];
-            slice.sort_unstable_by_key(|(h, idx): &(u64, u32)| (*h, *idx));
-            for (offset, &(h, idx)) in slice.iter().enumerate() {
-                let k: usize = start + offset;
+            let blen: usize = end - start;
+            if blen > 1 {
+                let slice: &mut [(u64, u32)] = &mut buckets[start..end];
+                slice.sort_unstable_by_key(|(h, idx): &(u64, u32)| (*h, *idx));
+            }
+            let mut k: usize = start;
+            while k < end {
                 unsafe {
+                    let (h, idx): (u64, u32) = *buckets_ptr.add(k);
                     hashes_dst.add(k).write(h);
                     nodes_dst.add(k).write(idx);
                 }
+                k += 1;
             }
             bi += 1;
         }

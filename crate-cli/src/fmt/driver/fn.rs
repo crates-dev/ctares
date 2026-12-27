@@ -231,13 +231,19 @@ pub(crate) fn format_text_by_kind_cow<'a>(
             Cow::Owned(format_yaml_with_path(input, path))
         }
         FileFormatKind::Json => {
-            if let Some(fast) = try_format_json_fast_cow(input, false) {
+            if let Some(fast) = try_format_json_fast_cow(input, false, false) {
                 return fast;
             }
             Cow::Owned(format_text_by_kind(kind, path, input))
         }
         FileFormatKind::JsonStringify => {
-            if let Some(fast) = try_format_json_fast_cow(input, true) {
+            if let Some(fast) = try_format_json_fast_cow(input, true, false) {
+                return fast;
+            }
+            Cow::Owned(format_text_by_kind(kind, path, input))
+        }
+        FileFormatKind::Jsonc => {
+            if let Some(fast) = try_format_json_fast_cow(input, false, true) {
                 return fast;
             }
             Cow::Owned(format_text_by_kind(kind, path, input))

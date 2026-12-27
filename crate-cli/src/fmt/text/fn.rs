@@ -216,16 +216,29 @@ pub(crate) fn find_json_string_special_simd(bytes: &[u8], start: usize) -> usize
         let v_quote: uint8x16_t = vdupq_n_u8(JSON_BYTE_QUOTE);
         let v_bs: uint8x16_t = vdupq_n_u8(JSON_BYTE_BACKSLASH);
         let v_space: uint8x16_t = vdupq_n_u8(JSON_BYTE_SPACE);
-        let v_del: uint8x16_t = vdupq_n_u8(JSON_BYTE_DEL);
+        let v_span: uint8x16_t = vdupq_n_u8(JSON_BYTE_DEL - JSON_BYTE_SPACE);
+        if p + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(p));
+            let bad_range: uint8x16_t = vcgeq_u8(vsubq_u8(chunk, v_space), v_span);
+            let bad_esc: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs));
+            let any: uint8x16_t = vorrq_u8(bad_range, bad_esc);
+            let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(any),
+            )));
+            if mask != 0 {
+                return p + ((mask.trailing_zeros() as usize) >> 2);
+            }
+            p += 16;
+        }
         while p + 32 <= len {
             let c0: uint8x16_t = vld1q_u8(ptr.add(p));
             let c1: uint8x16_t = vld1q_u8(ptr.add(p + 16));
             let a0: uint8x16_t = vorrq_u8(
-                vorrq_u8(vcltq_u8(c0, v_space), vcgeq_u8(c0, v_del)),
+                vcgeq_u8(vsubq_u8(c0, v_space), v_span),
                 vorrq_u8(vceqq_u8(c0, v_quote), vceqq_u8(c0, v_bs)),
             );
             let a1: uint8x16_t = vorrq_u8(
-                vorrq_u8(vcltq_u8(c1, v_space), vcgeq_u8(c1, v_del)),
+                vcgeq_u8(vsubq_u8(c1, v_space), v_span),
                 vorrq_u8(vceqq_u8(c1, v_quote), vceqq_u8(c1, v_bs)),
             );
             let any: uint8x16_t = vorrq_u8(a0, a1);
@@ -245,7 +258,7 @@ pub(crate) fn find_json_string_special_simd(bytes: &[u8], start: usize) -> usize
         }
         while p + 16 <= len {
             let chunk: uint8x16_t = vld1q_u8(ptr.add(p));
-            let bad_range: uint8x16_t = vorrq_u8(vcltq_u8(chunk, v_space), vcgeq_u8(chunk, v_del));
+            let bad_range: uint8x16_t = vcgeq_u8(vsubq_u8(chunk, v_space), v_span);
             let bad_esc: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs));
             let any: uint8x16_t = vorrq_u8(bad_range, bad_esc);
             let mask: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(

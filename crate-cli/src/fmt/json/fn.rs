@@ -150,13 +150,14 @@ pub(crate) fn parse_fast_json_scalar(bytes: &[u8], pos: &mut usize) -> Option<(u
     }
 }
 
-/// Parses a standard JSON value into flat stack pools for zero-CST Prettier formatting.
+/// Parses a standard JSON or JSONC value into flat stack pools for zero-CST Prettier formatting.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - JSON input bytes.
 /// - `&mut usize` - Current byte cursor.
 /// - `usize` - Current container nesting depth.
+/// - `bool` - When `true`, accepts trailing commas inside objects and arrays (`jsonc` dialect).
 /// - `&mut FastJsonArena` - Stack-allocated flat AST arena.
 ///
 /// # Returns
@@ -166,6 +167,7 @@ pub(crate) fn parse_fast_json_value(
     bytes: &[u8],
     pos: &mut usize,
     depth: usize,
+    allow_trailing_comma: bool,
     arena: &mut FastJsonArena,
 ) -> Option<(u16, u32, bool)> {
     let len: usize = bytes.len();
@@ -209,7 +211,7 @@ pub(crate) fn parse_fast_json_value(
                 let _: bool = skip_fast_json_ws(bytes, pos)?;
                 arena.scratch_entry_len = scratch_base + local_count;
                 let (val_idx, val_flat, val_break): (u16, u32, bool) =
-                    parse_fast_json_value(bytes, pos, depth + 1, arena)?;
+                    parse_fast_json_value(bytes, pos, depth + 1, allow_trailing_comma, arena)?;
                 if local_count > 0 {
                     flat_len = flat_len.saturating_add(2);
                 }
@@ -224,8 +226,15 @@ pub(crate) fn parse_fast_json_value(
                 if bytes[*pos] == JSON_BYTE_COMMA {
                     *pos += 1;
                     let _: bool = skip_fast_json_ws(bytes, pos)?;
-                    if *pos >= len || bytes[*pos] == JSON_BYTE_RBRACE {
+                    if *pos >= len {
                         return None;
+                    }
+                    if bytes[*pos] == JSON_BYTE_RBRACE {
+                        if !allow_trailing_comma {
+                            return None;
+                        }
+                        *pos += 1;
+                        break;
                     }
                     continue;
                 }
@@ -291,7 +300,7 @@ pub(crate) fn parse_fast_json_value(
                 }
                 arena.scratch_item_len = scratch_base + local_count;
                 let (val_idx, val_flat, val_break): (u16, u32, bool) =
-                    parse_fast_json_value(bytes, pos, depth + 1, arena)?;
+                    parse_fast_json_value(bytes, pos, depth + 1, allow_trailing_comma, arena)?;
                 let (span_s, span_e): (u32, u32) = match arena.nodes[val_idx as usize] {
                     FastJsonNode::Scalar(s, e, is_num) => {
                         all_multi_obj = false;
@@ -326,8 +335,15 @@ pub(crate) fn parse_fast_json_value(
                 if bytes[*pos] == JSON_BYTE_COMMA {
                     *pos += 1;
                     let _: bool = skip_fast_json_ws(bytes, pos)?;
-                    if *pos >= len || bytes[*pos] == JSON_BYTE_RBRACKET {
+                    if *pos >= len {
                         return None;
+                    }
+                    if bytes[*pos] == JSON_BYTE_RBRACKET {
+                        if !allow_trailing_comma {
+                            return None;
+                        }
+                        *pos += 1;
+                        break;
                     }
                     continue;
                 }
@@ -373,7 +389,7 @@ pub(crate) fn parse_fast_json_value(
     }
 }
 
-/// Writes a parsed fast-path JSON node into `out` matching Prettier 3.7.4 (`json` or `json-stringify` dialect).
+/// Writes a parsed fast-path JSON node into `out` matching Prettier 3.7.4 (`json`, `json-stringify`, or `jsonc` dialect).
 ///
 /// # Arguments
 ///
@@ -381,6 +397,7 @@ pub(crate) fn parse_fast_json_value(
 /// - `u16` - Node index in `arena.nodes`.
 /// - `(usize, usize, usize)` - Layout tuple `(indent, col, avail_width)`.
 /// - `bool` - When `true`, expands every non-empty object and array (`json-stringify` dialect).
+/// - `bool` - When `true`, emits trailing commas on expanded objects and arrays (`jsonc` dialect).
 /// - `&FastJsonArena` - Stack-allocated flat AST arena.
 /// - `&mut String` - Destination formatted buffer.
 pub(crate) fn write_fast_json_node(
@@ -388,6 +405,7 @@ pub(crate) fn write_fast_json_node(
     node_idx: u16,
     layout: (usize, usize, usize),
     always_expand: bool,
+    trailing_comma: bool,
     arena: &FastJsonArena,
     out: &mut String,
 ) {
@@ -414,6 +432,7 @@ pub(crate) fn write_fast_json_node(
                         child_idx,
                         (indent, col, usize::MAX),
                         false,
+                        trailing_comma,
                         arena,
                         out,
                     );
@@ -429,8 +448,8 @@ pub(crate) fn write_fast_json_node(
                 let mut line_col: usize = child_indent;
                 for (i, &(_, s, e)) in slice.iter().enumerate() {
                     let token: &str = &input[(s as usize)..(e as usize)];
-                    let is_non_last: bool = i < last_idx;
-                    let needed: usize = token.len() + usize::from(is_non_last);
+                    let emit_comma: bool = i < last_idx || trailing_comma;
+                    let needed: usize = token.len() + usize::from(emit_comma);
                     if i > 0 {
                         if line_col + 1 + needed <= PRETTIER_PRINT_WIDTH {
                             out.push(' ');
@@ -442,7 +461,7 @@ pub(crate) fn write_fast_json_node(
                         }
                     }
                     out.push_str(token);
-                    if is_non_last {
+                    if emit_comma {
                         out.push(',');
                     }
                     line_col += needed;
@@ -454,17 +473,18 @@ pub(crate) fn write_fast_json_node(
             }
             for (i, &(child_idx, _, _)) in slice.iter().enumerate() {
                 push_spaces(out, child_indent);
-                let is_non_last: bool = i < last_idx;
-                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
+                let emit_comma: bool = i < last_idx || trailing_comma;
+                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(emit_comma);
                 write_fast_json_node(
                     input,
                     child_idx,
                     (child_indent, child_indent, child_avail),
                     always_expand,
+                    trailing_comma,
                     arena,
                     out,
                 );
-                if is_non_last {
+                if emit_comma {
                     out.push(',');
                 }
                 out.push(TEXT_LF);
@@ -492,6 +512,7 @@ pub(crate) fn write_fast_json_node(
                         val_idx,
                         (indent, col, usize::MAX),
                         false,
+                        trailing_comma,
                         arena,
                         out,
                     );
@@ -508,17 +529,18 @@ pub(crate) fn write_fast_json_node(
                 out.push_str(key_slice);
                 out.push_str(JSON_COLON_SPACE);
                 let child_col: usize = child_indent + key_slice.len() + JSON_COLON_SPACE.len();
-                let is_non_last: bool = i < last_idx;
-                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
+                let emit_comma: bool = i < last_idx || trailing_comma;
+                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(emit_comma);
                 write_fast_json_node(
                     input,
                     val_idx,
                     (child_indent, child_col, child_avail),
                     always_expand,
+                    trailing_comma,
                     arena,
                     out,
                 );
-                if is_non_last {
+                if emit_comma {
                     out.push(',');
                 }
                 out.push(TEXT_LF);
@@ -646,7 +668,7 @@ fn match_json_expanded_sep(bytes: &[u8], pos: &mut usize) -> Option<bool> {
     None
 }
 
-/// Validates in place that a JSON value at `*pos` is already formatted identically to Prettier 3.7.4.
+/// Validates in place that a JSON or JSONC value at `*pos` is already formatted identically to Prettier 3.7.4.
 ///
 /// # Arguments
 ///
@@ -654,6 +676,7 @@ fn match_json_expanded_sep(bytes: &[u8], pos: &mut usize) -> Option<bool> {
 /// - `&mut usize` - Current byte cursor.
 /// - `usize` - Current indentation column in spaces.
 /// - `bool` - When `true`, enforces `json-stringify` forced expansion.
+/// - `bool` - When `true`, enforces `jsonc` trailing commas on expanded containers.
 /// - `usize` - Current container nesting depth.
 ///
 /// # Returns
@@ -664,6 +687,7 @@ fn validate_canonical_json_value(
     pos: &mut usize,
     indent: usize,
     always_expand: bool,
+    trailing_comma: bool,
     depth: usize,
 ) -> Option<(u32, bool, u8, u8)> {
     let &first_byte: &u8 = bytes.get(*pos)?;
@@ -686,8 +710,14 @@ fn validate_canonical_json_value(
                     if !match_json_pair(bytes, pos, [JSON_BYTE_COLON, JSON_BYTE_SPACE]) {
                         return None;
                     }
-                    let (vf, _, vlay, _): (u32, bool, u8, u8) =
-                        validate_canonical_json_value(bytes, pos, indent, false, depth + 1)?;
+                    let (vf, _, vlay, _): (u32, bool, u8, u8) = validate_canonical_json_value(
+                        bytes,
+                        pos,
+                        indent,
+                        false,
+                        trailing_comma,
+                        depth + 1,
+                    )?;
                     if vlay == 2 {
                         return None;
                     }
@@ -727,6 +757,7 @@ fn validate_canonical_json_value(
                     pos,
                     child_indent,
                     always_expand,
+                    trailing_comma,
                     depth + 1,
                 )?;
                 if count > 0 {
@@ -734,14 +765,39 @@ fn validate_canonical_json_value(
                 }
                 flat_len = flat_len.saturating_add((ke - ks) + 2 + vf);
                 count += 1;
-                let is_non_last: bool = match_json_expanded_sep(bytes, pos)?;
-                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
-                if !check_canonical_json_layout(vlay, vf, vb, child_col, child_avail, always_expand)
-                {
-                    return None;
-                }
-                if !is_non_last {
-                    break;
+                if trailing_comma {
+                    if !match_json_pair(bytes, pos, [JSON_BYTE_COMMA, JSON_BYTE_LF]) {
+                        return None;
+                    }
+                    if !check_canonical_json_layout(
+                        vlay,
+                        vf,
+                        vb,
+                        child_col,
+                        PRETTIER_PRINT_WIDTH - 1,
+                        always_expand,
+                    ) {
+                        return None;
+                    }
+                    if bytes.get(*pos + indent) == Some(&JSON_BYTE_RBRACE) {
+                        break;
+                    }
+                } else {
+                    let is_non_last: bool = match_json_expanded_sep(bytes, pos)?;
+                    let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
+                    if !check_canonical_json_layout(
+                        vlay,
+                        vf,
+                        vb,
+                        child_col,
+                        child_avail,
+                        always_expand,
+                    ) {
+                        return None;
+                    }
+                    if !is_non_last {
+                        break;
+                    }
                 }
             }
             if !match_json_spaces(bytes, pos, indent) || bytes.get(*pos) != Some(&JSON_BYTE_RBRACE)
@@ -767,8 +823,14 @@ fn validate_canonical_json_value(
                 let mut all_multi_obj: bool = true;
                 let mut all_multi_arr: bool = true;
                 loop {
-                    let (vf, _, vlay, vshape): (u32, bool, u8, u8) =
-                        validate_canonical_json_value(bytes, pos, indent, false, depth + 1)?;
+                    let (vf, _, vlay, vshape): (u32, bool, u8, u8) = validate_canonical_json_value(
+                        bytes,
+                        pos,
+                        indent,
+                        false,
+                        trailing_comma,
+                        depth + 1,
+                    )?;
                     if vlay == 2 {
                         return None;
                     }
@@ -813,6 +875,7 @@ fn validate_canonical_json_value(
                     pos,
                     child_indent,
                     always_expand,
+                    trailing_comma,
                     depth + 1,
                 )?;
                 all_multi_obj &= vshape == 1;
@@ -824,20 +887,39 @@ fn validate_canonical_json_value(
                 }
                 flat_len = flat_len.saturating_add(vf);
                 count += 1;
-                let is_non_last: bool = match_json_expanded_sep(bytes, pos)?;
-                let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
-                if !check_canonical_json_layout(
-                    vlay,
-                    vf,
-                    vb,
-                    child_indent,
-                    child_avail,
-                    always_expand,
-                ) {
-                    return None;
-                }
-                if !is_non_last {
-                    break;
+                if trailing_comma {
+                    if !match_json_pair(bytes, pos, [JSON_BYTE_COMMA, JSON_BYTE_LF]) {
+                        return None;
+                    }
+                    if !check_canonical_json_layout(
+                        vlay,
+                        vf,
+                        vb,
+                        child_indent,
+                        PRETTIER_PRINT_WIDTH - 1,
+                        always_expand,
+                    ) {
+                        return None;
+                    }
+                    if bytes.get(*pos + indent) == Some(&JSON_BYTE_RBRACKET) {
+                        break;
+                    }
+                } else {
+                    let is_non_last: bool = match_json_expanded_sep(bytes, pos)?;
+                    let child_avail: usize = PRETTIER_PRINT_WIDTH - usize::from(is_non_last);
+                    if !check_canonical_json_layout(
+                        vlay,
+                        vf,
+                        vb,
+                        child_indent,
+                        child_avail,
+                        always_expand,
+                    ) {
+                        return None;
+                    }
+                    if !is_non_last {
+                        break;
+                    }
                 }
             }
             if !always_expand && all_numbers {
@@ -862,22 +944,23 @@ fn validate_canonical_json_value(
     }
 }
 
-/// Returns `true` when `bytes` is already formatted identically to Prettier 3.7.4 (`json` or `json-stringify`).
+/// Returns `true` when `bytes` is already formatted identically to Prettier 3.7.4 (`json`, `json-stringify`, or `jsonc`).
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Raw JSON bytes.
 /// - `bool` - When `true`, enforces `json-stringify` forced expansion.
+/// - `bool` - When `true`, enforces `jsonc` trailing commas on expanded containers.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when `input` can be returned directly without arena construction or re-emission.
 #[inline(never)]
-fn is_canonical_json_fast(bytes: &[u8], always_expand: bool) -> bool {
+fn is_canonical_json_fast(bytes: &[u8], always_expand: bool, trailing_comma: bool) -> bool {
     let len: usize = bytes.len();
     let mut pos: usize = 0;
     let Some((flat_len, force_break, layout_tag, _)) =
-        validate_canonical_json_value(bytes, &mut pos, 0, always_expand, 0)
+        validate_canonical_json_value(bytes, &mut pos, 0, always_expand, trailing_comma, 0)
     else {
         return false;
     };
@@ -892,19 +975,21 @@ fn is_canonical_json_fast(bytes: &[u8], always_expand: bool) -> bool {
         )
 }
 
-/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON, returning `Cow::Borrowed` with zero allocation when already canonical.
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean ASCII JSON or comment-free JSONC, returning `Cow::Borrowed` with zero allocation when already canonical.
 ///
 /// # Arguments
 ///
-/// - `&'a str` - Raw JSON source text.
+/// - `&'a str` - Raw JSON or JSONC source text.
 /// - `bool` - When `true`, always expands non-empty containers (`json-stringify` dialect).
+/// - `bool` - When `true`, accepts and emits trailing commas on expanded containers (`jsonc` dialect).
 ///
 /// # Returns
 ///
-/// - `Option<Cow<'a, str>>` - Borrowed or newly formatted JSON output on fast-path hit, or `None` to fall back to `tidy::json::format`.
+/// - `Option<Cow<'a, str>>` - Borrowed or newly formatted output on fast-path hit, or `None` to fall back to `tidy::json::format`.
 pub(crate) fn try_format_json_fast_cow<'a>(
     input: &'a str,
     always_expand: bool,
+    trailing_comma: bool,
 ) -> Option<Cow<'a, str>> {
     let bytes: &[u8] = input.as_bytes();
     if bytes.is_empty() || bytes.len() > JSON_FAST_MAX_BYTES {
@@ -912,7 +997,7 @@ pub(crate) fn try_format_json_fast_cow<'a>(
     }
     if bytes.len() >= 2
         && bytes[bytes.len() - 1] == JSON_BYTE_LF
-        && is_canonical_json_fast(bytes, always_expand)
+        && is_canonical_json_fast(bytes, always_expand, trailing_comma)
     {
         return Some(Cow::Borrowed(input));
     }
@@ -926,7 +1011,7 @@ pub(crate) fn try_format_json_fast_cow<'a>(
         arena.scratch_entry_len = 0;
         arena.scratch_item_len = 0;
         let (root_idx, _, _): (u16, u32, bool) =
-            parse_fast_json_value(bytes, &mut pos, 0, &mut arena)?;
+            parse_fast_json_value(bytes, &mut pos, 0, trailing_comma, &mut arena)?;
         let _: bool = skip_fast_json_ws(bytes, &mut pos)?;
         if pos != bytes.len() {
             return None;
@@ -937,6 +1022,7 @@ pub(crate) fn try_format_json_fast_cow<'a>(
             root_idx,
             (0, 0, PRETTIER_PRINT_WIDTH),
             always_expand,
+            trailing_comma,
             &arena,
             &mut out,
         );
@@ -945,17 +1031,22 @@ pub(crate) fn try_format_json_fast_cow<'a>(
     })
 }
 
-/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON (`json` or `json-stringify` dialect).
+/// Attempts zero-CST Prettier 3.7.4 formatting for clean standard ASCII JSON or comment-free JSONC.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw JSON source text.
+/// - `&str` - Raw JSON or JSONC source text.
 /// - `bool` - When `true`, always expands non-empty containers (`json-stringify` dialect).
+/// - `bool` - When `true`, accepts and emits trailing commas on expanded containers (`jsonc` dialect).
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Formatted JSON output on fast-path hit, or `None` to fall back to `tidy::json::format`.
+/// - `Option<String>` - Formatted output on fast-path hit, or `None` to fall back to `tidy::json::format`.
 #[inline]
-pub(crate) fn try_format_json_fast(input: &str, always_expand: bool) -> Option<String> {
-    try_format_json_fast_cow(input, always_expand).map(Cow::into_owned)
+pub(crate) fn try_format_json_fast(
+    input: &str,
+    always_expand: bool,
+    trailing_comma: bool,
+) -> Option<String> {
+    try_format_json_fast_cow(input, always_expand, trailing_comma).map(Cow::into_owned)
 }

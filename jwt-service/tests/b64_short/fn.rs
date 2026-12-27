@@ -55,17 +55,17 @@ fn b64url_decode_raw_simd_exhaustive_alphabet_and_rejects() {
     );
     let zero_claim: &[u8] = b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":0,\"iat\":0,\"z\":0}";
     let parsed_zero: Option<(&str, &str, usize, bool, Option<Value>)> =
-        extract_extra_claim_fast(zero_claim, "z");
+        extract_extra_claim_fast::<false>(zero_claim, "z");
     assert_eq!(
         parsed_zero,
         Some(("u", "i", 0, false, Some(Value::from(0u64))))
     );
     let bad_zero: &[u8] = b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":1,\"iat\":1,\"z\":01}";
-    assert!(extract_extra_claim_fast(bad_zero, "z").is_none());
+    assert!(extract_extra_claim_fast::<false>(bad_zero, "z").is_none());
     let big_u64: &[u8] =
         b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":1,\"iat\":1,\"z\":12345678901234567890}";
     let parsed_big: Option<(&str, &str, usize, bool, Option<Value>)> =
-        extract_extra_claim_fast(big_u64, "z");
+        extract_extra_claim_fast::<false>(big_u64, "z");
     assert_eq!(
         parsed_big,
         Some((
@@ -78,16 +78,16 @@ fn b64url_decode_raw_simd_exhaustive_alphabet_and_rejects() {
     );
     let big_bad_digit: &[u8] =
         b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":1,\"iat\":1,\"z\":123456789012345678x}";
-    assert!(extract_extra_claim_fast(big_bad_digit, "z").is_none());
+    assert!(extract_extra_claim_fast::<false>(big_bad_digit, "z").is_none());
     let big_overflow: &[u8] =
         b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":1,\"iat\":1,\"z\":999999999999999999999}";
-    assert!(extract_extra_claim_fast(big_overflow, "z").is_none());
+    assert!(extract_extra_claim_fast::<false>(big_overflow, "z").is_none());
     let big_comma: &[u8] =
         b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":1,\"iat\":1,\"z\":12345678901234567890,\"k\":1}";
-    assert!(extract_extra_claim_fast(big_comma, "z").is_some());
+    assert!(extract_extra_claim_fast::<false>(big_comma, "z").is_some());
     let big_unterm: &[u8] =
         b"{\"sub\":\"u\",\"iss\":\"i\",\"exp\":1,\"iat\":1,\"z\":1234567890123456789";
-    assert!(extract_extra_claim_fast(big_unterm, "z").is_none());
+    assert!(extract_extra_claim_fast::<false>(big_unterm, "z").is_none());
     let svc: JwtService = JwtService::from(JwtConfig::new("secret-key-large", 3600, "iss"));
     let mut bad_large_tok: String = String::from(HS256_HEADER_PREFIX);
     for _ in 0..350usize {
@@ -287,5 +287,40 @@ fn b64url_decode_raw_simd_exhaustive_alphabet_and_rejects() {
             [&s_exact, &s_exact, &s_exact, &s_exact],
         ),
         [true, true, true, true]
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(br#"{"iss":"a\nb","exp":1,"iat":1,"sub":"u"}"#, "k")
+            .is_none()
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(br#"{"iss":"a","sub":"u","exp":1,"iat":1,"k":"v"}"#, "k")
+            .is_some()
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(br#"{"iss":"a","exp":"bad","iat":1,"sub":"u"}"#, "k")
+            .is_none()
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(br#"{"iss":"a","exp":1,"sub":"u","iat":1,"k":"v"}"#, "k")
+            .is_some()
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(br#"{"iss":"a","exp":1,"iat":"bad","sub":"u"}"#, "k")
+            .is_none()
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(br#"{"iss":"a","exp":1,"iat":1,"sub":"a\nb"}"#, "k")
+            .is_none()
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(br#"{"iss":"a","exp":1,"iat":1,"sub":"u"}}"#, "k")
+            .is_none()
+    );
+    assert!(
+        extract_extra_claim_fast::<false>(
+            br#"{"sub":"u","iss":"a","exp":1,"iat":1,"k":"v"}}"#,
+            "k"
+        )
+        .is_none()
     );
 }
