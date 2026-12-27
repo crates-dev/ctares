@@ -27,3 +27,16 @@ pub(crate) const MONTH_TABLE: [u64; 32] = {
     }
     table
 };
+
+/// Powers of 10 indexed by overlapping SWAR tail digit count (`0..=8`).
+pub(crate) const POW10_SWAR: [u64; 9] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+];

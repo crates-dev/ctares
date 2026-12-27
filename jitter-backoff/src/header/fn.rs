@@ -41,7 +41,9 @@ pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
         let b0: u8 = unsafe { *ptr }.wrapping_sub(b'0');
         let b1: u8 = unsafe { *ptr.add(len >> 1) }.wrapping_sub(b'0');
         let b2: u8 = unsafe { *ptr.add(len - 1) }.wrapping_sub(b'0');
-        if (b1 | b2) > 9 {
+        let mut bad: u8 = b1 | b1.wrapping_add(0x76);
+        bad |= b2 | b2.wrapping_add(0x76);
+        if (bad & 0x80) != 0 {
             return None;
         }
         let d0: u64 = u64::from(b0);
@@ -56,29 +58,78 @@ pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
         };
         return Some(acc);
     }
+    if len < 8 {
+        let chunk0: u32 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() });
+        let dig0: u32 = chunk0.wrapping_sub(0x3030_3030);
+        if ((dig0 | chunk0.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
+            return None;
+        }
+        let pairs0: u32 = (dig0.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+        let acc: u64 = u64::from((pairs0.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+        let rem: usize = len - 4;
+        if rem == 0 {
+            return Some(acc);
+        }
+        let chunk1: u32 = u32::from_le(unsafe { ptr.add(rem).cast::<u32>().read_unaligned() });
+        let dig1: u32 = chunk1.wrapping_sub(0x3030_3030);
+        if ((dig1 | chunk1.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
+            return None;
+        }
+        let shift: u32 = ((4 - rem) << 3) as u32;
+        let masked: u32 = dig1 & (!0u32 << shift);
+        let pairs1: u32 = (masked.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+        let tail: u64 = u64::from((pairs1.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+        let pow: u64 = unsafe { *POW10_SWAR.get_unchecked(rem) };
+        return Some(acc * pow + tail);
+    }
     if len <= 19 {
-        let mut acc: u64 = 0;
-        let mut idx: usize = 0;
-        while idx + 4 <= len {
-            let chunk: u32 = u32::from_le(unsafe { ptr.add(idx).cast::<u32>().read_unaligned() });
-            let dig: u32 = chunk.wrapping_sub(0x3030_3030);
-            if ((dig | chunk.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
+        let chunk0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let dig0: u64 = chunk0.wrapping_sub(0x3030_3030_3030_3030);
+        if ((dig0 | chunk0.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080) != 0 {
+            return None;
+        }
+        let pairs0: u64 = (dig0.wrapping_mul(2_561) >> 8) & 0x00FF_00FF_00FF_00FF;
+        let quads0: u64 = (pairs0.wrapping_mul(6_553_601) >> 16) & 0x0000_FFFF_0000_FFFF;
+        let mut acc: u64 = quads0.wrapping_mul((10_000u64 << 32) | 1) >> 32;
+        if len == 8 {
+            return Some(acc);
+        }
+        if len <= 16 {
+            let rem: usize = len - 8;
+            let chunk1: u64 = u64::from_le(unsafe { ptr.add(rem).cast::<u64>().read_unaligned() });
+            let dig1: u64 = chunk1.wrapping_sub(0x3030_3030_3030_3030);
+            if ((dig1 | chunk1.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080) != 0 {
                 return None;
             }
-            let pairs: u32 = (dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
-            let quad: u32 = (pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF;
-            acc = acc * 10_000 + u64::from(quad);
-            idx += 4;
+            let shift: u32 = ((8 - rem) << 3) as u32;
+            let masked: u64 = dig1 & (!0u64 << shift);
+            let pairs1: u64 = (masked.wrapping_mul(2_561) >> 8) & 0x00FF_00FF_00FF_00FF;
+            let quads1: u64 = (pairs1.wrapping_mul(6_553_601) >> 16) & 0x0000_FFFF_0000_FFFF;
+            let tail: u64 = quads1.wrapping_mul((10_000u64 << 32) | 1) >> 32;
+            let pow: u64 = unsafe { *POW10_SWAR.get_unchecked(rem) };
+            return Some(acc * pow + tail);
         }
-        while idx < len {
-            let d: u8 = unsafe { *ptr.add(idx) }.wrapping_sub(b'0');
-            if d > 9 {
-                return None;
-            }
-            acc = acc * 10 + u64::from(d);
-            idx += 1;
+        let chunk1: u64 = u64::from_le(unsafe { ptr.add(8).cast::<u64>().read_unaligned() });
+        let dig1: u64 = chunk1.wrapping_sub(0x3030_3030_3030_3030);
+        if ((dig1 | chunk1.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080) != 0 {
+            return None;
         }
-        return Some(acc);
+        let pairs1: u64 = (dig1.wrapping_mul(2_561) >> 8) & 0x00FF_00FF_00FF_00FF;
+        let quads1: u64 = (pairs1.wrapping_mul(6_553_601) >> 16) & 0x0000_FFFF_0000_FFFF;
+        let oct1: u64 = quads1.wrapping_mul((10_000u64 << 32) | 1) >> 32;
+        acc = acc * 100_000_000 + oct1;
+        let rem: usize = len - 16;
+        let chunk2: u32 = u32::from_le(unsafe { ptr.add(len - 4).cast::<u32>().read_unaligned() });
+        let dig2: u32 = chunk2.wrapping_sub(0x3030_3030);
+        if ((dig2 | chunk2.wrapping_add(0x4646_4646)) & 0x8080_8080) != 0 {
+            return None;
+        }
+        let shift: u32 = ((4 - rem) << 3) as u32;
+        let masked: u32 = dig2 & (!0u32 << shift);
+        let pairs2: u32 = (masked.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+        let tail: u64 = u64::from((pairs2.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+        let pow: u64 = unsafe { *POW10_SWAR.get_unchecked(rem) };
+        return Some(acc * pow + tail);
     }
     parse_u64_ascii_slow(bytes)
 }

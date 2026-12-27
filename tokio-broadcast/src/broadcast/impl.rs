@@ -1104,18 +1104,6 @@ impl<T: BroadcastTrait> Broadcast<T> {
         Self::commit_send_chunk(self.get_inner(), chunk);
     }
 
-    /// Commits a non-empty staged chunk using a caller-hoisted thread token.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut StackChunk<T>` - Non-empty staged chunk drained into the ring.
-    /// - `u64` - Calling thread token from `current_thread_token()`.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn commit_staged_chunk_with_tid(&self, chunk: &mut StackChunk<T>, tid: u64) {
-        Self::commit_send_chunk_with_tid(self.get_inner(), chunk, tid);
-    }
-
     /// Implements the `write_chunk_into_ring` operation on [`Self`].
     ///
     /// # Arguments
@@ -1387,6 +1375,143 @@ impl<T: BroadcastTrait> Broadcast<T> {
             Self::commit_send_chunk_with_tid(inner, &mut chunk, tid);
         }
         delivered
+    }
+
+    /// Writes a mapped slice directly into ring slots using 4-way unrolled extraction when `!needs_drop::<T>()`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BroadcastInner<T>` - Biased-owner channel inner state.
+    /// - `&[Item]` - Non-empty source slice with `items.len() <= inner.cap`.
+    /// - `F` - Element extractor returning cloned `T` for each item.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn write_mapped_slice_direct_biased<Item, F>(
+        inner: &BroadcastInner<T>,
+        items: &[Item],
+        extract: F,
+    ) where
+        F: Copy + Fn(&Item) -> T,
+    {
+        let len: usize = items.len();
+        let pos: u64 = inner.tail.load(Ordering::Relaxed);
+        let cap: usize = inner.cap;
+        let start_idx: usize = (pos as usize) & inner.mask;
+        let first: usize = len.min(cap - start_idx);
+        let slots_ptr: *mut MaybeUninit<T> =
+            inner.slots.as_ptr().cast::<MaybeUninit<T>>().cast_mut();
+        let mut idx: usize = 0;
+        let mut dst_idx: usize = start_idx;
+        while idx + 3 < first {
+            unsafe {
+                slots_ptr
+                    .add(dst_idx)
+                    .write(MaybeUninit::new(extract(items.get_unchecked(idx))));
+                slots_ptr
+                    .add(dst_idx + 1)
+                    .write(MaybeUninit::new(extract(items.get_unchecked(idx + 1))));
+                slots_ptr
+                    .add(dst_idx + 2)
+                    .write(MaybeUninit::new(extract(items.get_unchecked(idx + 2))));
+                slots_ptr
+                    .add(dst_idx + 3)
+                    .write(MaybeUninit::new(extract(items.get_unchecked(idx + 3))));
+            }
+            idx += 4;
+            dst_idx += 4;
+        }
+        while idx < first {
+            unsafe {
+                slots_ptr
+                    .add(dst_idx)
+                    .write(MaybeUninit::new(extract(items.get_unchecked(idx))));
+            }
+            idx += 1;
+            dst_idx += 1;
+        }
+        let mut wrap_dst: usize = 0;
+        while idx < len {
+            unsafe {
+                slots_ptr
+                    .add(wrap_dst)
+                    .write(MaybeUninit::new(extract(items.get_unchecked(idx))));
+            }
+            idx += 1;
+            wrap_dst += 1;
+        }
+        inner.tail.store(pos + len as u64, Ordering::Relaxed);
+    }
+
+    /// Broadcasts a slice of mapped items using a caller-hoisted thread token and zero-double-copy biased writes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Item]` - Slice of source records whose payloads are cloned via `extract`.
+    /// - `u64` - Hoisted calling thread token from `current_thread_token()`.
+    /// - `F` - Element extractor returning cloned `T` for each item.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of messages delivered (`items.len()` if active receivers exist, else `0`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn send_mapped_slice_with_tid<Item, F>(
+        &self,
+        items: &[Item],
+        tid: u64,
+        extract: F,
+    ) -> usize
+    where
+        F: Copy + Fn(&Item) -> T,
+    {
+        let inner: &BroadcastInner<T> = self.get_inner();
+        let len: usize = items.len();
+        if inner.rx_count.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        if !mem::needs_drop::<T>() && inner.owner_tid.load(Ordering::Relaxed) == tid {
+            let flags: u32 = inner.enter_biased_owner();
+            let guard: BiasedOwnerGuard<'_, T> = BiasedOwnerGuard { inner };
+            if (flags & FAST_BLOCK_MASK) == 0 {
+                let cap: usize = inner.cap;
+                if len <= cap {
+                    Self::write_mapped_slice_direct_biased(inner, items, extract);
+                } else {
+                    let mut off: usize = 0;
+                    while off < len {
+                        let take: usize = cap.min(len - off);
+                        Self::write_mapped_slice_direct_biased(
+                            inner,
+                            unsafe { items.get_unchecked(off..off + take) },
+                            extract,
+                        );
+                        off += take;
+                    }
+                }
+                drop(guard);
+                return len;
+            }
+            drop(guard);
+        }
+        let mut chunk: StackChunk<T> = StackChunk::new();
+        let mut offset: usize = 0;
+        while offset < len {
+            let take: usize = SEND_BATCH_CHUNK.min(len - offset);
+            let mut idx: usize = 0;
+            while idx < take {
+                unsafe {
+                    chunk
+                        .buf
+                        .get_unchecked_mut(idx)
+                        .write(extract(items.get_unchecked(offset + idx)));
+                }
+                idx += 1;
+            }
+            chunk.len = take;
+            Self::commit_send_chunk_with_tid(inner, &mut chunk, tid);
+            offset += take;
+        }
+        len
     }
 
     /// Broadcasts a slice of messages using a caller-hoisted thread token and zero-double-copy biased writes.

@@ -1676,13 +1676,31 @@ impl SlidingWindow {
                     let expected_tag: u64 = if idx <= cur_slot { tag_cur } else { tag_prev };
                     let lanes: &[AtomicU64; OWNER_ILP_LANES] =
                         unsafe { owner_buckets.get_unchecked(idx) };
-                    let mut l: usize = 0;
-                    while l < OWNER_ILP_LANES {
-                        let w: u64 = lanes[l].load(Ordering::Relaxed);
-                        total += (w & BUCKET_COUNT_MASK)
-                            & u64::from((w >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
-                        l += 1;
-                    }
+                    let w0: u64 = lanes[0].load(Ordering::Relaxed);
+                    let w1: u64 = lanes[1].load(Ordering::Relaxed);
+                    let w2: u64 = lanes[2].load(Ordering::Relaxed);
+                    let w3: u64 = lanes[3].load(Ordering::Relaxed);
+                    let w4: u64 = lanes[4].load(Ordering::Relaxed);
+                    let w5: u64 = lanes[5].load(Ordering::Relaxed);
+                    let w6: u64 = lanes[6].load(Ordering::Relaxed);
+                    let w7: u64 = lanes[7].load(Ordering::Relaxed);
+                    let s0: u64 = ((w0 & BUCKET_COUNT_MASK)
+                        & u64::from((w0 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w1 & BUCKET_COUNT_MASK)
+                            & u64::from((w1 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    let s1: u64 = ((w2 & BUCKET_COUNT_MASK)
+                        & u64::from((w2 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w3 & BUCKET_COUNT_MASK)
+                            & u64::from((w3 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    let s2: u64 = ((w4 & BUCKET_COUNT_MASK)
+                        & u64::from((w4 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w5 & BUCKET_COUNT_MASK)
+                            & u64::from((w5 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    let s3: u64 = ((w6 & BUCKET_COUNT_MASK)
+                        & u64::from((w6 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg())
+                        + ((w7 & BUCKET_COUNT_MASK)
+                            & u64::from((w7 >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg());
+                    total += (s0 + s1) + (s2 + s3);
                     idx += 1;
                 }
             }
@@ -1692,6 +1710,132 @@ impl SlidingWindow {
             total += Self::sum_array_at_epoch(self.get_failures(), generation, cur_epoch);
         }
         total
+    }
+
+    /// Sums active epoch-0 `(successes, failures, consecutive_failures)` from slot 0 with a single `window_flags` load.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Active circuit breaker generation.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64, u16)` - Tuple of `(window_successes, window_failures, consecutive_failures)`.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn sum_epoch0_with_consec(&self, generation: u32) -> (u64, u64, u16) {
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        let tag_cur: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
+        let mut successes: u64 = 0;
+        if (flags & FLAG_OWNER_SUCCESSES) != 0 {
+            if self.get_owner_tid().load(Ordering::Relaxed) != Self::current_thread_token() {
+                fence(Ordering::Acquire);
+            }
+            let lanes: &[AtomicU64; OWNER_ILP_LANES] =
+                unsafe { self.get_owner_successes().get_unchecked(0) };
+            if (flags & FLAG_OWNER_SUCCESSES_MULTI_LANE) == 0 {
+                let w0: u64 = lanes[0].load(Ordering::Relaxed);
+                successes = (w0 & BUCKET_COUNT_MASK)
+                    & u64::from((w0 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
+            } else {
+                let w0: u64 = lanes[0].load(Ordering::Relaxed);
+                let w1: u64 = lanes[1].load(Ordering::Relaxed);
+                let w2: u64 = lanes[2].load(Ordering::Relaxed);
+                let w3: u64 = lanes[3].load(Ordering::Relaxed);
+                let w4: u64 = lanes[4].load(Ordering::Relaxed);
+                let w5: u64 = lanes[5].load(Ordering::Relaxed);
+                let w6: u64 = lanes[6].load(Ordering::Relaxed);
+                let w7: u64 = lanes[7].load(Ordering::Relaxed);
+                let s0: u64 = ((w0 & BUCKET_COUNT_MASK)
+                    & u64::from((w0 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w1 & BUCKET_COUNT_MASK)
+                        & u64::from((w1 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                let s1: u64 = ((w2 & BUCKET_COUNT_MASK)
+                    & u64::from((w2 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w3 & BUCKET_COUNT_MASK)
+                        & u64::from((w3 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                let s2: u64 = ((w4 & BUCKET_COUNT_MASK)
+                    & u64::from((w4 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w5 & BUCKET_COUNT_MASK)
+                        & u64::from((w5 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                let s3: u64 = ((w6 & BUCKET_COUNT_MASK)
+                    & u64::from((w6 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w7 & BUCKET_COUNT_MASK)
+                        & u64::from((w7 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                successes = (s0 + s1) + (s2 + s3);
+            }
+        }
+        let mut active_mask: u32 = self.get_active_stripes().load(Ordering::Relaxed);
+        if active_mask != 0 {
+            fence(Ordering::Acquire);
+            while active_mask != 0 {
+                let stripe_idx: usize = active_mask.trailing_zeros() as usize;
+                active_mask &= active_mask - 1;
+                let w: u64 = unsafe {
+                    self.get_successes()
+                        .get_unchecked(stripe_idx)
+                        .get_value()
+                        .get_unchecked(0)
+                        .load(Ordering::Relaxed)
+                };
+                successes += (w & BUCKET_COUNT_MASK)
+                    & u64::from((w >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
+            }
+        }
+        let mut owner_failures: u64 = 0;
+        if (flags & FLAG_OWNER_FAILURES) != 0 {
+            let lanes: &[AtomicU64; OWNER_ILP_LANES] =
+                unsafe { self.get_owner_failures().get_unchecked(0) };
+            if (flags & FLAG_OWNER_FAILURES_MULTI_LANE) == 0 {
+                let w0: u64 = lanes[0].load(Ordering::Relaxed);
+                owner_failures = (w0 & BUCKET_COUNT_MASK)
+                    & u64::from((w0 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg();
+            } else {
+                let w0: u64 = lanes[0].load(Ordering::Relaxed);
+                let w1: u64 = lanes[1].load(Ordering::Relaxed);
+                let w2: u64 = lanes[2].load(Ordering::Relaxed);
+                let w3: u64 = lanes[3].load(Ordering::Relaxed);
+                let w4: u64 = lanes[4].load(Ordering::Relaxed);
+                let w5: u64 = lanes[5].load(Ordering::Relaxed);
+                let w6: u64 = lanes[6].load(Ordering::Relaxed);
+                let w7: u64 = lanes[7].load(Ordering::Relaxed);
+                let f0: u64 = ((w0 & BUCKET_COUNT_MASK)
+                    & u64::from((w0 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w1 & BUCKET_COUNT_MASK)
+                        & u64::from((w1 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                let f1: u64 = ((w2 & BUCKET_COUNT_MASK)
+                    & u64::from((w2 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w3 & BUCKET_COUNT_MASK)
+                        & u64::from((w3 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                let f2: u64 = ((w4 & BUCKET_COUNT_MASK)
+                    & u64::from((w4 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w5 & BUCKET_COUNT_MASK)
+                        & u64::from((w5 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                let f3: u64 = ((w6 & BUCKET_COUNT_MASK)
+                    & u64::from((w6 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg())
+                    + ((w7 & BUCKET_COUNT_MASK)
+                        & u64::from((w7 >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg());
+                owner_failures = (f0 + f1) + (f2 + f3);
+            }
+        }
+        let shared_failures: u64 = if (flags & FLAG_SHARED_FAILURES) != 0 {
+            fence(Ordering::Acquire);
+            let w: u64 = unsafe { self.get_failures().get_unchecked(0).load(Ordering::Relaxed) };
+            (w & BUCKET_COUNT_MASK) & u64::from((w >> BUCKET_COUNT_BITS) == tag_cur).wrapping_neg()
+        } else {
+            0
+        };
+        let failures: u64 = owner_failures + shared_failures;
+        let consec_mask: u32 = FLAG_ANY_SUCCESS + FLAG_OWNER_CONSEC_ACTIVE + FLAG_SHARED_FAILURES;
+        let consec: u16 = if (flags & (FLAG_OWNER_FAILURES | FLAG_SHARED_FAILURES)) == 0 {
+            0
+        } else if (flags & consec_mask) == 0 {
+            owner_failures.min(u64::from(u16::MAX)) as u16
+        } else {
+            self.load_closed_consecutive(generation)
+        };
+        (successes, failures, consec)
     }
 
     /// Sums active `(successes, failures)` across the 16 ring buckets at `(generation, cur_epoch)`.

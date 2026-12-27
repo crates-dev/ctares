@@ -743,6 +743,17 @@ impl RetrySchedule {
                         }
                         idx += 1;
                     }
+                } else if mult == 15 && cap <= (i32::MAX as u64) {
+                    idx = unsafe {
+                        fill_full_ramp_15x_simd(
+                            dst,
+                            limit,
+                            cap,
+                            &mut attempt,
+                            &mut base_ms,
+                            &mut st,
+                        )
+                    };
                 } else {
                     while idx < limit && attempt < 31 && base_ms < cap {
                         let cur_base: u64 = base_ms;
@@ -903,6 +914,58 @@ impl RetrySchedule {
                 }
             }
             JitterMode::None => {
+                if mult == 20 && cap <= (i32::MAX as u64) {
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    {
+                        let neon_consts: (int32x4_t, uint32x4_t, uint32x4_t) = unsafe {
+                            (
+                                vdupq_n_s32(NEON_DIV_1000_MAGIC),
+                                vdupq_n_u32(MILLIS_PER_SEC_U32),
+                                vdupq_n_u32(NANOS_PER_MILLI_U32),
+                            )
+                        };
+                        while idx + 3 < limit && attempt + 4 <= 31 && (base_ms << 2) < cap {
+                            let b0: u64 = base_ms;
+                            let b1: u64 = b0 << 1;
+                            let b2: u64 = b0 << 2;
+                            let b3: u64 = (b0 << 3).min(cap);
+                            base_ms = b3.saturating_add(b3).min(cap);
+                            attempt += 4;
+                            unsafe {
+                                let (sa, na): (uint32x4_t, uint32x4_t) =
+                                    compute_durations_ms_quad_neon((b0, b1, b2, b3), neon_consts);
+                                write_durations_quad_neon(dst.add(idx), sa, na);
+                            }
+                            idx += 4;
+                        }
+                    }
+                    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+                    {
+                        let sse2_consts: (__m128i, __m128i, __m128i) = unsafe {
+                            (
+                                _mm_set1_epi32(SSE2_DIV_1000_MAGIC as i32),
+                                _mm_set1_epi32(MILLIS_PER_SEC_U32 as i32),
+                                _mm_set1_epi32(NANOS_PER_MILLI_U32 as i32),
+                            )
+                        };
+                        while idx + 3 < limit && attempt + 4 <= 31 && (base_ms << 2) < cap {
+                            let b0: u64 = base_ms;
+                            let b1: u64 = b0 << 1;
+                            let b2: u64 = b0 << 2;
+                            let b3: u64 = (b0 << 3).min(cap);
+                            base_ms = b3.saturating_add(b3).min(cap);
+                            attempt += 4;
+                            unsafe {
+                                write_durations_ms_quad_sse2(
+                                    dst.add(idx),
+                                    (b0, b1, b2, b3),
+                                    sse2_consts,
+                                );
+                            }
+                            idx += 4;
+                        }
+                    }
+                }
                 while idx < limit && attempt < 31 && base_ms < cap {
                     let cur_base: u64 = base_ms;
                     base_ms = advance_delay_ms(cur_base, mult, cap);

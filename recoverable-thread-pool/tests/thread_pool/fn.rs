@@ -1019,8 +1019,17 @@ fn test_thread_pool_throughput_benchmark() {
         assert_eq!(pb4_rearm.flush(), 2);
         assert_eq!(pb4_rearm.push_batch_fn(2, |_: usize| make_rearm()), 2);
         assert_eq!(pb4_rearm.flush(), 4);
+        assert_eq!(pb4_rearm.push_batch_fn(20, |_: usize| make_rearm()), 20);
+        assert_eq!(pb4_rearm.flush(), 24);
+        let mut pb4_default: ProducerBatch<'_, _> = pb4_pool.producer_batch();
+        assert_eq!(pb4_default.push_batch_fn(12, |_: usize| make_rearm()), 12);
+        assert_eq!(pb4_default.flush(), 12);
+        let mut pb4_exact_wave: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(2);
+        assert!(pb4_exact_wave.push(make_rearm()));
+        assert_eq!(pb4_exact_wave.push_batch_fn(7, |_: usize| make_rearm()), 7);
+        assert_eq!(pb4_exact_wave.flush(), 8);
     }
-    pb4_expected += 4;
+    pb4_expected += 44;
     {
         let mut pb4_slab_panic: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(4);
         for idx in 0..10usize {

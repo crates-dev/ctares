@@ -663,6 +663,123 @@ pub(crate) fn advance_delay_ms(cur: u64, multiplier_tenths: u32, cap: u64) -> u6
     advance_delay_general_ms(cur, u64::from(multiplier_tenths), cap)
 }
 
+/// Out-of-line 4-way SIMD ramp-up for `JitterMode::Full` with `multiplier_tenths == 15` (`1.5x`).
+///
+/// # Arguments
+///
+/// - `*mut Duration` - Destination buffer with capacity `>= limit`.
+/// - `usize` - Total batch limit.
+/// - `u64` - Upper delay cap (`<= i32::MAX as u64`).
+/// - `&mut u32` - Attempt counter updated in place.
+/// - `&mut u64` - Base delay updated in place.
+/// - `&mut u64` - Weyl PRNG state updated in place.
+///
+/// # Returns
+///
+/// - `usize` - Number of ramp-up delays written starting at index `0`.
+#[inline(never)]
+pub(crate) unsafe fn fill_full_ramp_15x_simd(
+    dst: *mut Duration,
+    limit: usize,
+    cap: u64,
+    attempt: &mut u32,
+    base_ms: &mut u64,
+    st: &mut u64,
+) -> usize {
+    let mut idx: usize = 0;
+    let mut att: u32 = *attempt;
+    let mut cur: u64 = *base_ms;
+    let mut rng: u64 = *st;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let neon_consts: (int32x4_t, uint32x4_t, uint32x4_t) = unsafe {
+            (
+                vdupq_n_s32(NEON_DIV_1000_MAGIC),
+                vdupq_n_u32(MILLIS_PER_SEC_U32),
+                vdupq_n_u32(NANOS_PER_MILLI_U32),
+            )
+        };
+        while idx + 3 < limit && att + 4 <= 31 && cur < cap {
+            let b0: u64 = cur;
+            let b1: u64 = b0.saturating_add(b0 >> 1).min(cap);
+            let b2: u64 = b1.saturating_add(b1 >> 1).min(cap);
+            let b3: u64 = b2.saturating_add(b2 >> 1).min(cap);
+            cur = b3.saturating_add(b3 >> 1).min(cap);
+            att += 4;
+            let s0: u64 = rng.wrapping_add(JITTER_MIX_INC);
+            let s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+            let s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+            let s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+            rng = s3;
+            let m0: u64 =
+                (u128::from(splitmix_rand(s0)).wrapping_mul(u128::from(b0 + 1)) >> 64) as u64;
+            let m1: u64 =
+                (u128::from(splitmix_rand(s1)).wrapping_mul(u128::from(b1 + 1)) >> 64) as u64;
+            let m2: u64 =
+                (u128::from(splitmix_rand(s2)).wrapping_mul(u128::from(b2 + 1)) >> 64) as u64;
+            let m3: u64 =
+                (u128::from(splitmix_rand(s3)).wrapping_mul(u128::from(b3 + 1)) >> 64) as u64;
+            unsafe {
+                let (sa, na): (uint32x4_t, uint32x4_t) =
+                    compute_durations_ms_quad_neon((m0, m1, m2, m3), neon_consts);
+                write_durations_quad_neon(dst.add(idx), sa, na);
+            }
+            idx += 4;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        let sse2_consts: (__m128i, __m128i, __m128i) = unsafe {
+            (
+                _mm_set1_epi32(SSE2_DIV_1000_MAGIC as i32),
+                _mm_set1_epi32(MILLIS_PER_SEC_U32 as i32),
+                _mm_set1_epi32(NANOS_PER_MILLI_U32 as i32),
+            )
+        };
+        while idx + 3 < limit && att + 4 <= 31 && cur < cap {
+            let b0: u64 = cur;
+            let b1: u64 = b0.saturating_add(b0 >> 1).min(cap);
+            let b2: u64 = b1.saturating_add(b1 >> 1).min(cap);
+            let b3: u64 = b2.saturating_add(b2 >> 1).min(cap);
+            cur = b3.saturating_add(b3 >> 1).min(cap);
+            att += 4;
+            let s0: u64 = rng.wrapping_add(JITTER_MIX_INC);
+            let s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+            let s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+            let s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+            rng = s3;
+            let m0: u64 =
+                (u128::from(splitmix_rand(s0)).wrapping_mul(u128::from(b0 + 1)) >> 64) as u64;
+            let m1: u64 =
+                (u128::from(splitmix_rand(s1)).wrapping_mul(u128::from(b1 + 1)) >> 64) as u64;
+            let m2: u64 =
+                (u128::from(splitmix_rand(s2)).wrapping_mul(u128::from(b2 + 1)) >> 64) as u64;
+            let m3: u64 =
+                (u128::from(splitmix_rand(s3)).wrapping_mul(u128::from(b3 + 1)) >> 64) as u64;
+            unsafe {
+                write_durations_ms_quad_sse2(dst.add(idx), (m0, m1, m2, m3), sse2_consts);
+            }
+            idx += 4;
+        }
+    }
+    while idx < limit && att < 31 && cur < cap {
+        let cur_base: u64 = cur;
+        cur = cur_base.saturating_add(cur_base >> 1).min(cap);
+        att += 1;
+        rng = rng.wrapping_add(JITTER_MIX_INC);
+        let ms: u64 =
+            (u128::from(splitmix_rand(rng)).wrapping_mul(u128::from(cur_base + 1)) >> 64) as u64;
+        unsafe {
+            dst.add(idx).write(Duration::from_millis(ms));
+        }
+        idx += 1;
+    }
+    *attempt = att;
+    *base_ms = cur;
+    *st = rng;
+    idx
+}
+
 /// Checks whether adding `chosen_ms` to elapsed time since `start` reaches or exceeds `total_timeout_ms`.
 ///
 /// # Arguments

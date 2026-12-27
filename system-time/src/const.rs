@@ -1,3 +1,5 @@
+use super::*;
+
 /// Abbreviated English weekday names as 3-byte ASCII arrays, indexed by weekday number.
 pub(crate) const DAYS: [[u8; 3]; 7] = [
     *b"Sun", *b"Mon", *b"Tue", *b"Wed", *b"Thu", *b"Fri", *b"Sat",
@@ -195,8 +197,89 @@ pub(crate) const YEARS_PER_CENTURY: u64 = 100;
 /// Byte length of all supported POSIX UTF-8 locale strings.
 pub(crate) const LOCALE_BYTE_LEN: usize = 11;
 
-/// Common `.UTF-8` suffix of all supported POSIX locale strings.
-pub(crate) const UTF8_LOCALE_SUFFIX: &[u8; 6] = b".UTF-8";
+/// Expected little-endian `u32` trailing four bytes (`"TF-8"`) of POSIX UTF-8 locale strings.
+pub(crate) const UTF8_LOCALE_TAIL_U32: u32 = u32::from_le_bytes(*b"TF-8");
+
+/// Multiply-shift perfect-hash factor mapping the first two locale bytes into `0..32`.
+pub(crate) const LANG_HASH_MUL: u32 = 111;
+
+/// Right shift paired with `LANG_HASH_MUL` for collision-free 32-slot locale hashing.
+pub(crate) const LANG_HASH_SHIFT: u32 = 4;
+
+/// Bitmask isolating the 5-bit slot index in `LANG_PREFIX_HASH_TABLE`.
+pub(crate) const LANG_HASH_MASK: usize = 31;
+
+/// Perfect-hash table of expected first 8 bytes (`"<ll>_<CC>.UT"`) for all 17 supported locales (`0` = empty).
+pub(crate) const LANG_PREFIX_HASH_TABLE: [u64; 32] = [
+    u64::from_le_bytes(*b"ar_SA.UT"),
+    u64::from_le_bytes(*b"hi_IN.UT"),
+    u64::from_le_bytes(*b"vi_VN.UT"),
+    u64::from_le_bytes(*b"fr_FR.UT"),
+    u64::from_le_bytes(*b"th_TH.UT"),
+    u64::from_le_bytes(*b"de_DE.UT"),
+    u64::from_le_bytes(*b"ru_RU.UT"),
+    0,
+    0,
+    u64::from_le_bytes(*b"pt_PT.UT"),
+    0,
+    0,
+    u64::from_le_bytes(*b"es_ES.UT"),
+    0,
+    u64::from_le_bytes(*b"zh_CN.UT"),
+    u64::from_le_bytes(*b"ja_JP.UT"),
+    0,
+    0,
+    0,
+    u64::from_le_bytes(*b"fi_FI.UT"),
+    0,
+    0,
+    u64::from_le_bytes(*b"ko_KR.UT"),
+    0,
+    u64::from_le_bytes(*b"it_IT.UT"),
+    0,
+    0,
+    u64::from_le_bytes(*b"nl_NL.UT"),
+    u64::from_le_bytes(*b"en_US.UT"),
+    u64::from_le_bytes(*b"sv_SE.UT"),
+    0,
+    0,
+];
+
+/// Parallel table of [`Lang`] variants aligned with [`LANG_PREFIX_HASH_TABLE`].
+pub(crate) const LANG_VARIANT_HASH_TABLE: [Lang; 32] = [
+    Lang::ArSaUtf8,
+    Lang::HiInUtf8,
+    Lang::ViVnUtf8,
+    Lang::FrFrUtf8,
+    Lang::ThThUtf8,
+    Lang::DeDeUtf8,
+    Lang::RuRuUtf8,
+    Lang::EnUsUtf8,
+    Lang::EnUsUtf8,
+    Lang::PtPtUtf8,
+    Lang::EnUsUtf8,
+    Lang::EnUsUtf8,
+    Lang::EsEsUtf8,
+    Lang::EnUsUtf8,
+    Lang::ZhCnUtf8,
+    Lang::JaJpUtf8,
+    Lang::EnUsUtf8,
+    Lang::EnUsUtf8,
+    Lang::EnUsUtf8,
+    Lang::FiFiUtf8,
+    Lang::EnUsUtf8,
+    Lang::EnUsUtf8,
+    Lang::KoKrUtf8,
+    Lang::EnUsUtf8,
+    Lang::ItItUtf8,
+    Lang::EnUsUtf8,
+    Lang::EnUsUtf8,
+    Lang::NlNlUtf8,
+    Lang::EnUsUtf8,
+    Lang::SvSeUtf8,
+    Lang::EnUsUtf8,
+    Lang::EnUsUtf8,
+];
 
 /// Environment variable holding the locale of the current session.
 pub(crate) const LANG_ENV_VAR: &str = "LANG";
@@ -251,57 +334,6 @@ pub(crate) const LANG_VI_VN_NAME: &str = "Tiếng Việt (Việt Nam)";
 
 /// Human-readable name of the Chinese (China) locale.
 pub(crate) const LANG_ZH_CN_NAME: &str = "中文 (中国)";
-
-/// POSIX locale prefix of the Arabic (Saudi Arabia) locale.
-pub(crate) const LANG_AR_SA_PREFIX: &[u8; 5] = b"ar_SA";
-
-/// POSIX locale prefix of the German (Germany) locale.
-pub(crate) const LANG_DE_DE_PREFIX: &[u8; 5] = b"de_DE";
-
-/// POSIX locale prefix of the English (United States) locale.
-pub(crate) const LANG_EN_US_PREFIX: &[u8; 5] = b"en_US";
-
-/// POSIX locale prefix of the Spanish (Spain) locale.
-pub(crate) const LANG_ES_ES_PREFIX: &[u8; 5] = b"es_ES";
-
-/// POSIX locale prefix of the Finnish (Finland) locale.
-pub(crate) const LANG_FI_FI_PREFIX: &[u8; 5] = b"fi_FI";
-
-/// POSIX locale prefix of the French (France) locale.
-pub(crate) const LANG_FR_FR_PREFIX: &[u8; 5] = b"fr_FR";
-
-/// POSIX locale prefix of the Hindi (India) locale.
-pub(crate) const LANG_HI_IN_PREFIX: &[u8; 5] = b"hi_IN";
-
-/// POSIX locale prefix of the Italian (Italy) locale.
-pub(crate) const LANG_IT_IT_PREFIX: &[u8; 5] = b"it_IT";
-
-/// POSIX locale prefix of the Japanese (Japan) locale.
-pub(crate) const LANG_JA_JP_PREFIX: &[u8; 5] = b"ja_JP";
-
-/// POSIX locale prefix of the Korean (South Korea) locale.
-pub(crate) const LANG_KO_KR_PREFIX: &[u8; 5] = b"ko_KR";
-
-/// POSIX locale prefix of the Dutch (Netherlands) locale.
-pub(crate) const LANG_NL_NL_PREFIX: &[u8; 5] = b"nl_NL";
-
-/// POSIX locale prefix of the Portuguese (Portugal) locale.
-pub(crate) const LANG_PT_PT_PREFIX: &[u8; 5] = b"pt_PT";
-
-/// POSIX locale prefix of the Russian (Russia) locale.
-pub(crate) const LANG_RU_RU_PREFIX: &[u8; 5] = b"ru_RU";
-
-/// POSIX locale prefix of the Swedish (Sweden) locale.
-pub(crate) const LANG_SV_SE_PREFIX: &[u8; 5] = b"sv_SE";
-
-/// POSIX locale prefix of the Thai (Thailand) locale.
-pub(crate) const LANG_TH_TH_PREFIX: &[u8; 5] = b"th_TH";
-
-/// POSIX locale prefix of the Vietnamese (Vietnam) locale.
-pub(crate) const LANG_VI_VN_PREFIX: &[u8; 5] = b"vi_VN";
-
-/// POSIX locale prefix of the Chinese (China) locale.
-pub(crate) const LANG_ZH_CN_PREFIX: &[u8; 5] = b"zh_CN";
 
 /// Precomputed UTC offsets in seconds indexed by `Lang` discriminant.
 pub(crate) const LANG_OFFSETS: [u64; 17] = [

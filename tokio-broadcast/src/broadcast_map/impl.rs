@@ -2981,6 +2981,7 @@ where
     /// - `&TopicHandle<T>` - Leading topic handle of the burst run.
     /// - `&[(&TopicHandle<T>, T)]` - Full handle batch slice.
     /// - `usize` - Starting index of the run (`items[start].0 == items[start + 1].0`).
+    /// - `u64` - Hoisted calling thread token.
     ///
     /// # Returns
     ///
@@ -2990,31 +2991,17 @@ where
         h0: &TopicHandle<T>,
         items: &[(&TopicHandle<T>, T)],
         start: usize,
+        tid: u64,
     ) -> (usize, usize) {
         let len: usize = items.len();
         let mut run_end: usize = start + 2;
         while run_end < len && ptr::eq(h0, unsafe { items.get_unchecked(run_end) }.0) {
             run_end += 1;
         }
-        let mut sent: usize = 0;
-        let sender: &Broadcast<T> = h0.channel();
-        if sender.has_receivers() {
-            let mut chunk: StackChunk<T> = StackChunk::new();
-            let mut j: usize = start;
-            while j < run_end {
-                unsafe {
-                    chunk.push_unchecked(items.get_unchecked(j).1.clone());
-                }
-                sent += 1;
-                if chunk.len == SEND_BATCH_CHUNK {
-                    sender.commit_staged_chunk(&mut chunk);
-                }
-                j += 1;
-            }
-            if chunk.len > 0 {
-                sender.commit_staged_chunk(&mut chunk);
-            }
-        }
+        let run: &[(&TopicHandle<T>, T)] = unsafe { items.get_unchecked(start..run_end) };
+        let sent: usize =
+            h0.channel()
+                .send_mapped_slice_with_tid(run, tid, |pair: &(&TopicHandle<T>, T)| pair.1.clone());
         (sent, run_end)
     }
 
@@ -3244,24 +3231,13 @@ where
                     while run_end < len && ptr::eq(*k0, unsafe { items.get_unchecked(run_end) }.0) {
                         run_end += 1;
                     }
-                    if let Some(sender) = Self::resolve_prehashed_in_shard(shard, map.map_id, k0)
-                        && sender.has_receivers()
-                    {
-                        let mut chunk: StackChunk<T> = StackChunk::new();
-                        let mut j: usize = i;
-                        while j < run_end {
-                            unsafe {
-                                chunk.push_unchecked(items.get_unchecked(j).1.clone());
-                            }
-                            sent += 1;
-                            if chunk.len == SEND_BATCH_CHUNK {
-                                sender.commit_staged_chunk_with_tid(&mut chunk, tid);
-                            }
-                            j += 1;
-                        }
-                        if chunk.len > 0 {
-                            sender.commit_staged_chunk_with_tid(&mut chunk, tid);
-                        }
+                    if let Some(sender) = Self::resolve_prehashed_in_shard(shard, map.map_id, k0) {
+                        let run: &[(&PrehashedKey, T)] = unsafe { items.get_unchecked(i..run_end) };
+                        sent += sender.send_mapped_slice_with_tid(
+                            run,
+                            tid,
+                            |pair: &(&PrehashedKey, T)| pair.1.clone(),
+                        );
                     }
                     i = run_end;
                     continue;
@@ -3344,7 +3320,7 @@ where
             let (h1, d1): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 1) };
             if ptr::eq(*h0, *h1) {
                 let (run_sent, run_end): (usize, usize) =
-                    Self::commit_handle_slice_run(h0, items, i);
+                    Self::commit_handle_slice_run(h0, items, i, tid);
                 sent += run_sent;
                 i = run_end;
                 continue;
@@ -3399,7 +3375,7 @@ where
             let (h3, d3): &(&TopicHandle<T>, T) = unsafe { items.get_unchecked(i + 3) };
             if ptr::eq(*h0, *h1) {
                 let (run_sent, run_end): (usize, usize) =
-                    Self::commit_handle_slice_run(h0, items, i);
+                    Self::commit_handle_slice_run(h0, items, i, tid);
                 sent += run_sent;
                 i = run_end;
                 continue;
@@ -3856,24 +3832,10 @@ where
                 }
                 if s0.writer_flag.load(Ordering::Relaxed) == 0 {
                     let table: &ShardStorage<T> = unsafe { &*s0.storage.get() };
-                    if let Some(sender) = table.get_by_hash(h0, key0)
-                        && sender.has_receivers()
-                    {
-                        let mut chunk: StackChunk<T> = StackChunk::new();
-                        let mut j: usize = i;
-                        while j < run_end {
-                            unsafe {
-                                chunk.push_unchecked(items.get_unchecked(j).1.clone());
-                            }
-                            sent += 1;
-                            if chunk.len == SEND_BATCH_CHUNK {
-                                sender.commit_staged_chunk_with_tid(&mut chunk, tid);
-                            }
-                            j += 1;
-                        }
-                        if chunk.len > 0 {
-                            sender.commit_staged_chunk_with_tid(&mut chunk, tid);
-                        }
+                    if let Some(sender) = table.get_by_hash(h0, key0) {
+                        let run: &[(K, T)] = unsafe { items.get_unchecked(i..run_end) };
+                        sent += sender
+                            .send_mapped_slice_with_tid(run, tid, |pair: &(K, T)| pair.1.clone());
                     }
                     i = run_end;
                     continue;

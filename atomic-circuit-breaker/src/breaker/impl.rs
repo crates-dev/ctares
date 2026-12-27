@@ -1041,6 +1041,18 @@ impl CircuitBreaker {
         self.record_failure_internal(None, now_ns);
     }
 
+    /// Cold fallback for [`CircuitBreaker::record_failure_for`] when outside the zero-trip epoch-0 window.
+    ///
+    /// # Arguments
+    ///
+    /// - `CircuitDecision` - The decision obtained before executing the call.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn record_failure_for_live_slow(&self, decision: CircuitDecision) {
+        self.record_failure_internal(Some(decision.get_generation()), self.get_clock().now_ns());
+    }
+
     /// Records a failed outcome tied to a prior `CircuitDecision`, ignoring stale generations.
     ///
     /// # Arguments
@@ -1049,7 +1061,30 @@ impl CircuitBreaker {
     /// - `CircuitDecision` - The decision obtained before executing the call.
     #[inline(always)]
     pub fn record_failure_for(&self, decision: CircuitDecision) {
-        self.record_failure_for_at_ns(decision, self.get_clock().now_ns());
+        if !decision.is_allowed() {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            if decision.get_generation() != generation {
+                return;
+            }
+            if (current >> STATE_SHIFT) == STATE_CLOSED
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+                && self.get_window().record_failure_batch_epoch0_no_trip(
+                    generation,
+                    1,
+                    self.get_fast_no_trip_limit(),
+                )
+            {
+                return;
+            }
+            self.record_failure_for_live_slow(decision);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.record_failure_internal(Some(decision.get_generation()), self.get_clock().now_ns());
     }
 
     /// Records a failed outcome for `decision` at `now_ns`, ignoring stale generations.
@@ -1207,6 +1242,18 @@ impl CircuitBreaker {
         self.get_window().load_closed_consecutive(generation)
     }
 
+    /// Cold fallback for [`CircuitBreaker::snapshot`] when outside the closed epoch-0 window.
+    ///
+    /// # Returns
+    ///
+    /// - `CircuitSnapshot` - Snapshot of state, window counters, and cooldown timing.
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn snapshot_live_slow(&self) -> CircuitSnapshot {
+        self.snapshot_at_ns(self.get_clock().now_ns())
+    }
+
     /// Captures a point-in-time diagnostic snapshot using the embedded monotonic clock.
     ///
     /// # Arguments
@@ -1218,6 +1265,29 @@ impl CircuitBreaker {
     /// - `CircuitSnapshot` - Snapshot of state, window counters, and cooldown timing.
     #[inline(always)]
     pub fn snapshot(&self) -> CircuitSnapshot {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let word: u64 = self.get_state_word().load(Ordering::Relaxed);
+            if (word >> STATE_SHIFT) == STATE_CLOSED
+                && CircuitClock::read_cntvct() < self.get_first_bucket_deadline_ticks()
+            {
+                let generation: u32 = ((word >> GEN_SHIFT) & GEN_MASK) as u32;
+                let (window_successes, window_failures, consecutive_failures): (u64, u64, u16) =
+                    self.get_window().sum_epoch0_with_consec(generation);
+                return CircuitSnapshot {
+                    state: CircuitState::Closed,
+                    generation,
+                    window_successes,
+                    window_failures,
+                    consecutive_failures,
+                    half_open_dispatched: 0,
+                    half_open_succeeded: 0,
+                    retry_after_ns: 0,
+                };
+            }
+            self.snapshot_live_slow()
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         self.snapshot_at_ns(self.get_clock().now_ns())
     }
 
