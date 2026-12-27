@@ -1431,7 +1431,54 @@ impl<N> MaglevHash<N> {
         diff.wrapping_add(m & mask)
     }
 
-    /// Fills a compact Maglev preference table of prime size `m` using 4-way branchless probing.
+    /// Computes `base^exp mod m` using binary exponentiation (used to invert strides modulo prime `m`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Base value (`1..m`).
+    /// - `u32` - Exponent (`m - 2` for Fermat inverse).
+    /// - `u32` - Prime modulus `m`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Modular power in `0..m`.
+    #[inline]
+    fn mod_pow_u32(base: u32, mut exp: u32, m: u32) -> u32 {
+        let m_u64: u64 = u64::from(m);
+        let mut res: u64 = 1;
+        let mut b: u64 = u64::from(base);
+        while exp > 0 {
+            if (exp & 1) != 0 {
+                res = (res * b) % m_u64;
+            }
+            b = (b * b) % m_u64;
+            exp >>= 1;
+        }
+        res as u32
+    }
+
+    /// Reduces `prod < m * m` modulo `m` via exact Barrett multiplication (`mu = floor(2^64 / m)`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Product `d * inv_s` strictly less than `m * m`.
+    /// - `u64` - Precomputed Barrett constant `floor(2^64 / m)`.
+    /// - `u64` - Prime table size `m` as `u64`.
+    /// - `u32` - Prime table size `m` as `u32`.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Exact remainder `prod % m`.
+    #[inline(always)]
+    fn barrett_mod_u32(prod: u64, mu: u64, m_u64: u64, m_u32: u32) -> u32 {
+        let q: u64 = ((u128::from(prod).wrapping_mul(u128::from(mu))) >> 64) as u64;
+        let rem: u32 = prod.wrapping_sub(q.wrapping_mul(m_u64)) as u32;
+        let diff: u32 = rem.wrapping_sub(m_u32);
+        let mask: u32 = ((diff as i32) >> 31) as u32;
+        diff.wrapping_add(m_u32 & mask)
+    }
+
+    /// Fills a compact Maglev preference table of prime size `m` using 4-way probing plus a modular-inverse end-game for the final tail slots.
     ///
     /// # Arguments
     ///
@@ -1462,16 +1509,22 @@ impl<N> MaglevHash<N> {
         let stride_ptr: *const [u32; 4] = strides.as_ptr();
         let mut entry: Vec<T> = vec![empty; m];
         let entry_ptr: *mut T = entry.as_mut_ptr();
+        let end_k: usize = if m >= 1_024 { 256 } else { 0 };
+        let direct_target: usize = m - end_k;
         let mut filled: usize = 0;
-        while filled < m {
-            let mut i: usize = 0;
-            while i < n {
+        let mut i: usize = 0;
+        while filled < direct_target {
+            let limit: usize = n.min(direct_target - filled);
+            i = 0;
+            while i < limit {
+                // SAFETY: `i < limit <= n == cursors.len() == strides.len()`.
                 let cur_slot: &mut u32 = unsafe { &mut *cur_ptr.add(i) };
                 let [s1, s2, s3, s4]: [u32; 4] = unsafe { *stride_ptr.add(i) };
                 let mut c: u32 = *cur_slot;
                 let encoded: T = encode(i);
                 loop {
                     let c1: u32 = Self::step_mod_u32(c, s1, m_u32);
+                    // SAFETY: `c < m == entry.len()`.
                     if unsafe { *entry_ptr.add(c as usize) } == empty {
                         unsafe {
                             *entry_ptr.add(c as usize) = encoded;
@@ -1505,17 +1558,108 @@ impl<N> MaglevHash<N> {
                     }
                     c = c4;
                 }
-                filled += 1;
-                if filled == m {
-                    break;
-                }
                 i += 1;
+            }
+            filled += limit;
+        }
+        if i == n {
+            i = 0;
+        }
+        if end_k > 0 {
+            let m_u64: u64 = m as u64;
+            let mu: u64 = ((1u128 << 64) / (m as u128)) as u64;
+            let mut rem: [u32; 256] = [0u32; 256];
+            let mut rem_len: usize = 0;
+            let mut pos: usize = 0;
+            while rem_len < end_k {
+                // SAFETY: Exactly `end_k` slots remain `empty` in `entry[0..m]`, so `pos < m` holds until `rem_len == end_k`.
+                if unsafe { *entry_ptr.add(pos) } == empty {
+                    rem[rem_len] = pos as u32;
+                    rem_len += 1;
+                }
+                pos += 1;
+            }
+            let mut inv_strides: Vec<u32> = vec![0u32; n];
+            let inv_ptr: *mut u32 = inv_strides.as_mut_ptr();
+            let rem_ptr: *mut u32 = rem.as_mut_ptr();
+            while rem_len > 0 {
+                // SAFETY: `i < n == cursors.len() == strides.len() == inv_strides.len()`.
+                let cur_slot: &mut u32 = unsafe { &mut *cur_ptr.add(i) };
+                let s1: u32 = unsafe { (*stride_ptr.add(i))[0] };
+                let mut inv_s: u32 = unsafe { *inv_ptr.add(i) };
+                if inv_s == 0 {
+                    inv_s = Self::mod_pow_u32(s1, m_u32 - 2, m_u32);
+                    // SAFETY: `i < n == inv_strides.len()`.
+                    unsafe {
+                        *inv_ptr.add(i) = inv_s;
+                    }
+                }
+                let inv_u64: u64 = u64::from(inv_s);
+                let c: u32 = *cur_slot;
+                let mut best_idx: usize = 0;
+                let mut best_t: u32 = u32::MAX;
+                let mut r: usize = 0;
+                while r + 4 <= rem_len {
+                    // SAFETY: `r + 4 <= rem_len <= 384`.
+                    let e0: u32 = unsafe { *rem_ptr.add(r) };
+                    let e1: u32 = unsafe { *rem_ptr.add(r + 1) };
+                    let e2: u32 = unsafe { *rem_ptr.add(r + 2) };
+                    let e3: u32 = unsafe { *rem_ptr.add(r + 3) };
+                    let d0: u32 = if e0 >= c { e0 - c } else { e0 + m_u32 - c };
+                    let d1: u32 = if e1 >= c { e1 - c } else { e1 + m_u32 - c };
+                    let d2: u32 = if e2 >= c { e2 - c } else { e2 + m_u32 - c };
+                    let d3: u32 = if e3 >= c { e3 - c } else { e3 + m_u32 - c };
+                    let t0: u32 = Self::barrett_mod_u32(u64::from(d0) * inv_u64, mu, m_u64, m_u32);
+                    let t1: u32 = Self::barrett_mod_u32(u64::from(d1) * inv_u64, mu, m_u64, m_u32);
+                    let t2: u32 = Self::barrett_mod_u32(u64::from(d2) * inv_u64, mu, m_u64, m_u32);
+                    let t3: u32 = Self::barrett_mod_u32(u64::from(d3) * inv_u64, mu, m_u64, m_u32);
+                    if t0 < best_t {
+                        best_t = t0;
+                        best_idx = r;
+                    }
+                    if t1 < best_t {
+                        best_t = t1;
+                        best_idx = r + 1;
+                    }
+                    if t2 < best_t {
+                        best_t = t2;
+                        best_idx = r + 2;
+                    }
+                    if t3 < best_t {
+                        best_t = t3;
+                        best_idx = r + 3;
+                    }
+                    r += 4;
+                }
+                while r < rem_len {
+                    // SAFETY: `r < rem_len <= 384`.
+                    let e: u32 = unsafe { *rem_ptr.add(r) };
+                    let d: u32 = if e >= c { e - c } else { e + m_u32 - c };
+                    let t: u32 = Self::barrett_mod_u32(u64::from(d) * inv_u64, mu, m_u64, m_u32);
+                    if t < best_t {
+                        best_t = t;
+                        best_idx = r;
+                    }
+                    r += 1;
+                }
+                // SAFETY: `best_idx < rem_len <= 384` and `best_e < m == entry.len()`.
+                let best_e: u32 = unsafe { *rem_ptr.add(best_idx) };
+                unsafe {
+                    *entry_ptr.add(best_e as usize) = encode(i);
+                    rem_len -= 1;
+                    *rem_ptr.add(best_idx) = *rem_ptr.add(rem_len);
+                }
+                *cur_slot = Self::step_mod_u32(best_e, s1, m_u32);
+                i += 1;
+                if i == n {
+                    i = 0;
+                }
             }
         }
         entry
     }
 
-    /// Populates the compact Maglev preference table of prime size `m` using 4-way parallel branchless probing.
+    /// Populates the compact Maglev preference table of prime size `m` using 4-way probing plus a modular-inverse end-game.
     ///
     /// # Arguments
     ///

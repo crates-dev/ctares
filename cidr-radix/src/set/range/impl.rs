@@ -1371,7 +1371,45 @@ impl IpCidrSet {
         Self::build_from_coalesced(v4_ranges, v6_ranges)
     }
 
-    /// Intersects two sorted disjoint interval slices in `O(len(a) + len(b))`.
+    /// Advances `idx` past all sorted disjoint intervals whose inclusive end is strictly less than `target` via galloping search.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(T, T)]` - Sorted disjoint inclusive intervals.
+    /// - `usize` - Starting index within `slice`.
+    /// - `T` - Lower bound threshold.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - First index `>= idx` with `slice[i].1 >= target`, or `slice.len()`.
+    #[inline(always)]
+    fn advance_sorted_end_lt<T>(slice: &[(T, T)], mut idx: usize, target: T) -> usize
+    where
+        T: Copy + Ord,
+    {
+        let len: usize = slice.len();
+        if idx >= len || unsafe { slice.get_unchecked(idx).1 } >= target {
+            return idx;
+        }
+        let mut step: usize = 1;
+        while idx + step < len && unsafe { slice.get_unchecked(idx + step).1 } < target {
+            idx += step;
+            step <<= 1;
+        }
+        let mut lo: usize = idx + 1;
+        let mut hi: usize = (idx + step).min(len);
+        while lo < hi {
+            let mid: usize = lo + ((hi - lo) >> 1);
+            if unsafe { slice.get_unchecked(mid).1 } < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Intersects two sorted disjoint interval slices using exponential galloping in `O(min(m, n) log(max/min))`.
     ///
     /// # Arguments
     ///
@@ -1385,16 +1423,27 @@ impl IpCidrSet {
     where
         T: Copy + Ord,
     {
-        let mut out: Vec<(T, T)> = Vec::new();
+        let a_len: usize = a.len();
+        let b_len: usize = b.len();
+        if a_len == 0 || b_len == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(T, T)> = Vec::with_capacity(a_len.min(b_len));
         let mut i: usize = 0;
         let mut j: usize = 0;
-        while i < a.len() && j < b.len() {
-            let lo: T = a[i].0.max(b[j].0);
-            let hi: T = a[i].1.min(b[j].1);
-            if lo <= hi {
-                out.push((lo, hi));
+        while i < a_len && j < b_len {
+            let (a0, a1): (T, T) = unsafe { *a.get_unchecked(i) };
+            let (b0, b1): (T, T) = unsafe { *b.get_unchecked(j) };
+            if a1 < b0 {
+                i = Self::advance_sorted_end_lt(a, i + 1, b0);
+                continue;
             }
-            if a[i].1 < b[j].1 {
+            if b1 < a0 {
+                j = Self::advance_sorted_end_lt(b, j + 1, a0);
+                continue;
+            }
+            out.push((a0.max(b0), a1.min(b1)));
+            if a1 < b1 {
                 i += 1;
             } else {
                 j += 1;
@@ -1420,7 +1469,7 @@ impl IpCidrSet {
         Self::build_from_coalesced(v4_ranges, v6_ranges)
     }
 
-    /// Subtracts sorted disjoint `u32` intervals (`a \ b`) in `O(len(a) + len(b))`.
+    /// Subtracts sorted disjoint `u32` intervals (`a \ b`) using galloping skips and bulk tail copies.
     ///
     /// # Arguments
     ///
@@ -1431,16 +1480,25 @@ impl IpCidrSet {
     ///
     /// - `Vec<(u32, u32)>` - Remaining intervals in `a` not covered by `b`.
     fn diff_sorted_v4(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
-        let mut out: Vec<(u32, u32)> = Vec::new();
+        if a.is_empty() {
+            return Vec::new();
+        }
+        if b.is_empty() {
+            return a.to_vec();
+        }
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(a.len());
         let mut j: usize = 0;
-        for &(start, end) in a {
+        let b_len: usize = b.len();
+        for (ai, &(start, end)) in a.iter().enumerate() {
             let mut cur: u32 = start;
             let mut exhausted: bool = false;
-            while j < b.len() && b[j].1 < cur {
-                j += 1;
+            j = Self::advance_sorted_end_lt(b, j, cur);
+            if j == b_len {
+                out.extend_from_slice(&a[ai..]);
+                break;
             }
             let mut k: usize = j;
-            while k < b.len() && b[k].0 <= end {
+            while k < b_len && b[k].0 <= end {
                 if b[k].0 > cur {
                     out.push((cur, b[k].0 - 1));
                 }
@@ -1459,7 +1517,7 @@ impl IpCidrSet {
         out
     }
 
-    /// Subtracts sorted disjoint `u128` intervals (`a \ b`) in `O(len(a) + len(b))`.
+    /// Subtracts sorted disjoint `u128` intervals (`a \ b`) using galloping skips and bulk tail copies.
     ///
     /// # Arguments
     ///
@@ -1470,16 +1528,25 @@ impl IpCidrSet {
     ///
     /// - `Vec<(u128, u128)>` - Remaining intervals in `a` not covered by `b`.
     fn diff_sorted_v6(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-        let mut out: Vec<(u128, u128)> = Vec::new();
+        if a.is_empty() {
+            return Vec::new();
+        }
+        if b.is_empty() {
+            return a.to_vec();
+        }
+        let mut out: Vec<(u128, u128)> = Vec::with_capacity(a.len());
         let mut j: usize = 0;
-        for &(start, end) in a {
+        let b_len: usize = b.len();
+        for (ai, &(start, end)) in a.iter().enumerate() {
             let mut cur: u128 = start;
             let mut exhausted: bool = false;
-            while j < b.len() && b[j].1 < cur {
-                j += 1;
+            j = Self::advance_sorted_end_lt(b, j, cur);
+            if j == b_len {
+                out.extend_from_slice(&a[ai..]);
+                break;
             }
             let mut k: usize = j;
-            while k < b.len() && b[k].0 <= end {
+            while k < b_len && b[k].0 <= end {
                 if b[k].0 > cur {
                     out.push((cur, b[k].0 - 1));
                 }
@@ -1977,6 +2044,13 @@ impl IpCidrSet {
             while hi < len && ranges[hi].0 <= b_end {
                 hi += 1;
             }
+            if lo == hi {
+                if hi == len {
+                    break;
+                }
+                b = (ranges[hi].0 >> IPV4_FIRST_OCTET_SHIFT) as usize;
+                continue;
+            }
             spans[b] = (lo, hi);
             let k: u32 = Self::v4_subtable_bits(hi - lo);
             if k > 0 {
@@ -2032,26 +2106,47 @@ impl IpCidrSet {
                             {
                                 sub_hi += 1;
                             }
-                            if sub_lo < sub_hi {
-                                let sub_entry: u64 = if sub_hi == sub_lo + 1 {
-                                    let (r_start, r_end): (u32, u32) =
-                                        unsafe { *ranges.get_unchecked(sub_lo) };
-                                    if r_start <= s_start && r_end >= s_end {
-                                        V4_LEAF_FULL
-                                    } else {
-                                        let c_lo: u64 =
-                                            (r_start.max(s_start) & IPV4_BUCKET_HOST_MASK) as u64;
-                                        let c_hi: u64 =
-                                            (r_end.min(s_end) & IPV4_BUCKET_HOST_MASK) as u64;
-                                        ((c_hi - c_lo) << V4_LEAF_SPAN_SHIFT) | c_lo
-                                    }
-                                } else {
-                                    BUCKET_SLICE_FLAG
-                                        | ((sub_hi as u64) << SLICE_HI_SHIFT)
-                                        | (sub_lo as u64)
-                                };
+                            if sub_lo == sub_hi {
+                                if sub_hi == b_hi {
+                                    break;
+                                }
+                                s = ((unsafe { ranges.get_unchecked(sub_hi).0 }
+                                    & IPV4_BUCKET_HOST_MASK)
+                                    >> sub_shift) as usize;
+                                continue;
+                            }
+                            if sub_hi == sub_lo + 1 {
+                                let (r_start, r_end): (u32, u32) =
+                                    unsafe { *ranges.get_unchecked(sub_lo) };
+                                if r_start <= s_start && r_end >= s_end {
+                                    let clamped_end: u32 = r_end.min(b_end);
+                                    let end_slot: usize = ((clamped_end & IPV4_BUCKET_HOST_MASK)
+                                        >> sub_shift)
+                                        as usize;
+                                    let full_end: usize =
+                                        if (clamped_end & sub_host_mask) == sub_host_mask {
+                                            end_slot
+                                        } else {
+                                            end_slot - 1
+                                        };
+                                    sub_slice[s..=full_end].fill(V4_LEAF_FULL);
+                                    s = full_end + 1;
+                                    continue;
+                                }
+                                let c_lo: u64 =
+                                    (r_start.max(s_start) & IPV4_BUCKET_HOST_MASK) as u64;
+                                let c_hi: u64 = (r_end.min(s_end) & IPV4_BUCKET_HOST_MASK) as u64;
+                                // SAFETY: `s < table_len == sub_slice.len()`.
                                 unsafe {
-                                    *sub_slice.get_unchecked_mut(s) = sub_entry;
+                                    *sub_slice.get_unchecked_mut(s) =
+                                        ((c_hi - c_lo) << V4_LEAF_SPAN_SHIFT) | c_lo;
+                                }
+                            } else {
+                                // SAFETY: `s < table_len == sub_slice.len()`.
+                                unsafe {
+                                    *sub_slice.get_unchecked_mut(s) = BUCKET_SLICE_FLAG
+                                        | ((sub_hi as u64) << SLICE_HI_SHIFT)
+                                        | (sub_lo as u64);
                                 }
                             }
                             s += 1;
@@ -2131,23 +2226,40 @@ impl IpCidrSet {
             {
                 sub_hi += 1;
             }
-            if sub_lo < sub_hi {
-                let entry: u64 = if sub_hi == sub_lo + 1 {
-                    let (rs, re): (u128, u128) = unsafe { *ranges.get_unchecked(sub_lo) };
-                    let r_start_hi: u64 = (rs >> 64) as u64;
-                    let r_end_hi: u64 = (re >> 64) as u64;
-                    if r_start_hi <= s_start_hi && r_end_hi >= s_end_hi {
-                        V6_LEAF_FULL
+            if sub_lo == sub_hi {
+                if sub_hi == len {
+                    break;
+                }
+                let next_hi: u64 = (unsafe { ranges.get_unchecked(sub_hi).0 } >> 64) as u64;
+                s = ((next_hi - prefix_val) >> sub_shift) as usize;
+                continue;
+            }
+            if sub_hi == sub_lo + 1 {
+                let (rs, re): (u128, u128) = unsafe { *ranges.get_unchecked(sub_lo) };
+                let r_start_hi: u64 = (rs >> 64) as u64;
+                let r_end_hi: u64 = (re >> 64) as u64;
+                if r_start_hi <= s_start_hi && r_end_hi >= s_end_hi {
+                    let end_slot: usize = ((r_end_hi - prefix_val) >> sub_shift) as usize;
+                    let full_end: usize = if (r_end_hi & rem_mask) == rem_mask {
+                        end_slot
                     } else {
-                        let c_lo: u64 = r_start_hi.max(s_start_hi) & rem_mask;
-                        let c_hi: u64 = r_end_hi.min(s_end_hi) & rem_mask;
-                        ((c_hi - c_lo) << V6_LEAF_SPAN_SHIFT) | c_lo
-                    }
-                } else {
-                    BUCKET_SLICE_FLAG | ((sub_hi as u64) << SLICE_HI_SHIFT) | (sub_lo as u64)
-                };
+                        end_slot - 1
+                    };
+                    table[s..=full_end].fill(V6_LEAF_FULL);
+                    s = full_end + 1;
+                    continue;
+                }
+                let c_lo: u64 = r_start_hi.max(s_start_hi) & rem_mask;
+                let c_hi: u64 = r_end_hi.min(s_end_hi) & rem_mask;
+                // SAFETY: `s < table_len == table.len()`.
                 unsafe {
-                    *table.get_unchecked_mut(s) = entry;
+                    *table.get_unchecked_mut(s) = ((c_hi - c_lo) << V6_LEAF_SPAN_SHIFT) | c_lo;
+                }
+            } else {
+                // SAFETY: `s < table_len == table.len()`.
+                unsafe {
+                    *table.get_unchecked_mut(s) =
+                        BUCKET_SLICE_FLAG | ((sub_hi as u64) << SLICE_HI_SHIFT) | (sub_lo as u64);
                 }
             }
             s += 1;
@@ -2213,19 +2325,26 @@ impl IpCidrSet {
             while hi < len && ranges[hi].0 <= b_end {
                 hi += 1;
             }
-            let mut k: u32 = 0;
-            if lo < hi {
-                let count: usize = hi - lo;
-                let desired_k: u32 = Self::v6_subtable_bits(count);
-                if desired_k > 0 {
-                    let clamped_lo: u128 = ranges[lo].0.max(b_start);
-                    let clamped_hi: u128 = ranges[hi - 1].1.min(b_end);
-                    let remaining_bits: u32 = 128 - (clamped_lo ^ clamped_hi).leading_zeros();
-                    k = desired_k.min(remaining_bits);
-                    total_sub_slots += 1usize << k;
-                    total_meta += 1;
+            if lo == hi {
+                if hi == len {
+                    break;
                 }
+                b = (ranges[hi].0 >> IPV6_FIRST_BYTE_SHIFT) as usize;
+                continue;
             }
+            let count: usize = hi - lo;
+            let desired_k: u32 = Self::v6_subtable_bits(count);
+            let k: u32 = if desired_k > 0 {
+                let clamped_lo: u128 = ranges[lo].0.max(b_start);
+                let clamped_hi: u128 = ranges[hi - 1].1.min(b_end);
+                let remaining_bits: u32 = 128 - (clamped_lo ^ clamped_hi).leading_zeros();
+                let clamped_k: u32 = desired_k.min(remaining_bits);
+                total_sub_slots += 1usize << clamped_k;
+                total_meta += 1;
+                clamped_k
+            } else {
+                0
+            };
             spans[b] = (lo, hi, k);
             b += 1;
         }
@@ -2274,21 +2393,36 @@ impl IpCidrSet {
                         while sub_hi < b_hi && unsafe { ranges.get_unchecked(sub_hi).0 } <= s_end {
                             sub_hi += 1;
                         }
-                        if sub_lo < sub_hi {
-                            let sub_entry: u64 = if sub_hi == sub_lo + 1 {
-                                let (r_start, r_end): (u128, u128) =
-                                    unsafe { *ranges.get_unchecked(sub_lo) };
-                                if r_start <= s_start && r_end >= s_end {
-                                    BUCKET_FULL
-                                } else {
-                                    ((sub_hi as u64) << BUCKET_HI_SHIFT) | (sub_lo as u64)
-                                }
-                            } else {
-                                ((sub_hi as u64) << BUCKET_HI_SHIFT) | (sub_lo as u64)
-                            };
-                            unsafe {
-                                *sub_slice.get_unchecked_mut(s) = sub_entry;
+                        if sub_lo == sub_hi {
+                            if sub_hi == b_hi {
+                                break;
                             }
+                            s = ((unsafe { ranges.get_unchecked(sub_hi).0 } - prefix_val)
+                                >> sub_shift) as usize;
+                            continue;
+                        }
+                        if sub_hi == sub_lo + 1 {
+                            let (r_start, r_end): (u128, u128) =
+                                unsafe { *ranges.get_unchecked(sub_lo) };
+                            if r_start <= s_start && r_end >= s_end {
+                                let clamped_end: u128 = r_end.min(b_end);
+                                let end_slot: usize =
+                                    ((clamped_end - prefix_val) >> sub_shift) as usize;
+                                let full_end: usize =
+                                    if (clamped_end & sub_host_mask) == sub_host_mask {
+                                        end_slot
+                                    } else {
+                                        end_slot - 1
+                                    };
+                                sub_slice[s..=full_end].fill(BUCKET_FULL);
+                                s = full_end + 1;
+                                continue;
+                            }
+                        }
+                        // SAFETY: `s < table_len == sub_slice.len()`.
+                        unsafe {
+                            *sub_slice.get_unchecked_mut(s) =
+                                ((sub_hi as u64) << BUCKET_HI_SHIFT) | (sub_lo as u64);
                         }
                         s += 1;
                     }

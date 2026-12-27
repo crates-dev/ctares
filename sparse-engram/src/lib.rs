@@ -27,12 +27,13 @@ pub use {
 use std::arch::aarch64::{__crc32b, __crc32d};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::{
-    uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u32, vaddvq_u16, vandq_u8, vandq_u64,
-    vbslq_u32, vbslq_u64, vceqq_u16, vcgeq_u8, vcgtq_u32, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32,
-    vdupq_n_u64, veorq_u64, vextq_u16, vgetq_lane_u64, vld1q_u8, vld1q_u16, vld1q_u32, vmaxq_u8,
-    vmaxq_u16, vmaxvq_u8, vmaxvq_u16, vmaxvq_u32, vorrq_u8, vorrq_u16, vorrq_u64, vpaddq_u8,
-    vreinterpretq_u8_u16, vreinterpretq_u32_u8, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
-    vreinterpretq_u64_u32, vst1q_u8, vst1q_u16, vst1q_u32, vsubq_u16, vuzp1q_u8,
+    uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vaddq_u32, vaddvq_u16, vandq_u8, vandq_u16,
+    vandq_u64, vbslq_u32, vbslq_u64, vceqq_u16, vcgeq_u8, vcgtq_u32, vdupq_n_u8, vdupq_n_u16,
+    vdupq_n_u32, vdupq_n_u64, veorq_u64, vextq_u16, vgetq_lane_u64, vld1q_u8, vld1q_u16, vld1q_u32,
+    vmaxq_u8, vmaxq_u16, vmaxvq_u8, vmaxvq_u16, vmaxvq_u32, vorrq_u8, vorrq_u16, vorrq_u64,
+    vpaddq_u8, vreinterpretq_u8_u16, vreinterpretq_u32_u8, vreinterpretq_u32_u64,
+    vreinterpretq_u64_u8, vreinterpretq_u64_u32, vst1q_u8, vst1q_u16, vst1q_u32, vsubq_u16,
+    vuzp1q_u8,
 };
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::asm;

@@ -88,6 +88,10 @@ use std::arch::x86_64::{
     _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_extract_epi64, _mm_loadl_epi64, _mm_unpacklo_epi64,
     _mm_xor_si128,
 };
+#[cfg(target_endian = "little")]
+use std::mem::size_of;
+#[cfg(target_endian = "little")]
+use std::ptr::copy_nonoverlapping;
 use std::{
     collections::hash_map::DefaultHasher,
     f64::consts::LN_2,

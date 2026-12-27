@@ -4653,3 +4653,99 @@ fn test_round86_validate_tokens_batch_into_full_branch_coverage() {
     assert_eq!(out[0].as_ref().unwrap_err(), &JwtValidationError::Expired);
     assert_eq!(out[1].as_ref().unwrap_err(), &JwtValidationError::Expired);
 }
+
+#[test]
+fn test_round88_custom_claims_stack_writer_heap_and_error_coverage() {
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+    struct EmptyCustom {}
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+    struct LargeCustom {
+        blob: String,
+    }
+    let svc_esc: JwtService = JwtService::from(JwtConfig::new(
+        "round88_secret_key_0123456789",
+        3600,
+        "iss\"esc\\88",
+    ));
+    let empty_tok: JwtToken = svc_esc
+        .generate_token_with_claims("sub\"esc\\88", EmptyCustom {})
+        .unwrap();
+    let empty_dec: CustomExtraJwtClaims<EmptyCustom> = svc_esc
+        .validate_token_with_claims(empty_tok.get_token())
+        .unwrap();
+    assert_eq!(empty_dec.get_sub(), "sub\"esc\\88");
+    assert_eq!(empty_dec.get_iss(), "iss\"esc\\88");
+    let big_claims: LargeCustom = LargeCustom {
+        blob: "x".repeat(320),
+    };
+    let big_tok: JwtToken = svc_esc
+        .generate_token_with_claims("big_sub", big_claims.clone())
+        .unwrap();
+    let big_dec: CustomExtraJwtClaims<LargeCustom> = svc_esc
+        .validate_token_with_claims(big_tok.get_token())
+        .unwrap();
+    assert_eq!(big_dec.get_custom(), &big_claims);
+    let mut wrong_iss_val: Validation = Validation::new(Algorithm::HS256);
+    wrong_iss_val.set_issuer(&["other_issuer"]);
+    let mut svc_wrong_iss: JwtService = svc_esc.clone();
+    svc_wrong_iss.set_validation(wrong_iss_val);
+    let err_iss: Result<CustomExtraJwtClaims<LargeCustom>, JwtValidationError> =
+        svc_wrong_iss.validate_token_with_claims(big_tok.get_token());
+    assert_eq!(err_iss.unwrap_err(), JwtValidationError::InvalidIssuer);
+    let mut val_allow_aud: Validation = Validation::new(Algorithm::HS256);
+    val_allow_aud.validate_aud = true;
+    val_allow_aud.set_issuer(&["iss\"esc\\88"]);
+    let mut svc_aud_scan: JwtService = svc_esc.clone();
+    svc_aud_scan.set_validation(val_allow_aud);
+    let big_with_aud: LargeCustom = LargeCustom {
+        blob: format!("{}\"aud\"tail", "y".repeat(280)),
+    };
+    let big_aud_tok: JwtToken = svc_esc
+        .generate_token_with_claims("aud_sub", big_with_aud.clone())
+        .unwrap();
+    let dec_aud: CustomExtraJwtClaims<LargeCustom> = svc_aud_scan
+        .validate_token_with_claims(big_aud_tok.get_token())
+        .unwrap();
+    assert_eq!(dec_aud.get_custom(), &big_with_aud);
+    let non_obj_res: Result<JwtToken, String> = svc_esc.generate_token_with_claims("sub", 42_u32);
+    assert!(non_obj_res.is_err());
+    let bad_b64_payload: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.!!!";
+    let bad_sig: String = sign(
+        bad_b64_payload.as_bytes(),
+        &EncodingKey::from_secret(b"round88_secret_key_0123456789").unwrap(),
+        Algorithm::HS256,
+    )
+    .unwrap();
+    let bad_b64_tok: String = format!("{bad_b64_payload}.{bad_sig}");
+    assert!(
+        svc_esc
+            .validate_token_with_claims::<EmptyCustom, _>(&bad_b64_tok)
+            .is_err()
+    );
+    let bad_long_payload: String =
+        format!("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.{}", "!".repeat(360));
+    let bad_long_sig: String = sign(
+        bad_long_payload.as_bytes(),
+        &EncodingKey::from_secret(b"round88_secret_key_0123456789").unwrap(),
+        Algorithm::HS256,
+    )
+    .unwrap();
+    let bad_long_tok: String = format!("{bad_long_payload}.{bad_long_sig}");
+    assert!(
+        svc_esc
+            .validate_token_with_claims::<LargeCustom, _>(&bad_long_tok)
+            .is_err()
+    );
+    let bad_json_tok: String = sign_raw_hs256_payload(
+        &format!(
+            "{{\"blob\":\"{}\",\"sub\":\"s\",\"iss\":\"iss\\\"esc\\\\88\",\"exp\":1900000000}}",
+            "z".repeat(300)
+        ),
+        b"round88_secret_key_0123456789",
+    );
+    assert!(
+        svc_esc
+            .validate_token_with_claims::<LargeCustom, _>(&bad_json_tok)
+            .is_err()
+    );
+}

@@ -211,6 +211,16 @@ pub(crate) struct BorrowedStr<'a>(pub(crate) Cow<'a, str>);
 /// Visitor for zero-copy deserialization of `BorrowedStr`.
 pub(crate) struct BorrowedStrVisitor;
 
+/// Zero-allocation stack-first byte writer spilling to a heap `Vec<u8>` only beyond `STACK_JSON_BUF_LEN` bytes.
+pub(crate) struct StackJsonWriter {
+    /// Inline stack byte buffer for small JSON payloads.
+    pub(crate) stack: [MaybeUninit<u8>; STACK_JSON_BUF_LEN],
+    /// Number of initialized bytes stored inside `stack` when `heap` is empty.
+    pub(crate) len: usize,
+    /// Overflow heap buffer used once total written bytes exceed `STACK_JSON_BUF_LEN`.
+    pub(crate) heap: Vec<u8>,
+}
+
 /// Thread-local reusable HMAC-SHA256 midstate cache and encoding/decoding buffers.
 pub(crate) struct JwtTlsScratch {
     /// Hardware counter anchor captured at last wall-clock calibration (`aarch64`).

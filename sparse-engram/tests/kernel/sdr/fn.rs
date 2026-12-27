@@ -327,3 +327,46 @@ fn sdr_round86_overlap_simd_and_short_rhs_coverage() {
     assert_eq!(short_b.overlap(&long_a), 3);
     assert_eq!(long_a.overlap(&long_b), 6);
 }
+
+#[test]
+fn sdr_round88_intersection_simd_and_tail_coverage() {
+    let long_a: Sdr = Sdr::from_bits(
+        256,
+        vec![
+            1, 3, 5, 7, 9, 11, 13, 15, 20, 22, 24, 26, 28, 30, 32, 34, 40, 42, 44, 46,
+        ],
+    )
+    .unwrap();
+    let long_b: Sdr = Sdr::from_bits(
+        256,
+        vec![
+            2, 3, 6, 8, 10, 12, 14, 15, 16, 17, 24, 25, 28, 30, 35, 36, 46, 48,
+        ],
+    )
+    .unwrap();
+    let disjoint_b: Sdr = Sdr::from_bits(
+        256,
+        vec![
+            2, 4, 6, 8, 10, 12, 14, 16, 18, 21, 23, 25, 27, 29, 31, 33, 35, 37,
+        ],
+    )
+    .unwrap();
+    let short_b: Sdr = Sdr::from_bits(256, vec![3, 24, 46]).unwrap();
+    assert_eq!(
+        long_a.intersection(&long_b).get_bits().as_slice(),
+        &[3, 15, 24, 28, 30, 46]
+    );
+    assert_eq!(
+        long_b.intersection(&long_a).get_bits().as_slice(),
+        &[3, 15, 24, 28, 30, 46]
+    );
+    assert!(long_a.intersection(&disjoint_b).is_empty());
+    assert_eq!(
+        long_a.intersection(&short_b).get_bits().as_slice(),
+        &[3, 24, 46]
+    );
+    assert_eq!(
+        short_b.intersection(&long_a).get_bits().as_slice(),
+        &[3, 24, 46]
+    );
+}

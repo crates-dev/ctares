@@ -3088,3 +3088,96 @@ async fn test_round83_cow_fast_paths_and_yaml_seq_coverage() {
         assert_eq!(MarkdownFormatter::format_markdown(&formatted), formatted);
     }
 }
+
+#[tokio::test]
+async fn test_round88_plain_text_simd_and_derive_overflow_coverage() {
+    assert_eq!(TextFormatter::format_plain_text("\n\n", false), "");
+    assert_eq!(
+        TextFormatter::format_plain_text("alpha\n\nbeta\n", false),
+        "alpha\n\nbeta\n"
+    );
+    assert_eq!(
+        TextFormatter::format_plain_text("alpha\n\n\n", false),
+        "alpha\n"
+    );
+    assert_eq!(
+        TextFormatter::format_plain_text("alpha\r\nbeta\n", false),
+        "alpha\nbeta\n"
+    );
+    assert_eq!(
+        TextFormatter::format_plain_text("trailing_space \n", false),
+        "trailing_space\n"
+    );
+    assert_eq!(
+        TextFormatter::format_plain_text("trailing_tab\t\n", false),
+        "trailing_tab\n"
+    );
+    assert_eq!(
+        TextFormatter::format_plain_text("\tlead_tab\n", false),
+        "  lead_tab\n"
+    );
+    assert_eq!(
+        TextFormatter::format_plain_text("\tlead_tab\n", true),
+        "\tlead_tab\n"
+    );
+    let short_in_32b: String = format!("short\n{}", "a".repeat(32));
+    assert_eq!(
+        TextFormatter::format_plain_text(&short_in_32b, false),
+        format!("{short_in_32b}\n")
+    );
+    let long_2nd_half: String = format!("{}\n{}", "a".repeat(20), "b".repeat(40));
+    assert_eq!(
+        TextFormatter::format_plain_text(&long_2nd_half, false),
+        format!("{long_2nd_half}\n")
+    );
+    let long_16b_tail: String = format!("{}\n", "c".repeat(42));
+    assert_eq!(
+        TextFormatter::format_plain_text(&long_16b_tail, false),
+        long_16b_tail
+    );
+    let match_in_16b: String = format!("{}\n{}", "w".repeat(10), "z".repeat(8));
+    assert_eq!(
+        TextFormatter::format_plain_text(&match_in_16b, false),
+        format!("{match_in_16b}\n")
+    );
+    let no_lf_25: String = "x".repeat(25);
+    assert_eq!(
+        TextFormatter::format_plain_text(&no_lf_25, false),
+        format!("{no_lf_25}\n")
+    );
+    let long_cr: String = format!(
+        "{}\r\n{}\r{}",
+        "d".repeat(20),
+        "e".repeat(40),
+        "f".repeat(5)
+    );
+    assert_eq!(
+        TextFormatter::normalize_line_endings(&long_cr),
+        format!("{}\n{}\n{}", "d".repeat(20), "e".repeat(40), "f".repeat(5))
+    );
+    let root: PathBuf = temp_dir().join(format!("crate_cli_r88_derive_{}", process::id()));
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    create_dir_all(root.join("src")).await.unwrap();
+    write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"derive-overflow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    let rs_src: &str = concat!(
+        "#[cfg(feature = \"nonexistent\")]\n",
+        "#[derive(A01, A02, A03, A04, A05, A06, A07, A08, A09, A10, A11, A12, A13, A14, A15, A16, A17, A18)]\n",
+        "pub struct SortedBig;\n",
+        "#[cfg(feature = \"nonexistent\")]\n",
+        "#[derive(Z18, Z17, Z16, Z15, Z14, Z13, Z12, Z11, Z10, Z09, Z08, Z07, Z06, Z05, Z04, Z03, Z02, Z01)]\n",
+        "pub struct UnsortedBig;\n",
+    );
+    write(root.join("src/lib.rs"), rs_src).await.unwrap();
+    let _: UnifiedFmtReport =
+        WorkspaceFormatter::execute_unified_fmt(&root.join("Cargo.toml"), false)
+            .await
+            .unwrap();
+    let after: String = read_to_string(root.join("src/lib.rs")).await.unwrap();
+    assert!(after.contains("Z01, Z02, Z03"));
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}
