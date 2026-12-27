@@ -1120,3 +1120,129 @@ fn test_json_scan_string_cached_unterminated_and_wanted_lens_r61() {
         (Some("v_long"), Some("ok_tail"), None)
     );
 }
+
+#[test]
+fn test_stripe_pay_core_simd_json_key_search_and_hoisted_form_r63() {
+    let mut params: FormParams = FormParams::new();
+    params.set("z_clean_16_key__".to_owned(), "abcdefghijklmnop".to_owned());
+    params.set(
+        "metadata[order_id]".to_owned(),
+        "value with spaces & 100%".to_owned(),
+    );
+    params.set("currency".to_owned(), "a[b]cdefg".to_owned());
+    params.set("ab%d".to_owned(), "xy%z".to_owned());
+    params.set("k1".to_owned(), "usd".to_owned());
+    let mut out: String = String::new();
+    params.encode_into(&mut out);
+    assert!(out.contains("z_clean_16_key__=abcdefghijklmnop"));
+    assert!(out.contains("metadata%5Border_id%5D=value+with+spaces+%26+100%25"));
+    assert!(out.contains("currency=a%5Bb%5Dcdefg"));
+    assert!(out.contains("ab%25d=xy%25z"));
+    assert!(out.contains("k1=usd"));
+    let mut sorted_params: FormParams = FormParams::new();
+    sorted_params.set("a_clean_16_key__".to_owned(), "0123456789abcdef".to_owned());
+    sorted_params.set("b_dirty_8".to_owned(), "a[b]cdefg".to_owned());
+    sorted_params.encode_into(&mut out);
+    assert_eq!(
+        out,
+        "a_clean_16_key__=0123456789abcdef&b_dirty_8=a%5Bb%5Dcdefg"
+    );
+    let nested_and_val: String = format!(
+        "{{\"note\":\"status\",\"status_code\":\"200\",\"secret\":\"x\",\"nested\":{{\"status\":\"inner\",\"arr\":[1,2]}},\"pad\":\"{}\",\"status\":\"outer\"}}    {}",
+        "p".repeat(60),
+        " ".repeat(64)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&nested_and_val, "status"),
+        Some("outer")
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&nested_and_val, "missing_key"),
+        None
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&nested_and_val, ""),
+        None
+    );
+    let esc_value_not_key: String = format!(
+        "{{\"a\":\"a\\\\b\",\"note\":\"target\",\"nested\":{{\"target\":\"inner\"}},\"pad\":\"{}\"}}",
+        "q".repeat(70)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&esc_value_not_key, "target"),
+        None
+    );
+    let esc_unterm: String = format!("{{\"a\":\"a\\\\b\",\"unterm\":\"{}", "z".repeat(70));
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&esc_unterm, "missing"),
+        None
+    );
+    let cross_tail_str: String = format!("{{\"big\":\"{}\",\"status\":\"ok\"}}", "m".repeat(75));
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&cross_tail_str, "status"),
+        Some("ok")
+    );
+    let nested_cross_esc_fields2: String = format!(
+        "{{\"nested\":{{\"s\":\"{}\\\"tail{}\"}},\"id\":\"pi_1\",\"status\":\"ok\"}}",
+        "x".repeat(70),
+        "y".repeat(70)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&nested_cross_esc_fields2, "id", "status"),
+        (Some("pi_1"), Some("ok"))
+    );
+    let nested_cross_unclosed_f2: String = format!(
+        "{{\"nested\":{{\"s\":\"{}\\\"unclosed{}",
+        "x".repeat(70),
+        "y".repeat(70)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&nested_cross_unclosed_f2, "id", "status"),
+        (None, None)
+    );
+    let scalar_err_f2: &str = r#"{"a":{"nested_unclosed":1"#;
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(scalar_err_f2, "a", "b"),
+        (None, None)
+    );
+    let short_esc_key: &str = r#"{"k\u0061":1,"b":"ok"}"#;
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(short_esc_key, "b"),
+        Some("ok")
+    );
+    let long_key_eof: String = format!("{{\"pad\":\"{}\",\"status\"", "p".repeat(48));
+    assert_eq!(long_key_eof.len(), 66);
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&long_key_eof, "status"),
+        None
+    );
+    let huge_target_key: String = format!("s{}", "x".repeat(250));
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&nested_and_val, &huge_target_key),
+        None
+    );
+    let esc_key_at_eof: String = format!(
+        "{{\"a\":\"a\\\\b\",\"pad\":\"{}\",\"target\"",
+        "r".repeat(60)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_str_field(&esc_key_at_eof, "target"),
+        None
+    );
+    let nested_esc_block0: String = format!(
+        "{{\"nested\":{{\"a\":\"x\\\"y\",\"sub\":[{{\"z\":1}}],\"pad\":\"{}\"}},\"id\":\"pi_2\",\"status\":\"ok\"}}",
+        "w".repeat(60)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&nested_esc_block0, "id", "status"),
+        (Some("pi_2"), Some("ok"))
+    );
+    let nested_tail_in_str: String = format!(
+        "{{\"nested\":{{\"s\":\"{}\"}},\"id\":\"pi_3\",\"status\":\"ok\"}}",
+        "t".repeat(70)
+    );
+    assert_eq!(
+        PaymentIntent::extract_json_fields_2(&nested_tail_in_str, "id", "status"),
+        (Some("pi_3"), Some("ok"))
+    );
+}

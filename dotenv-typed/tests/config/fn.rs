@@ -1260,3 +1260,180 @@ fn test_dotenv_prefixed_heap_and_parse_u64_ascii_r61() {
         assert!(cfg.get_duration_or(bad, Duration::ZERO).is_err());
     }
 }
+
+#[test]
+fn test_dotenv_indexed_simd_parse_or_ints_and_list64_r63() {
+    let mut doc: String = String::new();
+    let mut i: usize = 0;
+    while i < 70 {
+        doc.push_str(&format!("PRE_{i:02}=val_{i:02}\n"));
+        i += 1;
+    }
+    doc.push_str("REF_LATE=${PRE_05}\n");
+    doc.push_str("REF_MISS=${NO_SUCH_KEY:-fallback}\n");
+    doc.push_str("REF_SELF=${REF_LATE}\n");
+    doc.push_str("CLEAN_A=11111111111111111111111111111111\n");
+    doc.push_str("CLEAN_B=22222222222222222222222222222222\n");
+    doc.push_str("CLEAN_C=33333333333333333333333333333333\n");
+    doc.push_str("# comment after indexed transition\n");
+    doc.push('\n');
+    doc.push_str("URL_IDX=https://api.example.com:8443/v1/items\n");
+    doc.push_str("QUOTED_IDX=\"hello world\"\n");
+    doc.push_str("CRLF_IDX=win_val\r\n");
+    doc.push_str(&format!("LONG_KEY_{}=long_val\n", "K".repeat(70)));
+    doc.push_str(&format!("LONG_VAL_IDX={}\n", "v".repeat(75)));
+    doc.push_str(&format!("CARRY_EQ_{}={}\n", "M".repeat(52), "x".repeat(30)));
+    doc.push_str("1DIGIT_KEY_ERR_SKIP_GUARD=ok\n");
+    let valid_doc: String = doc.replace("1DIGIT_KEY_ERR_SKIP_GUARD=ok\n", "FINAL_OK=yes\n");
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(&valid_doc).unwrap();
+    assert_eq!(cfg.get("REF_LATE"), Some("val_05"));
+    assert_eq!(cfg.get("REF_MISS"), Some("fallback"));
+    assert_eq!(cfg.get("REF_SELF"), Some("val_05"));
+    assert_eq!(cfg.get("CLEAN_A"), Some("11111111111111111111111111111111"));
+    assert_eq!(
+        cfg.get("URL_IDX"),
+        Some("https://api.example.com:8443/v1/items")
+    );
+    assert_eq!(cfg.get("QUOTED_IDX"), Some("hello world"));
+    assert_eq!(cfg.get("CRLF_IDX"), Some("win_val"));
+    assert_eq!(cfg.get("FINAL_OK"), Some("yes"));
+    let view: EnvView<'_> = EnvView::parse(&valid_doc).unwrap();
+    assert_eq!(view.get("REF_LATE"), Some("val_05"));
+    assert_eq!(view.get("REF_SELF"), Some("val_05"));
+    assert_eq!(view.get("QUOTED_IDX"), Some("hello world"));
+    assert_eq!(view.get("CRLF_IDX"), Some("win_val"));
+    assert_eq!(view.get("FINAL_OK"), Some("yes"));
+    let err_doc: String = format!("{valid_doc}NO_EQUALS_AFTER_INDEX\n{}", "A=1\n".repeat(20));
+    assert!(EnvConfig::from_dotenv_str(&err_doc).is_err());
+    assert!(EnvView::parse(&err_doc).is_err());
+    let mut merged: EnvConfig = EnvConfig::from_dotenv_str("INIT=1\n").unwrap();
+    assert_eq!(merged.get("INIT"), Some("1"));
+    let tmp_path: PathBuf = temp_dir().join("dotenv_typed_indexed_simd_r63.env");
+    let merge_body: String = format!(
+        "M1=one\nM2=two\n# comment\n\nM_Q=\"quoted\"\nM_CR=cr\r\n{}={}\nM_URL=https://a.b/c\n",
+        "A".repeat(66),
+        "b".repeat(20)
+    );
+    write(&tmp_path, &merge_body).unwrap();
+    merged.merge_dotenv_file(&tmp_path).unwrap();
+    let _: io::Result<()> = remove_file(&tmp_path);
+    assert_eq!(merged.get("M1"), Some("one"));
+    assert_eq!(merged.get("M_Q"), Some("quoted"));
+    assert_eq!(merged.get("M_CR"), Some("cr"));
+    assert_eq!(merged.get("M_URL"), Some("https://a.b/c"));
+    let int_doc: String = format!(
+        concat!(
+            "U64=18446744073709551615\n",
+            "USIZE=424242\n",
+            "U32=4000000000\n",
+            "U16=65535\n",
+            "U8=255\n",
+            "I64_POS=9223372036854775807\n",
+            "I64_NEG=-42\n",
+            "I64_MIN=-9223372036854775808\n",
+            "I64_OVF=9223372036854775808\n",
+            "I64_UND=-9223372036854775809\n",
+            "ISIZE=-1234\n",
+            "I32=-100000\n",
+            "I16=-32000\n",
+            "I8=-128\n",
+            "FLT=3.25\n",
+            "BAD=not_a_number\n",
+            "LIST_WIDE={},a, b , , c,d,{}\n",
+        ),
+        "x".repeat(70),
+        "y".repeat(70)
+    );
+    let icfg: EnvConfig = EnvConfig::from_dotenv_str(&int_doc).unwrap();
+    assert_eq!(icfg.parse_or::<u64>("U64", 0).unwrap(), u64::MAX);
+    assert_eq!(icfg.parse_or::<usize>("USIZE", 0).unwrap(), 424_242);
+    assert_eq!(icfg.parse_or::<u32>("U32", 0).unwrap(), 4_000_000_000);
+    assert_eq!(icfg.parse_or::<u16>("U16", 0).unwrap(), 65_535);
+    assert_eq!(icfg.parse_or::<u8>("U8", 0).unwrap(), 255);
+    assert_eq!(icfg.parse_or::<i64>("I64_POS", 0).unwrap(), i64::MAX);
+    assert_eq!(icfg.parse_or::<i64>("I64_NEG", 0).unwrap(), -42);
+    assert_eq!(icfg.parse_or::<i64>("I64_MIN", 0).unwrap(), i64::MIN);
+    assert!(icfg.parse_or::<i64>("I64_OVF", 0).is_err());
+    assert!(icfg.parse_or::<i64>("I64_UND", 0).is_err());
+    assert_eq!(icfg.parse_or::<isize>("ISIZE", 0).unwrap(), -1234);
+    assert_eq!(icfg.parse_or::<i32>("I32", 0).unwrap(), -100_000);
+    assert_eq!(icfg.parse_or::<i16>("I16", 0).unwrap(), -32_000);
+    assert_eq!(icfg.parse_or::<i8>("I8", 0).unwrap(), -128);
+    assert_eq!(icfg.parse_or::<f64>("FLT", 0.0).unwrap(), 3.25);
+    assert!(icfg.parse_or::<u8>("U64", 0).is_err());
+    assert!(icfg.parse_or::<u16>("U32", 0).is_err());
+    assert!(icfg.parse_or::<i8>("I32", 0).is_err());
+    assert!(icfg.parse_or::<i16>("I32", 0).is_err());
+    assert!(icfg.parse_or::<i32>("I64_POS", 0).is_err());
+    assert!(icfg.parse_or::<u64>("BAD", 0).is_err());
+    assert!(icfg.parse_or::<i64>("BAD", 0).is_err());
+    let wide_list: Vec<String> = icfg.get_list("LIST_WIDE");
+    assert_eq!(wide_list.len(), 6);
+    assert_eq!(wide_list[1], "a");
+    assert_eq!(wide_list[2], "b");
+    assert_eq!(wide_list[3], "c");
+    assert_eq!(wide_list[4], "d");
+    let mut dup_doc: String = String::new();
+    let mut di: usize = 0;
+    while di < 70 {
+        dup_doc.push_str(&format!("DUP_{di:02}=first_{di:02}\n"));
+        di += 1;
+    }
+    dup_doc.push_str("DUP_00=second_00\nREF_DUP=${DUP_00}\n");
+    dup_doc.push_str(&format!("EXACT_64_PAD={}\n", "a".repeat(50)));
+    dup_doc.push_str(&format!("VERY_LONG_VAL={}\n", "v".repeat(140)));
+    let dup_cfg: EnvConfig = EnvConfig::from_dotenv_str(&dup_doc).unwrap();
+    assert_eq!(dup_cfg.get("REF_DUP"), Some("second_00"));
+    let dup_view: EnvView<'_> = EnvView::parse(&dup_doc).unwrap();
+    assert_eq!(dup_view.get("REF_DUP"), Some("second_00"));
+    let idx_err_empty_key: String = format!("{dup_doc}=bad\n{}", "A=1\n".repeat(20));
+    assert!(EnvConfig::from_dotenv_str(&idx_err_empty_key).is_err());
+    assert!(EnvView::parse(&idx_err_empty_key).is_err());
+    let idx_err_digit_key: String = format!("{dup_doc}1BAD=v\n{}", "A=1\n".repeat(20));
+    assert!(EnvConfig::from_dotenv_str(&idx_err_digit_key).is_err());
+    assert!(EnvView::parse(&idx_err_digit_key).is_err());
+    let mut exact64_view_doc: String = String::new();
+    let mut vi: usize = 0;
+    while vi < 70 {
+        exact64_view_doc.push_str(&format!("VW_{vi:02}=val_{vi:02}\n"));
+        vi += 1;
+    }
+    exact64_view_doc.push_str("VW_REF=${VW_01}\n");
+    exact64_view_doc.push_str(&format!(
+        "{}={}\n{}={}\n",
+        "K".repeat(31),
+        "v".repeat(31),
+        "M".repeat(31),
+        "w".repeat(31)
+    ));
+    let exact64_view: EnvView<'_> = EnvView::parse(&exact64_view_doc).unwrap();
+    assert_eq!(exact64_view.get("VW_REF"), Some("val_01"));
+    assert_eq!(
+        exact64_view.get(&"K".repeat(31)),
+        Some("v".repeat(31).as_str())
+    );
+    let mut empty_idx: EnvConfig = EnvConfig::new();
+    assert_eq!(empty_idx.get("MISSING"), None);
+    let tmp_empty: PathBuf = temp_dir().join("dotenv_typed_empty_idx_r63.env");
+    write(&tmp_empty, "X=${MISSING:-def}\n").unwrap();
+    empty_idx.merge_dotenv_file(&tmp_empty).unwrap();
+    let _: io::Result<()> = remove_file(&tmp_empty);
+    assert_eq!(empty_idx.get("X"), Some("def"));
+    let mut exact64_cfg: EnvConfig = EnvConfig::from_dotenv_str("A=1\n").unwrap();
+    assert_eq!(exact64_cfg.get("A"), Some("1"));
+    let tmp_e64: PathBuf = temp_dir().join("dotenv_typed_exact64_idx_r63.env");
+    let exact_block: String = format!(
+        "{}={}\n{}={}\n",
+        "K".repeat(31),
+        "v".repeat(31),
+        "M".repeat(31),
+        "w".repeat(31)
+    );
+    write(&tmp_e64, &exact_block).unwrap();
+    exact64_cfg.merge_dotenv_file(&tmp_e64).unwrap();
+    let _: io::Result<()> = remove_file(&tmp_e64);
+    assert_eq!(
+        exact64_cfg.get(&"K".repeat(31)),
+        Some("v".repeat(31).as_str())
+    );
+}

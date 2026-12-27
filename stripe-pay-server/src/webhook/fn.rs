@@ -3254,6 +3254,59 @@ pub(crate) unsafe fn has_no_comma_64(ptr: *const u8) -> bool {
     }
 }
 
+/// Checks whether the trailing suffix starting at `bytes[80..]` (beginning with `','`) contains no `t=` or `v1=` override.
+///
+/// Fast-paths standard 148-byte `t=XXXXXXXXXX,v1=<64hex>,v0=<64hex>` Stripe dual-scheme headers in one 64-byte SIMD scan.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full `Stripe-Signature` header bytes with `bytes.len() > 80`.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff `bytes[80] == b','` and no trailing comma-separated entry begins with `t=` or `v1=`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn suffix_has_no_t_or_v1(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    if len == 148 {
+        let v0_sep: u32 = unsafe { read_unaligned(ptr.add(80).cast::<u32>()) };
+        let expect_v0: u32 = u32::from_ne_bytes([
+            TIMESTAMP_SEPARATOR_BYTE,
+            SCHEME_KEY_V_BYTE,
+            SCHEME_KEY_ZERO_BYTE,
+            KEY_VALUE_SEPARATOR_BYTE,
+        ]);
+        if v0_sep == expect_v0 && unsafe { has_no_comma_64(ptr.add(84)) } {
+            return true;
+        }
+    }
+    if unsafe { *ptr.add(80) } != TIMESTAMP_SEPARATOR_BYTE {
+        return false;
+    }
+    let mut pos: usize = 81;
+    while pos < len {
+        let b0: u8 = unsafe { *ptr.add(pos) };
+        if b0 == TIMESTAMP_KEY_BYTE
+            && pos + 1 < len
+            && unsafe { *ptr.add(pos + 1) } == KEY_VALUE_SEPARATOR_BYTE
+        {
+            return false;
+        }
+        if b0 == SCHEME_KEY_V_BYTE
+            && pos + 2 < len
+            && unsafe { *ptr.add(pos + 1) } == SCHEME_KEY_ONE_BYTE
+            && unsafe { *ptr.add(pos + 2) } == KEY_VALUE_SEPARATOR_BYTE
+        {
+            return false;
+        }
+        let next: usize = find_comma(bytes, pos);
+        pos = next + 1;
+    }
+    true
+}
+
 /// Locates the next `,` byte at or after `idx` using 16-byte NEON/SSE2 SIMD.
 ///
 /// # Arguments

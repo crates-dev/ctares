@@ -3018,7 +3018,80 @@ impl ChineseIdCard {
             let consts8: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) =
                 (v_zero, weights, check_tbl, pair_w, dim_tbl);
             let consts4: (uint8x16_t, uint8x16_t, uint8x16_t) = (v_zero, weights, check_tbl);
-            while i + 8 <= len {
+            while i + 16 <= len {
+                let b0: &[u8] = ids.get_unchecked(i).as_bytes();
+                let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
+                let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();
+                let b3: &[u8] = ids.get_unchecked(i + 3).as_bytes();
+                let b4: &[u8] = ids.get_unchecked(i + 4).as_bytes();
+                let b5: &[u8] = ids.get_unchecked(i + 5).as_bytes();
+                let b6: &[u8] = ids.get_unchecked(i + 6).as_bytes();
+                let b7: &[u8] = ids.get_unchecked(i + 7).as_bytes();
+                let b8: &[u8] = ids.get_unchecked(i + 8).as_bytes();
+                let b9: &[u8] = ids.get_unchecked(i + 9).as_bytes();
+                let b10: &[u8] = ids.get_unchecked(i + 10).as_bytes();
+                let b11: &[u8] = ids.get_unchecked(i + 11).as_bytes();
+                let b12: &[u8] = ids.get_unchecked(i + 12).as_bytes();
+                let b13: &[u8] = ids.get_unchecked(i + 13).as_bytes();
+                let b14: &[u8] = ids.get_unchecked(i + 14).as_bytes();
+                let b15: &[u8] = ids.get_unchecked(i + 15).as_bytes();
+                let ok0: bool = (b0.len() == ID_CARD_LEN)
+                    & (b1.len() == ID_CARD_LEN)
+                    & (b2.len() == ID_CARD_LEN)
+                    & (b3.len() == ID_CARD_LEN);
+                let ok1: bool = (b4.len() == ID_CARD_LEN)
+                    & (b5.len() == ID_CARD_LEN)
+                    & (b6.len() == ID_CARD_LEN)
+                    & (b7.len() == ID_CARD_LEN);
+                let ok2: bool = (b8.len() == ID_CARD_LEN)
+                    & (b9.len() == ID_CARD_LEN)
+                    & (b10.len() == ID_CARD_LEN)
+                    & (b11.len() == ID_CARD_LEN);
+                let ok3: bool = (b12.len() == ID_CARD_LEN)
+                    & (b13.len() == ID_CARD_LEN)
+                    & (b14.len() == ID_CARD_LEN)
+                    & (b15.len() == ID_CARD_LEN);
+                if (ok0 & ok1) & (ok2 & ok3) {
+                    Self::parse_16_neon_hoisted(
+                        [
+                            b0.as_ptr(),
+                            b1.as_ptr(),
+                            b2.as_ptr(),
+                            b3.as_ptr(),
+                            b4.as_ptr(),
+                            b5.as_ptr(),
+                            b6.as_ptr(),
+                            b7.as_ptr(),
+                            b8.as_ptr(),
+                            b9.as_ptr(),
+                            b10.as_ptr(),
+                            b11.as_ptr(),
+                            b12.as_ptr(),
+                            b13.as_ptr(),
+                            b14.as_ptr(),
+                            b15.as_ptr(),
+                        ],
+                        dst.add(i),
+                        consts8,
+                    );
+                } else {
+                    let grp: [&[u8]; 16] = [
+                        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+                    ];
+                    let mut m: usize = 0;
+                    while m < 16 {
+                        let bm: &[u8] = grp[m];
+                        dst.add(i + m).write(if bm.len() == ID_CARD_LEN {
+                            Self::parse_18_neon_hoisted(bm.as_ptr(), v_zero, weights)
+                        } else {
+                            None
+                        });
+                        m += 1;
+                    }
+                }
+                i += 16;
+            }
+            if i + 8 <= len {
                 let b0: &[u8] = ids.get_unchecked(i).as_bytes();
                 let b1: &[u8] = ids.get_unchecked(i + 1).as_bytes();
                 let b2: &[u8] = ids.get_unchecked(i + 2).as_bytes();

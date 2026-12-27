@@ -10,6 +10,7 @@ pub(crate) const BYTE_OPEN_BRACE: u8 = b'{';
 pub(crate) const BYTE_CLOSE_BRACE: u8 = b'}';
 pub(crate) const BYTE_COMMA: u8 = b',';
 pub(crate) const BYTE_STAR: u8 = b'*';
+pub(crate) const BYTE_QUESTION: u8 = b'?';
 pub(crate) const BYTE_BANG: u8 = b'!';
 pub(crate) const BYTE_CARET: u8 = b'^';
 pub(crate) const BYTE_DASH: u8 = b'-';

@@ -816,6 +816,137 @@ fn build_tokens_branch(
     }
 }
 
+/// Attempts a zero-intermediate-allocation single-pass compile for brace/class/escape/`?`-free patterns.
+///
+/// Returns `None` when the pattern contains `{`, `}`, `[`, `\`, `?`, or more than 3 wildcard runs
+/// (or an unsupported multi-wildcard shape), delegating to the full brace-expander and token compiler.
+///
+/// # Arguments
+///
+/// - `&str` - Raw glob pattern string.
+/// - `bool` - Whether `*` stops at path separators (`/`).
+///
+/// # Returns
+///
+/// - `Option<CompiledBranch>` - Directly compiled branch on fast-path hit, or `None` for fallback.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn try_compile_simple_branch(pattern: &str, path_aware: bool) -> Option<CompiledBranch> {
+    let bytes: &[u8] = pattern.as_bytes();
+    let len: usize = bytes.len();
+    let mut runs: [(usize, usize, bool); 3] = [(0, 0, false); 3];
+    let mut run_count: usize = 0;
+    let mut idx: usize = 0;
+    while idx < len {
+        let b: u8 = unsafe { *bytes.get_unchecked(idx) };
+        if b == BYTE_STAR {
+            if run_count == 3 {
+                return None;
+            }
+            let start: usize = idx;
+            idx += 1;
+            while idx < len && unsafe { *bytes.get_unchecked(idx) } == BYTE_STAR {
+                idx += 1;
+            }
+            let is_double: bool = (idx - start >= 2) || !path_aware;
+            runs[run_count] = (start, idx, is_double);
+            run_count += 1;
+            continue;
+        }
+        if b == BYTE_OPEN_BRACE
+            || b == BYTE_CLOSE_BRACE
+            || b == BYTE_OPEN_BRACKET
+            || b == BYTE_BACKSLASH
+            || b == BYTE_QUESTION
+        {
+            return None;
+        }
+        idx += 1;
+    }
+    match run_count {
+        0 => Some(CompiledBranch::Exact(pattern.to_owned())),
+        1 => {
+            let (s0, e0, d0): (usize, usize, bool) = runs[0];
+            if e0 == len {
+                let prefix: String = unsafe { pattern.get_unchecked(..s0) }.to_owned();
+                if d0 {
+                    Some(CompiledBranch::Prefix(prefix))
+                } else {
+                    Some(CompiledBranch::StarPrefix(prefix))
+                }
+            } else if s0 == 0 {
+                let suffix: String = unsafe { pattern.get_unchecked(e0..) }.to_owned();
+                if d0 {
+                    Some(CompiledBranch::Suffix(suffix))
+                } else {
+                    Some(CompiledBranch::StarSuffix(suffix))
+                }
+            } else {
+                let prefix: String = unsafe { pattern.get_unchecked(..s0) }.to_owned();
+                let suffix: String = unsafe { pattern.get_unchecked(e0..) }.to_owned();
+                if d0 {
+                    Some(CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix })
+                } else {
+                    Some(CompiledBranch::PrefixStarSuffix { prefix, suffix })
+                }
+            }
+        }
+        2 => {
+            let (s0, e0, d0): (usize, usize, bool) = runs[0];
+            let (s1, e1, d1): (usize, usize, bool) = runs[1];
+            if s0 == 0 && e1 == len && d0 && d1 {
+                return Some(CompiledBranch::Contains(
+                    unsafe { pattern.get_unchecked(e0..s1) }.to_owned(),
+                ));
+            }
+            if d0
+                && !d1
+                && e0 + 1 == s1
+                && unsafe { *bytes.get_unchecked(e0) } == PATH_SEP_BYTE
+                && !contains_slash(unsafe { bytes.get_unchecked(e1..) })
+            {
+                let suffix: String = unsafe { pattern.get_unchecked(e1..) }.to_owned();
+                if s0 == 0 {
+                    return Some(CompiledBranch::DoubleStarSlashStarSuffix(suffix));
+                }
+                let prefix: String = unsafe { pattern.get_unchecked(..s0) }.to_owned();
+                return Some(CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix });
+            }
+            if !d0
+                && !d1
+                && let Some(slash_offset) = find_slash(unsafe { bytes.get_unchecked(e0..s1) })
+            {
+                return Some(CompiledBranch::PrefixStarSlashMidStarSuffix {
+                    prefix: unsafe { pattern.get_unchecked(..s0) }.to_owned(),
+                    mid: unsafe { pattern.get_unchecked(e0..s1) }.to_owned(),
+                    slash_offset,
+                    suffix: unsafe { pattern.get_unchecked(e1..) }.to_owned(),
+                });
+            }
+            None
+        }
+        _ => {
+            let (s0, e0, d0): (usize, usize, bool) = runs[0];
+            let (s1, e1, d1): (usize, usize, bool) = runs[1];
+            let (s2, e2, d2): (usize, usize, bool) = runs[2];
+            if s0 == 0
+                && d0
+                && d1
+                && !d2
+                && e1 + 1 == s2
+                && unsafe { *bytes.get_unchecked(e1) } == PATH_SEP_BYTE
+                && !contains_slash(unsafe { bytes.get_unchecked(e2..) })
+            {
+                return Some(CompiledBranch::DoubleStarMidDoubleStarSlashStarSuffix {
+                    mid: unsafe { pattern.get_unchecked(e0..s1) }.to_owned(),
+                    suffix: unsafe { pattern.get_unchecked(e2..) }.to_owned(),
+                });
+            }
+            None
+        }
+    }
+}
+
 /// Compiles one brace-free glob pattern string into an optimized [`CompiledBranch`].
 ///
 /// # Arguments

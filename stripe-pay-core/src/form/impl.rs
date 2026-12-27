@@ -196,6 +196,96 @@ impl FormField {
         }
     }
 
+    /// Percent-encodes `bytes` to `dst` using hoisted NEON classification tables to eliminate per-field table reloads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw input bytes.
+    /// - `*mut u8` - Destination pointer with capacity for at least `encoded_len` bytes.
+    /// - `(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)` - Hoisted `(hi_tbl, lo_tbl, mask0f, vspace, vplus)` vectors.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of ASCII bytes written.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) unsafe fn percent_encode_raw_neon_hoisted(
+        bytes: &[u8],
+        dst: *mut u8,
+        consts: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+    ) -> usize {
+        let (hi_tbl, lo_tbl, mask0f, vspace, vplus): (
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+            uint8x16_t,
+        ) = consts;
+        let mut p: *mut u8 = dst;
+        let src: *const u8 = bytes.as_ptr();
+        let len: usize = bytes.len();
+        let mut idx: usize = 0;
+        unsafe {
+            while idx + 16 <= len {
+                let v: uint8x16_t = vld1q_u8(src.add(idx));
+                let ok: uint8x16_t = vtstq_u8(
+                    vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v)),
+                    vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f)),
+                );
+                let mapped_v: uint8x16_t = vbslq_u8(vceqq_u8(v, vspace), vplus, v);
+                vst1q_u8(p, mapped_v);
+                if vminvq_u8(ok) != 0 {
+                    p = p.add(16);
+                } else {
+                    p = Self::encode_dirty_block_16_neon(src.add(idx), p, mapped_v, ok);
+                }
+                idx += 16;
+            }
+            if idx + 8 <= len {
+                let v8: uint8x8_t = vld1_u8(src.add(idx));
+                let ok8: uint8x8_t = vtst_u8(
+                    vqtbl1_u8(hi_tbl, vshr_n_u8::<4>(v8)),
+                    vqtbl1_u8(lo_tbl, vand_u8(v8, vdup_n_u8(0x0F))),
+                );
+                if vminv_u8(ok8) != 0 {
+                    let mapped8: uint8x8_t =
+                        vbsl_u8(vceq_u8(v8, vdup_n_u8(SPACE)), vdup_n_u8(PLUS_BYTE), v8);
+                    vst1_u8(p, mapped8);
+                    p = p.add(8);
+                    idx += 8;
+                }
+            }
+            while idx + 4 <= len {
+                let b0: u8 = *src.add(idx);
+                let b1: u8 = *src.add(idx + 1);
+                let b2: u8 = *src.add(idx + 2);
+                let b3: u8 = *src.add(idx + 3);
+                let m0: u8 = *FORM_ENCODE_LUT.get_unchecked(b0 as usize);
+                let m1: u8 = *FORM_ENCODE_LUT.get_unchecked(b1 as usize);
+                let m2: u8 = *FORM_ENCODE_LUT.get_unchecked(b2 as usize);
+                let m3: u8 = *FORM_ENCODE_LUT.get_unchecked(b3 as usize);
+                if (m0 != 0) & (m1 != 0) & (m2 != 0) & (m3 != 0) {
+                    write_unaligned(p.cast::<u32>(), u32::from_ne_bytes([m0, m1, m2, m3]));
+                    p = p.add(4);
+                } else {
+                    p = Self::write_encoded_byte_raw(p, b0, m0);
+                    p = Self::write_encoded_byte_raw(p, b1, m1);
+                    p = Self::write_encoded_byte_raw(p, b2, m2);
+                    p = Self::write_encoded_byte_raw(p, b3, m3);
+                }
+                idx += 4;
+            }
+            while idx < len {
+                let byte: u8 = *src.add(idx);
+                let mapped: u8 = *FORM_ENCODE_LUT.get_unchecked(byte as usize);
+                p = Self::write_encoded_byte_raw(p, byte, mapped);
+                idx += 1;
+            }
+            p.offset_from(dst) as usize
+        }
+    }
+
     /// Percent-encodes `bytes` directly to `dst` using 64/16/8-byte SIMD and 4-byte fast chunks.
     ///
     /// # Arguments
@@ -1173,6 +1263,20 @@ impl FormParams {
             }
             // SAFETY: `buf.capacity() >= max_len` bounds all writes within `buf`.
             unsafe {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                let neon_consts: (
+                    uint8x16_t,
+                    uint8x16_t,
+                    uint8x16_t,
+                    uint8x16_t,
+                    uint8x16_t,
+                ) = (
+                    vld1q_u8(FORM_NIBBLE_HI.as_ptr()),
+                    vld1q_u8(FORM_NIBBLE_LO.as_ptr()),
+                    vdupq_n_u8(0x0F),
+                    vdupq_n_u8(SPACE),
+                    vdupq_n_u8(PLUS_BYTE),
+                );
                 if already_sorted {
                     let mut out_idx: usize = 0;
                     while out_idx < count {
@@ -1180,7 +1284,26 @@ impl FormParams {
                             *base.add(pos) = FORM_PAIR_BYTE;
                             pos += 1;
                         }
-                        pos += Self::write_encoded_field_raw(&fields[out_idx], base.add(pos));
+                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                        {
+                            let f: &FormField = &fields[out_idx];
+                            let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_key().as_bytes(),
+                                base.add(pos),
+                                neon_consts,
+                            );
+                            *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                            let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_value().as_bytes(),
+                                base.add(pos + k_len + 1),
+                                neon_consts,
+                            );
+                            pos += k_len + 1 + v_len;
+                        }
+                        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                        {
+                            pos += Self::write_encoded_field_raw(&fields[out_idx], base.add(pos));
+                        }
                         out_idx += 1;
                     }
                 } else {
@@ -1210,10 +1333,29 @@ impl FormParams {
                             *base.add(pos) = FORM_PAIR_BYTE;
                             pos += 1;
                         }
-                        pos += Self::write_encoded_field_raw(
-                            &fields[order[out_idx] as usize],
-                            base.add(pos),
-                        );
+                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                        {
+                            let f: &FormField = &fields[order[out_idx] as usize];
+                            let k_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_key().as_bytes(),
+                                base.add(pos),
+                                neon_consts,
+                            );
+                            *base.add(pos + k_len) = FORM_KEY_VALUE_BYTE;
+                            let v_len: usize = FormField::percent_encode_raw_neon_hoisted(
+                                f.get_value().as_bytes(),
+                                base.add(pos + k_len + 1),
+                                neon_consts,
+                            );
+                            pos += k_len + 1 + v_len;
+                        }
+                        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                        {
+                            pos += Self::write_encoded_field_raw(
+                                &fields[order[out_idx] as usize],
+                                base.add(pos),
+                            );
+                        }
                         out_idx += 1;
                     }
                 }

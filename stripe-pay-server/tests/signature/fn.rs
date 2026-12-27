@@ -1142,3 +1142,131 @@ fn webhook_verifier_single_and_batch_all_paths() {
         Err(WebhookError::EmptySecret)
     );
 }
+
+#[test]
+fn test_webhook_dual_scheme_v1_v0_suffix_paths_r63() {
+    let verifier: WebhookVerifier = WebhookVerifier::new(SECRET).unwrap();
+    let base_ts: i64 = 1_700_000_000;
+    let sig_v1: String = verifier.compute_signature(base_ts, PAYLOAD);
+    let dummy_v0: String = "a".repeat(64);
+    let hdr_148: String = format!("t={base_ts},v1={sig_v1},v0={dummy_v0}");
+    assert_eq!(hdr_148.len(), 148);
+    let parsed: WebhookEvent = WebhookEvent::parse_signature_header(&hdr_148, PAYLOAD).unwrap();
+    assert_eq!(parsed.get_timestamp(), base_ts);
+    assert_eq!(parsed.get_signature(), &sig_v1);
+    let verified: WebhookEvent = verifier
+        .verify_webhook(&hdr_148, PAYLOAD, base_ts + 5, DEFAULT_TOLERANCE_SECONDS)
+        .unwrap();
+    assert_eq!(verified.get_signature(), &sig_v1);
+    assert_eq!(
+        verifier.verify_webhook_raw(&hdr_148, PAYLOAD, base_ts + 5, DEFAULT_TOLERANCE_SECONDS),
+        Ok(base_ts)
+    );
+    let hdr_148_comma_in_v0: String =
+        format!("t={base_ts},v1={sig_v1},v0={},v2=ok", "b".repeat(58));
+    assert_eq!(hdr_148_comma_in_v0.len(), 148);
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_148_comma_in_v0,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts)
+    );
+    let hdr_short_v0: String = format!("t={base_ts},v1={sig_v1},v0=short");
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_short_v0,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts)
+    );
+    let hdr_no_comma_80: String = format!("t={base_ts},v1={sig_v1}x");
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_no_comma_80,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Err(WebhookError::SignatureMismatch)
+    );
+    let sig_next: String = verifier.compute_signature(base_ts + 1, PAYLOAD);
+    let hdr_override_t: String = format!("t={base_ts},v1={sig_next},t={}", base_ts + 1);
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_override_t,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts + 1)
+    );
+    let hdr_override_v1: String = format!("t={base_ts},v1={},v1={sig_v1}", "0".repeat(64));
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_override_v1,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts)
+    );
+    let hdr_trailing_t: String = format!("t={base_ts},v1={sig_v1},t");
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_trailing_t,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts)
+    );
+    let hdr_trailing_tx: String = format!("t={base_ts},v1={sig_v1},tx=1");
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_trailing_tx,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts)
+    );
+    let hdr_trailing_v1x: String = format!("t={base_ts},v1={sig_v1},v1x=1");
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_trailing_v1x,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts)
+    );
+    let hdr_trailing_v: String = format!("t={base_ts},v1={sig_v1},v");
+    assert_eq!(
+        verifier.verify_webhook_raw(
+            &hdr_trailing_v,
+            PAYLOAD,
+            base_ts + 5,
+            DEFAULT_TOLERANCE_SECONDS
+        ),
+        Ok(base_ts)
+    );
+    let mut out: Vec<Result<i64, WebhookError>> = Vec::new();
+    let batch_v1_v0: [(&str, &str); 4] = [
+        (&hdr_148, PAYLOAD),
+        (&hdr_148, PAYLOAD),
+        (&hdr_148, PAYLOAD),
+        (&hdr_148, PAYLOAD),
+    ];
+    verifier.verify_batch_into(
+        &batch_v1_v0,
+        base_ts + 5,
+        DEFAULT_TOLERANCE_SECONDS,
+        &mut out,
+    );
+    assert_eq!(out, vec![Ok(base_ts); 4]);
+}

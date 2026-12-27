@@ -28,6 +28,9 @@ pub(crate) const SCHEME_KEY_V_BYTE: u8 = b'v';
 /// Second header key byte identifying the `v1` signature scheme.
 pub(crate) const SCHEME_KEY_ONE_BYTE: u8 = b'1';
 
+/// Second header key byte identifying the legacy `v0` signature scheme.
+pub(crate) const SCHEME_KEY_ZERO_BYTE: u8 = b'0';
+
 /// Byte separating comma-delimited entries in a `Stripe-Signature` header.
 pub(crate) const TIMESTAMP_SEPARATOR_BYTE: u8 = b',';
 

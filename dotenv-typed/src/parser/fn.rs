@@ -1860,6 +1860,209 @@ where
     Ok(next_meta)
 }
 
+/// Computes a 64-bit mask of bytes matching `needle` across 64 contiguous bytes using NEON or SSE2.
+///
+/// # Arguments
+///
+/// - `*const u8` - Pointer to at least 64 readable bytes.
+/// - `u8` - Target ASCII byte value to match.
+///
+/// # Returns
+///
+/// - `u64` - Bitmask with bit `i` set iff `ptr[i] == needle`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_endian = "little")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) unsafe fn match_byte_64_simd(ptr: *const u8, needle: u8) -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let v_needle: uint8x16_t = vdupq_n_u8(needle);
+        let weights: uint8x16_t = vld1q_u8(NEON_BIT_WEIGHTS.as_ptr());
+        let c0: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr), v_needle), weights);
+        let c1: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(16)), v_needle), weights);
+        let c2: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(32)), v_needle), weights);
+        let c3: uint8x16_t = vandq_u8(vceqq_u8(vld1q_u8(ptr.add(48)), v_needle), weights);
+        let p0: uint8x16_t = vpaddq_u8(c0, c1);
+        let p1: uint8x16_t = vpaddq_u8(c2, c3);
+        let p2: uint8x16_t = vpaddq_u8(p0, p1);
+        let p3: uint8x16_t = vpaddq_u8(p2, p2);
+        vgetq_lane_u64(vreinterpretq_u64_u8(p3), 0)
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let v_needle: __m128i = _mm_set1_epi8(needle as i8);
+        let m0: u64 = (_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128(ptr.cast::<__m128i>()),
+            v_needle,
+        )) as u32) as u64;
+        let m1: u64 = (_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128(ptr.add(16).cast::<__m128i>()),
+            v_needle,
+        )) as u32) as u64;
+        let m2: u64 = (_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128(ptr.add(32).cast::<__m128i>()),
+            v_needle,
+        )) as u32) as u64;
+        let m3: u64 = (_mm_movemask_epi8(_mm_cmpeq_epi8(
+            _mm_loadu_si128(ptr.add(48).cast::<__m128i>()),
+            v_needle,
+        )) as u32) as u64;
+        let mut mask: u64 = m0;
+        mask |= m1 << 16;
+        mask |= m2 << 32;
+        mask |= m3 << 48;
+        mask
+    }
+}
+
+/// Scans remaining 64-byte blocks into an already-indexed [`DotenvSink`] using NEON/SSE2 structural masks.
+///
+/// # Arguments
+///
+/// - `(&str, &[u8], usize)` - `(content, bytes, base)` source slice and arena base offset.
+/// - `(&mut usize, &mut usize)` - `(line_start, line_no)` cursor updated in place.
+/// - `&mut MaybeUninit<[u64; BLOOM_WORDS]>` - Bloom filter slot forwarded on slow lines.
+/// - `(u64, u8)` - Deduplication metadata forwarded on slow lines.
+/// - `&mut S` - Already-indexed destination sink.
+///
+/// # Returns
+///
+/// - `Result<(), EnvError>` - `Ok(())` on success or syntax error.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_endian = "little")]
+fn parse_dotenv_indexed_simd<S>(
+    src: (&str, &[u8], usize),
+    cursor: (&mut usize, &mut usize),
+    bloom_slot: &mut MaybeUninit<[u64; BLOOM_WORDS]>,
+    dedup_meta: (u64, u8),
+    sink: &mut S,
+) -> Result<(), EnvError>
+where
+    S: DotenvSink,
+{
+    let (content, bytes, base): (&str, &[u8], usize) = src;
+    let (line_start, line_no): (&mut usize, &mut usize) = cursor;
+    let total_len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let neon_delims: (uint8x16_t, uint8x16_t, uint8x16_t) =
+        unsafe { (vdupq_n_u8(BYTE_LF), vdupq_n_u8(BYTE_EQ), vdupq_n_u8(0x0F)) };
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let neon_luts: (uint8x16_t, uint8x16_t, uint8x16_t) = unsafe {
+        (
+            vdupq_n_u8(1),
+            vld1q_u8(NEON_CLEAN_LO.as_ptr()),
+            vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()),
+        )
+    };
+    let mut block_off: usize = *line_start;
+    let mut carry_eq: usize = usize::MAX;
+    let mut carry_key_dirty: bool = false;
+    let mut carry_plain_dirty: bool = false;
+    while block_off + 64 <= total_len {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
+            unsafe { scan_block_64_neon(ptr.add(block_off), neon_delims, neon_luts) };
+        #[cfg(target_arch = "x86_64")]
+        let (lf_mask, eq_mask, non_clean_mask): (u64, u64, u64) =
+            unsafe { scan_block_64(ptr.add(block_off)) };
+        let non_plain_mask: u64 = if non_clean_mask == 0 {
+            0
+        } else {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            unsafe {
+                scan_non_plain_64_neon(
+                    ptr.add(block_off),
+                    neon_delims.0,
+                    neon_delims.2,
+                    neon_luts.0,
+                    neon_luts.2,
+                )
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                scan_non_plain_64_sse2(ptr.add(block_off))
+            }
+        };
+        let mut rem_lf: u64 = lf_mask;
+        while rem_lf != 0 {
+            let rel_end: usize = rem_lf.trailing_zeros() as usize;
+            rem_lf &= rem_lf - 1;
+            *line_no += 1;
+            let line_end: usize = block_off + rel_end;
+            let cur_start: usize = *line_start;
+            *line_start = line_end + 1;
+            let prev_eq: usize = carry_eq;
+            let prev_key_dirty: bool = carry_key_dirty;
+            let prev_plain_dirty: bool = carry_plain_dirty;
+            carry_eq = usize::MAX;
+            carry_key_dirty = false;
+            carry_plain_dirty = false;
+            let first_b: u8 = unsafe { *ptr.add(cur_start) };
+            let rel: usize = cur_start.saturating_sub(block_off);
+            let line_bits: u64 = ((1u64 << rel_end) - 1) & (u64::MAX << rel);
+            let line_eq: u64 = eq_mask & line_bits;
+            let (eq_pos, key_dirty): (usize, bool) = if prev_eq != usize::MAX {
+                (prev_eq, prev_key_dirty)
+            } else if line_eq != 0 {
+                let rel_eq: usize = line_eq.trailing_zeros() as usize;
+                let key_bits: u64 = ((1u64 << rel_eq) - 1) & (u64::MAX << rel);
+                (
+                    block_off + rel_eq,
+                    prev_key_dirty | ((non_clean_mask & key_bits) != 0),
+                )
+            } else {
+                (usize::MAX, true)
+            };
+            let plain_dirty: bool = prev_plain_dirty | ((non_plain_mask & line_bits) != 0);
+            if !plain_dirty && !key_dirty && eq_pos > cur_start && first_b > BYTE_ASCII_NINE {
+                sink.upsert_entry(
+                    base + cur_start,
+                    base + eq_pos,
+                    base + eq_pos + 1,
+                    base + line_end,
+                );
+                continue;
+            }
+            if cur_start == line_end || first_b == BYTE_HASH {
+                continue;
+            }
+            let clean_end: usize = if unsafe { *ptr.add(line_end - 1) } == BYTE_CR {
+                line_end - 1
+            } else {
+                line_end
+            };
+            let _: (u64, u8) = parse_line_bounds(
+                (content, bytes, base),
+                (cur_start, clean_end, *line_no),
+                bloom_slot,
+                dedup_meta,
+                sink,
+            )?;
+        }
+        let block_end: usize = block_off + 64;
+        if *line_start < block_end {
+            let rel: usize = (*line_start).saturating_sub(block_off);
+            let tail_bits: u64 = u64::MAX << rel;
+            if carry_eq == usize::MAX {
+                let tail_eq: u64 = eq_mask & tail_bits;
+                if tail_eq != 0 {
+                    let rel_eq: usize = tail_eq.trailing_zeros() as usize;
+                    let key_tail_bits: u64 = ((1u64 << rel_eq) - 1) & tail_bits;
+                    carry_key_dirty |= (non_clean_mask & key_tail_bits) != 0;
+                    carry_eq = block_off + rel_eq;
+                } else {
+                    carry_key_dirty |= (non_clean_mask & tail_bits) != 0;
+                }
+            }
+            carry_plain_dirty |= (non_plain_mask & tail_bits) != 0;
+        }
+        block_off = block_end;
+    }
+    Ok(())
+}
+
 /// Parses `.env` content into any [`DotenvSink`] using a unified non-overlapping 64-byte NEON/SSE2 scanner.
 ///
 /// Every 64-byte block is loaded into SIMD registers once, yielding `(lf_mask, eq_mask, non_clean_mask)`.
@@ -2293,6 +2496,17 @@ where
                 entries.set_len(out_len);
             }
         }
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_endian = "little")]
+    if indexed && total_len.saturating_sub(line_start) >= 64 {
+        parse_dotenv_indexed_simd(
+            (content, bytes, base),
+            (&mut line_start, &mut line_no),
+            &mut bloom_slot,
+            (prev_fp, dedup_state),
+            sink,
+        )?;
     }
     while line_start < total_len {
         line_no += 1;

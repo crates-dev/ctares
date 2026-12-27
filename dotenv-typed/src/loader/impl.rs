@@ -306,9 +306,6 @@ impl EnvConfig {
     #[inline(always)]
     pub(crate) fn lookup_value_range(&self, key: &str) -> Option<(usize, usize)> {
         let Self { arena, entries, .. } = self;
-        if entries.is_empty() {
-            return None;
-        }
         let idx: &LazyIndex = self.get_or_init_index();
         lookup_buckets_exact(
             arena.as_bytes(),
@@ -864,6 +861,31 @@ impl EnvConfig {
         })
     }
 
+    /// Trims ASCII whitespace from `raw[start..end]` and appends non-empty slices into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Full raw string slice.
+    /// - `&[u8]` - Byte view of `raw`.
+    /// - `usize` - Inclusive start byte offset.
+    /// - `usize` - Exclusive end byte offset.
+    /// - `&mut Vec<String>` - Output vector receiving non-empty trimmed items.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn push_trimmed_item(raw: &str, bytes: &[u8], start: usize, end: usize, out: &mut Vec<String>) {
+        let mut s: usize = start;
+        let mut e: usize = end;
+        while s < e && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {
+            s += 1;
+        }
+        while e > s && unsafe { *bytes.get_unchecked(e - 1) }.is_ascii_whitespace() {
+            e -= 1;
+        }
+        if s < e {
+            out.push(unsafe { raw.get_unchecked(s..e) }.to_owned());
+        }
+    }
+
     /// Splits a comma-separated environment value into trimmed non-empty strings.
     ///
     /// # Arguments
@@ -881,25 +903,40 @@ impl EnvConfig {
         let bytes: &[u8] = raw.as_bytes();
         let len: usize = bytes.len();
         let mut out: Vec<String> = Vec::with_capacity((len >> 3).clamp(4, 32));
-        let swar_comma: u64 = 0x0101_0101_0101_0101u64 * u64::from(LOADER_BYTE_COMMA);
         let mut part_start: usize = 0;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_endian = "little")]
+        let mut off: usize = 0;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_endian = "little")]
+        while off + 64 <= len {
+            let mut mask: u64 =
+                unsafe { match_byte_64_simd(bytes.as_ptr().add(off), LOADER_BYTE_COMMA) };
+            while mask != 0 {
+                let comma: usize = off + (mask.trailing_zeros() as usize);
+                mask &= mask - 1;
+                Self::push_trimmed_item(raw, bytes, part_start, comma, &mut out);
+                part_start = comma + 1;
+            }
+            off += 64;
+        }
+        let swar_comma: u64 = 0x0101_0101_0101_0101u64 * u64::from(LOADER_BYTE_COMMA);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_endian = "little")]
+        let mut scan_from: usize = off.max(part_start);
+        #[cfg(not(all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_endian = "little"
+        )))]
+        let mut scan_from: usize = part_start;
         loop {
-            let comma: usize = find_byte_simd(bytes, part_start, LOADER_BYTE_COMMA, swar_comma);
-            let mut s: usize = part_start;
-            let mut e: usize = comma;
-            while s < e && unsafe { *bytes.get_unchecked(s) }.is_ascii_whitespace() {
-                s += 1;
-            }
-            while e > s && unsafe { *bytes.get_unchecked(e - 1) }.is_ascii_whitespace() {
-                e -= 1;
-            }
-            if s < e {
-                out.push(unsafe { raw.get_unchecked(s..e) }.to_owned());
-            }
+            let comma: usize = find_byte_simd(bytes, scan_from, LOADER_BYTE_COMMA, swar_comma);
+            Self::push_trimmed_item(raw, bytes, part_start, comma, &mut out);
             if comma == len {
                 break;
             }
             part_start = comma + 1;
+            scan_from = part_start;
         }
         out
     }

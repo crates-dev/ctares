@@ -634,3 +634,50 @@ fn test_fixed_batch_16way_neon_all_branches() {
     assert!(parse_out[0].is_some());
     assert!(parse_out[15].is_some());
 }
+
+#[test]
+fn test_parse_batch_16way_neon_all_branches_r63() {
+    let mut out: Vec<Option<ChineseIdInfo>> = Vec::new();
+    let valid_25: [&str; 25] = [
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+        "11010519491231002X",
+        "110101202311012176",
+    ];
+    ChineseIdCard::parse_batch_into(&valid_25, &mut out);
+    assert_eq!(out.len(), 25);
+    assert!(
+        out.iter()
+            .all(|item: &Option<ChineseIdInfo>| item.is_some())
+    );
+    let mut mixed_16: [&str; 16] = ["110101202311012176"; 16];
+    mixed_16[5] = "short";
+    mixed_16[12] = "110101202311012171";
+    ChineseIdCard::parse_batch_into(&mixed_16, &mut out);
+    assert_eq!(out.len(), 16);
+    assert!(out[0].is_some());
+    assert!(out[5].is_none());
+    assert!(out[12].is_none());
+    assert!(out[15].is_some());
+}

@@ -151,6 +151,61 @@ fn parse_endpoint_cursor(
     Ok(val)
 }
 
+/// Parses a pure comma-separated list of 1-to-2-digit ASCII numbers (`0,15,30,45`) into a bitmask.
+///
+/// Returns `None` if any item uses ranges, steps, 3-digit numbers, names, or invalid syntax,
+/// delegating to the general parser for exact error reporting.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Field byte slice of length `>= 3`.
+/// - `u8` - Inclusive minimum allowed value.
+/// - `u8` - Inclusive maximum allowed value.
+/// - `u8` - Field parsing mode (`CRON_MODE_NUMERIC`, `CRON_MODE_MONTHS`, or `CRON_MODE_WEEKDAYS`).
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed bitmask on fast-path hit, or `None` to fall back.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn parse_numeric_list_fast(bytes: &[u8], min: u8, max: u8, mode: u8) -> Option<u64> {
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    let mut mask: u64 = 0;
+    loop {
+        if pos >= len {
+            return None;
+        }
+        let d0: u8 = unsafe { *bytes.get_unchecked(pos) }.wrapping_sub(CRON_ZERO_BYTE);
+        if d0 > 9 {
+            return None;
+        }
+        pos += 1;
+        let mut val: u8 = d0;
+        if pos < len {
+            let next: u8 = unsafe { *bytes.get_unchecked(pos) };
+            let d1: u8 = next.wrapping_sub(CRON_ZERO_BYTE);
+            if d1 <= 9 {
+                val = d0 * 10 + d1;
+                pos += 1;
+            }
+        }
+        if mode == CRON_MODE_WEEKDAYS && val == 7 {
+            val = 0;
+        } else if val < min || val > max {
+            return None;
+        }
+        mask |= 1u64 << val;
+        if pos == len {
+            return Some(mask);
+        }
+        if unsafe { *bytes.get_unchecked(pos) } != CRON_COMMA_BYTE {
+            return None;
+        }
+        pos += 1;
+    }
+}
+
 /// Parses one cron field (`*`, `*/n`, `a-b/n`, `a,b,c`) directly from ASCII bytes into a 64-bit bitmask.
 ///
 /// # Arguments
@@ -219,6 +274,11 @@ pub(crate) fn parse_cron_field_bytes(
                 let span: u32 = u32::from(hi - lo) + 1;
                 return Ok((((1u64 << span) - 1) << lo, false));
             }
+        } else if mode != CRON_MODE_NUMERIC {
+            let mut p: usize = 0;
+            if let Some(val) = parse_name_cursor(bytes, &mut p, mode) {
+                return Ok((1u64 << val, false));
+            }
         }
     } else if len == 4 {
         let b1: u8 = unsafe { *bytes.get_unchecked(1) };
@@ -252,6 +312,41 @@ pub(crate) fn parse_cron_field_bytes(
                 }
             }
         }
+    } else if len == 5 && unsafe { *bytes.get_unchecked(2) } == CRON_DASH_BYTE {
+        let l0: u8 = b0.wrapping_sub(CRON_ZERO_BYTE);
+        let l1: u8 = unsafe { *bytes.get_unchecked(1) }.wrapping_sub(CRON_ZERO_BYTE);
+        let h0: u8 = unsafe { *bytes.get_unchecked(3) }.wrapping_sub(CRON_ZERO_BYTE);
+        let h1: u8 = unsafe { *bytes.get_unchecked(4) }.wrapping_sub(CRON_ZERO_BYTE);
+        if ((l0 <= 9) & (l1 <= 9)) & ((h0 <= 9) & (h1 <= 9)) {
+            let lo: u8 = l0 * 10 + l1;
+            let hi: u8 = h0 * 10 + h1;
+            if lo >= min && hi <= max && lo <= hi {
+                let span: u32 = u32::from(hi - lo) + 1;
+                return Ok((((1u64 << span) - 1) << lo, false));
+            }
+        }
+    } else if len == 7
+        && mode != CRON_MODE_NUMERIC
+        && unsafe { *bytes.get_unchecked(3) } == CRON_DASH_BYTE
+    {
+        let mut p0: usize = 0;
+        let mut p1: usize = 4;
+        if let (Some(lo), Some(hi)) = (
+            parse_name_cursor(bytes, &mut p0, mode),
+            parse_name_cursor(bytes, &mut p1, mode),
+        ) && lo <= hi
+        {
+            let span: u32 = u32::from(hi - lo) + 1;
+            return Ok((((1u64 << span) - 1) << lo, false));
+        }
+    }
+    if len >= 3
+        && b0.wrapping_sub(CRON_ZERO_BYTE) <= 9
+        && (unsafe { *bytes.get_unchecked(1) } == CRON_COMMA_BYTE
+            || unsafe { *bytes.get_unchecked(2) } == CRON_COMMA_BYTE)
+        && let Some(list_mask) = parse_numeric_list_fast(bytes, min, max, mode)
+    {
+        return Ok((list_mask, false));
     }
     let mut mask: u64 = 0;
     let mut pos: usize = 0;
@@ -659,5 +754,88 @@ pub(crate) fn space_mask_simd_16_32(bytes: &[u8]) -> Option<u32> {
         let lo: u32 = (_mm_movemask_epi8(_mm_cmpeq_epi8(v0, sp)) as u32) & 0xFFFF;
         let hi: u32 = ((_mm_movemask_epi8(_mm_cmpeq_epi8(v1, sp)) as u32) & 0xFFFF) >> (32 - len);
         Some(lo | (hi << 16))
+    }
+}
+
+/// Computes a 64-bit space-position bitmask for an ASCII-only byte slice of length `33..=64` using NEON.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed byte slice of length `33..=64`.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn space_mask_simd_33_64(bytes: &[u8]) -> Option<u64> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let v0: uint8x16_t = vld1q_u8(ptr);
+        let v1: uint8x16_t = vld1q_u8(ptr.add(16));
+        let v2: uint8x16_t = vld1q_u8(ptr.add(len - 32));
+        let v3: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+        let sp: uint8x16_t = vdupq_n_u8(CRON_SPACE_BYTE);
+        let s0: uint8x16_t = vsubq_u8(v0, sp);
+        let s1: uint8x16_t = vsubq_u8(v1, sp);
+        let s2: uint8x16_t = vsubq_u8(v2, sp);
+        let s3: uint8x16_t = vsubq_u8(v3, sp);
+        if vmaxvq_u8(vmaxq_u8(vmaxq_u8(s0, s1), vmaxq_u8(s2, s3))) >= 0x60 {
+            return None;
+        }
+        let weights: uint8x16_t = vld1q_u8(NEON_BIT_WEIGHTS.as_ptr());
+        let m0: uint8x16_t = vandq_u8(vceqzq_u8(s0), weights);
+        let m1: uint8x16_t = vandq_u8(vceqzq_u8(s1), weights);
+        let m2: uint8x16_t = vandq_u8(vceqzq_u8(s2), weights);
+        let m3: uint8x16_t = vandq_u8(vceqzq_u8(s3), weights);
+        let p0: uint8x16_t = vpaddq_u8(m0, m1);
+        let p1: uint8x16_t = vpaddq_u8(m2, m3);
+        let p2: uint8x16_t = vpaddq_u8(p0, p1);
+        let p3: uint8x16_t = vpaddq_u8(p2, p2);
+        let packed: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(p3), 0);
+        let lo32: u64 = packed & 0xFFFF_FFFF;
+        let hi32: u64 = (packed >> 32) >> (64 - len);
+        Some(lo32 | (hi32 << 32))
+    }
+}
+
+/// Computes a 64-bit space-position bitmask for an ASCII-only byte slice of length `33..=64` using baseline SSE2.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed byte slice of length `33..=64`.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Bitmask with bit `i` set iff `bytes[i] == b' '`, or `None` if any byte is `< 0x20` or `>= 0x80`.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn space_mask_simd_33_64(bytes: &[u8]) -> Option<u64> {
+    let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    unsafe {
+        let v0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let v1: __m128i = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+        let v2: __m128i = _mm_loadu_si128(ptr.add(len - 32).cast::<__m128i>());
+        let v3: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+        let min_ascii: __m128i = _mm_set1_epi8(0x1F);
+        let ok01: __m128i =
+            _mm_and_si128(_mm_cmpgt_epi8(v0, min_ascii), _mm_cmpgt_epi8(v1, min_ascii));
+        let ok23: __m128i =
+            _mm_and_si128(_mm_cmpgt_epi8(v2, min_ascii), _mm_cmpgt_epi8(v3, min_ascii));
+        if _mm_movemask_epi8(_mm_and_si128(ok01, ok23)) != 0xFFFF {
+            return None;
+        }
+        let sp: __m128i = _mm_set1_epi8(CRON_SPACE_BYTE as i8);
+        let m0: u64 = ((_mm_movemask_epi8(_mm_cmpeq_epi8(v0, sp)) as u32) & 0xFFFF) as u64;
+        let m1: u64 = ((_mm_movemask_epi8(_mm_cmpeq_epi8(v1, sp)) as u32) & 0xFFFF) as u64;
+        let m2: u64 = ((_mm_movemask_epi8(_mm_cmpeq_epi8(v2, sp)) as u32) & 0xFFFF) as u64;
+        let m3: u64 = ((_mm_movemask_epi8(_mm_cmpeq_epi8(v3, sp)) as u32) & 0xFFFF) as u64;
+        let lo32: u64 = m0 | (m1 << 16);
+        let hi32: u64 = (m2 | (m3 << 16)) >> (64 - len);
+        Some(lo32 | (hi32 << 32))
     }
 }

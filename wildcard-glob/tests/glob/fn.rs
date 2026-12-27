@@ -1699,3 +1699,57 @@ fn test_glob_set_dir_fast_first_match_teddy_and_extra_hoist_r61() {
     big_no_teddy.matches_batch_into(&["abc00", "abc70", "abc99", "z"], &mut out);
     assert_eq!(out, vec![true, true, false, false]);
 }
+
+#[test]
+fn test_glob_simple_fast_compiler_and_brace_fallback_r63() {
+    let patterns: [(&str, bool, &str, bool); 16] = [
+        ("**foo*", true, "x/y/fooz", true),
+        ("a**b**", true, "a/x/b/y", true),
+        ("**/*a/b", true, "x/ya/b", true),
+        ("**a*b", true, "x/ayb", true),
+        ("*abc*", true, "xabcy", true),
+        ("a**/b/**/*.rs", true, "a/x/b/y/z.rs", true),
+        ("*a/**/*.rs", true, "xa/y/z.rs", true),
+        ("**a*b*c", true, "x/aybzc", true),
+        ("**/a/**/b/c*d", true, "x/a/y/b/czd", true),
+        ("**/a/**x*d", true, "p/a/q/xyd", true),
+        ("**/a/**/*b/c", true, "p/a/q/xb/c", true),
+        ("**/a/**/*.rs", true, "p/a/q/file.rs", true),
+        ("{a*,b**}", true, "b/c/d", true),
+        ("{*a,**b}", true, "x/y/b", true),
+        ("a*b/c*d", true, "axb/cyd", true),
+        ("src/**/*.rs", false, "src/a/b.rs", true),
+    ];
+    for (pat, path_aware, cand, expected) in patterns {
+        let compiled: GlobPattern = GlobPattern::compile_with_mode(pat, path_aware).unwrap();
+        assert_eq!(compiled.is_match(cand), expected);
+    }
+    let ci: GlobPattern = GlobPattern::compile_case_insensitive("src/**/*.rs").unwrap();
+    assert!(ci.is_match("SRC/SUBDIR/FILE17.RS"));
+    assert!(!ci.is_match("SRC/SUBDIR/FILE17.TS"));
+    assert!(ci.is_match("SRC/SUB/FILE1.RS"));
+    assert!(GlobPattern::compile("a*b**c").unwrap().is_match("axby/zc"));
+    assert!(
+        GlobPattern::compile("**/a/**/b/**")
+            .unwrap()
+            .is_match("x/a/y/b/z")
+    );
+    let set: GlobSet = GlobSet::compile([
+        "exact_file.toml",
+        "src/**/*.rs",
+        "crates/core/*.rs",
+        "**/tests/**/*.rs",
+        "{alpha*,beta**}",
+        "a*b/c*d",
+        "*.json",
+    ])
+    .unwrap();
+    assert!(set.is_match("exact_file.toml"));
+    assert!(set.is_match("src/a/b.rs"));
+    assert!(set.is_match("crates/core/lib.rs"));
+    assert!(set.is_match("pkg/tests/unit/mod.rs"));
+    assert!(set.is_match("beta/nested/path"));
+    assert!(set.is_match("axb/cyd"));
+    assert!(set.is_match("config.json"));
+    assert!(!set.is_match("unrelated.bin"));
+}
