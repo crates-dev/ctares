@@ -117,12 +117,71 @@ impl DirPrefixIndex {
             table: Vec::new(),
             first_bits: [0u64; 4],
             second_bits: [0u64; 4],
+            all_last2_bits: [0u64; 4],
             all_last_mask: 0,
             all_penult_mask: 0,
             key_count: 0,
             min_key_len: usize::MAX,
             max_key_len: 0,
             branches: Vec::new(),
+        }
+    }
+
+    /// Computes an 8-bit hash index (`0..256`) for a 2-byte trailing suffix pair `(penult, last)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Penultimate byte.
+    /// - `u8` - Last byte.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Bit index in `0..256`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn last2_bit_index(penult: u8, last: u8) -> usize {
+        let pair: u32 = u32::from(penult) | (u32::from(last) << 8);
+        (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize
+    }
+
+    /// Extracts an inline fast-branch descriptor `(fast_kind, inline_suf, suf_len)` when `branch` matches `key_slice` directly.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledBranch` - Compiled branch to inspect.
+    /// - `usize` - Length of the directory-prefix key indexing this branch.
+    ///
+    /// # Returns
+    ///
+    /// - `(u8, [u8; 8], u8)` - `(fast_kind, inline_suf, suf_len)` with `fast_kind == 0` when fallback is required.
+    #[inline]
+    fn extract_inline_fast(branch: &CompiledBranch, key_len: usize) -> (u8, [u8; 8], u8) {
+        let mut suf_buf: [u8; 8] = [0u8; 8];
+        match branch {
+            CompiledBranch::Prefix(pre) if pre.len() == key_len => (1, suf_buf, 0),
+            CompiledBranch::StarPrefix(pre) if pre.len() == key_len => (2, suf_buf, 0),
+            CompiledBranch::PrefixStarSuffix { prefix, suffix }
+                if prefix.len() == key_len && suffix.len() <= 8 =>
+            {
+                let sb: &[u8] = suffix.as_bytes();
+                suf_buf[..sb.len()].copy_from_slice(sb);
+                (3, suf_buf, sb.len() as u8)
+            }
+            CompiledBranch::PrefixDoubleStarSuffix { prefix, suffix }
+                if prefix.len() == key_len && suffix.len() <= 8 =>
+            {
+                let sb: &[u8] = suffix.as_bytes();
+                suf_buf[..sb.len()].copy_from_slice(sb);
+                (4, suf_buf, sb.len() as u8)
+            }
+            CompiledBranch::PrefixDoubleStarSlashStarSuffix { prefix, suffix }
+                if prefix.len() == key_len && suffix.len() <= 8 =>
+            {
+                let sb: &[u8] = suffix.as_bytes();
+                suf_buf[..sb.len()].copy_from_slice(sb);
+                (5, suf_buf, sb.len() as u8)
+            }
+            _ => (0, suf_buf, 0),
         }
     }
 
@@ -147,12 +206,16 @@ impl DirPrefixIndex {
     #[cold]
     fn rehash(keys: &[u8], table: &mut Vec<DirPrefixSlot>, new_cap: usize) {
         let empty_slot: DirPrefixSlot = DirPrefixSlot {
+            inline_key: [0u8; 16],
+            inline_suf: [0u8; 8],
             key_start: u32::MAX,
             key_len: 0,
             head: u32::MAX,
             tail: u32::MAX,
             last_mask: 0,
             penult_mask: 0,
+            fast_kind: 0,
+            suf_len: 0,
         };
         let mut next: Vec<DirPrefixSlot> = vec![empty_slot; new_cap];
         let mask: usize = new_cap - 1;
@@ -183,6 +246,7 @@ impl DirPrefixIndex {
             table,
             first_bits,
             second_bits,
+            all_last2_bits,
             all_last_mask,
             all_penult_mask,
             key_count,
@@ -209,7 +273,15 @@ impl DirPrefixIndex {
         };
         *all_last_mask |= b_last;
         *all_penult_mask |= b_penult;
+        if let (Some(p), Some(l)) = (req_penult, req_last) {
+            let h: usize = Self::last2_bit_index(p, l);
+            all_last2_bits[h >> 6] |= 1u64 << (h & 63);
+        } else {
+            *all_last2_bits = [u64::MAX; 4];
+        }
         let key_len: usize = key_slice.len();
+        let (fast_kind, inline_suf, suf_len): (u8, [u8; 8], u8) =
+            Self::extract_inline_fast(&branch, key_len);
         let b0: usize = key_slice[0] as usize;
         first_bits[b0 >> 6] |= 1u64 << (b0 & 63);
         let b1: usize = key_slice[1] as usize;
@@ -228,13 +300,21 @@ impl DirPrefixIndex {
             if slot.key_start == u32::MAX {
                 let key_start: u32 = keys.len() as u32;
                 keys.extend_from_slice(key_slice);
+                let mut inline_key: [u8; 16] = [0u8; 16];
+                if key_len <= 16 {
+                    inline_key[..key_len].copy_from_slice(key_slice);
+                }
                 table[slot_idx] = DirPrefixSlot {
+                    inline_key,
+                    inline_suf,
                     key_start,
                     key_len: key_len as u32,
                     head: branch_idx,
                     tail: branch_idx,
                     last_mask: b_last,
                     penult_mask: b_penult,
+                    fast_kind,
+                    suf_len,
                 };
                 *key_count += 1;
                 if key_len < *min_key_len {
@@ -253,6 +333,7 @@ impl DirPrefixIndex {
                     table[slot_idx].tail = branch_idx;
                     table[slot_idx].last_mask |= b_last;
                     table[slot_idx].penult_mask |= b_penult;
+                    table[slot_idx].fast_kind = 0;
                     branches.push((branch, path_aware, pat_idx, u32::MAX));
                     return;
                 }
@@ -261,28 +342,33 @@ impl DirPrefixIndex {
         }
     }
 
-    /// Looks up the head `branches` chain index matching `bytes`'s 1-segment or 2-segment prefix in O(1).
-    ///
-    /// Applies both table-wide and per-slot trailing/penultimate byte bitmasks before traversing chains.
+    /// Probes the open-addressed table for `bytes`'s 1-segment or 2-segment prefix using a precomputed `last2` hash index.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `&[u8]` - Candidate UTF-8 bytes (`len >= 2`).
     /// - `bool` - When `true`, extracts a 2-segment `"seg1/seg2/"` key; otherwise 1-segment `"seg1/"`.
+    /// - `usize` - Precomputed 8-bit `last2_bit_index` (`0..256`).
+    /// - `bool` - When `true`, skips per-slot `last_mask`/`penult_mask` check when `slot.fast_kind != 0`.
     ///
     /// # Returns
     ///
-    /// - `Option<u32>` - Head index into `self.branches` if the prefix and trailing bytes are compatible.
+    /// - `Option<(&DirPrefixSlot, usize)>` - Matching slot and prefix key length if found and compatible.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    pub(crate) fn lookup_head(&self, bytes: &[u8], two_seg: bool) -> Option<u32> {
+    fn lookup_slot_with_h2(
+        &self,
+        bytes: &[u8],
+        two_seg: bool,
+        h2: usize,
+        skip_slot_mask_on_fast: bool,
+    ) -> Option<(&DirPrefixSlot, usize)> {
         let Self {
             keys,
             table,
             first_bits,
             second_bits,
-            all_last_mask,
-            all_penult_mask,
+            all_last2_bits,
             min_key_len,
             max_key_len,
             ..
@@ -292,19 +378,18 @@ impl DirPrefixIndex {
         if len < min_kl {
             return None;
         }
-        let b0: usize = unsafe { *bytes.get_unchecked(0) } as usize;
-        let b1: usize = unsafe { *bytes.get_unchecked(1) } as usize;
-        let last_b: u8 = unsafe { *bytes.get_unchecked(len - 1) };
-        let penult_b: u8 = unsafe { *bytes.get_unchecked(len - 2) };
-        let head_ok: u64 = (first_bits[b0 >> 6] >> (b0 & 63)) & (second_bits[b1 >> 6] >> (b1 & 63));
-        let tail_ok: u64 =
-            (*all_last_mask >> (last_b & 63)) & (*all_penult_mask >> (penult_b & 63));
-        if ((head_ok & tail_ok) & 1) == 0 {
+        if ((unsafe { *all_last2_bits.get_unchecked(h2 >> 6) } >> (h2 & 63)) & 1) == 0 {
+            return None;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let b0: usize = unsafe { *ptr } as usize;
+        let b1: usize = unsafe { *ptr.add(1) } as usize;
+        if (((first_bits[b0 >> 6] >> (b0 & 63)) & (second_bits[b1 >> 6] >> (b1 & 63))) & 1) == 0 {
             return None;
         }
         let max_kl: usize = *max_key_len;
         let key_len: usize = if min_kl == max_kl {
-            if unsafe { *bytes.get_unchecked(min_kl - 1) } != PATH_SEP_BYTE {
+            if unsafe { *ptr.add(min_kl - 1) } != PATH_SEP_BYTE {
                 return None;
             }
             min_kl
@@ -333,42 +418,114 @@ impl DirPrefixIndex {
         let mask: usize = table.len() - 1;
         let mut slot_idx: usize = (GlobSet::hash_prefix_bytes(key) as usize) & mask;
         loop {
-            let slot: DirPrefixSlot = unsafe { *table.get_unchecked(slot_idx) };
+            let slot: &DirPrefixSlot = unsafe { table.get_unchecked(slot_idx) };
             if slot.key_start == u32::MAX {
                 return None;
             }
             if (slot.key_len as usize) == key_len {
-                let ks: usize = slot.key_start as usize;
-                if bytes_eq_fast(unsafe { keys.get_unchecked(ks..ks + key_len) }, key) {
-                    if (((slot.last_mask >> (last_b & 63)) & (slot.penult_mask >> (penult_b & 63)))
-                        & 1)
-                        == 0
-                    {
-                        return None;
+                let key_eq: bool = if key_len <= 16 {
+                    bytes_eq_fast(unsafe { slot.inline_key.get_unchecked(..key_len) }, key)
+                } else {
+                    let ks: usize = slot.key_start as usize;
+                    bytes_eq_fast(unsafe { keys.get_unchecked(ks..ks + key_len) }, key)
+                };
+                if key_eq {
+                    if !skip_slot_mask_on_fast || slot.fast_kind == 0 {
+                        let last_b: u8 = unsafe { *ptr.add(len - 1) };
+                        let penult_b: u8 = unsafe { *ptr.add(len - 2) };
+                        if (((slot.last_mask >> (last_b & 63))
+                            & (slot.penult_mask >> (penult_b & 63)))
+                            & 1)
+                            == 0
+                        {
+                            return None;
+                        }
                     }
-                    return Some(slot.head);
+                    return Some((slot, key_len));
                 }
             }
             slot_idx = (slot_idx + 1) & mask;
         }
     }
 
-    /// Tests whether any branch indexed under `candidate`'s directory prefix matches.
+    /// Looks up the head `branches` chain index matching `bytes`'s 1-segment or 2-segment prefix in O(1).
     ///
     /// # Arguments
     ///
-    /// - `&str` - Candidate string.
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `bool` - When `true`, extracts a 2-segment `"seg1/seg2/"` key; otherwise 1-segment `"seg1/"`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u32>` - Head index into `self.branches` if the prefix and trailing bytes are compatible.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn lookup_head(&self, bytes: &[u8], two_seg: bool) -> Option<u32> {
+        let len: usize = bytes.len();
+        if len < 2 {
+            return None;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let pair: u32 = u32::from(u16::from_le(unsafe {
+            read_unaligned(ptr.add(len - 2).cast::<u16>())
+        }));
+        let h2: usize = (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize;
+        let (slot, _): (&DirPrefixSlot, usize) =
+            self.lookup_slot_with_h2(bytes, two_seg, h2, false)?;
+        Some(slot.head)
+    }
+
+    /// Tests whether any branch indexed under `candidate`'s directory prefix matches using a precomputed `last2` hash index.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string (`len >= 2`).
     /// - `bool` - When `true`, looks up a 2-segment prefix; otherwise 1-segment.
+    /// - `usize` - Precomputed 8-bit `last2_bit_index` (`0..256`).
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when any indexed branch matches.
-    #[inline(always)]
-    pub(crate) fn is_match(&self, candidate: &str, two_seg: bool) -> bool {
-        let Some(mut idx) = self.lookup_head(candidate.as_bytes(), two_seg) else {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn is_match_with_h2(&self, candidate: &str, two_seg: bool, h2: usize) -> bool {
+        let bytes: &[u8] = candidate.as_bytes();
+        let Some((slot, key_len)) = self.lookup_slot_with_h2(bytes, two_seg, h2, true) else {
             return false;
         };
+        let len: usize = bytes.len();
+        let fk: u8 = slot.fast_kind;
+        if fk != 0 {
+            if fk <= 2 {
+                return fk == 1 || !contains_slash(unsafe { bytes.get_unchecked(key_len..) });
+            }
+            let slen: usize = slot.suf_len as usize;
+            let min_req: usize = key_len + slen + usize::from(fk == 5);
+            if len < min_req {
+                return false;
+            }
+            let suf_ok: bool = if len >= 8 {
+                let tail_w: u64 = u64::from_le(unsafe {
+                    read_unaligned(bytes.as_ptr().add(len - 8).cast::<u64>())
+                });
+                let want_w: u64 = u64::from_le_bytes(slot.inline_suf);
+                (tail_w >> ((8 - slen) << 3)) == want_w
+            } else {
+                bytes_eq_fast(unsafe { bytes.get_unchecked(len - slen..) }, unsafe {
+                    slot.inline_suf.get_unchecked(..slen)
+                })
+            };
+            if !suf_ok {
+                return false;
+            }
+            if fk == 4 {
+                return true;
+            }
+            let has_sl: bool = contains_slash(unsafe { bytes.get_unchecked(key_len..len - slen) });
+            return has_sl == (fk == 5);
+        }
         let Self { branches, .. } = self;
+        let mut idx: u32 = slot.head;
         while idx != u32::MAX {
             let (branch, path_aware, _, next): &(CompiledBranch, bool, usize, u32) =
                 unsafe { branches.get_unchecked(idx as usize) };
@@ -378,6 +535,32 @@ impl DirPrefixIndex {
             idx = *next;
         }
         false
+    }
+
+    /// Tests whether any branch indexed under `candidate`'s directory prefix matches using single-cache-line inline slots.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate string.
+    /// - `bool` - When `true`, looks up a 2-segment prefix; otherwise 1-segment.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when any indexed branch matches.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn is_match(&self, candidate: &str, two_seg: bool) -> bool {
+        let bytes: &[u8] = candidate.as_bytes();
+        let len: usize = bytes.len();
+        if len < 2 {
+            return false;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let pair: u32 = u32::from(u16::from_le(unsafe {
+            read_unaligned(ptr.add(len - 2).cast::<u16>())
+        }));
+        let h2: usize = (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize;
+        self.is_match_with_h2(candidate, two_seg, h2)
     }
 }
 
@@ -750,6 +933,7 @@ impl GlobSet {
             max_exact_len: 0,
             dir1: DirPrefixIndex::new(),
             dir2: DirPrefixIndex::new(),
+            dir_exact_last2: [0u64; 4],
             wildcard_count: 0,
             pattern_count: 0,
             branches: Vec::new(),
@@ -1508,6 +1692,7 @@ impl GlobSet {
             max_exact_len,
             dir1,
             dir2,
+            dir_exact_last2,
             wildcard_count,
             pattern_count,
             branches,
@@ -1548,6 +1733,13 @@ impl GlobSet {
             if len > *max_exact_len {
                 *max_exact_len = len;
             }
+            let lb: &[u8] = lit.as_bytes();
+            if len >= 2 {
+                let h: usize = DirPrefixIndex::last2_bit_index(lb[len - 2], lb[len - 1]);
+                dir_exact_last2[h >> 6] |= 1u64 << (h & 63);
+            } else {
+                *dir_exact_last2 = [u64::MAX; 4];
+            }
             let _: &mut usize = exact.entry(lit.to_owned()).or_insert(pat_idx);
         } else {
             *wildcard_count += 1;
@@ -1558,11 +1750,12 @@ impl GlobSet {
                     && let Some((key_slice, is_two_seg)) = branch_dir_prefix_depth(&branch)
                 {
                     let key_owned: Vec<u8> = key_slice.to_vec();
-                    if is_two_seg {
-                        dir2.insert(&key_owned, (branch, path_aware, pat_idx));
-                    } else {
-                        dir1.insert(&key_owned, (branch, path_aware, pat_idx));
-                    }
+                    let target_dir: &mut DirPrefixIndex = if is_two_seg { dir2 } else { dir1 };
+                    target_dir.insert(&key_owned, (branch, path_aware, pat_idx));
+                    dir_exact_last2[0] |= target_dir.all_last2_bits[0];
+                    dir_exact_last2[1] |= target_dir.all_last2_bits[1];
+                    dir_exact_last2[2] |= target_dir.all_last2_bits[2];
+                    dir_exact_last2[3] |= target_dir.all_last2_bits[3];
                     continue;
                 }
                 let idx: usize = branches.len();
@@ -2041,7 +2234,7 @@ impl GlobSet {
         false
     }
 
-    /// Evaluates one candidate against exact, 2-segment dir, and 1-segment dir tables when no general branches exist.
+    /// Evaluates one candidate against exact, 2-segment dir, and 1-segment dir tables reusing precomputed `h2`.
     ///
     /// # Arguments
     ///
@@ -2049,6 +2242,7 @@ impl GlobSet {
     /// - `bool` - Whether `exact` contains entries.
     /// - `bool` - Whether `dir2` contains entries.
     /// - `bool` - Whether `dir1` contains entries.
+    /// - `usize` - Precomputed 8-bit `last2_bit_index` (`usize::MAX` when `candidate.len() < 2`).
     ///
     /// # Returns
     ///
@@ -2061,6 +2255,7 @@ impl GlobSet {
         has_exact: bool,
         has_dir2: bool,
         has_dir1: bool,
+        h2: usize,
     ) -> bool {
         let Self {
             exact,
@@ -2071,12 +2266,46 @@ impl GlobSet {
             ..
         } = self;
         let len: usize = candidate.len();
-        (has_exact
+        if has_exact
             && len >= *min_exact_len
             && len <= *max_exact_len
-            && exact.contains_key(candidate))
-            || (has_dir2 && dir2.is_match(candidate, true))
-            || (has_dir1 && dir1.is_match(candidate, false))
+            && exact.contains_key(candidate)
+        {
+            return true;
+        }
+        if h2 == usize::MAX {
+            return false;
+        }
+        (has_dir2 && dir2.is_match_with_h2(candidate, true, h2))
+            || (has_dir1 && dir1.is_match_with_h2(candidate, false, h2))
+    }
+
+    /// Computes `(may_match, h2)` against `last2_bits` in one `u16` load and multiply (`h2 = usize::MAX` if `len < 2`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Candidate UTF-8 bytes.
+    /// - `&[u64; 4]` - 256-bit 2-byte trailing suffix-pair filter.
+    ///
+    /// # Returns
+    ///
+    /// - `(bool, usize)` - `(may_match, h2)`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn probe_last2_h2(bytes: &[u8], last2_bits: &[u64; 4]) -> (bool, usize) {
+        let len: usize = bytes.len();
+        if len < 2 {
+            let allow_short: bool =
+                (last2_bits[0] & last2_bits[1] & last2_bits[2] & last2_bits[3]) == u64::MAX;
+            return (allow_short, usize::MAX);
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let pair: u32 = u32::from(u16::from_le(unsafe {
+            read_unaligned(ptr.add(len - 2).cast::<u16>())
+        }));
+        let h: usize = (pair.wrapping_mul(0x9E37_79B1) >> 24) as usize;
+        let ok: bool = ((unsafe { *last2_bits.get_unchecked(h >> 6) } >> (h & 63)) & 1) != 0;
+        (ok, h)
     }
 
     /// Tests a batch of `candidates` for membership against the set into reusable `out` using hoisted SIMD Teddy and 4-way prefetched anchor filtering.
@@ -2106,6 +2335,7 @@ impl GlobSet {
             max_exact_len,
             dir1,
             dir2,
+            dir_exact_last2,
             branches,
             first_masks,
             second_masks,
@@ -2141,10 +2371,24 @@ impl GlobSet {
                 let s1: &str = unsafe { candidates.get_unchecked(i + 1).as_ref() };
                 let s2: &str = unsafe { candidates.get_unchecked(i + 2).as_ref() };
                 let s3: &str = unsafe { candidates.get_unchecked(i + 3).as_ref() };
-                let r0: bool = self.match_dir_or_exact(s0, has_exact, has_dir2, has_dir1);
-                let r1: bool = self.match_dir_or_exact(s1, has_exact, has_dir2, has_dir1);
-                let r2: bool = self.match_dir_or_exact(s2, has_exact, has_dir2, has_dir1);
-                let r3: bool = self.match_dir_or_exact(s3, has_exact, has_dir2, has_dir1);
+                let (p0, h0): (bool, usize) = Self::probe_last2_h2(s0.as_bytes(), dir_exact_last2);
+                let (p1, h1): (bool, usize) = Self::probe_last2_h2(s1.as_bytes(), dir_exact_last2);
+                let (p2, h2): (bool, usize) = Self::probe_last2_h2(s2.as_bytes(), dir_exact_last2);
+                let (p3, h3): (bool, usize) = Self::probe_last2_h2(s3.as_bytes(), dir_exact_last2);
+                if !((p0 | p1) | (p2 | p3)) {
+                    unsafe {
+                        dst.add(i).write(false);
+                        dst.add(i + 1).write(false);
+                        dst.add(i + 2).write(false);
+                        dst.add(i + 3).write(false);
+                    }
+                    i += 4;
+                    continue;
+                }
+                let r0: bool = p0 && self.match_dir_or_exact(s0, has_exact, has_dir2, has_dir1, h0);
+                let r1: bool = p1 && self.match_dir_or_exact(s1, has_exact, has_dir2, has_dir1, h1);
+                let r2: bool = p2 && self.match_dir_or_exact(s2, has_exact, has_dir2, has_dir1, h2);
+                let r3: bool = p3 && self.match_dir_or_exact(s3, has_exact, has_dir2, has_dir1, h3);
                 unsafe {
                     dst.add(i).write(r0);
                     dst.add(i + 1).write(r1);
@@ -2155,7 +2399,8 @@ impl GlobSet {
             }
             while i < len {
                 let s: &str = unsafe { candidates.get_unchecked(i).as_ref() };
-                let r: bool = self.match_dir_or_exact(s, has_exact, has_dir2, has_dir1);
+                let (p, h): (bool, usize) = Self::probe_last2_h2(s.as_bytes(), dir_exact_last2);
+                let r: bool = p && self.match_dir_or_exact(s, has_exact, has_dir2, has_dir1, h);
                 unsafe {
                     dst.add(i).write(r);
                 }

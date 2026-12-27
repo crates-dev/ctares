@@ -975,4 +975,134 @@ fn test_parse_bytes_into_simd_and_all_edge_cases() {
     let dirty_tail_has_eq: String = format!("# c\n{}={}v\n", "K".repeat(55), "v".repeat(20));
     DotenvParser::parse_bytes_into(dirty_tail_has_eq.as_bytes(), &mut pairs).unwrap();
     assert_eq!(pairs.len(), 1);
+    let plain_lf0_long_val: String = format!(
+        "URL_KEY=https://api.example.com/{}/end\nNEXT=https://b.c\n",
+        "a".repeat(120)
+    );
+    let pv1: EnvView<'_> = EnvView::parse(&plain_lf0_long_val).unwrap();
+    assert_eq!(pv1.len(), 2);
+    DotenvParser::parse_bytes_into(plain_lf0_long_val.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let plain_lf0_long_key_noeq: String = format!(
+        "K-{}=https://a.b/c\n{}",
+        "K".repeat(70),
+        "X=https://a.b\n".repeat(4)
+    );
+    assert!(EnvView::parse(&plain_lf0_long_key_noeq).is_err());
+    assert!(EnvConfig::from_dotenv_str(&plain_lf0_long_key_noeq).is_err());
+    assert!(
+        DotenvParser::parse_bytes_into(plain_lf0_long_key_noeq.as_bytes(), &mut pairs).is_err()
+    );
+    let plain_blank_line0: String = format!(
+        "\nURL1=https://a.b/c\n\nURL2=https://d.e/f\n{}",
+        "K=a:b\n".repeat(10)
+    );
+    let pv2: EnvView<'_> = EnvView::parse(&plain_blank_line0).unwrap();
+    assert_eq!(pv2.len(), 3);
+    assert_eq!(
+        EnvConfig::from_dotenv_str(&plain_blank_line0)
+            .unwrap()
+            .len(),
+        3
+    );
+    DotenvParser::parse_bytes_into(plain_blank_line0.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 12);
+    let plain_err_line0_noeq: String = format!("https://no.equals.line\n{}", "K=a:b\n".repeat(12));
+    assert!(EnvView::parse(&plain_err_line0_noeq).is_err());
+    assert!(EnvConfig::from_dotenv_str(&plain_err_line0_noeq).is_err());
+    assert!(DotenvParser::parse_bytes_into(plain_err_line0_noeq.as_bytes(), &mut pairs).is_err());
+    let plain_err_line0_badkey: String = format!("1BAD=https://a.b/c\n{}", "K=a:b\n".repeat(12));
+    assert!(EnvView::parse(&plain_err_line0_badkey).is_err());
+    assert!(EnvConfig::from_dotenv_str(&plain_err_line0_badkey).is_err());
+    assert!(DotenvParser::parse_bytes_into(plain_err_line0_badkey.as_bytes(), &mut pairs).is_err());
+    let plain_err_line0_emptykey: String = format!("=https://a.b/c\n{}", "K=a:b\n".repeat(12));
+    assert!(EnvView::parse(&plain_err_line0_emptykey).is_err());
+    assert!(EnvConfig::from_dotenv_str(&plain_err_line0_emptykey).is_err());
+    assert!(
+        DotenvParser::parse_bytes_into(plain_err_line0_emptykey.as_bytes(), &mut pairs).is_err()
+    );
+    let plain_err_mid_noeq: String = format!("A=a:b\nno_eq:url\n{}", "K=a:b\n".repeat(12));
+    assert!(EnvView::parse(&plain_err_mid_noeq).is_err());
+    assert!(EnvConfig::from_dotenv_str(&plain_err_mid_noeq).is_err());
+    assert!(DotenvParser::parse_bytes_into(plain_err_mid_noeq.as_bytes(), &mut pairs).is_err());
+    let plain_err_mid_emptykey: String = format!("A=a:b\n=a:b\n{}", "K=a:b\n".repeat(12));
+    assert!(EnvView::parse(&plain_err_mid_emptykey).is_err());
+    assert!(EnvConfig::from_dotenv_str(&plain_err_mid_emptykey).is_err());
+    assert!(DotenvParser::parse_bytes_into(plain_err_mid_emptykey.as_bytes(), &mut pairs).is_err());
+    let plain_err_mid_digitkey: String = format!("A=a:b\n1K=a:b\n{}", "K=a:b\n".repeat(12));
+    assert!(EnvView::parse(&plain_err_mid_digitkey).is_err());
+    assert!(EnvConfig::from_dotenv_str(&plain_err_mid_digitkey).is_err());
+    assert!(DotenvParser::parse_bytes_into(plain_err_mid_digitkey.as_bytes(), &mut pairs).is_err());
+    let plain_exact_64_tail: String = format!(
+        "{}={}\n{}={}\n",
+        "K".repeat(20),
+        "a:b/".repeat(10),
+        "M".repeat(61),
+        "a:b"
+    );
+    let pv3: EnvView<'_> = EnvView::parse(&plain_exact_64_tail).unwrap();
+    assert_eq!(pv3.len(), 2);
+    assert_eq!(
+        EnvConfig::from_dotenv_str(&plain_exact_64_tail)
+            .unwrap()
+            .len(),
+        2
+    );
+    DotenvParser::parse_bytes_into(plain_exact_64_tail.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let plain_exact_64_end: String = format!(
+        "{}={}\n{}",
+        "K".repeat(3),
+        "a:b/".repeat(14),
+        "M=a:b\n".repeat(12)
+    );
+    let pv4: EnvView<'_> = EnvView::parse(&plain_exact_64_end).unwrap();
+    assert_eq!(pv4.len(), 2);
+    assert_eq!(
+        EnvConfig::from_dotenv_str(&plain_exact_64_end)
+            .unwrap()
+            .len(),
+        2
+    );
+    DotenvParser::parse_bytes_into(plain_exact_64_end.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 13);
+    let plain_carry_no_eq_block: String = format!("A=a:b\n{}=https://x.y\n", "K".repeat(62));
+    let pv5: EnvView<'_> = EnvView::parse(&plain_carry_no_eq_block).unwrap();
+    assert_eq!(pv5.len(), 2);
+    assert_eq!(
+        EnvConfig::from_dotenv_str(&plain_carry_no_eq_block)
+            .unwrap()
+            .len(),
+        2
+    );
+    DotenvParser::parse_bytes_into(plain_carry_no_eq_block.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let plain_carry_eq_block: String = format!("A=a:b\n{}={}\n", "K".repeat(55), "a:b/".repeat(20));
+    let pv6: EnvView<'_> = EnvView::parse(&plain_carry_eq_block).unwrap();
+    assert_eq!(pv6.len(), 2);
+    assert_eq!(
+        EnvConfig::from_dotenv_str(&plain_carry_eq_block)
+            .unwrap()
+            .len(),
+        2
+    );
+    DotenvParser::parse_bytes_into(plain_carry_eq_block.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let plain_carry_key_end_64: String = format!("A=a:b\n{}={}\n", "K".repeat(58), "https://x.y");
+    let pv7: EnvView<'_> = EnvView::parse(&plain_carry_key_end_64).unwrap();
+    assert_eq!(pv7.len(), 2);
+    assert_eq!(
+        EnvConfig::from_dotenv_str(&plain_carry_key_end_64)
+            .unwrap()
+            .len(),
+        2
+    );
+    DotenvParser::parse_bytes_into(plain_carry_key_end_64.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(
+        EnvConfig::from_dotenv_str(&plain_lf0_long_val)
+            .unwrap()
+            .len(),
+        2
+    );
 }

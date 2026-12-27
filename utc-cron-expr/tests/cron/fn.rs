@@ -894,4 +894,39 @@ fn test_cron_prev_n_and_six_field_subminute_simd_streaming() {
             }
         }
     }
+    let anchor_wd: i64 = UtcDateTime::days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600;
+    for pat in [
+        "0 9 * * 1",
+        "0 9 * * 1,4",
+        "0 9 * * 1,3,5",
+        "0 9 * * 1,2,4,5",
+        "0 9 * * 1-5",
+        "0 9 * * 1-6",
+        "30 15 9 * * *",
+    ] {
+        let s: CronSchedule = CronSchedule::parse(pat).unwrap();
+        s.next_n_into(anchor_wd, 35, &mut out);
+        assert_eq!(out.len(), 35);
+        let mut fcur: i64 = anchor_wd;
+        for &ts in &out {
+            assert_eq!(ts, s.next_after(fcur).unwrap());
+            fcur = ts;
+        }
+        s.prev_n_before_into(anchor_wd, 35, &mut out);
+        assert_eq!(out.len(), 35);
+        let mut bcur: i64 = anchor_wd;
+        for &ts in &out {
+            assert_eq!(ts, s.prev_before(bcur).unwrap());
+            bcur = ts;
+        }
+    }
+    let dense_fri: CronSchedule = CronSchedule::parse("*/5 * * * 5").unwrap();
+    let fri_late: i64 = UtcDateTime::days_from_civil(2026, 6, 19) * 86_400 + 23 * 3600 + 40 * 60;
+    dense_fri.next_n_into(fri_late, 8, &mut out);
+    assert_eq!(out.len(), 8);
+    let mut fcur: i64 = fri_late;
+    for &ts in &out {
+        assert_eq!(ts, dense_fri.next_after(fcur).unwrap());
+        fcur = ts;
+    }
 }

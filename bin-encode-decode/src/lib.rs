@@ -16,8 +16,7 @@ use std::arch::aarch64::{
     vld1_u8, vld1q_u8, vld4_u8, vld4q_u8, vmaxv_u8, vmaxvq_u8, vminq_u8, vminvq_u8, vorr_u8,
     vorrq_u8, vqtbl1_u8, vqtbl1q_u8, vqtbl4_u8, vqtbl4q_u8, vqtbx1q_u8, vreinterpretq_u8_u16,
     vreinterpretq_u16_u8, vshl_n_u8, vshr_n_u8, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_u8, vst4_u8,
-    vsub_u8, vsubq_u8, vuzp1q_u8, vuzp1q_u16, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip1q_u16,
-    vzip2q_u8, vzip2q_u16,
+    vst4q_u8, vsub_u8, vsubq_u8, vuzp1q_u8, vuzp1q_u16, vuzp2q_u8, vuzp2q_u16,
 };
 #[cfg(target_arch = "x86_64")]
 #[cfg(not(all(target_feature = "avx2", target_feature = "avx512vbmi")))]

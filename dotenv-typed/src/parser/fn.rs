@@ -612,7 +612,10 @@ fn activate_lazy_bloom(
     }
 }
 
-/// Out-of-line cold fallback for non-monotonic or Bloom-tracked uniqueness certification.
+/// Out-of-line Bloom-filter uniqueness helper for non-monotonic `.env` inputs.
+///
+/// Kept non-`#[cold]` to preserve fast calling conventions on unsorted `.env` files while keeping
+/// the monotonic hot path inside `parse_dotenv_into_sink` minimal and register-clean.
 ///
 /// # Arguments
 ///
@@ -626,9 +629,8 @@ fn activate_lazy_bloom(
 /// # Returns
 ///
 /// - `u8` - Updated dedup state.
-#[cold]
 #[inline(never)]
-fn cert_key_unique_slow(
+fn cert_key_unique_bloom(
     bytes: &[u8],
     base: usize,
     entries: &[EnvEntry],
@@ -648,7 +650,7 @@ fn cert_key_unique_slow(
     state
 }
 
-/// Certifies uniqueness of `cur_key` via 1-load monotonic fingerprint tracking with cold lazy Bloom fallback.
+/// Certifies uniqueness of `cur_key` via 1-branch monotonic fingerprint tracking with non-cold Bloom fallback.
 ///
 /// # Arguments
 ///
@@ -662,7 +664,8 @@ fn cert_key_unique_slow(
 /// # Returns
 ///
 /// - `(u64, u8)` - Updated `(prev_fp, dedup_state)`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn cert_key_unique(
     bytes: &[u8],
     base: usize,
@@ -672,11 +675,13 @@ fn cert_key_unique(
     dedup_meta: (u64, u8),
 ) -> (u64, u8) {
     let (prev_fp, state): (u64, u8) = dedup_meta;
-    let fp: u64 = key_monotonic_fp(cur_key);
-    if fp > prev_fp {
-        return (fp, 0);
+    if state == 0 {
+        let fp: u64 = key_monotonic_fp(cur_key);
+        if fp > prev_fp {
+            return (fp, 0);
+        }
     }
-    let next_state: u8 = cert_key_unique_slow(bytes, base, entries, cur_key, bloom_slot, state);
+    let next_state: u8 = cert_key_unique_bloom(bytes, base, entries, cur_key, bloom_slot, state);
     (u64::MAX, next_state)
 }
 
@@ -947,13 +952,37 @@ unsafe fn neon_movemask_64_pair(
     }
 }
 
-/// Computes the 64-bit `non_plain_mask` for a 64-byte block known to contain non-clean bytes.
+/// Packs four inverted 16-byte NEON masks (`0x00` = flagged, `0xFF` = clear) into one 64-bit bitmask.
 ///
-/// Kept out of the clean-block register live range so clean `.env` inputs keep minimal register pressure.
+/// # Arguments
+///
+/// - `[uint8x16_t; 4]` - Four 16-byte masks where `0x00` lanes denote flagged bytes.
+/// - `uint8x16_t` - Per-lane bit weights `[1, 2, ..., 128, 1, 2, ..., 128]`.
+///
+/// # Returns
+///
+/// - `u64` - 64-bit bitmask of zero lanes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn neon_zero_mask_64(m: [uint8x16_t; 4], weights: uint8x16_t) -> u64 {
+    unsafe {
+        let p0: uint8x16_t = vpaddq_u8(vbicq_u8(weights, m[0]), vbicq_u8(weights, m[1]));
+        let p1: uint8x16_t = vpaddq_u8(vbicq_u8(weights, m[2]), vbicq_u8(weights, m[3]));
+        let p2: uint8x16_t = vpaddq_u8(p0, p1);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(p2, p2)))
+    }
+}
+
+/// Computes the 64-bit `non_plain_mask` for a 64-byte block known to contain at least one non-clean byte.
+///
+/// Fast-paths contiguous plain unquoted characters (`0x28..=0x7E` plus `\n`, covering URLs, paths,
+/// emails, dates, and symbols) in 3 NEON ALU ops per 16 bytes before falling back to the nibble LUT.
 ///
 /// # Arguments
 ///
 /// - `*const u8` - Pointer to at least 64 readable bytes.
+/// - `uint8x16_t` - Broadcast `\n` vector.
 /// - `uint8x16_t` - Broadcast `0x0F` low-nibble mask.
 /// - `uint8x16_t` - Broadcast `1` shift base vector.
 /// - `uint8x16_t` - Preloaded `NEON_BIT_WEIGHTS` vector.
@@ -966,16 +995,26 @@ unsafe fn neon_movemask_64_pair(
 #[cfg_attr(debug_assertions, inline)]
 unsafe fn scan_non_plain_64_neon(
     ptr: *const u8,
+    v_lf: uint8x16_t,
     m0f: uint8x16_t,
     v_one: uint8x16_t,
     weights: uint8x16_t,
 ) -> u64 {
     unsafe {
-        let plain_lo: uint8x16_t = vld1q_u8(NEON_PLAIN_LO.as_ptr());
         let v0: uint8x16_t = vld1q_u8(ptr);
         let v1: uint8x16_t = vld1q_u8(ptr.add(16));
         let v2: uint8x16_t = vld1q_u8(ptr.add(32));
         let v3: uint8x16_t = vld1q_u8(ptr.add(48));
+        let v_lo: uint8x16_t = vdupq_n_u8(NEON_PLAIN_CONTIG_LO);
+        let v_span: uint8x16_t = vdupq_n_u8(NEON_PLAIN_CONTIG_SPAN);
+        let q0: uint8x16_t = vorrq_u8(vceqq_u8(v0, v_lf), vcleq_u8(vsubq_u8(v0, v_lo), v_span));
+        let q1: uint8x16_t = vorrq_u8(vceqq_u8(v1, v_lf), vcleq_u8(vsubq_u8(v1, v_lo), v_span));
+        let q2: uint8x16_t = vorrq_u8(vceqq_u8(v2, v_lf), vcleq_u8(vsubq_u8(v2, v_lo), v_span));
+        let q3: uint8x16_t = vorrq_u8(vceqq_u8(v3, v_lf), vcleq_u8(vsubq_u8(v3, v_lo), v_span));
+        if vminvq_u8(vandq_u8(vandq_u8(q0, q1), vandq_u8(q2, q3))) == 0xFF {
+            return 0;
+        }
+        let plain_lo: uint8x16_t = vld1q_u8(NEON_PLAIN_LO.as_ptr());
         let p0: uint8x16_t = vtstq_u8(
             vqtbl1q_u8(plain_lo, vandq_u8(v0, m0f)),
             vshlq_u8(v_one, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0))),
@@ -995,10 +1034,7 @@ unsafe fn scan_non_plain_64_neon(
         if vminvq_u8(vandq_u8(vandq_u8(p0, p1), vandq_u8(p2, p3))) == 0xFF {
             return 0;
         }
-        let np0: uint8x16_t = vpaddq_u8(vbicq_u8(weights, p0), vbicq_u8(weights, p1));
-        let np1: uint8x16_t = vpaddq_u8(vbicq_u8(weights, p2), vbicq_u8(weights, p3));
-        let np2: uint8x16_t = vpaddq_u8(np0, np1);
-        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(np2, np2)))
+        neon_zero_mask_64([p0, p1, p2, p3], weights)
     }
 }
 
@@ -1065,10 +1101,7 @@ unsafe fn scan_block_64_neon(
         let non_clean: u64 = if vminvq_u8(vandq_u8(vandq_u8(c0, c1), vandq_u8(c2, c3))) == 0xFF {
             0
         } else {
-            let nc0: uint8x16_t = vpaddq_u8(vbicq_u8(weights, c0), vbicq_u8(weights, c1));
-            let nc1: uint8x16_t = vpaddq_u8(vbicq_u8(weights, c2), vbicq_u8(weights, c3));
-            let nc2: uint8x16_t = vpaddq_u8(nc0, nc1);
-            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(nc2, nc2)))
+            neon_zero_mask_64([c0, c1, c2, c3], weights)
         };
         (lf, eq, non_clean)
     }
@@ -1799,11 +1832,12 @@ where
                     block_off += 64;
                     continue;
                 }
+                let block_line_base: usize = line_no;
+                line_no += lf_mask.count_ones() as usize;
                 let mut rem_lf: u64 = lf_mask;
                 let mut rem_eq: u64 = eq_mask;
                 let rel_end0: usize = rem_lf.trailing_zeros() as usize;
                 rem_lf &= rem_lf - 1;
-                line_no += 1;
                 let line_end0: usize = block_off + rel_end0;
                 let cur_start0: usize = line_start;
                 let prev_eq0: usize = carry_eq;
@@ -1842,13 +1876,15 @@ where
                     }
                     out_len += 1;
                 } else if cur_start0 < line_end0 {
-                    return Err(clean_line_syntax_err(line_no, eq_pos0 == usize::MAX));
+                    return Err(clean_line_syntax_err(
+                        block_line_base + 1,
+                        eq_pos0 == usize::MAX,
+                    ));
                 }
                 let mut rel_start: usize = rel_end0 + 1;
                 while rem_lf != 0 {
                     let r_end: usize = rem_lf.trailing_zeros() as usize;
                     rem_lf &= rem_lf - 1;
-                    line_no += 1;
                     let r_eq: usize = rem_eq.trailing_zeros() as usize;
                     rem_eq &= (!1u64) << r_end;
                     let r_start: usize = rel_start;
@@ -1881,7 +1917,10 @@ where
                         }
                         out_len += 1;
                     } else if r_start < r_end {
-                        return Err(clean_line_syntax_err(line_no, r_eq >= r_end));
+                        let err_ln: usize = block_line_base
+                            + ((lf_mask & ((1u64 << r_end) - 1)).count_ones() as usize)
+                            + 1;
+                        return Err(clean_line_syntax_err(err_ln, r_eq >= r_end));
                     }
                 }
                 line_start = block_off + rel_start;
@@ -1898,6 +1937,7 @@ where
                 unsafe {
                     scan_non_plain_64_neon(
                         ptr.add(block_off),
+                        neon_delims.0,
                         neon_delims.2,
                         neon_luts.0,
                         neon_luts.2,
@@ -1908,6 +1948,134 @@ where
                     scan_non_plain_64_sse2(ptr.add(block_off))
                 }
             };
+            if (non_plain_mask == 0) & !carry_plain_dirty {
+                if lf_mask == 0 {
+                    if carry_eq == usize::MAX {
+                        if eq_mask != 0 {
+                            let rel_eq: usize = eq_mask.trailing_zeros() as usize;
+                            carry_key_dirty |= (non_clean_mask & ((1u64 << rel_eq) - 1)) != 0;
+                            carry_eq = block_off + rel_eq;
+                        } else {
+                            carry_key_dirty |= non_clean_mask != 0;
+                        }
+                    }
+                    block_off += 64;
+                    continue;
+                }
+                let block_line_base: usize = line_no;
+                line_no += lf_mask.count_ones() as usize;
+                let mut rem_lf: u64 = lf_mask;
+                let mut rem_eq: u64 = eq_mask;
+                let rel_end0: usize = rem_lf.trailing_zeros() as usize;
+                rem_lf &= rem_lf - 1;
+                let line_end0: usize = block_off + rel_end0;
+                let cur_start0: usize = line_start;
+                let prev_eq0: usize = carry_eq;
+                let prev_kd0: bool = carry_key_dirty;
+                carry_eq = usize::MAX;
+                carry_key_dirty = false;
+                let rel_eq0: usize = rem_eq.trailing_zeros() as usize;
+                let (eq_pos0, k_dirty0): (usize, bool) = if prev_eq0 != usize::MAX {
+                    (prev_eq0, prev_kd0)
+                } else if rel_eq0 < rel_end0 {
+                    let rel_s0: usize = cur_start0.saturating_sub(block_off);
+                    let kbits0: u64 = ((1u64 << rel_eq0) - 1) & (u64::MAX << rel_s0);
+                    (
+                        block_off + rel_eq0,
+                        prev_kd0 | ((non_clean_mask & kbits0) != 0),
+                    )
+                } else {
+                    (usize::MAX, true)
+                };
+                rem_eq &= (!1u64) << rel_end0;
+                if !k_dirty0
+                    && eq_pos0 > cur_start0
+                    && unsafe { *ptr.add(cur_start0) } > BYTE_ASCII_NINE
+                {
+                    let cur_key: &[u8] = unsafe { bytes.get_unchecked(cur_start0..eq_pos0) };
+                    let (next_fp, next_state): (u64, u8) = cert_key_unique(
+                        bytes,
+                        base,
+                        unsafe { from_raw_parts(out_ptr, out_len) },
+                        cur_key,
+                        &mut bloom_slot,
+                        (prev_fp, dedup_state),
+                    );
+                    prev_fp = next_fp;
+                    dedup_state = next_state;
+                    unsafe {
+                        out_ptr.add(out_len).write(EnvEntry {
+                            key_start: (base + cur_start0) as u32,
+                            key_end: (base + eq_pos0) as u32,
+                            val_start: (base + eq_pos0 + 1) as u32,
+                            val_end: (base + line_end0) as u32,
+                        });
+                    }
+                    out_len += 1;
+                } else if cur_start0 < line_end0 {
+                    return Err(clean_line_syntax_err(
+                        block_line_base + 1,
+                        eq_pos0 == usize::MAX,
+                    ));
+                }
+                let mut rel_start: usize = rel_end0 + 1;
+                while rem_lf != 0 {
+                    let r_end: usize = rem_lf.trailing_zeros() as usize;
+                    rem_lf &= rem_lf - 1;
+                    let r_eq: usize = rem_eq.trailing_zeros() as usize;
+                    rem_eq &= (!1u64) << r_end;
+                    let r_start: usize = rel_start;
+                    rel_start = r_end + 1;
+                    let c_start: usize = block_off + r_start;
+                    let l_end: usize = block_off + r_end;
+                    if r_eq < r_end
+                        && r_eq > r_start
+                        && (non_clean_mask & (((1u64 << r_eq) - 1) & (u64::MAX << r_start))) == 0
+                        && unsafe { *ptr.add(c_start) } > BYTE_ASCII_NINE
+                    {
+                        let eq_pos: usize = block_off + r_eq;
+                        let cur_key: &[u8] = unsafe { bytes.get_unchecked(c_start..eq_pos) };
+                        let (next_fp, next_state): (u64, u8) = cert_key_unique(
+                            bytes,
+                            base,
+                            unsafe { from_raw_parts(out_ptr, out_len) },
+                            cur_key,
+                            &mut bloom_slot,
+                            (prev_fp, dedup_state),
+                        );
+                        prev_fp = next_fp;
+                        dedup_state = next_state;
+                        unsafe {
+                            out_ptr.add(out_len).write(EnvEntry {
+                                key_start: (base + c_start) as u32,
+                                key_end: (base + eq_pos) as u32,
+                                val_start: (base + eq_pos + 1) as u32,
+                                val_end: (base + l_end) as u32,
+                            });
+                        }
+                        out_len += 1;
+                    } else if r_start < r_end {
+                        let err_ln: usize = block_line_base
+                            + ((lf_mask & ((1u64 << r_end) - 1)).count_ones() as usize)
+                            + 1;
+                        return Err(clean_line_syntax_err(err_ln, r_eq >= r_end));
+                    }
+                }
+                line_start = block_off + rel_start;
+                if rel_start < 64 {
+                    let tail_bits: u64 = u64::MAX << rel_start;
+                    if rem_eq != 0 {
+                        let rel_eq: usize = rem_eq.trailing_zeros() as usize;
+                        let key_tail_bits: u64 = ((1u64 << rel_eq) - 1) & tail_bits;
+                        carry_key_dirty = (non_clean_mask & key_tail_bits) != 0;
+                        carry_eq = block_off + rel_eq;
+                    } else {
+                        carry_key_dirty = (non_clean_mask & tail_bits) != 0;
+                    }
+                }
+                block_off += 64;
+                continue;
+            }
             let mut rem_lf: u64 = lf_mask;
             while rem_lf != 0 {
                 let rel_end: usize = rem_lf.trailing_zeros() as usize;
@@ -2290,11 +2458,12 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                     block_off += 64;
                     continue;
                 }
+                let block_line_base: usize = line_no;
+                line_no += lf_mask.count_ones() as usize;
                 let mut rem_lf: u64 = lf_mask;
                 let mut rem_eq: u64 = eq_mask;
                 let rel_end0: usize = rem_lf.trailing_zeros() as usize;
                 rem_lf &= rem_lf - 1;
-                line_no += 1;
                 let line_end0: usize = block_off + rel_end0;
                 let cur_start0: usize = line_start;
                 let prev_eq0: usize = carry_eq;
@@ -2323,13 +2492,15 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                     unsafe {
                         out.set_len(out_len);
                     }
-                    return Err(clean_line_syntax_err(line_no, eq_pos0 == usize::MAX));
+                    return Err(clean_line_syntax_err(
+                        block_line_base + 1,
+                        eq_pos0 == usize::MAX,
+                    ));
                 }
                 let mut rel_start: usize = rel_end0 + 1;
                 while rem_lf != 0 {
                     let r_end: usize = rem_lf.trailing_zeros() as usize;
                     rem_lf &= rem_lf - 1;
-                    line_no += 1;
                     let r_eq: usize = rem_eq.trailing_zeros() as usize;
                     rem_eq &= (!1u64) << r_end;
                     let r_start: usize = rel_start;
@@ -2352,7 +2523,10 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                         unsafe {
                             out.set_len(out_len);
                         }
-                        return Err(clean_line_syntax_err(line_no, r_eq >= r_end));
+                        let err_ln: usize = block_line_base
+                            + ((lf_mask & ((1u64 << r_end) - 1)).count_ones() as usize)
+                            + 1;
+                        return Err(clean_line_syntax_err(err_ln, r_eq >= r_end));
                     }
                 }
                 line_start = block_off + rel_start;
@@ -2369,6 +2543,7 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                 unsafe {
                     scan_non_plain_64_neon(
                         ptr.add(block_off),
+                        neon_delims.0,
                         neon_delims.2,
                         neon_luts.0,
                         neon_luts.2,
@@ -2379,6 +2554,114 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                     scan_non_plain_64_sse2(ptr.add(block_off))
                 }
             };
+            if (non_plain_mask == 0) & !carry_plain_dirty {
+                if lf_mask == 0 {
+                    if carry_eq == usize::MAX {
+                        if eq_mask != 0 {
+                            let rel_eq: usize = eq_mask.trailing_zeros() as usize;
+                            carry_key_dirty |= (non_clean_mask & ((1u64 << rel_eq) - 1)) != 0;
+                            carry_eq = block_off + rel_eq;
+                        } else {
+                            carry_key_dirty |= non_clean_mask != 0;
+                        }
+                    }
+                    block_off += 64;
+                    continue;
+                }
+                let block_line_base: usize = line_no;
+                line_no += lf_mask.count_ones() as usize;
+                let mut rem_lf: u64 = lf_mask;
+                let mut rem_eq: u64 = eq_mask;
+                let rel_end0: usize = rem_lf.trailing_zeros() as usize;
+                rem_lf &= rem_lf - 1;
+                let line_end0: usize = block_off + rel_end0;
+                let cur_start0: usize = line_start;
+                let prev_eq0: usize = carry_eq;
+                let prev_kd0: bool = carry_key_dirty;
+                carry_eq = usize::MAX;
+                carry_key_dirty = false;
+                let rel_eq0: usize = rem_eq.trailing_zeros() as usize;
+                let (eq_pos0, k_dirty0): (usize, bool) = if prev_eq0 != usize::MAX {
+                    (prev_eq0, prev_kd0)
+                } else if rel_eq0 < rel_end0 {
+                    let rel_s0: usize = cur_start0.saturating_sub(block_off);
+                    let kbits0: u64 = ((1u64 << rel_eq0) - 1) & (u64::MAX << rel_s0);
+                    (
+                        block_off + rel_eq0,
+                        prev_kd0 | ((non_clean_mask & kbits0) != 0),
+                    )
+                } else {
+                    (usize::MAX, true)
+                };
+                rem_eq &= (!1u64) << rel_end0;
+                if !k_dirty0
+                    && eq_pos0 > cur_start0
+                    && unsafe { *ptr.add(cur_start0) } > BYTE_ASCII_NINE
+                {
+                    unsafe {
+                        out_ptr.add(out_len).write((
+                            bytes.get_unchecked(cur_start0..eq_pos0),
+                            bytes.get_unchecked(eq_pos0 + 1..line_end0),
+                        ));
+                    }
+                    out_len += 1;
+                } else if cur_start0 < line_end0 {
+                    unsafe {
+                        out.set_len(out_len);
+                    }
+                    return Err(clean_line_syntax_err(
+                        block_line_base + 1,
+                        eq_pos0 == usize::MAX,
+                    ));
+                }
+                let mut rel_start: usize = rel_end0 + 1;
+                while rem_lf != 0 {
+                    let r_end: usize = rem_lf.trailing_zeros() as usize;
+                    rem_lf &= rem_lf - 1;
+                    let r_eq: usize = rem_eq.trailing_zeros() as usize;
+                    rem_eq &= (!1u64) << r_end;
+                    let r_start: usize = rel_start;
+                    rel_start = r_end + 1;
+                    let c_start: usize = block_off + r_start;
+                    let l_end: usize = block_off + r_end;
+                    if r_eq < r_end
+                        && r_eq > r_start
+                        && (non_clean_mask & (((1u64 << r_eq) - 1) & (u64::MAX << r_start))) == 0
+                        && unsafe { *ptr.add(c_start) } > BYTE_ASCII_NINE
+                    {
+                        let eq_pos: usize = block_off + r_eq;
+                        unsafe {
+                            out_ptr.add(out_len).write((
+                                bytes.get_unchecked(c_start..eq_pos),
+                                bytes.get_unchecked(eq_pos + 1..l_end),
+                            ));
+                        }
+                        out_len += 1;
+                    } else if r_start < r_end {
+                        unsafe {
+                            out.set_len(out_len);
+                        }
+                        let err_ln: usize = block_line_base
+                            + ((lf_mask & ((1u64 << r_end) - 1)).count_ones() as usize)
+                            + 1;
+                        return Err(clean_line_syntax_err(err_ln, r_eq >= r_end));
+                    }
+                }
+                line_start = block_off + rel_start;
+                if rel_start < 64 {
+                    let tail_bits: u64 = u64::MAX << rel_start;
+                    if rem_eq != 0 {
+                        let rel_eq: usize = rem_eq.trailing_zeros() as usize;
+                        let key_tail_bits: u64 = ((1u64 << rel_eq) - 1) & tail_bits;
+                        carry_key_dirty = (non_clean_mask & key_tail_bits) != 0;
+                        carry_eq = block_off + rel_eq;
+                    } else {
+                        carry_key_dirty = (non_clean_mask & tail_bits) != 0;
+                    }
+                }
+                block_off += 64;
+                continue;
+            }
             let mut rem_lf: u64 = lf_mask;
             while rem_lf != 0 {
                 let rel_end: usize = rem_lf.trailing_zeros() as usize;

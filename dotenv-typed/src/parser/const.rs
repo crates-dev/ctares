@@ -132,6 +132,14 @@ pub(crate) const NEON_PLAIN_LO: [u8; 16] = {
     lut
 };
 
+/// Lower bound `'('` (`0x28`) of the contiguous 87-byte plain-ASCII span `0x28..=0x7E`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_PLAIN_CONTIG_LO: u8 = 0x28;
+
+/// Width `0x7E - 0x28` (`0x56`) of the contiguous plain-ASCII span `0x28..=0x7E`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const NEON_PLAIN_CONTIG_SPAN: u8 = 0x56;
+
 /// Signed `i8` threshold immediately below `'!'` (`0x20`) for SSE2 printable-ASCII checks.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SSE2_ASCII_SPACE: i8 = 0x20;

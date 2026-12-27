@@ -19,6 +19,11 @@ use std::arch::x86_64::{
     __m128i, _mm_add_epi64, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_loadu_si128,
     _mm_movemask_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_storeu_si128,
 };
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use std::arch::x86_64::{
+    __m256i, _mm256_add_epi64, _mm256_loadu_si256, _mm256_set_epi64x, _mm256_set1_epi64x,
+    _mm256_storeu_si256,
+};
 use std::{
     error::Error,
     fmt,

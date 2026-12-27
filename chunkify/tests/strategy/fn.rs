@@ -836,4 +836,26 @@ fn test_gear_chunker_cdc_and_multi_block_fingerprints() {
     assert_eq!(fps.len(), 2);
     assert_eq!(fps[0], GearChunker::fingerprint(short_blocks[0]));
     assert_eq!(fps[1], GearChunker::fingerprint(short_blocks[1]));
+    let long_blocks: Vec<&[u8]> = (0..13usize)
+        .map(|k: usize| &data[k * 64..k * 64 + 40 + (k % 7)])
+        .collect();
+    GearChunker::fingerprint_blocks_into(&long_blocks, &mut fps);
+    assert_eq!(fps.len(), 13);
+    for (&block, &fp) in long_blocks.iter().zip(fps.iter()) {
+        assert_eq!(fp, GearChunker::fingerprint(block));
+    }
+    let tiny_quad: Vec<&[u8]> = vec![&data[0..3], &data[3..6], &data[6..9], &data[9..12]];
+    GearChunker::fingerprint_blocks_into(&tiny_quad, &mut fps);
+    assert_eq!(fps.len(), 4);
+    for (&block, &fp) in tiny_quad.iter().zip(fps.iter()) {
+        assert_eq!(fp, GearChunker::fingerprint(block));
+    }
+    let tiny_oct: Vec<&[u8]> = (0..8usize)
+        .map(|k: usize| &data[k * 3..k * 3 + 3])
+        .collect();
+    GearChunker::fingerprint_blocks_into(&tiny_oct, &mut fps);
+    assert_eq!(fps.len(), 8);
+    for (&block, &fp) in tiny_oct.iter().zip(fps.iter()) {
+        assert_eq!(fp, GearChunker::fingerprint(block));
+    }
 }

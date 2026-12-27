@@ -1482,4 +1482,81 @@ fn test_glob_wave11_dir_slot_masks_bytes_eq_and_dir_only_batch() {
         GlobSet::compile(["verylongprefix_01234*", "*verylongsuffix_01234"]).unwrap();
     assert!(!short_pre_suf.is_match("v4"));
     assert!(!short_pre_suf.is_match("ve34"));
+    let fast_variants: GlobSet = GlobSet::compile([
+        "p1/**",
+        "p2/sub/deep/**",
+        "s1/*",
+        "s2/sub/deep/*",
+        "d1/**.rs",
+        "d2/**.verylongsuffix",
+        "d2/x/y/**.rs",
+        "d3/*.verylongsuffix",
+        "d4/**/*.verylongsuffix",
+        "d4/x/y/**/*.rs",
+        "very_long_directory_prefix/*.rs",
+        "short/*.rs",
+        "multi/*.rs",
+        "multi/*.ts",
+        "a/b/*.rs",
+        "a/b/**/*.ts",
+    ])
+    .unwrap();
+    assert!(fast_variants.is_match("p1/x/y"));
+    assert!(fast_variants.is_match("p2/sub/deep/x"));
+    assert!(fast_variants.is_match("s1/file"));
+    assert!(!fast_variants.is_match("s1/dir/file"));
+    assert!(fast_variants.is_match("s2/sub/deep/file"));
+    assert!(fast_variants.is_match("d1/foo.rs"));
+    assert!(fast_variants.is_match("d1/x/y/foo.rs"));
+    assert!(!fast_variants.is_match("d1/foo.ts"));
+    assert!(fast_variants.is_match("d2/foo.verylongsuffix"));
+    assert!(fast_variants.is_match("d3/foo.verylongsuffix"));
+    assert!(fast_variants.is_match("d4/sub/foo.verylongsuffix"));
+    assert!(fast_variants.is_match("very_long_directory_prefix/main.rs"));
+    assert!(!fast_variants.is_match("very_long_directory_prefix/sub/main.rs"));
+    assert!(!fast_variants.is_match("short/rs"));
+    assert!(fast_variants.is_match("short/x.rs"));
+    assert!(!fast_variants.is_match("multi/foo.verylongsuffix"));
+    assert!(fast_variants.is_match("multi/foo.ts"));
+    assert!(fast_variants.is_match("a/b/c.rs"));
+    assert!(fast_variants.is_match("a/b/sub/c.ts"));
+    let all_dir_miss: GlobSet = GlobSet::compile(["svc/*.rs"]).unwrap();
+    let miss4: [&str; 4] = ["svc/a.txt", "svc/b.txt", "svc/c.txt", "svc/d.txt"];
+    all_dir_miss.matches_batch_into(&miss4, &mut out);
+    assert_eq!(out, vec![false, false, false, false]);
+    let open_dir_set: GlobSet = GlobSet::compile(["a/**"]).unwrap();
+    let short_cands: [&str; 4] = ["a", "b", "a/x", "a/y/z"];
+    open_dir_set.matches_batch_into(&short_cands, &mut out);
+    assert_eq!(out, vec![false, false, true, true]);
+    let dir_first_short: GlobSet = GlobSet::compile(["a/b/*.rs", "a/*.rs"]).unwrap();
+    assert_eq!(dir_first_short.first_match("a"), None);
+    let exact_tail: GlobSet = GlobSet::compile(["**/needle/**", "exact.ok"]).unwrap();
+    let tail5: [&str; 5] = ["x0", "x1", "x2", "x3", "exact.ok"];
+    exact_tail.matches_batch_into(&tail5, &mut out);
+    assert_eq!(out, vec![false, false, false, false, true]);
+    let tail5_short: [&str; 5] = ["x0", "x1", "x2", "x3", "s"];
+    exact_tail.matches_batch_into(&tail5_short, &mut out);
+    assert_eq!(out, vec![false, false, false, false, false]);
+    let tail5_same_len_miss: [&str; 5] = ["x0", "x1", "x2", "x3", "wrong.ok"];
+    exact_tail.matches_batch_into(&tail5_same_len_miss, &mut out);
+    assert_eq!(out, vec![false, false, false, false, false]);
+    let dir_first_prio: GlobSet = GlobSet::compile([
+        "a/b/exact.rs",
+        "a/b/*.rs",
+        "a/b/*.rs",
+        "a/**/*.rs",
+        "a/*.rs",
+    ])
+    .unwrap();
+    assert_eq!(dir_first_prio.first_match("a/b/exact.rs"), Some(0));
+    assert_eq!(dir_first_prio.first_match("a/b/x.rs"), Some(1));
+    assert_eq!(dir_first_prio.first_match("a/x.rs"), Some(4));
+    let dir1_before_dir2: GlobSet = GlobSet::compile(["a/**/*.rs", "a/b/*.rs"]).unwrap();
+    assert_eq!(dir1_before_dir2.first_match("a/b/x.rs"), Some(0));
+    let dir2_chain_miss: GlobSet = GlobSet::compile(["a/b/*.rs", "a/b/*.ts"]).unwrap();
+    assert_eq!(dir2_chain_miss.first_match("a/b/x.ts"), Some(1));
+    assert_eq!(dir2_chain_miss.first_match("a/b/sub/x.rs"), None);
+    let dir1_chain_miss: GlobSet = GlobSet::compile(["a/*.rs", "a/*.ts"]).unwrap();
+    assert_eq!(dir1_chain_miss.first_match("a/x.ts"), Some(1));
+    assert_eq!(dir1_chain_miss.first_match("a/sub/x.rs"), None);
 }

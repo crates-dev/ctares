@@ -501,28 +501,36 @@ fn rfind_slash(bytes: &[u8]) -> Option<usize> {
 ///
 /// - `bool` - `true` when `b'/'` appears in `bytes`.
 #[inline(always)]
-fn contains_slash(bytes: &[u8]) -> bool {
+pub(crate) fn contains_slash(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        let len: usize = bytes.len();
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            // SAFETY: NEON is baseline on little-endian aarch64 and all 16-byte loads stay within `0..len`.
-            unsafe {
-                let vslash: uint8x16_t = vdupq_n_u8(PATH_SEP_BYTE);
-                let mut i: usize = 0;
-                while i + 16 <= len {
-                    if vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(i)), vslash)) != 0 {
-                        return true;
-                    }
-                    i += 16;
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is baseline on little-endian aarch64 and all 16-byte loads stay within `0..len`.
+        unsafe {
+            let vslash: uint8x16_t = vdupq_n_u8(PATH_SEP_BYTE);
+            let mut i: usize = 0;
+            while i + 16 <= len {
+                if vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(i)), vslash)) != 0 {
+                    return true;
                 }
-                if i < len {
-                    return vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(len - 16)), vslash)) != 0;
-                }
+                i += 16;
             }
-            return false;
+            if i < len {
+                return vmaxvq_u8(vceqq_u8(vld1q_u8(ptr.add(len - 16)), vslash)) != 0;
+            }
         }
+        return false;
+    }
+    #[cfg(target_endian = "little")]
+    if (8..16).contains(&len) {
+        let ptr: *const u8 = bytes.as_ptr();
+        let splat: u64 = u64::from(PATH_SEP_BYTE).wrapping_mul(SWAR_LO);
+        let lo: u64 = unsafe { ptr.cast::<u64>().read_unaligned() } ^ splat;
+        let hi: u64 = unsafe { ptr.add(len - 8).cast::<u64>().read_unaligned() } ^ splat;
+        let m0: u64 = lo.wrapping_sub(SWAR_LO) & !lo & SWAR_HI;
+        let m1: u64 = hi.wrapping_sub(SWAR_LO) & !hi & SWAR_HI;
+        return (m0 | m1) != 0;
     }
     find_slash(bytes).is_some()
 }
