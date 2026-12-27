@@ -428,6 +428,152 @@ impl Ipv6Cidr {
         }
     }
 
+    /// Classifies 16 IPv6 ASCII bytes into hex nibbles (`0..=15`) at `dst` and returns their 16-bit colon bitmask via SIMD.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to 16 readable ASCII input bytes.
+    /// - `*mut u8` - Destination pointer with 16 writable bytes for decoded hex nibbles.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u16>` - 16-bit colon position bitmask if all 16 bytes are valid hex digits or `:`, else `None`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn classify_v6_chunk_16(src: *const u8, dst: *mut u8) -> Option<u16> {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let v: uint8x16_t = vld1q_u8(src);
+            let d: uint8x16_t = vsubq_u8(v, vdupq_n_u8(IPV6_ASCII_ZERO));
+            let is_dig: uint8x16_t = vcleq_u8(d, vdupq_n_u8(IPV6_MAX_DECIMAL_DIGIT));
+            let is_col: uint8x16_t = vceqq_u8(v, vdupq_n_u8(IPV6_ASCII_COLON));
+            let lo: uint8x16_t = vsubq_u8(vorrq_u8(v, vdupq_n_u8(0x20)), vdupq_n_u8(b'a'));
+            let is_hex: uint8x16_t = vcleq_u8(lo, vdupq_n_u8(5));
+            let valid: uint8x16_t = vorrq_u8(vorrq_u8(is_dig, is_col), is_hex);
+            if vminvq_u8(valid) != 0xFF {
+                return None;
+            }
+            let raw_nibs: uint8x16_t = vbslq_u8(is_dig, d, vaddq_u8(lo, vdupq_n_u8(10)));
+            let nibs: uint8x16_t = vandq_u8(raw_nibs, vmvnq_u8(is_col));
+            vst1q_u8(dst, nibs);
+            let bits: uint8x16_t = vandq_u8(is_col, vld1q_u8(IPV6_NEON_BITMASK.as_ptr()));
+            let p1: uint8x16_t = vpaddq_u8(bits, bits);
+            let p2: uint8x16_t = vpaddq_u8(p1, p1);
+            let p3: uint8x16_t = vpaddq_u8(p2, p2);
+            Some(vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0))
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let v: __m128i = _mm_loadu_si128(src.cast::<__m128i>());
+            let is_dig: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(v, _mm_set1_epi8((IPV6_ASCII_ZERO - 1) as i8)),
+                _mm_cmpgt_epi8(_mm_set1_epi8((IPV6_ASCII_ZERO + 10) as i8), v),
+            );
+            let v_lo: __m128i = _mm_or_si128(v, _mm_set1_epi8(0x20));
+            let is_hex: __m128i = _mm_and_si128(
+                _mm_cmpgt_epi8(v_lo, _mm_set1_epi8((b'a' - 1) as i8)),
+                _mm_cmpgt_epi8(_mm_set1_epi8((b'f' + 1) as i8), v_lo),
+            );
+            let is_col: __m128i = _mm_cmpeq_epi8(v, _mm_set1_epi8(IPV6_ASCII_COLON as i8));
+            let valid: __m128i = _mm_or_si128(_mm_or_si128(is_dig, is_col), is_hex);
+            if _mm_movemask_epi8(valid) != 0xFFFF {
+                return None;
+            }
+            let dig_nibs: __m128i = _mm_sub_epi8(v, _mm_set1_epi8(IPV6_ASCII_ZERO as i8));
+            let hex_nibs: __m128i = _mm_sub_epi8(v_lo, _mm_set1_epi8((b'a' - 10) as i8));
+            let raw_nibs: __m128i = _mm_or_si128(
+                _mm_and_si128(is_dig, dig_nibs),
+                _mm_andnot_si128(is_dig, hex_nibs),
+            );
+            let nibs: __m128i = _mm_andnot_si128(is_col, raw_nibs);
+            _mm_storeu_si128(dst.cast::<__m128i>(), nibs);
+            Some(_mm_movemask_epi8(is_col) as u16)
+        }
+    }
+
+    /// Parses a `17..=39`-byte pure hex/colon IPv6 address (no leading/trailing `:`) via 16-byte SIMD classification and colon-bitmask packing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - IPv6 address bytes of length `17..=39` (excluding `/prefix`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<u128>` - Parsed host-order IPv6 address, or `None` to fall back to the general parser.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn parse_addr_simd_17_39(addr: &[u8]) -> Option<u128> {
+        let len: usize = addr.len();
+        let ptr: *const u8 = addr.as_ptr();
+        let mut nibs: [u8; 44] = [0u8; 44];
+        let dst: *mut u8 = nibs.as_mut_ptr();
+        let m0: u16 = unsafe { Self::classify_v6_chunk_16(ptr, dst)? };
+        let tail_off: usize = len - 16;
+        let colon_mask: u64 = if len <= 32 {
+            let m1: u16 =
+                unsafe { Self::classify_v6_chunk_16(ptr.add(tail_off), dst.add(tail_off))? };
+            u64::from(m0) | (u64::from(m1) << tail_off)
+        } else {
+            let m1: u16 = unsafe { Self::classify_v6_chunk_16(ptr.add(16), dst.add(16))? };
+            let m2: u16 =
+                unsafe { Self::classify_v6_chunk_16(ptr.add(tail_off), dst.add(tail_off))? };
+            let mut mask: u64 = u64::from(m0);
+            mask |= u64::from(m1) << 16;
+            mask |= u64::from(m2) << tail_off;
+            mask
+        };
+        if (colon_mask & 1) != 0 || (colon_mask & (1u64 << (len - 1))) != 0 || colon_mask == 0 {
+            return None;
+        }
+        let mut pre: u128 = 0;
+        let mut post: u128 = 0;
+        let mut pre_count: u32 = 0;
+        let mut post_count: u32 = 0;
+        let mut has_compress: bool = false;
+        let mut start: usize = 0;
+        let mut rem: u64 = colon_mask | (1u64 << len);
+        while rem != 0 {
+            let cpos: usize = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let gl: usize = cpos - start;
+            if gl == 0 {
+                if has_compress {
+                    return None;
+                }
+                has_compress = true;
+            } else {
+                if gl > 4 {
+                    return None;
+                }
+                let raw4: u32 = unsafe { dst.add(start).cast::<u32>().read_unaligned().to_le() };
+                let be: u32 = raw4.swap_bytes();
+                let p1: u32 = (be | (be >> 4)) & 0x00FF_00FF;
+                let p2: u32 = (p1 | (p1 >> 8)) & 0x0000_FFFF;
+                let val: u128 = u128::from(p2 >> ((4 - gl) * 4));
+                if has_compress {
+                    post = (post << 16) | val;
+                    post_count += 1;
+                } else {
+                    pre = (pre << 16) | val;
+                    pre_count += 1;
+                }
+            }
+            start = cpos + 1;
+        }
+        if has_compress {
+            if pre_count + post_count >= IPV6_GROUP_COUNT as u32 {
+                return None;
+            }
+            Some((pre << ((IPV6_GROUP_COUNT as u32 - pre_count) * 16)) | post)
+        } else if pre_count == IPV6_GROUP_COUNT as u32 {
+            Some(pre)
+        } else {
+            None
+        }
+    }
+
     /// Internal single-pass zero-allocation IPv6 CIDR parser.
     ///
     /// # Arguments
@@ -450,7 +596,7 @@ impl Ipv6Cidr {
         if len == 0 {
             return Err(IpCidrError::EmptyInput);
         }
-        if require_slash && (11..=20).contains(&len) {
+        if require_slash && (11..=43).contains(&len) {
             let fast_split: Option<(usize, u8)> = if unsafe { *bytes.get_unchecked(len - 3) }
                 == IPV6_ASCII_SLASH
             {
@@ -485,21 +631,33 @@ impl Ipv6Cidr {
             } else {
                 None
             };
-            if let Some((addr_len, prefix_len)) = fast_split
-                && (8..=16).contains(&addr_len)
-                && let Some(raw) =
+            if let Some((addr_len, prefix_len)) = fast_split {
+                let fast_raw: Option<u128> = if (8..=16).contains(&addr_len) {
                     Self::parse_addr_swar_8_16(unsafe { bytes.get_unchecked(..addr_len) })
-            {
-                let mask: u128 = Self::prefix_to_mask(prefix_len);
-                let network: u128 = raw & mask;
-                if strict_canonical && raw != network {
-                    return Err(IpCidrError::NonCanonicalNetwork);
+                } else if (17..=39).contains(&addr_len) {
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    {
+                        Self::parse_addr_simd_17_39(unsafe { bytes.get_unchecked(..addr_len) })
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(raw) = fast_raw {
+                    let mask: u128 = Self::prefix_to_mask(prefix_len);
+                    let network: u128 = raw & mask;
+                    if strict_canonical && raw != network {
+                        return Err(IpCidrError::NonCanonicalNetwork);
+                    }
+                    return Ok(Self {
+                        network,
+                        mask,
+                        prefix_len,
+                    });
                 }
-                return Ok(Self {
-                    network,
-                    mask,
-                    prefix_len,
-                });
             }
         }
         let mut pre: u128 = 0;

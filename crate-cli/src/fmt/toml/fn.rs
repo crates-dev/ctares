@@ -100,20 +100,13 @@ pub(crate) fn write_toml_fast_primitive(
             {
                 return false;
             }
-            let mut i: usize = start + 1;
-            while i < len {
-                let b: u8 = line[i];
-                if b == TOML_BYTE_DQUOTE {
-                    out.push_str(&line_str[start..=i]);
-                    *pos = i + 1;
-                    return true;
-                }
-                if !(TOML_BYTE_SPACE..TOML_BYTE_DEL).contains(&b) {
-                    return false;
-                }
-                i += 1;
+            let end_quote: usize = find_byte_simd(line, start + 1, TOML_BYTE_DQUOTE);
+            if end_quote >= len {
+                return false;
             }
-            false
+            out.push_str(&line_str[start..=end_quote]);
+            *pos = end_quote + 1;
+            true
         }
         TOML_BYTE_LOWER_T => {
             if line[start..].starts_with(TOML_BYTES_TRUE) {
@@ -323,7 +316,7 @@ pub(crate) fn write_toml_fast_value(
     }
 }
 
-/// Returns `true` when `bytes` contains any byte requiring full CST TOML formatting (`>= 0x80`, `'`, `\`, or `\t`).
+/// Returns `true` when `bytes` contains any byte requiring full CST TOML formatting (`>= 0x80`, `< 0x20` except `\n`, `0x7F`, `'`, or `\`).
 ///
 /// # Arguments
 ///
@@ -339,42 +332,78 @@ pub(crate) fn has_toml_slow_byte_simd(bytes: &[u8]) -> bool {
     let mut i: usize = 0;
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     unsafe {
-        let vsquote: uint8x16_t = vdupq_n_u8(TOML_BYTE_SQUOTE);
-        let vbslash: uint8x16_t = vdupq_n_u8(TOML_BYTE_BACKSLASH);
-        let vtab: uint8x16_t = vdupq_n_u8(TOML_BYTE_TAB);
-        while i + 16 <= len {
-            let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
-            let non_ascii: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(chunk));
-            let m0: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vsquote), vceqq_u8(chunk, vbslash));
-            let hit: uint8x16_t = vorrq_u8(non_ascii, vorrq_u8(m0, vceqq_u8(chunk, vtab)));
-            if vmaxvq_u8(hit) != 0 {
-                return true;
+        if len >= 16 {
+            let lut_ptr: *const u8 = TOML_SLOW_LUT.as_ptr();
+            let lut_lo: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(lut_ptr),
+                vld1q_u8(lut_ptr.add(16)),
+                vld1q_u8(lut_ptr.add(32)),
+                vld1q_u8(lut_ptr.add(48)),
+            );
+            let lut_hi: uint8x16x4_t = uint8x16x4_t(
+                vld1q_u8(lut_ptr.add(64)),
+                vld1q_u8(lut_ptr.add(80)),
+                vld1q_u8(lut_ptr.add(96)),
+                vld1q_u8(lut_ptr.add(112)),
+            );
+            let v64: uint8x16_t = vdupq_n_u8(64);
+            while i + 32 <= len {
+                let v0: uint8x16_t = vld1q_u8(ptr.add(i));
+                let v1: uint8x16_t = vld1q_u8(ptr.add(i + 16));
+                let hi0: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v0));
+                let hi1: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v1));
+                let f0: uint8x16_t = vorrq_u8(
+                    vqtbl4q_u8(lut_lo, v0),
+                    vqtbl4q_u8(lut_hi, vsubq_u8(v0, v64)),
+                );
+                let f1: uint8x16_t = vorrq_u8(
+                    vqtbl4q_u8(lut_lo, v1),
+                    vqtbl4q_u8(lut_hi, vsubq_u8(v1, v64)),
+                );
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(hi0, hi1), vorrq_u8(f0, f1))) != 0 {
+                    return true;
+                }
+                i += 32;
             }
-            i += 16;
+            while i + 16 <= len {
+                let v: uint8x16_t = vld1q_u8(ptr.add(i));
+                let hi_bit: uint8x16_t = vcltzq_s8(vreinterpretq_s8_u8(v));
+                let f_lo: uint8x16_t = vqtbl4q_u8(lut_lo, v);
+                let f_hi: uint8x16_t = vqtbl4q_u8(lut_hi, vsubq_u8(v, v64));
+                if vmaxvq_u8(vorrq_u8(hi_bit, vorrq_u8(f_lo, f_hi))) != 0 {
+                    return true;
+                }
+                i += 16;
+            }
         }
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let vsquote: __m128i = _mm_set1_epi8(TOML_BYTE_SQUOTE as i8);
-        let vbslash: __m128i = _mm_set1_epi8(TOML_BYTE_BACKSLASH as i8);
-        let vtab: __m128i = _mm_set1_epi8(TOML_BYTE_TAB as i8);
-        while i + 16 <= len {
-            let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
-            let m0: __m128i = _mm_or_si128(
-                _mm_cmpeq_epi8(chunk, vsquote),
-                _mm_cmpeq_epi8(chunk, vbslash),
-            );
-            let m1: __m128i = _mm_or_si128(m0, _mm_cmpeq_epi8(chunk, vtab));
-            let mask: i32 = _mm_movemask_epi8(chunk) | _mm_movemask_epi8(m1);
-            if mask != 0 {
-                return true;
+        if len >= 16 {
+            let vspace: __m128i = _mm_set1_epi8(TOML_BYTE_SPACE as i8);
+            let vlf: __m128i = _mm_set1_epi8(TOML_BYTE_LF as i8);
+            let vsquote: __m128i = _mm_set1_epi8(TOML_BYTE_SQUOTE as i8);
+            let vbslash: __m128i = _mm_set1_epi8(TOML_BYTE_BACKSLASH as i8);
+            let vdel: __m128i = _mm_set1_epi8(TOML_BYTE_DEL as i8);
+            while i + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let ctrl: __m128i =
+                    _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vlf), _mm_cmpgt_epi8(vspace, chunk));
+                let m0: __m128i = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, vsquote),
+                    _mm_cmpeq_epi8(chunk, vbslash),
+                );
+                let m1: __m128i = _mm_or_si128(_mm_or_si128(ctrl, m0), _mm_cmpeq_epi8(chunk, vdel));
+                let mask: i32 = _mm_movemask_epi8(chunk) | _mm_movemask_epi8(m1);
+                if mask != 0 {
+                    return true;
+                }
+                i += 16;
             }
-            i += 16;
         }
     }
     while i < len {
-        let b: u8 = unsafe { *ptr.add(i) };
-        if b >= 0x80 || b == TOML_BYTE_SQUOTE || b == TOML_BYTE_BACKSLASH || b == TOML_BYTE_TAB {
+        if TOML_SLOW_LUT[unsafe { *ptr.add(i) } as usize] != 0 {
             return true;
         }
         i += 1;
@@ -408,9 +437,6 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
             total_len
         };
         let mut clean_end: usize = line_end;
-        if clean_end > line_start && bytes[clean_end - 1] == TOML_BYTE_CR {
-            clean_end -= 1;
-        }
         let raw_end: usize = clean_end;
         let mut trim_start: usize = line_start;
         while trim_start < clean_end && bytes[trim_start] == TOML_BYTE_SPACE {
@@ -438,13 +464,6 @@ pub(crate) fn try_format_toml_fast(input: &str) -> Option<String> {
         let line_str: &str = &input[trim_start..clean_end];
         let out_line_start: usize = out.len();
         if line_bytes[0] == TOML_BYTE_HASH {
-            let comment_bytes: &[u8] = &bytes[trim_start..raw_end];
-            if !comment_bytes
-                .iter()
-                .all(|&b: &u8| (TOML_BYTE_SPACE..TOML_BYTE_DEL).contains(&b))
-            {
-                return None;
-            }
             out.push_str(&input[trim_start..raw_end]);
         } else if line_bytes[0] == TOML_BYTE_LBRACKET {
             if !is_simple_toml_table_header(line_bytes) {

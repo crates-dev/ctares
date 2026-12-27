@@ -166,7 +166,7 @@ impl CountingBloomFilter {
     ///
     /// # Returns
     ///
-    /// - `[uint8x16_t; 5]` - `[lane_base, mask3, mask7, nib_mask_tbl, active_mask]`.
+    /// - `[uint8x16_t; 5]` - `[lane_base, mask3, bit4, nib_lo_0f, active_mask]`.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
@@ -175,8 +175,8 @@ impl CountingBloomFilter {
             [
                 vld1q_u8(CBF_LANE_BASE_16.as_ptr()),
                 vdupq_n_u8(3),
-                vdupq_n_u8(7),
-                vld1q_u8(CBF_NIBBLE_MASK_16.as_ptr()),
+                vdupq_n_u8(4),
+                vdupq_n_u8(0x0f),
                 vld1q_u8(
                     SUB128_ACTIVE_MASK_16
                         .get_unchecked((k - 1) as usize)
@@ -186,7 +186,7 @@ impl CountingBloomFilter {
         }
     }
 
-    /// Probes two 256-bit 8-lane counting half-blocks simultaneously via NEON `vqtbl2q_u8` and `vtstq_u8`.
+    /// Probes two 256-bit 8-lane counting half-blocks simultaneously via 64-bit NEON `vqtbl2_u8` and `vtstq_u8`.
     ///
     /// # Arguments
     ///
@@ -209,12 +209,12 @@ impl CountingBloomFilter {
     ) -> uint64x2_t {
         unsafe {
             let byte_idx: uint8x16_t = vorrq_u8(vandq_u8(h2_01, consts[1]), consts[0]);
-            let nib_mask: uint8x16_t = vqtbl1q_u8(consts[3], vandq_u8(h2_01, consts[2]));
+            let nib_mask: uint8x16_t = veorq_u8(vtstq_u8(h2_01, consts[2]), consts[3]);
             let blk0: uint8x16x2_t = uint8x16x2_t(vld1q_u8(p0), vld1q_u8(p0.add(16)));
             let blk1: uint8x16x2_t = uint8x16x2_t(vld1q_u8(p1), vld1q_u8(p1.add(16)));
-            let f0: uint8x16_t = vqtbl2q_u8(blk0, byte_idx);
-            let f1: uint8x16_t = vqtbl2q_u8(blk1, byte_idx);
-            let fetched: uint8x16_t = vcombine_u8(vget_low_u8(f0), vget_high_u8(f1));
+            let f0: uint8x8_t = vqtbl2_u8(blk0, vget_low_u8(byte_idx));
+            let f1: uint8x8_t = vqtbl2_u8(blk1, vget_high_u8(byte_idx));
+            let fetched: uint8x16_t = vcombine_u8(f0, f1);
             let hit: uint8x16_t = vtstq_u8(fetched, nib_mask);
             vreinterpretq_u64_u8(vbicq_u8(consts[4], hit))
         }
@@ -1050,13 +1050,18 @@ impl CountingBloomFilter {
         let hc_u64: u64 = half_count as u64;
         unsafe {
             let consts: [uint8x16_t; 5] = Self::half_probe_consts_neon(k);
+            let zero64: uint64x2_t = vdupq_n_u64(0);
+            let zero8: uint8x8_t = vdup_n_u8(0);
             let spec_len: usize = if EXACT_8 {
                 8
             } else {
                 items.get_unchecked(0).len()
             };
             let spec_off: usize = if EXACT_8 { 0 } else { spec_len - 8 };
-            let spec_seed: u64 = FNV_OFFSET ^ (spec_len as u64);
+            let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+            let spec_rk: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(spec_len as u64, zero64, 0)));
             let mut h2_s: [uint8x16_t; 8] = [vdupq_n_u8(0); 8];
             let mut off_p: [u64; 8] = [0u64; 8];
             let mut init_g: usize = 0;
@@ -1100,14 +1105,24 @@ impl CountingBloomFilter {
             let mut cur_items: *const &[u8] = items.as_ptr().add(16);
             let mut cur_dst: *mut u8 = dst.cast::<u8>();
             while i + 32 <= len {
-                let mut mismatch: usize = 0;
-                let mut chk: usize = 0;
-                while chk < 16 {
-                    let sl: &[u8] = *cur_items.add(chk);
-                    mismatch |= sl.len() ^ spec_len;
-                    chk += 1;
-                }
-                if mismatch != 0 {
+                let win: &[&[u8]] = slice::from_raw_parts(cur_items, 16);
+                let mut m0: usize = win[0].len() ^ spec_len;
+                let mut m1: usize = win[1].len() ^ spec_len;
+                let mut m2: usize = win[2].len() ^ spec_len;
+                let mut m3: usize = win[3].len() ^ spec_len;
+                m0 |= win[4].len() ^ spec_len;
+                m1 |= win[5].len() ^ spec_len;
+                m2 |= win[6].len() ^ spec_len;
+                m3 |= win[7].len() ^ spec_len;
+                m0 |= win[8].len() ^ spec_len;
+                m1 |= win[9].len() ^ spec_len;
+                m2 |= win[10].len() ^ spec_len;
+                m3 |= win[11].len() ^ spec_len;
+                m0 |= win[12].len() ^ spec_len;
+                m1 |= win[13].len() ^ spec_len;
+                m2 |= win[14].len() ^ spec_len;
+                m3 |= win[15].len() ^ spec_len;
+                if ((m0 | m1) | (m2 | m3)) != 0 {
                     break;
                 }
                 let m01: uint64x2_t = Self::probe_half_pair_neon(
@@ -1126,42 +1141,72 @@ impl CountingBloomFilter {
                 let kp1: *const u8 = (*cur_items.add(1)).as_ptr();
                 let kp2: *const u8 = (*cur_items.add(2)).as_ptr();
                 let kp3: *const u8 = (*cur_items.add(3)).as_ptr();
-                let w0a: u64 = u64::from_le(kp0.cast::<u64>().read_unaligned());
-                let w1a: u64 = u64::from_le(kp1.cast::<u64>().read_unaligned());
-                let w2a: u64 = u64::from_le(kp2.cast::<u64>().read_unaligned());
-                let w3a: u64 = u64::from_le(kp3.cast::<u64>().read_unaligned());
-                let (w0b, w1b, w2b, w3b): (u64, u64, u64, u64) = if EXACT_8 {
-                    (w0a, w1a, w2a, w3a)
-                } else {
-                    (
-                        u64::from_le(kp0.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp1.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp2.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp3.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let r0: u128 = ((w0a ^ MIX_M2) as u128).wrapping_mul((w0b ^ spec_seed) as u128);
-                let r1: u128 = ((w1a ^ MIX_M2) as u128).wrapping_mul((w1b ^ spec_seed) as u128);
-                let r2: u128 = ((w2a ^ MIX_M2) as u128).wrapping_mul((w2b ^ spec_seed) as u128);
-                let r3: u128 = ((w3a ^ MIX_M2) as u128).wrapping_mul((w3b ^ spec_seed) as u128);
-                let (lo0, hi0): (u64, u64) = (r0 as u64, (r0 >> 64) as u64);
-                let (lo1, hi1): (u64, u64) = (r1 as u64, (r1 >> 64) as u64);
-                let (lo2, hi2): (u64, u64) = (r2 as u64, (r2 >> 64) as u64);
-                let (lo3, hi3): (u64, u64) = (r3 as u64, (r3 >> 64) as u64);
-                h2_01 = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hi1 ^ lo1.rotate_left(32),
-                    vdupq_n_u64(hi0 ^ lo0.rotate_left(32)),
-                    1,
-                ));
-                h2_23 = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hi3 ^ lo3.rotate_left(32),
-                    vdupq_n_u64(hi2 ^ lo2.rotate_left(32)),
-                    1,
-                ));
-                let a0: u64 = ((((lo0 ^ hi0) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let a1: u64 = ((((lo1 ^ hi1) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let a2: u64 = ((((lo2 ^ hi2) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let a3: u64 = ((((lo3 ^ hi3) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
+                let i0: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp0),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp0.add(spec_off))
+                    },
+                );
+                let i1: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp1),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp1.add(spec_off))
+                    },
+                );
+                let i2: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp2),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp2.add(spec_off))
+                    },
+                );
+                let i3: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp3),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp3.add(spec_off))
+                    },
+                );
+                let r0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i0, spec_rk)),
+                    key1,
+                )));
+                let r1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i1, spec_rk)),
+                    key1,
+                )));
+                let r2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i2, spec_rk)),
+                    key1,
+                )));
+                let r3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i3, spec_rk)),
+                    key1,
+                )));
+                h2_01 = vreinterpretq_u8_u64(vuzp2q_u64(r0, r1));
+                h2_23 = vreinterpretq_u8_u64(vuzp2q_u64(r2, r3));
+                let a0: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r0), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let a1: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r1), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let a2: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r2), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let a3: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r3), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
                 o01 = a0 | (a1 << 32);
                 o23 = a2 | (a3 << 32);
                 let m45: uint64x2_t = Self::probe_half_pair_neon(
@@ -1181,42 +1226,72 @@ impl CountingBloomFilter {
                 let kp5: *const u8 = (*cur_items.add(5)).as_ptr();
                 let kp6: *const u8 = (*cur_items.add(6)).as_ptr();
                 let kp7: *const u8 = (*cur_items.add(7)).as_ptr();
-                let w4a: u64 = u64::from_le(kp4.cast::<u64>().read_unaligned());
-                let w5a: u64 = u64::from_le(kp5.cast::<u64>().read_unaligned());
-                let w6a: u64 = u64::from_le(kp6.cast::<u64>().read_unaligned());
-                let w7a: u64 = u64::from_le(kp7.cast::<u64>().read_unaligned());
-                let (w4b, w5b, w6b, w7b): (u64, u64, u64, u64) = if EXACT_8 {
-                    (w4a, w5a, w6a, w7a)
-                } else {
-                    (
-                        u64::from_le(kp4.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp5.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp6.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp7.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let r4: u128 = ((w4a ^ MIX_M2) as u128).wrapping_mul((w4b ^ spec_seed) as u128);
-                let r5: u128 = ((w5a ^ MIX_M2) as u128).wrapping_mul((w5b ^ spec_seed) as u128);
-                let r6: u128 = ((w6a ^ MIX_M2) as u128).wrapping_mul((w6b ^ spec_seed) as u128);
-                let r7: u128 = ((w7a ^ MIX_M2) as u128).wrapping_mul((w7b ^ spec_seed) as u128);
-                let (lo4, hi4): (u64, u64) = (r4 as u64, (r4 >> 64) as u64);
-                let (lo5, hi5): (u64, u64) = (r5 as u64, (r5 >> 64) as u64);
-                let (lo6, hi6): (u64, u64) = (r6 as u64, (r6 >> 64) as u64);
-                let (lo7, hi7): (u64, u64) = (r7 as u64, (r7 >> 64) as u64);
-                h2_45 = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hi5 ^ lo5.rotate_left(32),
-                    vdupq_n_u64(hi4 ^ lo4.rotate_left(32)),
-                    1,
-                ));
-                h2_67 = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hi7 ^ lo7.rotate_left(32),
-                    vdupq_n_u64(hi6 ^ lo6.rotate_left(32)),
-                    1,
-                ));
-                let a4: u64 = ((((lo4 ^ hi4) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let a5: u64 = ((((lo5 ^ hi5) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let a6: u64 = ((((lo6 ^ hi6) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let a7: u64 = ((((lo7 ^ hi7) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
+                let i4: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp4),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp4.add(spec_off))
+                    },
+                );
+                let i5: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp5),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp5.add(spec_off))
+                    },
+                );
+                let i6: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp6),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp6.add(spec_off))
+                    },
+                );
+                let i7: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp7),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp7.add(spec_off))
+                    },
+                );
+                let r4: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i4, spec_rk)),
+                    key1,
+                )));
+                let r5: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i5, spec_rk)),
+                    key1,
+                )));
+                let r6: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i6, spec_rk)),
+                    key1,
+                )));
+                let r7: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i7, spec_rk)),
+                    key1,
+                )));
+                h2_45 = vreinterpretq_u8_u64(vuzp2q_u64(r4, r5));
+                h2_67 = vreinterpretq_u8_u64(vuzp2q_u64(r6, r7));
+                let a4: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r4), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let a5: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r5), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let a6: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r6), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let a7: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r7), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
                 o45 = a4 | (a5 << 32);
                 o67 = a6 | (a7 << 32);
                 let m89: uint64x2_t = Self::probe_half_pair_neon(
@@ -1235,42 +1310,72 @@ impl CountingBloomFilter {
                 let kp9: *const u8 = (*cur_items.add(9)).as_ptr();
                 let kpa: *const u8 = (*cur_items.add(10)).as_ptr();
                 let kpb: *const u8 = (*cur_items.add(11)).as_ptr();
-                let w8a: u64 = u64::from_le(kp8.cast::<u64>().read_unaligned());
-                let w9a: u64 = u64::from_le(kp9.cast::<u64>().read_unaligned());
-                let waa: u64 = u64::from_le(kpa.cast::<u64>().read_unaligned());
-                let wba: u64 = u64::from_le(kpb.cast::<u64>().read_unaligned());
-                let (w8b, w9b, wab, wbb): (u64, u64, u64, u64) = if EXACT_8 {
-                    (w8a, w9a, waa, wba)
-                } else {
-                    (
-                        u64::from_le(kp8.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp9.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpa.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpb.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let r8: u128 = ((w8a ^ MIX_M2) as u128).wrapping_mul((w8b ^ spec_seed) as u128);
-                let r9: u128 = ((w9a ^ MIX_M2) as u128).wrapping_mul((w9b ^ spec_seed) as u128);
-                let ra: u128 = ((waa ^ MIX_M2) as u128).wrapping_mul((wab ^ spec_seed) as u128);
-                let rb: u128 = ((wba ^ MIX_M2) as u128).wrapping_mul((wbb ^ spec_seed) as u128);
-                let (lo8, hi8): (u64, u64) = (r8 as u64, (r8 >> 64) as u64);
-                let (lo9, hi9): (u64, u64) = (r9 as u64, (r9 >> 64) as u64);
-                let (loa, hia): (u64, u64) = (ra as u64, (ra >> 64) as u64);
-                let (lob, hib): (u64, u64) = (rb as u64, (rb >> 64) as u64);
-                h2_89 = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hi9 ^ lo9.rotate_left(32),
-                    vdupq_n_u64(hi8 ^ lo8.rotate_left(32)),
-                    1,
-                ));
-                h2_ab = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hib ^ lob.rotate_left(32),
-                    vdupq_n_u64(hia ^ loa.rotate_left(32)),
-                    1,
-                ));
-                let a8: u64 = ((((lo8 ^ hi8) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let a9: u64 = ((((lo9 ^ hi9) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let aa: u64 = ((((loa ^ hia) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let ab: u64 = ((((lob ^ hib) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
+                let i8: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp8),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp8.add(spec_off))
+                    },
+                );
+                let i9: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp9),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp9.add(spec_off))
+                    },
+                );
+                let ia: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpa),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpa.add(spec_off))
+                    },
+                );
+                let ib: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpb),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpb.add(spec_off))
+                    },
+                );
+                let r8: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i8, spec_rk)),
+                    key1,
+                )));
+                let r9: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i9, spec_rk)),
+                    key1,
+                )));
+                let ra: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ia, spec_rk)),
+                    key1,
+                )));
+                let rb: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ib, spec_rk)),
+                    key1,
+                )));
+                h2_89 = vreinterpretq_u8_u64(vuzp2q_u64(r8, r9));
+                h2_ab = vreinterpretq_u8_u64(vuzp2q_u64(ra, rb));
+                let a8: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r8), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let a9: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(r9), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let aa: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(ra), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let ab: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(rb), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
                 o89 = a8 | (a9 << 32);
                 oab = aa | (ab << 32);
                 let mcd: uint64x2_t = Self::probe_half_pair_neon(
@@ -1296,42 +1401,72 @@ impl CountingBloomFilter {
                 let kpf: *const u8 = (*cur_items.add(15)).as_ptr();
                 cur_items = cur_items.add(16);
                 cur_dst = cur_dst.add(16);
-                let wca: u64 = u64::from_le(kpc.cast::<u64>().read_unaligned());
-                let wda: u64 = u64::from_le(kpd.cast::<u64>().read_unaligned());
-                let wea: u64 = u64::from_le(kpe.cast::<u64>().read_unaligned());
-                let wfa: u64 = u64::from_le(kpf.cast::<u64>().read_unaligned());
-                let (wcb, wdb, web, wfb): (u64, u64, u64, u64) = if EXACT_8 {
-                    (wca, wda, wea, wfa)
-                } else {
-                    (
-                        u64::from_le(kpc.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpd.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpe.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpf.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let rc: u128 = ((wca ^ MIX_M2) as u128).wrapping_mul((wcb ^ spec_seed) as u128);
-                let rd: u128 = ((wda ^ MIX_M2) as u128).wrapping_mul((wdb ^ spec_seed) as u128);
-                let re: u128 = ((wea ^ MIX_M2) as u128).wrapping_mul((web ^ spec_seed) as u128);
-                let rf: u128 = ((wfa ^ MIX_M2) as u128).wrapping_mul((wfb ^ spec_seed) as u128);
-                let (loc, hic): (u64, u64) = (rc as u64, (rc >> 64) as u64);
-                let (lod, hid): (u64, u64) = (rd as u64, (rd >> 64) as u64);
-                let (loe, hie): (u64, u64) = (re as u64, (re >> 64) as u64);
-                let (lof, hif): (u64, u64) = (rf as u64, (rf >> 64) as u64);
-                h2_cd = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hid ^ lod.rotate_left(32),
-                    vdupq_n_u64(hic ^ loc.rotate_left(32)),
-                    1,
-                ));
-                h2_ef = vreinterpretq_u8_u64(vsetq_lane_u64(
-                    hif ^ lof.rotate_left(32),
-                    vdupq_n_u64(hie ^ loe.rotate_left(32)),
-                    1,
-                ));
-                let ac: u64 = ((((loc ^ hic) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let ad: u64 = ((((lod ^ hid) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let ae: u64 = ((((loe ^ hie) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
-                let af: u64 = ((((lof ^ hif) as u32 as u64).wrapping_mul(hc_u64)) >> 32) << 5;
+                let ic: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpc),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpc.add(spec_off))
+                    },
+                );
+                let id: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpd),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpd.add(spec_off))
+                    },
+                );
+                let ie: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpe),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpe.add(spec_off))
+                    },
+                );
+                let inf: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpf),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpf.add(spec_off))
+                    },
+                );
+                let rc: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ic, spec_rk)),
+                    key1,
+                )));
+                let rd: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(id, spec_rk)),
+                    key1,
+                )));
+                let re: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ie, spec_rk)),
+                    key1,
+                )));
+                let rf: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(inf, spec_rk)),
+                    key1,
+                )));
+                h2_cd = vreinterpretq_u8_u64(vuzp2q_u64(rc, rd));
+                h2_ef = vreinterpretq_u8_u64(vuzp2q_u64(re, rf));
+                let ac: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(rc), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let ad: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(rd), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let ae: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(re), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
+                let af: u64 = ((u64::from(vgetq_lane_u32(vreinterpretq_u32_u64(rf), 0))
+                    .wrapping_mul(hc_u64))
+                    >> 32)
+                    << 5;
                 ocd = ac | (ad << 32);
                 oef = ae | (af << 32);
                 i += 16;

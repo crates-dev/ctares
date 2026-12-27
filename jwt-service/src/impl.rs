@@ -540,9 +540,10 @@ impl JwtTlsScratch {
             batch_prefix_byte_off: 0,
             batch_prefix_inner_state: [0u32; 8],
             batch_max_sub_len: 0,
-            verify_prefix_bytes: [0u8; 96],
+            verify_prefix_bytes: [0u8; 160],
             verify_blk0_state: [0u32; 8],
             verify_blk1_state: [0u32; 8],
+            verify_blk2_state: [0u32; 8],
             verify_prefix_blocks: 0,
             json_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
             payload_buf: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
@@ -1070,6 +1071,17 @@ impl JwtTlsScratch {
     ) -> String {
         let sub_bytes: &[u8] = sub.as_bytes();
         let iss_bytes: &[u8] = iss.as_bytes();
+        let cached_iss_ok: bool = {
+            let Self {
+                batch_prefix_ready,
+                batch_iss_buf,
+                batch_iss_len,
+                ..
+            } = self;
+            *batch_prefix_ready
+                && *batch_iss_len == iss_bytes.len()
+                && bytes_eq_inline(&batch_iss_buf[..iss_bytes.len()], iss_bytes)
+        };
         if JSON_ISS_FIRST_PREFIX.len()
             + iss_bytes.len()
             + JSON_TS_TAIL_BUF_LEN
@@ -1078,7 +1090,7 @@ impl JwtTlsScratch {
             + JSON_SUB_LAST_SUFFIX.len()
             <= STACK_JSON_BUF_LEN
             && !Self::needs_json_escape(sub_bytes)
-            && !Self::needs_json_escape(iss_bytes)
+            && (cached_iss_ok || !Self::needs_json_escape(iss_bytes))
         {
             let (
                 prefix_inner_state,
@@ -2861,22 +2873,6 @@ impl JwtTlsScratch {
         false
     }
 
-    /// Checks multi-issuer membership on the cold path to keep SipHash out of the hot verifier.
-    ///
-    /// # Arguments
-    ///
-    /// - `&HashSet<String>` - Allowed issuer set.
-    /// - `&str` - Candidate token issuer.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` iff `iss` is present in `set`.
-    #[cold]
-    #[inline(never)]
-    fn iss_set_contains_slow(set: &HashSet<String>, iss: &str) -> bool {
-        set.contains(iss)
-    }
-
     /// Validates standard claims against `validation` using `jsonwebtoken` semantics.
     ///
     /// # Arguments
@@ -2900,37 +2896,15 @@ impl JwtTlsScratch {
         sub: &str,
         iss: &str,
     ) -> Result<(), JwtValidationError> {
-        let exp_u64: u64 = exp as u64;
-        if validation.validate_exp && exp_u64 < now.saturating_sub(validation.leeway) {
-            return Err(JwtValidationError::Expired);
-        }
-        if let Some(nbf_val) = nbf
-            && validation.validate_nbf
-            && (nbf_val as u64) > now.saturating_add(validation.leeway)
-        {
-            return Err(JwtValidationError::NotYetValid);
-        }
-        if let Some(correct_sub) = validation.sub.as_deref()
-            && sub != correct_sub
-        {
-            return Err(JwtValidationError::InvalidSubject);
-        }
-        if let Some(correct_iss) = validation.iss.as_ref() {
-            let ok: bool = if correct_iss.len() <= 1 {
-                match correct_iss.iter().next() {
-                    Some(s) => {
-                        s.len() == iss.len() && bytes_eq_inline(s.as_bytes(), iss.as_bytes())
-                    }
-                    None => false,
-                }
-            } else {
-                Self::iss_set_contains_slow(correct_iss, iss)
-            };
-            if !ok {
-                return Err(JwtValidationError::InvalidIssuer);
-            }
-        }
-        Ok(())
+        JwtService::validate_standard_claims_hoisted(
+            validation,
+            now,
+            exp,
+            nbf,
+            sub,
+            iss,
+            JwtService::extract_single_iss(validation),
+        )
     }
 
     /// Checks whether a byte slice contains any character requiring JSON string escaping.
@@ -3393,13 +3367,14 @@ impl JwtService {
                         parse_standard_claims_fast(payload_slice)
                     {
                         let now: u64 = scratch.cached_unix_sec();
-                        return match JwtTlsScratch::validate_standard_claims(
+                        return match Self::validate_standard_claims_hoisted(
                             validation,
                             now,
                             exp,
                             Some(nbf),
                             sub,
                             iss,
+                            Self::extract_single_iss(validation),
                         ) {
                             Ok(()) => Some(Ok(JwtExtraJwtClaims {
                                 sub: clone_short_str(sub),
@@ -3459,13 +3434,33 @@ impl JwtService {
     ///
     /// # Returns
     ///
-    /// - `Option<Option<&[u8]>>` - `Some(None)` if no issuer check, `Some(Some(bytes))` for single issuer, `None` for multi-issuer or empty set.
+    /// - `HoistedIss<'_>` - `None` if no issuer check, `Some(Ok(bytes))` for single issuer, `Some(Err(set))` for multi-issuer or empty set.
     #[inline(always)]
-    fn extract_single_iss(validation: &Validation) -> Option<Option<&[u8]>> {
+    fn extract_single_iss(validation: &Validation) -> HoistedIss<'_> {
         match validation.iss.as_ref() {
-            None => Some(None),
-            Some(set) if set.len() == 1 => set.iter().next().map(|s: &String| Some(s.as_bytes())),
-            Some(_) => None,
+            None => None,
+            Some(set) if set.len() == 1 => set.iter().next().map(|s: &String| Ok(s.as_bytes())),
+            Some(set) => Some(Err(set)),
+        }
+    }
+
+    /// Checks multi-issuer membership on the cold path to keep SipHash out of the hot verifier.
+    ///
+    /// # Arguments
+    ///
+    /// - `&HashSet<String>` - Allowed issuer set.
+    /// - `&str` - Candidate token issuer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), JwtValidationError>` - `Ok(())` when `iss` is present in `set`, else `InvalidIssuer`.
+    #[cold]
+    #[inline(never)]
+    fn validate_iss_set_slow(set: &HashSet<String>, iss: &str) -> Result<(), JwtValidationError> {
+        if set.contains(iss) {
+            Ok(())
+        } else {
+            Err(JwtValidationError::InvalidIssuer)
         }
     }
 
@@ -3479,7 +3474,7 @@ impl JwtService {
     /// - `Option<usize>` - Optional not-before timestamp.
     /// - `&str` - Token subject claim.
     /// - `&str` - Token issuer claim.
-    /// - `Option<Option<&[u8]>>` - Pre-extracted single issuer rule from [`Self::extract_single_iss`].
+    /// - `HoistedIss<'_>` - Pre-extracted single issuer rule from [`Self::extract_single_iss`].
     ///
     /// # Returns
     ///
@@ -3492,7 +3487,7 @@ impl JwtService {
         nbf: Option<usize>,
         sub: &str,
         iss: &str,
-        hoisted_iss: Option<Option<&[u8]>>,
+        hoisted_iss: HoistedIss<'_>,
     ) -> Result<(), JwtValidationError> {
         if validation.validate_exp && now.saturating_sub(validation.leeway) >= exp as u64 {
             return Err(JwtValidationError::Expired);
@@ -3509,15 +3504,15 @@ impl JwtService {
             return Err(JwtValidationError::InvalidSubject);
         }
         match hoisted_iss {
-            Some(None) => Ok(()),
-            Some(Some(expected)) => {
+            None => Ok(()),
+            Some(Ok(expected)) => {
                 if expected.len() == iss.len() && bytes_eq_inline(expected, iss.as_bytes()) {
                     Ok(())
                 } else {
                     Err(JwtValidationError::InvalidIssuer)
                 }
             }
-            None => JwtTlsScratch::validate_standard_claims(validation, now, exp, nbf, sub, iss),
+            Some(Err(set)) => Self::validate_iss_set_slow(set, iss),
         }
     }
 
@@ -3528,7 +3523,7 @@ impl JwtService {
     /// - `&[u8]` - Verified Base64URL payload bytes.
     /// - `&Validation` - Active validation settings.
     /// - `u64` - Cached Unix timestamp in seconds.
-    /// - `Option<Option<&[u8]>>` - Hoisted issuer rule.
+    /// - `HoistedIss<'_>` - Hoisted issuer rule.
     ///
     /// # Returns
     ///
@@ -3538,7 +3533,7 @@ impl JwtService {
         payload_b64: &[u8],
         validation: &Validation,
         now: u64,
-        hoisted_iss: Option<Option<&[u8]>>,
+        hoisted_iss: HoistedIss<'_>,
     ) -> Option<Result<JwtExtraJwtClaims, JwtValidationError>> {
         if payload_b64.len() > STACK_PAYLOAD_B64_MAX {
             return None;
@@ -3598,7 +3593,7 @@ impl JwtService {
                 JwtTlsScratch::split_hs256_parts(b1),
             )
         {
-            let hoisted_iss: Option<Option<&[u8]>> = Self::extract_single_iss(validation);
+            let hoisted_iss: HoistedIss<'_> = Self::extract_single_iss(validation);
             let (ok_pair, now): ([bool; 2], u64) =
                 JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
                     // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed here.
@@ -3693,7 +3688,7 @@ impl JwtService {
             None
         };
         if let Some(secret_bytes) = fast_eligible {
-            let hoisted_iss: Option<Option<&[u8]>> = Self::extract_single_iss(validation);
+            let hoisted_iss: HoistedIss<'_> = Self::extract_single_iss(validation);
             let (inner_copy, outer_copy, now): ([u32; 8], [u32; 8], u64) =
                 JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
                     // SAFETY: `JWT_TLS_SCRATCH` is thread-local and never re-entrantly borrowed here.
@@ -4000,13 +3995,14 @@ impl JwtService {
                         unsafe { slice::from_raw_parts(stack_ptr, decoded_len) };
                     if let Some((sub, iss, exp, _, nbf)) = parse_standard_claims_fast(payload_slice)
                     {
-                        return match JwtTlsScratch::validate_standard_claims(
+                        return match Self::validate_standard_claims_hoisted(
                             validation,
                             now,
                             exp,
                             Some(nbf),
                             sub,
                             iss,
+                            Self::extract_single_iss(validation),
                         ) {
                             Ok(()) => Some(Ok(clone_short_str(sub))),
                             Err(err) => Some(Err(err)),
@@ -4448,8 +4444,14 @@ impl JwtService {
             if validation.validate_aud && saw_aud {
                 return None;
             }
-            return match JwtTlsScratch::validate_standard_claims(
-                validation, now, exp, None, sub, iss,
+            return match Self::validate_standard_claims_hoisted(
+                validation,
+                now,
+                exp,
+                None,
+                sub,
+                iss,
+                Self::extract_single_iss(validation),
             ) {
                 Ok(()) => Some(Ok(ExtraJwtClaims {
                     sub: clone_short_str(sub),
@@ -4682,7 +4684,15 @@ impl JwtService {
                 if let Some((sub, iss, exp, iat, saw_aud, staged_len)) = scanned
                     && !(validation.validate_aud && saw_aud)
                 {
-                    JwtTlsScratch::validate_standard_claims(validation, now, exp, None, sub, iss)?;
+                    Self::validate_standard_claims_hoisted(
+                        validation,
+                        now,
+                        exp,
+                        None,
+                        sub,
+                        iss,
+                        Self::extract_single_iss(validation),
+                    )?;
                     // SAFETY: `scan_extra_claims_borrowed*` initialized `staged[..staged_len]`.
                     let entries: &[(&str, ExtraClaimValueRef<'_>)] = unsafe {
                         slice::from_raw_parts(
@@ -4733,62 +4743,83 @@ impl JwtService {
     ///
     /// # Arguments
     ///
-    /// - `(&str, &[u8], bool, bool)` - `(raw_token, payload_b64, sig_ok, known_prefix_hit)` tuple.
+    /// - `(&str, &[u8], bool, u8)` - `(raw_token, payload_b64, sig_ok, known_prefix_blocks)` tuple.
     /// - `&mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN]` - Reusable stack decode scratch buffer.
-    /// - `(&Validation, u64, Option<Option<&[u8]>>)` - `(validation, now, hoisted_iss)` validation context.
-    /// - `ExtraBatchB64Ctx<'_>` - Preloaded Base64URL decode tables, 64-byte prefix decode cache, and learned batch schema cache.
+    /// - `(&Validation, u64, HoistedIss<'_>)` - `(validation, now, hoisted_iss)` validation context.
+    /// - `ExtraBatchB64Ctx<'_>` - Preloaded Base64URL decode tables, 128-byte prefix decode cache, and learned batch schema cache.
     /// - `&mut Vec<Result<R, JwtValidationError>>` - Destination output vector.
     /// - `&mut F` - User visitor callback.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn push_verified_extra_borrowed<R, F>(
         &self,
-        item: (&str, &[u8], bool, bool),
+        item: (&str, &[u8], bool, u8),
         stack_buf: &mut [MaybeUninit<u8>; STACK_JSON_BUF_LEN],
-        ctx: (&Validation, u64, Option<Option<&[u8]>>),
+        ctx: (&Validation, u64, HoistedIss<'_>),
         b64_ctx: ExtraBatchB64Ctx<'_>,
         out: &mut Vec<Result<R, JwtValidationError>>,
         visitor: &mut F,
     ) where
         F: FnMut(&ExtraClaimsRef<'_>) -> R,
     {
-        let (tok_s, payload_b64, sig_ok, known_prefix_hit): (&str, &[u8], bool, bool) = item;
-        let (validation, now, hoisted_iss): (&Validation, u64, Option<Option<&[u8]>>) = ctx;
+        let (tok_s, payload_b64, sig_ok, known_prefix_blocks): (&str, &[u8], bool, u8) = item;
+        let (validation, now, hoisted_iss): (&Validation, u64, HoistedIss<'_>) = ctx;
         let (b64_luts, b64_prefix_cache, schema_cache): ExtraBatchB64Ctx<'_> = b64_ctx;
         let mut handled: Option<Result<R, JwtValidationError>> = None;
         if sig_ok && payload_b64.len() <= STACK_PAYLOAD_B64_MAX {
-            let cached_dec48: Option<&[u8; 48]> = if known_prefix_hit
-                || (b64_prefix_cache.2
-                    && payload_b64.len() >= 64
-                    && unsafe { eq_64_bytes(payload_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) })
+            let hit_blocks: u8 = if known_prefix_blocks != 0 {
+                known_prefix_blocks
+            } else if b64_prefix_cache.2 >= 2
+                && payload_b64.len() >= 128
+                && unsafe { eq_128_bytes(payload_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) }
             {
-                Some(&b64_prefix_cache.1)
+                2
+            } else if b64_prefix_cache.2 >= 1
+                && payload_b64.len() >= 64
+                && unsafe { eq_64_bytes(payload_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) }
+            {
+                1
+            } else {
+                0
+            };
+            let cached_dec: Option<&[u8]> = if hit_blocks == 2 {
+                Some(&b64_prefix_cache.1[..96])
+            } else if hit_blocks == 1 {
+                Some(&b64_prefix_cache.1[..48])
             } else {
                 None
             };
-            let prefix_hit: bool = cached_dec48.is_some();
-            let skip_copy: bool = prefix_hit && b64_prefix_cache.3;
+            let skip_copy: bool = hit_blocks != 0 && b64_prefix_cache.3 >= hit_blocks;
+            let prefix_dec_len: usize = (hit_blocks as usize) * 48;
             // SAFETY: `payload_b64.len() <= 340` decodes to at most 255 bytes (`<= STACK_JSON_BUF_LEN`).
             if let Some((decoded_len, plain_ascii)) = unsafe {
                 b64url_decode_raw_plain_prefix_with_luts(
                     payload_b64,
                     stack_buf.as_mut_ptr().cast::<u8>(),
                     b64_luts,
-                    cached_dec48,
+                    cached_dec,
                     skip_copy,
                 )
             } {
                 // SAFETY: `b64url_decode_raw_plain_prefix_with_luts` initialized `decoded_len` bytes at `stack_buf`.
                 let payload_slice: &[u8] =
                     unsafe { slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), decoded_len) };
-                if prefix_hit {
-                    b64_prefix_cache.3 = true;
-                } else if !b64_prefix_cache.2 && plain_ascii && payload_b64.len() >= 64 {
-                    b64_prefix_cache.0.copy_from_slice(&payload_b64[..64]);
-                    b64_prefix_cache.1.copy_from_slice(&payload_slice[..48]);
-                    b64_prefix_cache.2 = true;
-                    b64_prefix_cache.3 = true;
+                if hit_blocks != 0 {
+                    b64_prefix_cache.3 = hit_blocks;
+                } else if b64_prefix_cache.2 == 0 && plain_ascii && payload_b64.len() >= 64 {
+                    if payload_b64.len() >= 128 {
+                        b64_prefix_cache.0.copy_from_slice(&payload_b64[..128]);
+                        b64_prefix_cache.1.copy_from_slice(&payload_slice[..96]);
+                        b64_prefix_cache.2 = 2;
+                        b64_prefix_cache.3 = 2;
+                    } else {
+                        b64_prefix_cache.0[..64].copy_from_slice(&payload_b64[..64]);
+                        b64_prefix_cache.1[..48].copy_from_slice(&payload_slice[..48]);
+                        b64_prefix_cache.2 = 1;
+                        b64_prefix_cache.3 = 1;
+                    }
                 } else {
-                    b64_prefix_cache.3 = false;
+                    b64_prefix_cache.3 = 0;
                 }
                 let mut staged: [MaybeUninit<(&str, ExtraClaimValueRef<'_>)>; EXTRA_STACK_SLOTS] =
                     [const { MaybeUninit::uninit() }; EXTRA_STACK_SLOTS];
@@ -4796,7 +4827,7 @@ impl JwtService {
                 let scanned: Option<BorrowedExtraScan<'_>> = if plain_ascii && schema_cache.valid {
                     if let Some(hit) = scan_extra_claims_with_schema(
                         payload_slice,
-                        prefix_hit,
+                        prefix_dec_len,
                         schema_cache,
                         &mut staged,
                     ) {
@@ -4897,7 +4928,7 @@ impl JwtService {
             None
         };
         if let Some(secret_bytes) = fast_eligible {
-            let hoisted_iss: Option<Option<&[u8]>> = Self::extract_single_iss(validation);
+            let hoisted_iss: HoistedIss<'_> = Self::extract_single_iss(validation);
             let (inner_copy, outer_copy, now): ([u32; 8], [u32; 8], u64) =
                 JWT_TLS_SCRATCH.with(|cell: &UnsafeCell<JwtTlsScratch>| {
                     // SAFETY: Borrow ends before invoking user `visitor` to prevent re-entrant aliasing.
@@ -4932,16 +4963,24 @@ impl JwtService {
             #[cfg(target_endian = "little")]
             #[cfg(any(target_feature = "sha2", target_os = "macos"))]
             let mut cached_pre64_w012: Option<Sha256W012Pre> = None;
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_w012_128: [u8; 48] = [0u8; 48];
+            #[cfg(target_arch = "aarch64")]
+            #[cfg(target_endian = "little")]
+            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+            let mut cached_pre128_w012: Option<Sha256W012Pre> = None;
             #[cfg(target_arch = "x86_64")]
             #[cfg(any(target_feature = "sha", not(debug_assertions)))]
             let mut cached_w01_x86: [u8; 32] = [0u8; 32];
             #[cfg(target_arch = "x86_64")]
             #[cfg(any(target_feature = "sha", not(debug_assertions)))]
             let mut cached_pre64_x86: Option<Sha256W01PreX86> = None;
-            let mut b64_prefix_cache: ([u8; 64], [u8; 48], bool, bool) =
-                ([0u8; 64], [0u8; 48], false, false);
+            let mut b64_prefix_cache: ([u8; 128], [u8; 96], u8, u8) = ([0u8; 128], [0u8; 96], 0, 0);
             let mut schema_cache: ExtraBatchSchemaCache = ExtraBatchSchemaCache {
                 valid: false,
+                iss_first: false,
                 sub_ge_48: false,
                 std_claims_ok: false,
                 mid: [0u8; EXTRA_SCHEMA_MID_CAP],
@@ -4977,7 +5016,7 @@ impl JwtService {
                                 & eq_32_bytes(b0.as_ptr().add(32), b2.as_ptr().add(32))
                                 & eq_32_bytes(b0.as_ptr().add(32), b3.as_ptr().add(32))
                         };
-                    let mut quad_b64_prefix_shared: bool = false;
+                    let mut quad_b64_prefix_blocks: u8 = 0;
                     let ok_quad: [bool; 4] = if shared_64 {
                         let shared_96: bool = min_d2 >= SHA256_BLOCK_LEN * 2
                             && unsafe {
@@ -5006,7 +5045,7 @@ impl JwtService {
                                 )
                             };
                         if shared_128 {
-                            quad_b64_prefix_shared = true;
+                            quad_b64_prefix_blocks = 1;
                             if !(has_p128
                                 && unsafe { eq_128_bytes(b0.as_ptr(), cached_p128.as_ptr()) })
                             {
@@ -5015,7 +5054,112 @@ impl JwtService {
                                     sha256_absorb_prefix_blocks(&inner_copy, &cached_p128);
                                 cached_st128 = st;
                                 has_p128 = true;
+                                #[cfg(target_arch = "aarch64")]
+                                #[cfg(target_endian = "little")]
+                                #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                                {
+                                    cached_pre128_w012 = None;
+                                }
                             }
+                            let shared_176: bool = min_d2 >= SHA256_BLOCK_LEN * 3
+                                && unsafe {
+                                    let m0: bool = eq_32_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN * 2),
+                                        b1.as_ptr().add(SHA256_BLOCK_LEN * 2),
+                                    ) & eq_32_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN * 2),
+                                        b2.as_ptr().add(SHA256_BLOCK_LEN * 2),
+                                    );
+                                    let m1: bool = eq_32_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN * 2),
+                                        b3.as_ptr().add(SHA256_BLOCK_LEN * 2),
+                                    ) & eq_16_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN * 2 + 32),
+                                        b1.as_ptr().add(SHA256_BLOCK_LEN * 2 + 32),
+                                    );
+                                    let m2: bool = eq_16_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN * 2 + 32),
+                                        b2.as_ptr().add(SHA256_BLOCK_LEN * 2 + 32),
+                                    ) & eq_16_bytes(
+                                        b0.as_ptr().add(SHA256_BLOCK_LEN * 2 + 32),
+                                        b3.as_ptr().add(SHA256_BLOCK_LEN * 2 + 32),
+                                    );
+                                    (m0 & m1) & m2
+                                };
+                            if shared_176 {
+                                quad_b64_prefix_blocks = 2;
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            #[cfg(target_endian = "little")]
+                            #[cfg(any(target_feature = "sha2", target_os = "macos"))]
+                            {
+                                if shared_176 {
+                                    let pre12: Sha256W012Pre = match cached_pre128_w012 {
+                                        Some(p)
+                                            if unsafe {
+                                                eq_32_bytes(
+                                                    b0.as_ptr().add(SHA256_BLOCK_LEN * 2),
+                                                    cached_w012_128.as_ptr(),
+                                                ) && eq_16_bytes(
+                                                    b0.as_ptr().add(SHA256_BLOCK_LEN * 2 + 32),
+                                                    cached_w012_128.as_ptr().add(32),
+                                                )
+                                            } =>
+                                        {
+                                            p
+                                        }
+                                        _ => {
+                                            cached_w012_128.copy_from_slice(
+                                                &b0[SHA256_BLOCK_LEN * 2
+                                                    ..SHA256_BLOCK_LEN * 2 + 48],
+                                            );
+                                            let p: Sha256W012Pre = unsafe {
+                                                let in_abcd: uint32x4_t =
+                                                    vld1q_u32(cached_st128.as_ptr());
+                                                let in_efgh: uint32x4_t =
+                                                    vld1q_u32(cached_st128.as_ptr().add(4));
+                                                sha256_precompute_w012_aarch64(
+                                                    (in_abcd, in_efgh),
+                                                    cached_w012_128.as_ptr(),
+                                                    black_box(SHA256_K.as_ptr()),
+                                                )
+                                            };
+                                            cached_pre128_w012 = Some(p);
+                                            p
+                                        }
+                                    };
+                                    unsafe {
+                                        hmac_sha256_verify_b64_batch_4_prefixed_w012_aarch64(
+                                            &cached_st128,
+                                            pre12,
+                                            &outer_copy,
+                                            SHA256_BLOCK_LEN * 2,
+                                            [
+                                                &b0[SHA256_BLOCK_LEN * 2..d2_0],
+                                                &b1[SHA256_BLOCK_LEN * 2..d2_1],
+                                                &b2[SHA256_BLOCK_LEN * 2..d2_2],
+                                                &b3[SHA256_BLOCK_LEN * 2..d2_3],
+                                            ],
+                                            [sig0, sig1, sig2, sig3],
+                                        )
+                                    }
+                                } else {
+                                    hmac_sha256_verify_b64_batch_4_prefixed(
+                                        &cached_st128,
+                                        &outer_copy,
+                                        SHA256_BLOCK_LEN * 2,
+                                        [
+                                            &b0[SHA256_BLOCK_LEN * 2..d2_0],
+                                            &b1[SHA256_BLOCK_LEN * 2..d2_1],
+                                            &b2[SHA256_BLOCK_LEN * 2..d2_2],
+                                            &b3[SHA256_BLOCK_LEN * 2..d2_3],
+                                        ],
+                                        [sig0, sig1, sig2, sig3],
+                                    )
+                                }
+                            }
+                            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                            #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
                             hmac_sha256_verify_b64_batch_4_prefixed(
                                 &cached_st128,
                                 &outer_copy,
@@ -5070,7 +5214,7 @@ impl JwtService {
                                         )
                                     };
                                     if shared_112 {
-                                        quad_b64_prefix_shared = true;
+                                        quad_b64_prefix_blocks = 1;
                                         let pre12: Sha256W012Pre = match cached_pre64_w012 {
                                             Some(p)
                                                 if unsafe {
@@ -5270,14 +5414,24 @@ impl JwtService {
                         )
                     };
                     let p0_b64: &[u8] = &b0[d1_0 + 1..d2_0];
-                    let quad_known_hit: bool = quad_b64_prefix_shared
-                        && b64_prefix_cache.2
-                        && unsafe { eq_64_bytes(p0_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) };
-                    let payloads: [(&str, &[u8], bool, bool); 4] = [
-                        (s0, p0_b64, ok_quad[0], quad_known_hit),
-                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1], quad_known_hit),
-                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2], quad_known_hit),
-                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3], quad_known_hit),
+                    let quad_known_blocks: u8 = if quad_b64_prefix_blocks >= 2
+                        && b64_prefix_cache.2 >= 2
+                        && unsafe { eq_128_bytes(p0_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) }
+                    {
+                        2
+                    } else if quad_b64_prefix_blocks >= 1
+                        && b64_prefix_cache.2 >= 1
+                        && unsafe { eq_64_bytes(p0_b64.as_ptr(), b64_prefix_cache.0.as_ptr()) }
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    let payloads: [(&str, &[u8], bool, u8); 4] = [
+                        (s0, p0_b64, ok_quad[0], quad_known_blocks),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_quad[1], quad_known_blocks),
+                        (s2, &b2[d1_2 + 1..d2_2], ok_quad[2], quad_known_blocks),
+                        (s3, &b3[d1_3 + 1..d2_3], ok_quad[3], quad_known_blocks),
                     ];
                     for item in payloads {
                         self.push_verified_extra_borrowed(
@@ -5312,9 +5466,9 @@ impl JwtService {
                         [&b0[..d2_0], &b1[..d2_1]],
                         [sig0, sig1],
                     );
-                    let payloads: [(&str, &[u8], bool, bool); 2] = [
-                        (s0, &b0[d1_0 + 1..d2_0], ok_pair[0], false),
-                        (s1, &b1[d1_1 + 1..d2_1], ok_pair[1], false),
+                    let payloads: [(&str, &[u8], bool, u8); 2] = [
+                        (s0, &b0[d1_0 + 1..d2_0], ok_pair[0], 0),
+                        (s1, &b1[d1_1 + 1..d2_1], ok_pair[1], 0),
                     ];
                     for item in payloads {
                         self.push_verified_extra_borrowed(

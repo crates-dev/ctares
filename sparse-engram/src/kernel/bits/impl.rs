@@ -755,9 +755,212 @@ impl InvertedBitIndex {
                 }
             }
         }
+        if let Some(limit) = top_k
+            && (1..=DENSE_TOP_K_STACK_CAP).contains(&limit)
+            && query_bits.len() < usize::from(u8::MAX)
+        {
+            return Self::scan_dense_u8_top_k(counts, threshold as u8, limit);
+        }
         let (max_count, out): (u8, Vec<BitOverlap>) = Self::scan_dense_u8_counts(counts, threshold);
         let threshold_u8: u8 = u8::try_from(threshold).unwrap_or(0);
         Self::finalize_dense_u8(counts, out, max_count, threshold, threshold_u8, top_k)
+    }
+
+    /// Locates the lowest-priority slot in `top[..limit]` (smallest overlap, largest id on ties).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(u8, u32)]` - Active top-`k` candidate slice (`len >= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Index of the worst candidate to evict next.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn find_worst_top_k_slot(top: &[(u8, u32)]) -> usize {
+        let mut worst_idx: usize = 0;
+        let mut worst_ov: u8 = top[0].0;
+        let mut worst_id: u32 = top[0].1;
+        let mut i: usize = 1;
+        let len: usize = top.len();
+        while i < len {
+            let (ov, id): (u8, u32) = top[i];
+            if ov < worst_ov || (ov == worst_ov && id > worst_id) {
+                worst_idx = i;
+                worst_ov = ov;
+                worst_id = id;
+            }
+            i += 1;
+        }
+        worst_idx
+    }
+
+    /// Inserts `(val, id)` into a bounded top-`k` stack buffer in ascending `id` order, tightening `cur_thr` when full.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [(u8, u32); DENSE_TOP_K_STACK_CAP]` - Stack candidate storage.
+    /// - `&mut usize` - Current candidate count (`0..=limit`).
+    /// - `&mut usize` - Cached worst-slot index once `*top_len == limit`.
+    /// - `usize` - Target `top_k` cap (`1..=DENSE_TOP_K_STACK_CAP`).
+    /// - `&mut u8` - Dynamic inclusive overlap threshold raised once full.
+    /// - `(u8, u32)` - Candidate `(overlap, id)` meeting `*cur_thr`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn push_top_k_candidate(
+        top: &mut [(u8, u32); DENSE_TOP_K_STACK_CAP],
+        top_len: &mut usize,
+        worst_idx: &mut usize,
+        limit: usize,
+        cur_thr: &mut u8,
+        cand: (u8, u32),
+    ) {
+        let (val, id): (u8, u32) = cand;
+        if *top_len < limit {
+            top[*top_len] = (val, id);
+            *top_len += 1;
+            if *top_len == limit {
+                let wi: usize = Self::find_worst_top_k_slot(&top[..limit]);
+                *worst_idx = wi;
+                *cur_thr = top[wi].0.saturating_add(1);
+            }
+        } else {
+            top[*worst_idx] = (val, id);
+            let wi: usize = Self::find_worst_top_k_slot(&top[..limit]);
+            *worst_idx = wi;
+            *cur_thr = top[wi].0.saturating_add(1);
+        }
+    }
+
+    /// Extracts the global maximum overlap and top-`k` hits `>= threshold_u8` in a single pass using dynamic SIMD threshold raising.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Accumulated overlap counts indexed by record identifier.
+    /// - `u8` - Inclusive minimum overlap threshold (`1..=255`).
+    /// - `usize` - Maximum number of hits to keep (`1..=DENSE_TOP_K_STACK_CAP`).
+    ///
+    /// # Returns
+    ///
+    /// - `(u32, Vec<BitOverlap>)` - Global maximum overlap and canonically sorted top-`k` hits.
+    fn scan_dense_u8_top_k(
+        counts: &[u8],
+        threshold_u8: u8,
+        limit: usize,
+    ) -> (u32, Vec<BitOverlap>) {
+        let mut top: [(u8, u32); DENSE_TOP_K_STACK_CAP] = [(0, 0); DENSE_TOP_K_STACK_CAP];
+        let mut top_len: usize = 0;
+        let mut worst_idx: usize = 0;
+        let mut cur_thr: u8 = threshold_u8;
+        let max_count: u8 = {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                // SAFETY: NEON is baseline on little-endian aarch64; all loads stay within `counts.len()`.
+                unsafe {
+                    let ptr: *const u8 = counts.as_ptr();
+                    let len: usize = counts.len();
+                    let mut vthr: uint8x16_t = vdupq_n_u8(cur_thr);
+                    let mut vmax: uint8x16_t = vdupq_n_u8(0);
+                    let mut idx: usize = 0;
+                    while idx + 32 <= len {
+                        let v0: uint8x16_t = vld1q_u8(ptr.add(idx));
+                        let v1: uint8x16_t = vld1q_u8(ptr.add(idx + 16));
+                        vmax = vmaxq_u8(vmax, vmaxq_u8(v0, v1));
+                        let ge_any: uint8x16_t = vorrq_u8(vcgeq_u8(v0, vthr), vcgeq_u8(v1, vthr));
+                        if vmaxvq_u32(vreinterpretq_u32_u8(ge_any)) != 0 {
+                            let prev_thr: u8 = cur_thr;
+                            let mut off: usize = 0;
+                            while off < 32 {
+                                let val: u8 = *ptr.add(idx + off);
+                                if val >= cur_thr {
+                                    Self::push_top_k_candidate(
+                                        &mut top,
+                                        &mut top_len,
+                                        &mut worst_idx,
+                                        limit,
+                                        &mut cur_thr,
+                                        (val, (idx + off) as u32),
+                                    );
+                                }
+                                off += 1;
+                            }
+                            if cur_thr != prev_thr {
+                                vthr = vdupq_n_u8(cur_thr);
+                            }
+                        }
+                        idx += 32;
+                    }
+                    let mut mc: u8 = vmaxvq_u8(vmax);
+                    while idx < len {
+                        let val: u8 = *ptr.add(idx);
+                        if val > mc {
+                            mc = val;
+                        }
+                        if val >= cur_thr {
+                            Self::push_top_k_candidate(
+                                &mut top,
+                                &mut top_len,
+                                &mut worst_idx,
+                                limit,
+                                &mut cur_thr,
+                                (val, idx as u32),
+                            );
+                        }
+                        idx += 1;
+                    }
+                    mc
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            {
+                let mut mc: u8 = 0;
+                let (chunks, rem): (&[[u8; 8]], &[u8]) = counts.as_chunks::<8>();
+                let mut base: usize = 0;
+                for chunk in chunks {
+                    if u64::from_ne_bytes(*chunk) != 0 {
+                        for (off, &val) in chunk.iter().enumerate() {
+                            if val > mc {
+                                mc = val;
+                            }
+                            if val >= cur_thr {
+                                Self::push_top_k_candidate(
+                                    &mut top,
+                                    &mut top_len,
+                                    &mut worst_idx,
+                                    limit,
+                                    &mut cur_thr,
+                                    (val, (base + off) as u32),
+                                );
+                            }
+                        }
+                    }
+                    base += 8;
+                }
+                for (off, &val) in rem.iter().enumerate() {
+                    if val > mc {
+                        mc = val;
+                    }
+                    if val >= cur_thr {
+                        Self::push_top_k_candidate(
+                            &mut top,
+                            &mut top_len,
+                            &mut worst_idx,
+                            limit,
+                            &mut cur_thr,
+                            (val, (base + off) as u32),
+                        );
+                    }
+                }
+                mc
+            }
+        };
+        let active: &mut [(u8, u32)] = &mut top[..top_len];
+        active.sort_unstable_by_key(|&(ov, id): &(u8, u32)| (Reverse(ov), id));
+        let mut out: Vec<BitOverlap> = Vec::with_capacity(top_len);
+        for &(ov, id) in active.iter() {
+            out.push(BitOverlap::new(id, u32::from(ov)));
+        }
+        (u32::from(max_count), out)
     }
 
     /// Scans accumulated `u8` overlap counters to find the global maximum and all ids meeting `threshold`.

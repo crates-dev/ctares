@@ -16,6 +16,9 @@ pub(crate) const DENSE_COUNT_HEAP_MAX_ID: u32 = 1_048_575;
 /// Maximum matched-hit count sorted directly via `sort_unstable_by_key` before bucket sorting.
 pub(crate) const U8_SMALL_SORT_CAP: usize = 64;
 
+/// Maximum `top_k` limit handled by the single-pass dynamic-threshold stack top-`k` scanner.
+pub(crate) const DENSE_TOP_K_STACK_CAP: usize = 64;
+
 /// Maximum ratio of `max_id + 1` to total postings before falling back to sort-and-run-length.
 pub(crate) const DENSE_SPARSE_RATIO: usize = 32;
 

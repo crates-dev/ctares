@@ -214,17 +214,17 @@ pub(crate) fn clone_short_str(s: &str) -> String {
     }
 }
 
-/// Copies `len` bytes (`1..=63`) inline without calling libc `memcpy` so NEON registers stay live.
+/// Copies `len` bytes (`0..=63`) inline without calling libc `memcpy` so NEON registers stay live.
 ///
 /// # Arguments
 ///
 /// - `*const u8` - Source byte pointer.
 /// - `*mut u8` - Non-overlapping destination byte pointer.
-/// - `usize` - Byte count in `1..=63`.
+/// - `usize` - Byte count in `0..=63`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
 unsafe fn copy_short_le64(src: *const u8, dst: *mut u8, len: usize) {
-    // SAFETY: Caller guarantees `1 <= len <= 63`, `src` is readable for `len`, and `dst` is writable for `len`.
+    // SAFETY: Caller guarantees `len <= 63`, `src` is readable for `len`, and `dst` is writable for `len`.
     unsafe {
         if len >= 32 {
             vst1q_u8(dst, vld1q_u8(src));
@@ -246,7 +246,7 @@ unsafe fn copy_short_le64(src: *const u8, dst: *mut u8, len: usize) {
                 dst.add(len - 4).cast::<u32>(),
                 read_unaligned(src.add(len - 4).cast::<u32>()),
             );
-        } else {
+        } else if len > 0 {
             *dst = *src;
             *dst.add(len >> 1) = *src.add(len >> 1);
             *dst.add(len - 1) = *src.add(len - 1);
@@ -4832,6 +4832,7 @@ pub(crate) unsafe fn hmac_sha256_verify_b64_cached_aarch64(
         verify_prefix_bytes,
         verify_blk0_state,
         verify_blk1_state,
+        verify_blk2_state,
         verify_prefix_blocks,
         ..
     } = scratch;
@@ -4874,13 +4875,53 @@ pub(crate) unsafe fn hmac_sha256_verify_b64_cached_aarch64(
                         ),
                     )) == 0;
                 if blk1_hit {
-                    (
+                    if len >= 3 * SHA256_BLOCK_LEN {
+                        let b2_0: uint8x16_t = vld1q_u8(p.add(128));
+                        let b2_1: uint8x16_t = vld1q_u8(p.add(144));
+                        let b2_2: uint8x16_t = vld1q_u8(p.add(160));
+                        let b2_3: uint8x16_t = vld1q_u8(p.add(176));
+                        let blk2_hit: bool = *verify_prefix_blocks >= 3
+                            && vmaxvq_u8(vorrq_u8(
+                                vorrq_u8(
+                                    veorq_u8(b2_0, vld1q_u8(vp.add(96))),
+                                    veorq_u8(b2_1, vld1q_u8(vp.add(112))),
+                                ),
+                                vorrq_u8(
+                                    veorq_u8(b2_2, vld1q_u8(vp.add(128))),
+                                    veorq_u8(b2_3, vld1q_u8(vp.add(144))),
+                                ),
+                            )) == 0;
+                        if blk2_hit {
+                            (
+                                (
+                                    vld1q_u32(verify_blk2_state.as_ptr()),
+                                    vld1q_u32(verify_blk2_state.as_ptr().add(4)),
+                                ),
+                                3 * SHA256_BLOCK_LEN,
+                            )
+                        } else {
+                            let b1_abcd: uint32x4_t = vld1q_u32(verify_blk1_state.as_ptr());
+                            let b1_efgh: uint32x4_t = vld1q_u32(verify_blk1_state.as_ptr().add(4));
+                            let (b2_abcd, b2_efgh): (uint32x4_t, uint32x4_t) =
+                                sha256_block_ptr_aarch64(b1_abcd, b1_efgh, p.add(128), k_ptr);
+                            vst1q_u8(vp.add(96), b2_0);
+                            vst1q_u8(vp.add(112), b2_1);
+                            vst1q_u8(vp.add(128), b2_2);
+                            vst1q_u8(vp.add(144), b2_3);
+                            vst1q_u32(verify_blk2_state.as_mut_ptr(), b2_abcd);
+                            vst1q_u32(verify_blk2_state.as_mut_ptr().add(4), b2_efgh);
+                            *verify_prefix_blocks = 3;
+                            ((b2_abcd, b2_efgh), 3 * SHA256_BLOCK_LEN)
+                        }
+                    } else {
                         (
-                            vld1q_u32(verify_blk1_state.as_ptr()),
-                            vld1q_u32(verify_blk1_state.as_ptr().add(4)),
-                        ),
-                        2 * SHA256_BLOCK_LEN,
-                    )
+                            (
+                                vld1q_u32(verify_blk1_state.as_ptr()),
+                                vld1q_u32(verify_blk1_state.as_ptr().add(4)),
+                            ),
+                            2 * SHA256_BLOCK_LEN,
+                        )
+                    }
                 } else {
                     let b0_abcd: uint32x4_t = vld1q_u32(verify_blk0_state.as_ptr());
                     let b0_efgh: uint32x4_t = vld1q_u32(verify_blk0_state.as_ptr().add(4));
@@ -9570,14 +9611,24 @@ pub(crate) unsafe fn eq_128_bytes(a: *const u8, b: *const u8) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` iff all 16 bytes match.
-#[cfg(target_arch = "aarch64")]
-#[cfg(target_endian = "little")]
-#[cfg(any(target_feature = "sha2", target_os = "macos"))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) unsafe fn eq_16_bytes(a: *const u8, b: *const u8) -> bool {
-    // SAFETY: Caller guarantees 16 readable bytes at `a` and `b`.
-    unsafe { vmaxvq_u8(veorq_u8(vld1q_u8(a), vld1q_u8(b))) == 0 }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: Caller guarantees 16 readable bytes at `a` and `b`.
+        unsafe { vmaxvq_u8(veorq_u8(vld1q_u8(a), vld1q_u8(b))) == 0 }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        // SAFETY: Caller guarantees 16 readable bytes at `a` and `b`.
+        unsafe {
+            let d0: u64 = read_unaligned(a.cast::<u64>()) ^ read_unaligned(b.cast::<u64>());
+            let d1: u64 =
+                read_unaligned(a.add(8).cast::<u64>()) ^ read_unaligned(b.add(8).cast::<u64>());
+            (d0 | d1) == 0
+        }
+    }
 }
 
 /// Checks whether two 32-byte slices are byte-for-byte equal using inline SIMD on `aarch64`.
@@ -9795,6 +9846,7 @@ pub(crate) fn hmac_sha256_verify_b64_cached_portable(
         verify_prefix_bytes,
         verify_blk0_state,
         verify_blk1_state,
+        verify_blk2_state,
         verify_prefix_blocks,
         ..
     } = scratch;
@@ -9809,7 +9861,27 @@ pub(crate) fn hmac_sha256_verify_b64_cached_portable(
             if *verify_prefix_blocks >= 2
                 && verify_prefix_bytes[32..96] == message[SHA256_BLOCK_LEN..(2 * SHA256_BLOCK_LEN)]
             {
-                (*verify_blk1_state, 2 * SHA256_BLOCK_LEN)
+                if len >= 3 * SHA256_BLOCK_LEN {
+                    if *verify_prefix_blocks >= 3
+                        && verify_prefix_bytes[96..160]
+                            == message[(2 * SHA256_BLOCK_LEN)..(3 * SHA256_BLOCK_LEN)]
+                    {
+                        (*verify_blk2_state, 3 * SHA256_BLOCK_LEN)
+                    } else {
+                        let mut s: [u32; 8] = *verify_blk1_state;
+                        let mut b2: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+                        b2.copy_from_slice(
+                            &message[(2 * SHA256_BLOCK_LEN)..(3 * SHA256_BLOCK_LEN)],
+                        );
+                        sha256_compress(&mut s, &b2);
+                        verify_prefix_bytes[96..160].copy_from_slice(&b2);
+                        *verify_blk2_state = s;
+                        *verify_prefix_blocks = 3;
+                        (s, 3 * SHA256_BLOCK_LEN)
+                    }
+                } else {
+                    (*verify_blk1_state, 2 * SHA256_BLOCK_LEN)
+                }
             } else {
                 let mut s: [u32; 8] = *verify_blk0_state;
                 let mut b1: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
@@ -10430,8 +10502,8 @@ pub(crate) unsafe fn load_b64url_decode_plain_luts() -> NeonB64DecodeLuts {
 /// - `&[u8]` - Unpadded Base64URL ASCII bytes.
 /// - `*mut u8` - Destination pointer with capacity for decoded bytes.
 /// - `NeonB64DecodeLuts` - Preloaded decode tables from [`load_b64url_decode_plain_luts`].
-/// - `Option<&[u8; 48]>` - Optional pre-decoded plain-ASCII bytes matching `input[..64]`.
-/// - `bool` - When `true` and `cached_dec48.is_some()`, skips copying `dec48` because `dst[..48]` already holds it.
+/// - `Option<&[u8]>` - Optional pre-decoded plain-ASCII bytes matching `input[..64]` (48B) or `input[..128]` (96B).
+/// - `bool` - When `true` and `cached_dec.is_some()`, skips copying `dec` because `dst[..dec.len()]` already holds it.
 ///
 /// # Returns
 ///
@@ -10442,7 +10514,7 @@ pub(crate) unsafe fn b64url_decode_raw_plain_prefix_with_luts(
     input: &[u8],
     dst: *mut u8,
     preloaded: NeonB64DecodeLuts,
-    cached_dec48: Option<&[u8; 48]>,
+    cached_dec: Option<&[u8]>,
     skip_prefix_copy: bool,
 ) -> Option<(usize, bool)> {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -10465,15 +10537,29 @@ pub(crate) unsafe fn b64url_decode_raw_plain_prefix_with_luts(
             unsafe {
                 let mut ok_acc: uint8x16_t = vdupq_n_u8(0x80);
                 let mut pbad: uint8x16_t = vdupq_n_u8(0);
-                if let Some(dec48) = cached_dec48 {
-                    if !skip_prefix_copy {
-                        let p: *const u8 = dec48.as_ptr();
-                        vst1q_u8(dst, vld1q_u8(p));
-                        vst1q_u8(dst.add(16), vld1q_u8(p.add(16)));
-                        vst1q_u8(dst.add(32), vld1q_u8(p.add(32)));
+                if let Some(dec) = cached_dec {
+                    if dec.len() == 96 {
+                        if !skip_prefix_copy {
+                            let p: *const u8 = dec.as_ptr();
+                            vst1q_u8(dst, vld1q_u8(p));
+                            vst1q_u8(dst.add(16), vld1q_u8(p.add(16)));
+                            vst1q_u8(dst.add(32), vld1q_u8(p.add(32)));
+                            vst1q_u8(dst.add(48), vld1q_u8(p.add(48)));
+                            vst1q_u8(dst.add(64), vld1q_u8(p.add(64)));
+                            vst1q_u8(dst.add(80), vld1q_u8(p.add(80)));
+                        }
+                        src_off = 128;
+                        out_pos = 96;
+                    } else {
+                        if !skip_prefix_copy {
+                            let p: *const u8 = dec.as_ptr();
+                            vst1q_u8(dst, vld1q_u8(p));
+                            vst1q_u8(dst.add(16), vld1q_u8(p.add(16)));
+                            vst1q_u8(dst.add(32), vld1q_u8(p.add(32)));
+                        }
+                        src_off = 64;
+                        out_pos = 48;
                     }
-                    src_off = 64;
-                    out_pos = 48;
                 }
                 while src_off + 64 <= aligned {
                     let (ok, pb): (uint8x16_t, uint8x16_t) = b64url_decode_64_plain_aarch64(
@@ -10573,7 +10659,7 @@ pub(crate) unsafe fn b64url_decode_raw_plain_prefix_with_luts(
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
-        let _: (u8, Option<&[u8; 48]>, bool) = (preloaded, cached_dec48, skip_prefix_copy);
+        let _: (u8, Option<&[u8]>, bool) = (preloaded, cached_dec, skip_prefix_copy);
         unsafe { b64url_decode_raw_plain(input, dst) }
     }
 }
@@ -11721,7 +11807,33 @@ pub(crate) fn parse_extra_claims_fast<'a>(bytes: &'a [u8]) -> Option<FastExtraCl
     if idx == len - 1 {
         return None;
     }
-    if bytes.starts_with(JSON_SUB_PREFIX)
+    if bytes.starts_with(JSON_ISS_FIRST_PREFIX)
+        && let Some((i_val, iss_end)) = scan_plain_json_str(bytes, JSON_ISS_FIRST_PREFIX.len())
+        && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
+        && let Some((exp_u64, exp_end)) =
+            scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
+        && bytes[exp_end..].starts_with(JSON_IAT_PREFIX)
+        && let Some((iat_u64, iat_end)) =
+            scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())
+        && bytes[iat_end..].starts_with(JSON_SUB_LAST_PREFIX)
+        && let Some((s_val, sub_end)) =
+            scan_plain_json_str(bytes, iat_end + JSON_SUB_LAST_PREFIX.len())
+    {
+        sub = Some(s_val);
+        iss = Some(i_val);
+        exp = usize::try_from(exp_u64).ok()?;
+        iat = usize::try_from(iat_u64).ok()?;
+        has_exp = true;
+        has_iat = true;
+        let sep: u8 = bytes[sub_end + 1];
+        if sep == JSON_CLOSE_BRACE && sub_end + 2 == len {
+            return Some((s_val, i_val, exp, iat, false, HashMap::new()));
+        }
+        if sep != JSON_COMMA {
+            return None;
+        }
+        idx = sub_end + 2;
+    } else if bytes.starts_with(JSON_SUB_PREFIX)
         && let Some((s_val, sub_end)) = scan_plain_json_str(bytes, JSON_SUB_PREFIX.len())
         && bytes[sub_end..].starts_with(JSON_ISS_PREFIX)
         && let Some((i_val, iss_end)) = scan_plain_json_str(bytes, sub_end + JSON_ISS_PREFIX.len())
@@ -11941,7 +12053,34 @@ pub(crate) fn scan_extra_claims_borrowed<'a, const PLAIN_ASCII: bool>(
     if idx == len - 1 {
         return None;
     }
-    if bytes.starts_with(JSON_SUB_PREFIX)
+    if bytes.starts_with(JSON_ISS_FIRST_PREFIX)
+        && let Some((i_val, iss_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, JSON_ISS_FIRST_PREFIX.len())
+        && bytes[iss_end..].starts_with(JSON_EXP_PREFIX)
+        && let Some((exp_u64, exp_end)) =
+            scan_json_u64_delim(bytes, iss_end + JSON_EXP_PREFIX.len())
+        && bytes[exp_end..].starts_with(JSON_IAT_PREFIX)
+        && let Some((iat_u64, iat_end)) =
+            scan_json_u64_delim(bytes, exp_end + JSON_IAT_PREFIX.len())
+        && bytes[iat_end..].starts_with(JSON_SUB_LAST_PREFIX)
+        && let Some((s_val, sub_end)) =
+            scan_json_str_mode::<PLAIN_ASCII>(bytes, iat_end + JSON_SUB_LAST_PREFIX.len())
+    {
+        sub = Some(s_val);
+        iss = Some(i_val);
+        exp = usize::try_from(exp_u64).ok()?;
+        iat = usize::try_from(iat_u64).ok()?;
+        has_exp = true;
+        has_iat = true;
+        let sep: u8 = bytes[sub_end + 1];
+        if sep == JSON_CLOSE_BRACE && sub_end + 2 == len {
+            return Some((s_val, i_val, exp, iat, false, 0));
+        }
+        if sep != JSON_COMMA {
+            return None;
+        }
+        idx = sub_end + 2;
+    } else if bytes.starts_with(JSON_SUB_PREFIX)
         && let Some((s_val, sub_end)) =
             scan_json_str_mode::<PLAIN_ASCII>(bytes, JSON_SUB_PREFIX.len())
         && bytes[sub_end..].starts_with(JSON_ISS_PREFIX)
@@ -12260,7 +12399,7 @@ fn try_scan_exp_first_prefix<'a>(
 /// # Arguments
 ///
 /// - `&'a [u8]` - Pre-validated plain-ASCII JSON payload bytes.
-/// - `bool` - Whether the first 48 decoded bytes matched the batch Base64URL prefix cache.
+/// - `usize` - Number of leading decoded bytes guaranteed to match the batch Base64URL prefix cache (`0`, `48`, or `96`).
 /// - `&ExtraBatchSchemaCache` - Valid learned batch schema cache.
 /// - `&mut [MaybeUninit<(&'a str, ExtraClaimValueRef<'a>)>; EXTRA_STACK_SLOTS]` - Stack buffer receiving borrowed extra entries.
 ///
@@ -12271,43 +12410,71 @@ fn try_scan_exp_first_prefix<'a>(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn scan_extra_claims_with_schema<'a>(
     bytes: &'a [u8],
-    prefix_hit: bool,
+    prefix_dec_len: usize,
     schema: &ExtraBatchSchemaCache,
     staged: &mut [MaybeUninit<(&'a str, ExtraClaimValueRef<'a>)>; EXTRA_STACK_SLOTS],
 ) -> Option<BorrowedExtraScan<'a>> {
     let len: usize = bytes.len();
-    let (sub_str, sub_end): (&'a str, usize) = if prefix_hit && schema.sub_ge_48 {
-        let (_, end): (&'a str, usize) = scan_ascii_quote_swar(bytes, 48)?;
-        // SAFETY: Caller guarantees `bytes` is plain printable ASCII and `prefix_hit` matches `JSON_SUB_PREFIX`.
-        (
-            unsafe { from_utf8_unchecked(&bytes[JSON_SUB_PREFIX.len()..end]) },
-            end,
-        )
-    } else {
-        if !bytes.starts_with(JSON_SUB_PREFIX) {
+    let mid_len: usize = schema.mid_len;
+    let ptr: *const u8 = bytes.as_ptr();
+    let (sub_str, iss_str, tail_sep_pos): (&'a str, &'a str, usize) = if schema.iss_first {
+        if mid_len >= len {
             return None;
         }
-        scan_ascii_quote_swar(bytes, JSON_SUB_PREFIX.len())?
+        let matched: bool = if prefix_dec_len >= mid_len {
+            true
+        } else if prefix_dec_len >= 48 {
+            bytes_eq_inline(&bytes[48..mid_len], &schema.mid[48..mid_len])
+        } else {
+            // SAFETY: `mid_len >= 33 >= 16` and `mid_len < len` ensures both pointers have `mid_len` readable bytes.
+            unsafe { eq_bytes_ge16(ptr, schema.mid.as_ptr(), mid_len) }
+        };
+        if !matched {
+            return None;
+        }
+        let (s_val, sub_end): (&'a str, usize) = scan_ascii_quote_swar(bytes, mid_len)?;
+        // SAFETY: Caller guarantees plain ASCII; `mid` starts with `JSON_ISS_FIRST_PREFIX` followed by `schema.iss_len` bytes.
+        let i_val: &'a str = unsafe {
+            from_utf8_unchecked(
+                &bytes[JSON_ISS_FIRST_PREFIX.len()..JSON_ISS_FIRST_PREFIX.len() + schema.iss_len],
+            )
+        };
+        (s_val, i_val, sub_end + 1)
+    } else {
+        let (s_val, sub_end): (&'a str, usize) = if prefix_dec_len >= 48 && schema.sub_ge_48 {
+            let (_, end): (&'a str, usize) = scan_ascii_quote_swar(bytes, 48)?;
+            // SAFETY: Caller guarantees `bytes` is plain printable ASCII and `prefix_hit` matches `JSON_SUB_PREFIX`.
+            (
+                unsafe { from_utf8_unchecked(&bytes[JSON_SUB_PREFIX.len()..end]) },
+                end,
+            )
+        } else {
+            if !bytes.starts_with(JSON_SUB_PREFIX) {
+                return None;
+            }
+            scan_ascii_quote_swar(bytes, JSON_SUB_PREFIX.len())?
+        };
+        let mid_end: usize = sub_end + mid_len;
+        // SAFETY: `mid_len >= 26 >= 16` and `mid_end < len` ensures both pointers have `mid_len` readable bytes.
+        if mid_end >= len
+            || !unsafe { eq_bytes_ge16(ptr.add(sub_end), schema.mid.as_ptr(), mid_len) }
+        {
+            return None;
+        }
+        let iss_start: usize = sub_end + JSON_ISS_PREFIX.len();
+        // SAFETY: Caller guarantees plain ASCII; `mid` starts with `JSON_ISS_PREFIX` followed by `schema.iss_len` bytes.
+        let i_val: &'a str =
+            unsafe { from_utf8_unchecked(&bytes[iss_start..iss_start + schema.iss_len]) };
+        (s_val, i_val, mid_end)
     };
-    let mid_len: usize = schema.mid_len;
-    let mid_end: usize = sub_end + mid_len;
-    let ptr: *const u8 = bytes.as_ptr();
-    // SAFETY: `mid_len >= 26 >= 16` and `mid_end < len` ensures both pointers have `mid_len` readable bytes.
-    if mid_end >= len || !unsafe { eq_bytes_ge16(ptr.add(sub_end), schema.mid.as_ptr(), mid_len) } {
-        return None;
-    }
-    let iss_start: usize = sub_end + JSON_ISS_PREFIX.len();
-    // SAFETY: Caller guarantees plain ASCII; `mid` starts with `JSON_ISS_PREFIX` followed by `schema.iss_len` bytes.
-    let iss_str: &'a str =
-        unsafe { from_utf8_unchecked(&bytes[iss_start..iss_start + schema.iss_len]) };
-    let first_sep: u8 = bytes[mid_end];
-    if first_sep == JSON_CLOSE_BRACE && mid_end + 1 == len {
+    let first_sep: u8 = bytes[tail_sep_pos];
+    if first_sep == JSON_CLOSE_BRACE && tail_sep_pos + 1 == len {
         return Some((sub_str, iss_str, schema.exp, schema.iat, false, 0));
     }
     if first_sep != JSON_COMMA {
         return None;
     }
-    let mut idx: usize = mid_end + 1;
+    let mut idx: usize = tail_sep_pos + 1;
     let mut saw_aud: bool = false;
     let mut staged_len: usize = 0;
     loop {
@@ -12403,6 +12570,40 @@ pub(crate) fn learn_extra_batch_schema(
     schema: &mut ExtraBatchSchemaCache,
 ) {
     let (sub, iss, exp, iat, _, _): BorrowedExtraScan<'_> = *scanned;
+    if bytes.starts_with(JSON_ISS_FIRST_PREFIX) {
+        let iss_end: usize = JSON_ISS_FIRST_PREFIX.len() + iss.len();
+        if !bytes[iss_end..].starts_with(JSON_EXP_PREFIX) {
+            return;
+        }
+        let mut exp_end: usize = iss_end + JSON_EXP_PREFIX.len();
+        while bytes[exp_end].is_ascii_digit() {
+            exp_end += 1;
+        }
+        if !bytes[exp_end..].starts_with(JSON_IAT_PREFIX) {
+            return;
+        }
+        let mut iat_end: usize = exp_end + JSON_IAT_PREFIX.len();
+        while bytes[iat_end].is_ascii_digit() {
+            iat_end += 1;
+        }
+        if !bytes[iat_end..].starts_with(JSON_SUB_LAST_PREFIX) {
+            return;
+        }
+        let mid_len: usize = iat_end + JSON_SUB_LAST_PREFIX.len();
+        if mid_len > EXTRA_SCHEMA_MID_CAP {
+            return;
+        }
+        schema.mid[..mid_len].copy_from_slice(&bytes[..mid_len]);
+        schema.mid_len = mid_len;
+        schema.iss_len = iss.len();
+        schema.exp = exp;
+        schema.iat = iat;
+        schema.iss_first = true;
+        schema.sub_ge_48 = mid_len >= 48;
+        schema.std_claims_ok = std_claims_ok;
+        schema.valid = true;
+        return;
+    }
     if !bytes.starts_with(JSON_SUB_PREFIX) {
         return;
     }
@@ -12434,6 +12635,7 @@ pub(crate) fn learn_extra_batch_schema(
     schema.iss_len = iss.len();
     schema.exp = exp;
     schema.iat = iat;
+    schema.iss_first = false;
     schema.sub_ge_48 = sub_end >= 48;
     schema.std_claims_ok = std_claims_ok;
     schema.valid = true;

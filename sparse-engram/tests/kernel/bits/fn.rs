@@ -411,3 +411,65 @@ fn inverted_index_instance_id_overflow_degrees_top_k_and_sparse_scratch() {
     assert_eq!(hippo.prune_consolidated(true), 22);
     assert_eq!(hippo.stats().get_episode_count(), 0);
 }
+
+#[test]
+fn inverted_bit_index_round71_dense_top_k_and_tail_coverage() {
+    let mut idx_large_k: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    let p_lo: Sdr = Sdr::from_bits(64, vec![0, 1]).unwrap();
+    let p_mid: Sdr = Sdr::from_bits(64, vec![0, 1, 2]).unwrap();
+    let p_hi: Sdr = Sdr::from_bits(64, vec![0, 1, 2, 3]).unwrap();
+    for id in 0..50_u32 {
+        idx_large_k.insert(id, &p_lo);
+    }
+    for id in 50..90_u32 {
+        idx_large_k.insert(id, &p_mid);
+    }
+    for id in 90..120_u32 {
+        idx_large_k.insert(id, &p_hi);
+    }
+    let full_120: Vec<BitOverlap> = idx_large_k.query_overlaps_min(&p_hi, 2);
+    let top_70: Vec<BitOverlap> = idx_large_k.query_top_k_min(&p_hi, 2, 70);
+    assert_eq!(top_70, full_120[..70].to_vec());
+    let mut idx_255: InvertedBitIndex = InvertedBitIndex::with_width(300);
+    let sdr_255: Sdr = Sdr::from_bits(300, (0..255_u16).collect()).unwrap();
+    let sdr_120: Sdr = Sdr::from_bits(300, (0..120_u16).collect()).unwrap();
+    for id in 0..10_u32 {
+        idx_255.insert(id, &sdr_120);
+    }
+    idx_255.insert(10, &sdr_255);
+    let hits_255: Vec<BitOverlap> = idx_255.query_top_k_min(&sdr_255, 100, 3);
+    assert_eq!(hits_255.len(), 3);
+    assert_eq!(hits_255[0], BitOverlap::new(10, 255));
+    let mut idx_tail: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    for id in 0..10_u32 {
+        idx_tail.insert(id, &p_lo);
+    }
+    idx_tail.insert(10, &p_hi);
+    let hits_tail: Vec<BitOverlap> = idx_tail.query_top_k_min(&p_hi, 2, 3);
+    assert_eq!(
+        hits_tail,
+        vec![
+            BitOverlap::new(10, 4),
+            BitOverlap::new(0, 2),
+            BitOverlap::new(1, 2),
+        ]
+    );
+    let mut idx_40: InvertedBitIndex = InvertedBitIndex::with_width(64);
+    for id in 0..140_u32 {
+        idx_40.insert(id, &p_lo);
+    }
+    for id in 140..144_u32 {
+        idx_40.insert(id, &p_mid);
+    }
+    idx_40.insert(145, &p_hi);
+    let hits_40: Vec<BitOverlap> = idx_40.query_top_k_min(&p_hi, 2, 4);
+    assert_eq!(
+        hits_40,
+        vec![
+            BitOverlap::new(145, 4),
+            BitOverlap::new(140, 3),
+            BitOverlap::new(141, 3),
+            BitOverlap::new(142, 3),
+        ]
+    );
+}

@@ -369,8 +369,7 @@ impl SdrEncoder {
         };
         Self::dedup_weighted(&mut unigrams);
         let mut ngram_hashes: Vec<u64> = take(acc.get_mut_ngram_hashes());
-        ngram_hashes.sort_unstable();
-        ngram_hashes.dedup();
+        Self::dedup_u64_fast(&mut ngram_hashes);
         let mut bigram_hashes: Vec<u64> = take(acc.get_mut_bigram_hashes());
         if use_bigrams && seq.len() >= 2 {
             bigram_hashes.reserve(seq.len() - 1);
@@ -381,8 +380,7 @@ impl SdrEncoder {
                     ));
                 }
             }
-            bigram_hashes.sort_unstable();
-            bigram_hashes.dedup();
+            Self::dedup_u64_fast(&mut bigram_hashes);
         }
         let sdr: Sdr = Self::vote_text_blocks(
             width,
@@ -1058,11 +1056,32 @@ impl SdrEncoder {
         let win_count: usize = total - ngram_len + 1;
         out.reserve(win_count);
         if ngram_len == BYTE_NGRAM_LEN {
-            for idx in 0..win_count {
+            let base_len: usize = out.len();
+            let dst: *mut u64 = unsafe { out.as_mut_ptr().add(base_len) };
+            let mut idx: usize = 0;
+            while idx + 2 <= win_count {
+                let s0a: u64 = (char_state ^ u64::from(buf[idx])).wrapping_mul(FNV_PRIME);
+                let s1a: u64 = (s0a ^ u64::from(buf[idx + 1])).wrapping_mul(FNV_PRIME);
+                let s2a: u64 = (s1a ^ u64::from(buf[idx + 2])).wrapping_mul(FNV_PRIME);
+                let s0b: u64 = (char_state ^ u64::from(buf[idx + 1])).wrapping_mul(FNV_PRIME);
+                let s1b: u64 = (s0b ^ u64::from(buf[idx + 2])).wrapping_mul(FNV_PRIME);
+                let s2b: u64 = (s1b ^ u64::from(buf[idx + 3])).wrapping_mul(FNV_PRIME);
+                unsafe {
+                    dst.add(idx).write(SeededRng::hash_finish(s2a));
+                    dst.add(idx + 1).write(SeededRng::hash_finish(s2b));
+                }
+                idx += 2;
+            }
+            if idx < win_count {
                 let s0: u64 = (char_state ^ u64::from(buf[idx])).wrapping_mul(FNV_PRIME);
                 let s1: u64 = (s0 ^ u64::from(buf[idx + 1])).wrapping_mul(FNV_PRIME);
                 let s2: u64 = (s1 ^ u64::from(buf[idx + 2])).wrapping_mul(FNV_PRIME);
-                out.push(SeededRng::hash_finish(s2));
+                unsafe {
+                    dst.add(idx).write(SeededRng::hash_finish(s2));
+                }
+            }
+            unsafe {
+                out.set_len(base_len + win_count);
             }
         } else {
             for idx in 0..win_count {
@@ -1116,6 +1135,49 @@ impl SdrEncoder {
             }
             out.push(SeededRng::hash_finish(state));
         }
+    }
+
+    /// Deduplicates unordered 64-bit feature hashes in place using an O(N) stack hash table for typical lengths.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u64>` - Mutable feature hash buffer deduplicated in place.
+    #[inline]
+    fn dedup_u64_fast(items: &mut Vec<u64>) {
+        let len: usize = items.len();
+        if len <= 1 {
+            return;
+        }
+        if len > 128 {
+            items.sort_unstable();
+            items.dedup();
+            return;
+        }
+        let mut seen: [u64; 256] = [0; 256];
+        let mut used: [u64; 4] = [0; 4];
+        let mut write: usize = 0;
+        let mut read: usize = 0;
+        while read < len {
+            let h: u64 = items[read];
+            read += 1;
+            let mut slot: usize = (h as usize) & 255;
+            loop {
+                let word: usize = slot >> 6;
+                let bit: u64 = 1u64 << (slot & 63);
+                if (used[word] & bit) == 0 {
+                    used[word] |= bit;
+                    seen[slot] = h;
+                    items[write] = h;
+                    write += 1;
+                    break;
+                }
+                if seen[slot] == h {
+                    break;
+                }
+                slot = (slot + 1) & 255;
+            }
+        }
+        items.truncate(write);
     }
 
     /// Deduplicates weighted feature hashes in place, retaining the maximum weight per hash.

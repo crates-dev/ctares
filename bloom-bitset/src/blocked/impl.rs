@@ -47,7 +47,7 @@ impl BlockedBloomFilter {
         }
     }
 
-    /// Derives the 64-bit byte-rotated probe mask for `k` (`1..=8`) active bits from secondary hash `h2`.
+    /// Derives the 64-bit fixed-lane probe mask for `k` (`1..=8`) active bits from secondary hash `h2`.
     ///
     /// # Arguments
     ///
@@ -56,28 +56,25 @@ impl BlockedBloomFilter {
     ///
     /// # Returns
     ///
-    /// - `u64` - 64-bit bitmask with `k` active bits spread across `k` rotated byte lanes.
+    /// - `u64` - 64-bit bitmask with `k` active bits in bytes `0..k`.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     fn mask_sub64(k: u32, h2: u64) -> u64 {
-        let skip: u32 = (h2 >> 61) as u32;
         let mut mask: u64 = 0;
         let mut lane: u32 = 0;
-        while lane < 8 {
-            if ((lane + skip) & 7) < k {
-                let bit: u32 = ((h2 >> (lane * 8)) & 7) as u32;
-                mask |= 1u64 << (lane * 8 + bit);
-            }
+        while lane < k {
+            let bit: u32 = ((h2 >> (lane * 8)) & 7) as u32;
+            mask |= 1u64 << (lane * 8 + bit);
             lane += 1;
         }
         mask
     }
 
-    /// Inserts a byte-rotated `u64` mask into the 64-bit sub-block at `ptr`.
+    /// Inserts a fixed-lane `u64` mask into the 8-byte sub-window at `ptr`.
     ///
     /// # Arguments
     ///
-    /// - `*mut u64` - Pointer to the target 64-bit sub-block word.
+    /// - `*mut u8` - Byte pointer to the target 8-byte sub-window.
     /// - `u32` - Configured probe count (`1..=8`).
     /// - `u64` - Secondary 64-bit hash word.
     ///
@@ -86,20 +83,21 @@ impl BlockedBloomFilter {
     /// - `bool` - `true` when at least one bit changed from `0` to `1`.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn insert_sub64_at_ptr(ptr: *mut u64, k: u32, h2: u64) -> bool {
+    unsafe fn insert_sub64_at_ptr(ptr: *mut u8, k: u32, h2: u64) -> bool {
         unsafe {
             let mask: u64 = Self::mask_sub64(k, h2);
-            let prev: u64 = *ptr;
-            *ptr = prev | mask;
+            let word_ptr: *mut u64 = ptr.cast::<u64>();
+            let prev: u64 = u64::from_le(word_ptr.read_unaligned());
+            word_ptr.write_unaligned((prev | mask).to_le());
             (mask & !prev) != 0
         }
     }
 
-    /// Packs four single-word sub-block probes into four little-endian `bool` bytes inside a `u32`.
+    /// Packs four 8-byte sub-window probes into four little-endian `bool` bytes inside a `u32`.
     ///
     /// # Arguments
     ///
-    /// - `[*const u64; 4]` - Four target 64-bit sub-block pointers.
+    /// - `[*const u8; 4]` - Four target 8-byte sub-window byte pointers.
     /// - `[u64; 4]` - Four precomputed 64-bit probe masks.
     ///
     /// # Returns
@@ -107,13 +105,17 @@ impl BlockedBloomFilter {
     /// - `u32` - Four packed `0`/`1` membership bytes ready for unaligned 4-byte store.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn probe_4_sub64_pack(ptrs: [*const u64; 4], masks: [u64; 4]) -> u32 {
+    unsafe fn probe_4_sub64_pack(ptrs: [*const u8; 4], masks: [u64; 4]) -> u32 {
         unsafe {
-            let b0: u32 = u32::from((masks[0] & !*ptrs[0]) == 0);
-            let b1: u32 = u32::from((masks[1] & !*ptrs[1]) == 0);
-            let b2: u32 = u32::from((masks[2] & !*ptrs[2]) == 0);
-            let b3: u32 = u32::from((masks[3] & !*ptrs[3]) == 0);
-            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            let w0: u64 = u64::from_le(ptrs[0].cast::<u64>().read_unaligned());
+            let w1: u64 = u64::from_le(ptrs[1].cast::<u64>().read_unaligned());
+            let w2: u64 = u64::from_le(ptrs[2].cast::<u64>().read_unaligned());
+            let w3: u64 = u64::from_le(ptrs[3].cast::<u64>().read_unaligned());
+            let b0: u32 = u32::from((masks[0] & !w0) == 0);
+            let b1: u32 = u32::from((masks[1] & !w1) == 0);
+            let b2: u32 = u32::from((masks[2] & !w2) == 0);
+            let b3: u32 = u32::from((masks[3] & !w3) == 0);
+            (b0 | (b1 << 8)) | ((b2 << 16) | (b3 << 24))
         }
     }
 
@@ -298,12 +300,12 @@ impl BlockedBloomFilter {
         self.insert_hashed(h1, h2)
     }
 
-    /// Inserts into a precomputed 64-bit sub-block index (`hash_count <= 8`) without recomputing fast-range reduction.
+    /// Inserts into a precomputed byte-offset 8-byte sub-window (`hash_count <= 8`) without recomputing fast-range reduction.
     ///
     /// # Arguments
     ///
-    /// - `usize` - Precomputed 64-bit sub-block index.
-    /// - `u64` - Secondary 64-bit hash deriving intra-word bit positions.
+    /// - `usize` - Precomputed byte-offset sub-window index.
+    /// - `u64` - Secondary 64-bit hash deriving intra-window bit positions.
     ///
     /// # Returns
     ///
@@ -313,14 +315,14 @@ impl BlockedBloomFilter {
     fn insert_half_at(&mut self, sub_idx: usize, h2: u64) -> bool {
         let Self { blocks, hash_count } = self;
         let k: u32 = *hash_count;
-        unsafe { Self::insert_sub64_at_ptr(blocks.as_mut_ptr().cast::<u64>().add(sub_idx), k, h2) }
+        unsafe { Self::insert_sub64_at_ptr(blocks.as_mut_ptr().cast::<u8>().add(sub_idx), k, h2) }
     }
 
     /// Inserts pre-hashed `(h1, h2)` into the filter and returns `true` if any bit flipped `0 -> 1`.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Primary 64-bit hash selecting the target block or 64-bit sub-block.
+    /// - `u64` - Primary 64-bit hash selecting the target block or 8-byte sub-window.
     /// - `u64` - Secondary 64-bit hash deriving intra-block bit positions.
     ///
     /// # Returns
@@ -332,7 +334,7 @@ impl BlockedBloomFilter {
         let Self { blocks, hash_count } = self;
         let k: u32 = *hash_count;
         if k <= 8 {
-            let sub_count: usize = blocks.len() << 3;
+            let sub_count: usize = (blocks.len() << 6) - 7;
             let sub_idx: usize =
                 (((h1 as u32 as u64).wrapping_mul(sub_count as u64)) >> 32) as usize;
             return self.insert_half_at(sub_idx, h2);
@@ -415,12 +417,12 @@ impl BlockedBloomFilter {
         self.contains_hashed(h1, h2)
     }
 
-    /// Tests membership in a precomputed 64-bit sub-block index (`hash_count <= 8`) without recomputing fast-range reduction.
+    /// Tests membership in a precomputed byte-offset 8-byte sub-window (`hash_count <= 8`) without recomputing fast-range reduction.
     ///
     /// # Arguments
     ///
-    /// - `usize` - Precomputed 64-bit sub-block index.
-    /// - `u64` - Secondary 64-bit hash deriving intra-word bit positions.
+    /// - `usize` - Precomputed byte-offset sub-window index.
+    /// - `u64` - Secondary 64-bit hash deriving intra-window bit positions.
     ///
     /// # Returns
     ///
@@ -431,7 +433,16 @@ impl BlockedBloomFilter {
         let Self { blocks, hash_count } = self;
         let k: u32 = *hash_count;
         let mask: u64 = Self::mask_sub64(k, h2);
-        let word: u64 = unsafe { *blocks.as_ptr().cast::<u64>().add(sub_idx) };
+        let word: u64 = unsafe {
+            u64::from_le(
+                blocks
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(sub_idx)
+                    .cast::<u64>()
+                    .read_unaligned(),
+            )
+        };
         (mask & !word) == 0
     }
 
@@ -439,7 +450,7 @@ impl BlockedBloomFilter {
     ///
     /// # Arguments
     ///
-    /// - `u64` - Primary 64-bit hash selecting the target block or 64-bit sub-block.
+    /// - `u64` - Primary 64-bit hash selecting the target block or 8-byte sub-window.
     /// - `u64` - Secondary 64-bit hash deriving intra-block bit positions.
     ///
     /// # Returns
@@ -451,7 +462,7 @@ impl BlockedBloomFilter {
         let Self { blocks, hash_count } = self;
         let k: u32 = *hash_count;
         if k <= 8 {
-            let sub_count: usize = blocks.len() << 3;
+            let sub_count: usize = (blocks.len() << 6) - 7;
             let sub_idx: usize =
                 (((h1 as u32 as u64).wrapping_mul(sub_count as u64)) >> 32) as usize;
             return self.contains_half_at(sub_idx, h2);
@@ -854,11 +865,10 @@ impl BlockedBloomFilter {
         }
         let is_half: bool = self.hash_count() <= 8;
         let units: usize = if is_half {
-            self.bit_len() >> 6
+            (self.bit_len() >> 3) - 7
         } else {
             self.bit_len() >> 9
         };
-        let shift: usize = if is_half { 0 } else { 3 };
         let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < BLOOM_BATCH_PREFETCH {
@@ -871,14 +881,15 @@ impl BlockedBloomFilter {
                 )
             };
             let Self { blocks, .. } = self;
-            let pf_base: *const u64 = blocks.as_ptr().cast::<u64>();
+            let pf_base: *const u8 = blocks.as_ptr().cast::<u8>();
             let mut lane: usize = 0;
             while lane < 4 {
                 let (h1, h2): (u64, u64) = hashes[lane];
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize;
                 ring[init + lane] = (idx, h2);
+                let byte_off: usize = if is_half { idx } else { idx << 6 };
                 unsafe {
-                    Self::prefetch_write(pf_base.add(idx << shift));
+                    Self::prefetch_write(pf_base.add(byte_off).cast::<u64>());
                 }
                 lane += 1;
             }
@@ -889,13 +900,13 @@ impl BlockedBloomFilter {
         let mut i: usize = 0;
         if is_half {
             let Self { blocks, hash_count } = self;
-            let base_u64: *mut u64 = blocks.as_mut_ptr().cast::<u64>();
+            let base_u8: *mut u8 = blocks.as_mut_ptr().cast::<u8>();
             #[cfg(target_arch = "aarch64")]
             #[cfg(any(target_feature = "aes", target_os = "macos"))]
             {
                 let k: u32 = *hash_count;
                 return unsafe {
-                    Self::insert_batch_half_neon_aes(base_u64, units, k, items, &mut ring)
+                    Self::insert_batch_half_neon_aes(base_u8, units, k, items, &mut ring)
                 };
             }
             #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
@@ -911,8 +922,8 @@ impl BlockedBloomFilter {
                         (((nh1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize;
                     ring[slot] = (nidx, nh2);
                     unsafe {
-                        Self::prefetch_write(base_u64.add(nidx));
-                        added += usize::from(Self::insert_sub64_at_ptr(base_u64.add(idx), k, h2));
+                        Self::prefetch_write(base_u8.add(nidx).cast::<u64>());
+                        added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
                     }
                     i += 1;
                 }
@@ -920,7 +931,7 @@ impl BlockedBloomFilter {
                     let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
                     let (idx, h2): (usize, u64) = ring[slot];
                     unsafe {
-                        added += usize::from(Self::insert_sub64_at_ptr(base_u64.add(idx), k, h2));
+                        added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
                     }
                     i += 1;
                 }
@@ -950,12 +961,12 @@ impl BlockedBloomFilter {
         added
     }
 
-    /// Inserts a batch of elements into 64-bit sub-blocks with inlined 4-way ARMv8 `aes` hashing and write prefetching.
+    /// Inserts a batch of elements into byte-offset 8-byte sub-windows with inlined 4-way ARMv8 `aes` hashing and write prefetching.
     ///
     /// # Arguments
     ///
-    /// - `*mut u64` - Mutable base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`).
+    /// - `*mut u8` - Mutable base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `&[&[u8]]` - Slice of element byte slices (`len >= BLOOM_BATCH_PREFETCH`).
     /// - `&mut [(usize, u64); BLOOM_BATCH_PREFETCH]` - Pre-warmed prefetch ring buffer.
@@ -968,7 +979,7 @@ impl BlockedBloomFilter {
     #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
     #[inline(never)]
     unsafe fn insert_batch_half_neon_aes(
-        base_u64: *mut u64,
+        base_u8: *mut u8,
         units: usize,
         k: u32,
         items: &[&[u8]],
@@ -1006,12 +1017,12 @@ impl BlockedBloomFilter {
                 ring[s0 + 1] = (nidx1, nh2_1);
                 ring[s0 + 2] = (nidx2, nh2_2);
                 ring[s0 + 3] = (nidx3, nh2_3);
-                Self::prefetch_write(base_u64.add(nidx0));
-                Self::prefetch_write(base_u64.add(nidx1));
-                Self::prefetch_write(base_u64.add(nidx2));
-                Self::prefetch_write(base_u64.add(nidx3));
+                Self::prefetch_write(base_u8.add(nidx0).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx1).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx2).cast::<u64>());
+                Self::prefetch_write(base_u8.add(nidx3).cast::<u64>());
                 for (idx, h2) in [(idx0, h2_0), (idx1, h2_1), (idx2, h2_2), (idx3, h2_3)] {
-                    added += usize::from(Self::insert_sub64_at_ptr(base_u64.add(idx), k, h2));
+                    added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
                 }
                 i += 4;
             }
@@ -1022,14 +1033,14 @@ impl BlockedBloomFilter {
                     hash_pair(items.get_unchecked(i + BLOOM_BATCH_PREFETCH));
                 let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 ring[slot] = (nidx, nh2);
-                Self::prefetch_write(base_u64.add(nidx));
-                added += usize::from(Self::insert_sub64_at_ptr(base_u64.add(idx), k, h2));
+                Self::prefetch_write(base_u8.add(nidx).cast::<u64>());
+                added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
                 i += 1;
             }
             while i < len {
                 let slot: usize = i & (BLOOM_BATCH_PREFETCH - 1);
                 let (idx, h2): (usize, u64) = ring[slot];
-                added += usize::from(Self::insert_sub64_at_ptr(base_u64.add(idx), k, h2));
+                added += usize::from(Self::insert_sub64_at_ptr(base_u8.add(idx), k, h2));
                 i += 1;
             }
         }
@@ -1094,7 +1105,7 @@ impl BlockedBloomFilter {
         }
     }
 
-    /// Loads the five NEON constant vectors used by byte-rotated 64-bit sub-block probing.
+    /// Loads the three NEON constant vectors used by fixed-lane 8-byte sub-window probing.
     ///
     /// # Arguments
     ///
@@ -1102,34 +1113,33 @@ impl BlockedBloomFilter {
     ///
     /// # Returns
     ///
-    /// - `[uint8x16_t; 5]` - `[bit_tbl, mask_07, skip_bcast, lane_or_rev, k_vec]`.
+    /// - `[uint8x16_t; 3]` - `[bit_tbl, mask_07, inactive_ff]`.
     #[cfg(target_arch = "aarch64")]
     #[cfg(any(target_feature = "aes", target_os = "macos"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn sub64_neon_consts<const K_MODE: u8>(k: u32) -> [uint8x16_t; 5] {
+    unsafe fn sub64_neon_consts(k: u32) -> [uint8x16_t; 3] {
         unsafe {
-            let bit_tbl: uint8x16_t = vld1q_u8(SUB64_BIT_TABLE_16.as_ptr());
-            let mask_07: uint8x16_t = vdupq_n_u8(7);
-            let s_bcast: uint8x16_t = vld1q_u8(SUB64_SKIP_BCAST_16.as_ptr());
-            let lane_vec: uint8x16_t = if K_MODE == 1 {
-                vld1q_u8(SUB64_REV_LANE_ID_16.as_ptr())
-            } else {
-                vld1q_u8(SUB64_LANE_ID_16.as_ptr())
-            };
-            let k_vec: uint8x16_t = vdupq_n_u8(k as u8);
-            [bit_tbl, mask_07, s_bcast, lane_vec, k_vec]
+            [
+                vld1q_u8(SUB64_BIT_TABLE_16.as_ptr()),
+                vdupq_n_u8(7),
+                vld1q_u8(
+                    SUB64_INACTIVE_FF_16
+                        .get_unchecked((k - 1) as usize)
+                        .as_ptr(),
+                ),
+            ]
         }
     }
 
-    /// Probes two byte-rotated 64-bit sub-blocks directly in NEON with zero mask memory loads.
+    /// Probes two fixed-lane 8-byte sub-windows directly in NEON with single-`tbl` mask generation.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `u64` - Packed `(idx0 | (idx1 << 32))` word indices.
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `u64` - Packed `(idx0 | (idx1 << 32))` byte offsets.
     /// - `uint64x2_t` - Secondary hash vector `[h2_0, h2_1]`.
-    /// - `&[uint8x16_t; 5]` - Preloaded NEON constants from [`Self::sub64_neon_consts`].
+    /// - `&[uint8x16_t; 3]` - Preloaded NEON constants from [`Self::sub64_neon_consts`].
     ///
     /// # Returns
     ///
@@ -1138,30 +1148,24 @@ impl BlockedBloomFilter {
     #[cfg(any(target_feature = "aes", target_os = "macos"))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
-    unsafe fn probe_2_sub64_neon<const K_MODE: u8>(
-        base_u64: *const u64,
+    unsafe fn probe_2_sub64_neon<const FULL_8: bool>(
+        base_u8: *const u8,
         o01: u64,
         h2_01: uint64x2_t,
-        consts: &[uint8x16_t; 5],
+        consts: &[uint8x16_t; 3],
     ) -> uint64x2_t {
         unsafe {
-            let w0: uint64x2_t = vld1q_dup_u64(base_u64.add((o01 & 0xFFFF_FFFF) as usize));
-            let w01: uint64x2_t = vld1q_lane_u64(base_u64.add((o01 >> 32) as usize), w0, 1);
-            let h_bytes: uint8x16_t = vreinterpretq_u8_u64(h2_01);
-            let nib: uint8x16_t = vandq_u8(h_bytes, consts[1]);
-            let masks: uint8x16_t = if K_MODE == 2 {
-                vqtbl1q_u8(consts[0], nib)
-            } else if K_MODE == 1 {
-                let skip: uint8x16_t = vshrq_n_u8(vqtbl1q_u8(h_bytes, consts[2]), 5);
-                let inactive: uint8x16_t = vceqq_u8(skip, consts[3]);
-                vqtbl1q_u8(consts[0], vorrq_u8(nib, inactive))
+            let w01: uint8x16_t = vcombine_u8(
+                vld1_u8(base_u8.add((o01 & 0xFFFF_FFFF) as usize)),
+                vld1_u8(base_u8.add((o01 >> 32) as usize)),
+            );
+            let nib: uint8x16_t = vandq_u8(vreinterpretq_u8_u64(h2_01), consts[1]);
+            let masks: uint8x16_t = vqtbl1q_u8(consts[0], nib);
+            if FULL_8 {
+                vreinterpretq_u64_u8(vbicq_u8(masks, w01))
             } else {
-                let skip: uint8x16_t = vshrq_n_u8(vqtbl1q_u8(h_bytes, consts[2]), 5);
-                let rot: uint8x16_t = vandq_u8(vaddq_u8(consts[3], skip), consts[1]);
-                let inactive: uint8x16_t = vcgeq_u8(rot, consts[4]);
-                vqtbl1q_u8(consts[0], vorrq_u8(nib, inactive))
-            };
-            vbicq_u64(vreinterpretq_u64_u8(masks), w01)
+                vreinterpretq_u64_u8(vbicq_u8(masks, vorrq_u8(w01, consts[2])))
+            }
         }
     }
 
@@ -1291,12 +1295,12 @@ impl BlockedBloomFilter {
         }
     }
 
-    /// Evaluates an L2-resident 16-way zero-spill ARMv8 `aes` + byte-rotated 64-bit NEON Bloom batch for `17..=32`-byte slices.
+    /// Evaluates an L2-resident 16-way zero-spill ARMv8 `aes` + fixed-lane 8-byte NEON Bloom batch for `17..=32`-byte slices.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`, `<= 65_536`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`, `<= 524_288`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `&[&[u8]]` - Slice of element byte slices (`len >= 16`, `items[0].len() in 17..=32`).
     /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
@@ -1304,8 +1308,8 @@ impl BlockedBloomFilter {
     #[cfg(any(target_feature = "aes", target_os = "macos"))]
     #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
     #[inline(never)]
-    unsafe fn contains_batch_half_neon_aes_l2<const K_MODE: u8>(
-        base_u64: *const u64,
+    unsafe fn contains_batch_half_neon_aes_l2<const FULL_8: bool>(
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items: &[&[u8]],
@@ -1314,7 +1318,7 @@ impl BlockedBloomFilter {
         let len: usize = items.len();
         let units_u64: u64 = units as u64;
         unsafe {
-            let consts: [uint8x16_t; 5] = Self::sub64_neon_consts::<K_MODE>(k);
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
             let zero64: uint64x2_t = vdupq_n_u64(0);
             let spec_len: usize = items.get_unchecked(0).len();
             let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
@@ -1366,14 +1370,24 @@ impl BlockedBloomFilter {
             let mut cur_items: *const &[u8] = items.as_ptr().add(16);
             let mut cur_dst: *mut bool = dst;
             while i + 32 <= len {
-                let mut mismatch: usize = 0;
-                let mut chk: usize = 0;
-                while chk < 16 {
-                    let sl: &[u8] = *cur_items.add(chk);
-                    mismatch |= sl.len() ^ spec_len;
-                    chk += 1;
-                }
-                if mismatch != 0 {
+                let win: &[&[u8]] = slice::from_raw_parts(cur_items, 16);
+                let mut m0: usize = win[0].len() ^ spec_len;
+                let mut m1: usize = win[1].len() ^ spec_len;
+                let mut m2: usize = win[2].len() ^ spec_len;
+                let mut m3: usize = win[3].len() ^ spec_len;
+                m0 |= win[4].len() ^ spec_len;
+                m1 |= win[5].len() ^ spec_len;
+                m2 |= win[6].len() ^ spec_len;
+                m3 |= win[7].len() ^ spec_len;
+                m0 |= win[8].len() ^ spec_len;
+                m1 |= win[9].len() ^ spec_len;
+                m2 |= win[10].len() ^ spec_len;
+                m3 |= win[11].len() ^ spec_len;
+                m0 |= win[12].len() ^ spec_len;
+                m1 |= win[13].len() ^ spec_len;
+                m2 |= win[14].len() ^ spec_len;
+                m3 |= win[15].len() ^ spec_len;
+                if ((m0 | m1) | (m2 | m3)) != 0 {
                     break;
                 }
                 let kp0: *const u8 = (*cur_items).as_ptr();
@@ -1393,9 +1407,9 @@ impl BlockedBloomFilter {
                 let r2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a2, b2)));
                 let r3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a3, b3)));
                 let miss01: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts);
                 let miss23: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts);
                 (o01, o23, h2_01, h2_23) = Self::pack_4_sub64_neon([r0, r1, r2, r3], units_u64);
                 let kp4: *const u8 = (*cur_items.add(4)).as_ptr();
                 let kp5: *const u8 = (*cur_items.add(5)).as_ptr();
@@ -1414,9 +1428,9 @@ impl BlockedBloomFilter {
                 let r6: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a6, b6)));
                 let r7: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(a7, b7)));
                 let miss45: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts);
                 let miss67: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts);
                 (o45, o67, h2_45, h2_67) = Self::pack_4_sub64_neon([r4, r5, r6, r7], units_u64);
                 let kp8: *const u8 = (*cur_items.add(8)).as_ptr();
                 let kp9: *const u8 = (*cur_items.add(9)).as_ptr();
@@ -1435,9 +1449,9 @@ impl BlockedBloomFilter {
                 let ra: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(aa, ba)));
                 let rb: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(ab, bb)));
                 let miss89: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts);
                 let missab: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts);
                 (o89, oab, h2_89, h2_ab) = Self::pack_4_sub64_neon([r8, r9, ra, rb], units_u64);
                 let kpc: *const u8 = (*cur_items.add(12)).as_ptr();
                 let kpd: *const u8 = (*cur_items.add(13)).as_ptr();
@@ -1457,9 +1471,9 @@ impl BlockedBloomFilter {
                 let re: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(ae, be)));
                 let rf: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(af, bf)));
                 let misscd: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts);
                 let missef: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts);
                 (ocd, oef, h2_cd, h2_ef) = Self::pack_4_sub64_neon([rc, rd, re, rf], units_u64);
                 Self::store_16_sub64_hits_neon(
                     cur_dst,
@@ -1473,14 +1487,14 @@ impl BlockedBloomFilter {
             Self::store_16_sub64_hits_neon(
                 cur_dst,
                 [
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts),
                 ],
             );
             i += 16;
@@ -1488,18 +1502,19 @@ impl BlockedBloomFilter {
                 let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 let mask: u64 = Self::mask_sub64(k, h2);
-                dst.add(i).write((mask & !*base_u64.add(idx)) == 0);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
     }
 
-    /// Evaluates an L2-resident 16-way zero-spill byte-rotated 64-bit NEON Bloom batch for `8..=16`-byte keys.
+    /// Evaluates an L2-resident 16-way zero-spill ARMv8 `aes` + fixed-lane 8-byte NEON Bloom batch for `8..=16`-byte keys.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`, `<= 65_536`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`, `<= 524_288`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `&[&[u8]]` - Slice of element byte slices (`len >= 16`, `items[0].len() in 8..=16`).
     /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
@@ -1507,8 +1522,8 @@ impl BlockedBloomFilter {
     #[cfg(any(target_feature = "aes", target_os = "macos"))]
     #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
     #[inline(never)]
-    unsafe fn contains_batch_half_neon_short_l2<const K_MODE: u8, const EXACT_8: bool>(
-        base_u64: *const u64,
+    unsafe fn contains_batch_half_neon_short_l2<const FULL_8: bool, const EXACT_8: bool>(
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items: &[&[u8]],
@@ -1517,243 +1532,312 @@ impl BlockedBloomFilter {
         let len: usize = items.len();
         let units_u64: u64 = units as u64;
         unsafe {
-            let consts: [uint8x16_t; 5] = Self::sub64_neon_consts::<K_MODE>(k);
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
+            let zero64: uint64x2_t = vdupq_n_u64(0);
+            let zero8: uint8x8_t = vdup_n_u8(0);
             let spec_len: usize = if EXACT_8 {
                 8
             } else {
                 items.get_unchecked(0).len()
             };
             let spec_off: usize = if EXACT_8 { 0 } else { spec_len - 8 };
-            let spec_seed: u64 = FNV_OFFSET ^ (spec_len as u64);
-            let mut off_p: [u64; 8] = [0u64; 8];
-            let mut h2_v: [uint64x2_t; 8] = [vdupq_n_u64(0); 8];
-            let mut init_g: usize = 0;
-            while init_g < 4 {
-                let base_i: usize = init_g * 4;
-                let [(h1_0, h2_0), (h1_1, h2_1), (h1_2, h2_2), (h1_3, h2_3)]: [(u64, u64); 4] =
-                    hash_pair_4(
-                        items.get_unchecked(base_i),
-                        items.get_unchecked(base_i + 1),
-                        items.get_unchecked(base_i + 2),
-                        items.get_unchecked(base_i + 3),
-                    );
-                let i0: u64 = ((h1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32;
-                let i1: u64 = ((h1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32;
-                let i2: u64 = ((h1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32;
-                let i3: u64 = ((h1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32;
-                off_p[init_g * 2] = i0 | (i1 << 32);
-                off_p[init_g * 2 + 1] = i2 | (i3 << 32);
-                h2_v[init_g * 2] = vsetq_lane_u64(h2_1, vdupq_n_u64(h2_0), 1);
-                h2_v[init_g * 2 + 1] = vsetq_lane_u64(h2_3, vdupq_n_u64(h2_2), 1);
-                init_g += 1;
-            }
-            let mut o01: u64 = off_p[0];
-            let mut o23: u64 = off_p[1];
-            let mut o45: u64 = off_p[2];
-            let mut o67: u64 = off_p[3];
-            let mut o89: u64 = off_p[4];
-            let mut oab: u64 = off_p[5];
-            let mut ocd: u64 = off_p[6];
-            let mut oef: u64 = off_p[7];
-            let mut h2_01: uint64x2_t = h2_v[0];
-            let mut h2_23: uint64x2_t = h2_v[1];
-            let mut h2_45: uint64x2_t = h2_v[2];
-            let mut h2_67: uint64x2_t = h2_v[3];
-            let mut h2_89: uint64x2_t = h2_v[4];
-            let mut h2_ab: uint64x2_t = h2_v[5];
-            let mut h2_cd: uint64x2_t = h2_v[6];
-            let mut h2_ef: uint64x2_t = h2_v[7];
+            let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
+            let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
+            let spec_rk: uint8x16_t =
+                vreinterpretq_u8_u64(veorq_u64(key0, vsetq_lane_u64(spec_len as u64, zero64, 0)));
+            let (mut o01, mut o23, mut h2_01, mut h2_23): (u64, u64, uint64x2_t, uint64x2_t) =
+                Self::pack_4_sub64_neon(
+                    Self::hash_pair_4_regs_cold(
+                        items.get_unchecked(0),
+                        items.get_unchecked(1),
+                        items.get_unchecked(2),
+                        items.get_unchecked(3),
+                    ),
+                    units_u64,
+                );
+            let (mut o45, mut o67, mut h2_45, mut h2_67): (u64, u64, uint64x2_t, uint64x2_t) =
+                Self::pack_4_sub64_neon(
+                    Self::hash_pair_4_regs_cold(
+                        items.get_unchecked(4),
+                        items.get_unchecked(5),
+                        items.get_unchecked(6),
+                        items.get_unchecked(7),
+                    ),
+                    units_u64,
+                );
+            let (mut o89, mut oab, mut h2_89, mut h2_ab): (u64, u64, uint64x2_t, uint64x2_t) =
+                Self::pack_4_sub64_neon(
+                    Self::hash_pair_4_regs_cold(
+                        items.get_unchecked(8),
+                        items.get_unchecked(9),
+                        items.get_unchecked(10),
+                        items.get_unchecked(11),
+                    ),
+                    units_u64,
+                );
+            let (mut ocd, mut oef, mut h2_cd, mut h2_ef): (u64, u64, uint64x2_t, uint64x2_t) =
+                Self::pack_4_sub64_neon(
+                    Self::hash_pair_4_regs_cold(
+                        items.get_unchecked(12),
+                        items.get_unchecked(13),
+                        items.get_unchecked(14),
+                        items.get_unchecked(15),
+                    ),
+                    units_u64,
+                );
             let mut i: usize = 0;
             let mut cur_items: *const &[u8] = items.as_ptr().add(16);
             let mut cur_dst: *mut bool = dst;
             while i + 32 <= len {
-                let mut mismatch: usize = 0;
-                let mut chk: usize = 0;
-                while chk < 16 {
-                    let sl: &[u8] = *cur_items.add(chk);
-                    mismatch |= sl.len() ^ spec_len;
-                    chk += 1;
-                }
-                if mismatch != 0 {
+                let win: &[&[u8]] = slice::from_raw_parts(cur_items, 16);
+                let mut m0: usize = win[0].len() ^ spec_len;
+                let mut m1: usize = win[1].len() ^ spec_len;
+                let mut m2: usize = win[2].len() ^ spec_len;
+                let mut m3: usize = win[3].len() ^ spec_len;
+                m0 |= win[4].len() ^ spec_len;
+                m1 |= win[5].len() ^ spec_len;
+                m2 |= win[6].len() ^ spec_len;
+                m3 |= win[7].len() ^ spec_len;
+                m0 |= win[8].len() ^ spec_len;
+                m1 |= win[9].len() ^ spec_len;
+                m2 |= win[10].len() ^ spec_len;
+                m3 |= win[11].len() ^ spec_len;
+                m0 |= win[12].len() ^ spec_len;
+                m1 |= win[13].len() ^ spec_len;
+                m2 |= win[14].len() ^ spec_len;
+                m3 |= win[15].len() ^ spec_len;
+                if ((m0 | m1) | (m2 | m3)) != 0 {
                     break;
                 }
-                let miss01: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts);
-                let miss23: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts);
                 let kp0: *const u8 = (*cur_items).as_ptr();
                 let kp1: *const u8 = (*cur_items.add(1)).as_ptr();
                 let kp2: *const u8 = (*cur_items.add(2)).as_ptr();
                 let kp3: *const u8 = (*cur_items.add(3)).as_ptr();
-                let w0a: u64 = u64::from_le(kp0.cast::<u64>().read_unaligned());
-                let w1a: u64 = u64::from_le(kp1.cast::<u64>().read_unaligned());
-                let w2a: u64 = u64::from_le(kp2.cast::<u64>().read_unaligned());
-                let w3a: u64 = u64::from_le(kp3.cast::<u64>().read_unaligned());
-                let (w0b, w1b, w2b, w3b): (u64, u64, u64, u64) = if EXACT_8 {
-                    (w0a, w1a, w2a, w3a)
-                } else {
-                    (
-                        u64::from_le(kp0.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp1.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp2.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp3.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let r0: u128 = ((w0a ^ MIX_M2) as u128).wrapping_mul((w0b ^ spec_seed) as u128);
-                let r1: u128 = ((w1a ^ MIX_M2) as u128).wrapping_mul((w1b ^ spec_seed) as u128);
-                let r2: u128 = ((w2a ^ MIX_M2) as u128).wrapping_mul((w2b ^ spec_seed) as u128);
-                let r3: u128 = ((w3a ^ MIX_M2) as u128).wrapping_mul((w3b ^ spec_seed) as u128);
-                let (lo0, hi0): (u64, u64) = (r0 as u64, (r0 >> 64) as u64);
-                let (lo1, hi1): (u64, u64) = (r1 as u64, (r1 >> 64) as u64);
-                let (lo2, hi2): (u64, u64) = (r2 as u64, (r2 >> 64) as u64);
-                let (lo3, hi3): (u64, u64) = (r3 as u64, (r3 >> 64) as u64);
-                o01 = ((((lo0 ^ hi0) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lo1 ^ hi1) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                o23 = ((((lo2 ^ hi2) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lo3 ^ hi3) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                h2_01 = vsetq_lane_u64(
-                    hi1 ^ lo1.rotate_left(32),
-                    vdupq_n_u64(hi0 ^ lo0.rotate_left(32)),
-                    1,
+                let i0: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp0),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp0.add(spec_off))
+                    },
                 );
-                h2_23 = vsetq_lane_u64(
-                    hi3 ^ lo3.rotate_left(32),
-                    vdupq_n_u64(hi2 ^ lo2.rotate_left(32)),
-                    1,
+                let i1: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp1),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp1.add(spec_off))
+                    },
                 );
-                let miss45: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts);
-                let miss67: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts);
+                let i2: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp2),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp2.add(spec_off))
+                    },
+                );
+                let i3: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp3),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp3.add(spec_off))
+                    },
+                );
+                let r0: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i0, spec_rk)),
+                    key1,
+                )));
+                let r1: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i1, spec_rk)),
+                    key1,
+                )));
+                let r2: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i2, spec_rk)),
+                    key1,
+                )));
+                let r3: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i3, spec_rk)),
+                    key1,
+                )));
+                let miss01: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts);
+                let miss23: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts);
+                (o01, o23, h2_01, h2_23) = Self::pack_4_sub64_neon([r0, r1, r2, r3], units_u64);
                 let kp4: *const u8 = (*cur_items.add(4)).as_ptr();
                 let kp5: *const u8 = (*cur_items.add(5)).as_ptr();
                 let kp6: *const u8 = (*cur_items.add(6)).as_ptr();
                 let kp7: *const u8 = (*cur_items.add(7)).as_ptr();
-                let w4a: u64 = u64::from_le(kp4.cast::<u64>().read_unaligned());
-                let w5a: u64 = u64::from_le(kp5.cast::<u64>().read_unaligned());
-                let w6a: u64 = u64::from_le(kp6.cast::<u64>().read_unaligned());
-                let w7a: u64 = u64::from_le(kp7.cast::<u64>().read_unaligned());
-                let (w4b, w5b, w6b, w7b): (u64, u64, u64, u64) = if EXACT_8 {
-                    (w4a, w5a, w6a, w7a)
-                } else {
-                    (
-                        u64::from_le(kp4.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp5.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp6.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp7.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let r4: u128 = ((w4a ^ MIX_M2) as u128).wrapping_mul((w4b ^ spec_seed) as u128);
-                let r5: u128 = ((w5a ^ MIX_M2) as u128).wrapping_mul((w5b ^ spec_seed) as u128);
-                let r6: u128 = ((w6a ^ MIX_M2) as u128).wrapping_mul((w6b ^ spec_seed) as u128);
-                let r7: u128 = ((w7a ^ MIX_M2) as u128).wrapping_mul((w7b ^ spec_seed) as u128);
-                let (lo4, hi4): (u64, u64) = (r4 as u64, (r4 >> 64) as u64);
-                let (lo5, hi5): (u64, u64) = (r5 as u64, (r5 >> 64) as u64);
-                let (lo6, hi6): (u64, u64) = (r6 as u64, (r6 >> 64) as u64);
-                let (lo7, hi7): (u64, u64) = (r7 as u64, (r7 >> 64) as u64);
-                o45 = ((((lo4 ^ hi4) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lo5 ^ hi5) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                o67 = ((((lo6 ^ hi6) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lo7 ^ hi7) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                h2_45 = vsetq_lane_u64(
-                    hi5 ^ lo5.rotate_left(32),
-                    vdupq_n_u64(hi4 ^ lo4.rotate_left(32)),
-                    1,
+                let i4: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp4),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp4.add(spec_off))
+                    },
                 );
-                h2_67 = vsetq_lane_u64(
-                    hi7 ^ lo7.rotate_left(32),
-                    vdupq_n_u64(hi6 ^ lo6.rotate_left(32)),
-                    1,
+                let i5: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp5),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp5.add(spec_off))
+                    },
                 );
-                let miss89: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts);
-                let missab: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts);
+                let i6: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp6),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp6.add(spec_off))
+                    },
+                );
+                let i7: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp7),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp7.add(spec_off))
+                    },
+                );
+                let r4: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i4, spec_rk)),
+                    key1,
+                )));
+                let r5: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i5, spec_rk)),
+                    key1,
+                )));
+                let r6: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i6, spec_rk)),
+                    key1,
+                )));
+                let r7: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i7, spec_rk)),
+                    key1,
+                )));
+                let miss45: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts);
+                let miss67: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts);
+                (o45, o67, h2_45, h2_67) = Self::pack_4_sub64_neon([r4, r5, r6, r7], units_u64);
                 let kp8: *const u8 = (*cur_items.add(8)).as_ptr();
                 let kp9: *const u8 = (*cur_items.add(9)).as_ptr();
                 let kpa: *const u8 = (*cur_items.add(10)).as_ptr();
                 let kpb: *const u8 = (*cur_items.add(11)).as_ptr();
-                let w8a: u64 = u64::from_le(kp8.cast::<u64>().read_unaligned());
-                let w9a: u64 = u64::from_le(kp9.cast::<u64>().read_unaligned());
-                let waa: u64 = u64::from_le(kpa.cast::<u64>().read_unaligned());
-                let wba: u64 = u64::from_le(kpb.cast::<u64>().read_unaligned());
-                let (w8b, w9b, wab, wbb): (u64, u64, u64, u64) = if EXACT_8 {
-                    (w8a, w9a, waa, wba)
-                } else {
-                    (
-                        u64::from_le(kp8.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kp9.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpa.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpb.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let r8: u128 = ((w8a ^ MIX_M2) as u128).wrapping_mul((w8b ^ spec_seed) as u128);
-                let r9: u128 = ((w9a ^ MIX_M2) as u128).wrapping_mul((w9b ^ spec_seed) as u128);
-                let ra: u128 = ((waa ^ MIX_M2) as u128).wrapping_mul((wab ^ spec_seed) as u128);
-                let rb: u128 = ((wba ^ MIX_M2) as u128).wrapping_mul((wbb ^ spec_seed) as u128);
-                let (lo8, hi8): (u64, u64) = (r8 as u64, (r8 >> 64) as u64);
-                let (lo9, hi9): (u64, u64) = (r9 as u64, (r9 >> 64) as u64);
-                let (loa, hia): (u64, u64) = (ra as u64, (ra >> 64) as u64);
-                let (lob, hib): (u64, u64) = (rb as u64, (rb >> 64) as u64);
-                o89 = ((((lo8 ^ hi8) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lo9 ^ hi9) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                oab = ((((loa ^ hia) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lob ^ hib) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                h2_89 = vsetq_lane_u64(
-                    hi9 ^ lo9.rotate_left(32),
-                    vdupq_n_u64(hi8 ^ lo8.rotate_left(32)),
-                    1,
+                let i8: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp8),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp8.add(spec_off))
+                    },
                 );
-                h2_ab = vsetq_lane_u64(
-                    hib ^ lob.rotate_left(32),
-                    vdupq_n_u64(hia ^ loa.rotate_left(32)),
-                    1,
+                let i9: uint8x16_t = vcombine_u8(
+                    vld1_u8(kp9),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kp9.add(spec_off))
+                    },
                 );
-                let misscd: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts);
-                let missef: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts);
+                let ia: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpa),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpa.add(spec_off))
+                    },
+                );
+                let ib: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpb),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpb.add(spec_off))
+                    },
+                );
+                let r8: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i8, spec_rk)),
+                    key1,
+                )));
+                let r9: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(i9, spec_rk)),
+                    key1,
+                )));
+                let ra: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ia, spec_rk)),
+                    key1,
+                )));
+                let rb: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ib, spec_rk)),
+                    key1,
+                )));
+                let miss89: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts);
+                let missab: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts);
+                (o89, oab, h2_89, h2_ab) = Self::pack_4_sub64_neon([r8, r9, ra, rb], units_u64);
                 let kpc: *const u8 = (*cur_items.add(12)).as_ptr();
                 let kpd: *const u8 = (*cur_items.add(13)).as_ptr();
                 let kpe: *const u8 = (*cur_items.add(14)).as_ptr();
                 let kpf: *const u8 = (*cur_items.add(15)).as_ptr();
                 cur_items = cur_items.add(16);
-                let wca: u64 = u64::from_le(kpc.cast::<u64>().read_unaligned());
-                let wda: u64 = u64::from_le(kpd.cast::<u64>().read_unaligned());
-                let wea: u64 = u64::from_le(kpe.cast::<u64>().read_unaligned());
-                let wfa: u64 = u64::from_le(kpf.cast::<u64>().read_unaligned());
-                let (wcb, wdb, web, wfb): (u64, u64, u64, u64) = if EXACT_8 {
-                    (wca, wda, wea, wfa)
-                } else {
-                    (
-                        u64::from_le(kpc.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpd.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpe.add(spec_off).cast::<u64>().read_unaligned()),
-                        u64::from_le(kpf.add(spec_off).cast::<u64>().read_unaligned()),
-                    )
-                };
-                let rc: u128 = ((wca ^ MIX_M2) as u128).wrapping_mul((wcb ^ spec_seed) as u128);
-                let rd: u128 = ((wda ^ MIX_M2) as u128).wrapping_mul((wdb ^ spec_seed) as u128);
-                let re: u128 = ((wea ^ MIX_M2) as u128).wrapping_mul((web ^ spec_seed) as u128);
-                let rf: u128 = ((wfa ^ MIX_M2) as u128).wrapping_mul((wfb ^ spec_seed) as u128);
-                let (loc, hic): (u64, u64) = (rc as u64, (rc >> 64) as u64);
-                let (lod, hid): (u64, u64) = (rd as u64, (rd >> 64) as u64);
-                let (loe, hie): (u64, u64) = (re as u64, (re >> 64) as u64);
-                let (lof, hif): (u64, u64) = (rf as u64, (rf >> 64) as u64);
-                ocd = ((((loc ^ hic) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lod ^ hid) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                oef = ((((loe ^ hie) as u32 as u64).wrapping_mul(units_u64)) >> 32)
-                    | (((((lof ^ hif) as u32 as u64).wrapping_mul(units_u64)) >> 32) << 32);
-                h2_cd = vsetq_lane_u64(
-                    hid ^ lod.rotate_left(32),
-                    vdupq_n_u64(hic ^ loc.rotate_left(32)),
-                    1,
+                let ic: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpc),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpc.add(spec_off))
+                    },
                 );
-                h2_ef = vsetq_lane_u64(
-                    hif ^ lof.rotate_left(32),
-                    vdupq_n_u64(hie ^ loe.rotate_left(32)),
-                    1,
+                let id: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpd),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpd.add(spec_off))
+                    },
                 );
+                let ie: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpe),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpe.add(spec_off))
+                    },
+                );
+                let inf: uint8x16_t = vcombine_u8(
+                    vld1_u8(kpf),
+                    if EXACT_8 {
+                        zero8
+                    } else {
+                        vld1_u8(kpf.add(spec_off))
+                    },
+                );
+                let rc: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ic, spec_rk)),
+                    key1,
+                )));
+                let rd: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(id, spec_rk)),
+                    key1,
+                )));
+                let re: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(ie, spec_rk)),
+                    key1,
+                )));
+                let rf: uint64x2_t = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+                    vaesmcq_u8(vaeseq_u8(inf, spec_rk)),
+                    key1,
+                )));
+                let misscd: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts);
+                let missef: uint64x2_t =
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts);
+                (ocd, oef, h2_cd, h2_ef) = Self::pack_4_sub64_neon([rc, rd, re, rf], units_u64);
                 Self::store_16_sub64_hits_neon(
                     cur_dst,
                     [
@@ -1766,14 +1850,14 @@ impl BlockedBloomFilter {
             Self::store_16_sub64_hits_neon(
                 cur_dst,
                 [
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts),
                 ],
             );
             i += 16;
@@ -1781,18 +1865,19 @@ impl BlockedBloomFilter {
                 let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 let mask: u64 = Self::mask_sub64(k, h2);
-                dst.add(i).write((mask & !*base_u64.add(idx)) == 0);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
     }
 
-    /// Evaluates a contiguous fixed-length `N`-byte (`17 <= N <= 32`) membership batch with 16-way zero-spill ARMv8 `aes` + byte-rotated 64-bit NEON probing.
+    /// Evaluates a contiguous fixed-length `N`-byte (`17 <= N <= 32`) membership batch with 16-way zero-spill ARMv8 `aes` + fixed-lane 8-byte NEON probing.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`, `<= 65_536`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`, `<= 524_288`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `&[[u8; N]]` - Contiguous fixed-length keys (`len >= 16`).
     /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
@@ -1800,8 +1885,8 @@ impl BlockedBloomFilter {
     #[cfg(any(target_feature = "aes", target_os = "macos"))]
     #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
     #[inline(never)]
-    unsafe fn contains_batch_fixed_neon_aes_l2<const N: usize, const K_MODE: u8>(
-        base_u64: *const u64,
+    unsafe fn contains_batch_fixed_neon_aes_l2<const N: usize, const FULL_8: bool>(
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items: &[[u8; N]],
@@ -1811,7 +1896,7 @@ impl BlockedBloomFilter {
         let items_base: *const u8 = items.as_ptr().cast::<u8>();
         let units_u64: u64 = units as u64;
         unsafe {
-            let consts: [uint8x16_t; 5] = Self::sub64_neon_consts::<K_MODE>(k);
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
             let zero64: uint64x2_t = vdupq_n_u64(0);
             let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
             let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
@@ -1843,31 +1928,31 @@ impl BlockedBloomFilter {
             while i + 32 <= len {
                 let nxt0: [uint64x2_t; 4] = Self::hash_fixed_4_neon::<N>(cur_kp, spec_rk, key1);
                 let miss01: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts);
                 let miss23: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts);
                 (o01, o23, h2_01, h2_23) = Self::pack_4_sub64_neon(nxt0, units_u64);
                 let nxt1: [uint64x2_t; 4] =
                     Self::hash_fixed_4_neon::<N>(cur_kp.add(4 * N), spec_rk, key1);
                 let miss45: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts);
                 let miss67: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts);
                 (o45, o67, h2_45, h2_67) = Self::pack_4_sub64_neon(nxt1, units_u64);
                 let nxt2: [uint64x2_t; 4] =
                     Self::hash_fixed_4_neon::<N>(cur_kp.add(8 * N), spec_rk, key1);
                 let miss89: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts);
                 let missab: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts);
                 (o89, oab, h2_89, h2_ab) = Self::pack_4_sub64_neon(nxt2, units_u64);
                 let nxt3: [uint64x2_t; 4] =
                     Self::hash_fixed_4_neon::<N>(cur_kp.add(12 * N), spec_rk, key1);
                 cur_kp = cur_kp.add(16 * N);
                 let misscd: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts);
                 let missef: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts);
                 (ocd, oef, h2_cd, h2_ef) = Self::pack_4_sub64_neon(nxt3, units_u64);
                 Self::store_16_sub64_hits_neon(
                     cur_dst,
@@ -1881,14 +1966,14 @@ impl BlockedBloomFilter {
             Self::store_16_sub64_hits_neon(
                 cur_dst,
                 [
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts),
                 ],
             );
             i += 16;
@@ -1896,18 +1981,19 @@ impl BlockedBloomFilter {
                 let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 let mask: u64 = Self::mask_sub64(k, h2);
-                dst.add(i).write((mask & !*base_u64.add(idx)) == 0);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
     }
 
-    /// Evaluates a contiguous runtime-stride `17..=32`-byte membership batch with 16-way zero-spill ARMv8 `aes` + byte-rotated 64-bit NEON probing.
+    /// Evaluates a contiguous runtime-stride `17..=32`-byte membership batch with 16-way zero-spill ARMv8 `aes` + fixed-lane 8-byte NEON probing.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`, `<= 65_536`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`, `<= 524_288`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `*const u8` - Pointer to the first byte of the contiguous uniform-stride key buffer.
     /// - `usize` - Runtime byte stride per key (`17..=32`).
@@ -1917,8 +2003,8 @@ impl BlockedBloomFilter {
     #[cfg(any(target_feature = "aes", target_os = "macos"))]
     #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
     #[inline(never)]
-    unsafe fn contains_batch_stride_neon_aes_l2<const K_MODE: u8>(
-        base_u64: *const u64,
+    unsafe fn contains_batch_stride_neon_aes_l2<const FULL_8: bool>(
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items_base: *const u8,
@@ -1932,7 +2018,7 @@ impl BlockedBloomFilter {
         let stride12: usize = stride * 12;
         let stride16: usize = stride * 16;
         unsafe {
-            let consts: [uint8x16_t; 5] = Self::sub64_neon_consts::<K_MODE>(k);
+            let consts: [uint8x16_t; 3] = Self::sub64_neon_consts(k);
             let zero64: uint64x2_t = vdupq_n_u64(0);
             let key0: uint64x2_t = vld1q_u64(AES_KEY0.as_ptr().cast::<u64>());
             let key1: uint8x16_t = vld1q_u8(AES_KEY1.as_ptr());
@@ -1964,31 +2050,31 @@ impl BlockedBloomFilter {
             while i + 32 <= len {
                 let nxt0: [uint64x2_t; 4] = Self::hash_stride_4_neon(cur_kp, stride, spec_rk, key1);
                 let miss01: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts);
                 let miss23: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts);
                 (o01, o23, h2_01, h2_23) = Self::pack_4_sub64_neon(nxt0, units_u64);
                 let nxt1: [uint64x2_t; 4] =
                     Self::hash_stride_4_neon(cur_kp.add(stride4), stride, spec_rk, key1);
                 let miss45: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts);
                 let miss67: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts);
                 (o45, o67, h2_45, h2_67) = Self::pack_4_sub64_neon(nxt1, units_u64);
                 let nxt2: [uint64x2_t; 4] =
                     Self::hash_stride_4_neon(cur_kp.add(stride8), stride, spec_rk, key1);
                 let miss89: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts);
                 let missab: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts);
                 (o89, oab, h2_89, h2_ab) = Self::pack_4_sub64_neon(nxt2, units_u64);
                 let nxt3: [uint64x2_t; 4] =
                     Self::hash_stride_4_neon(cur_kp.add(stride12), stride, spec_rk, key1);
                 cur_kp = cur_kp.add(stride16);
                 let misscd: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts);
                 let missef: uint64x2_t =
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts);
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts);
                 (ocd, oef, h2_cd, h2_ef) = Self::pack_4_sub64_neon(nxt3, units_u64);
                 Self::store_16_sub64_hits_neon(
                     cur_dst,
@@ -2002,14 +2088,14 @@ impl BlockedBloomFilter {
             Self::store_16_sub64_hits_neon(
                 cur_dst,
                 [
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o01, h2_01, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o23, h2_23, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o45, h2_45, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o67, h2_67, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, o89, h2_89, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oab, h2_ab, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, ocd, h2_cd, &consts),
-                    Self::probe_2_sub64_neon::<K_MODE>(base_u64, oef, h2_ef, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o01, h2_01, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o23, h2_23, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o45, h2_45, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o67, h2_67, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, o89, h2_89, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oab, h2_ab, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, ocd, h2_cd, &consts),
+                    Self::probe_2_sub64_neon::<FULL_8>(base_u8, oef, h2_ef, &consts),
                 ],
             );
             i += 16;
@@ -2018,18 +2104,19 @@ impl BlockedBloomFilter {
                 let (h1, h2): (u64, u64) = hash_pair(item);
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 let mask: u64 = Self::mask_sub64(k, h2);
-                dst.add(i).write((mask & !*base_u64.add(idx)) == 0);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
     }
 
-    /// Evaluates a 32-ahead software-prefetched ARMv8 `aes` + byte-rotated 64-bit Bloom membership batch.
+    /// Evaluates a 32-ahead software-prefetched ARMv8 `aes` + fixed-lane 8-byte Bloom membership batch.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `&[&[u8]]` - Slice of element byte slices (`len >= BLOOM_BATCH_PREFETCH`).
     /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
@@ -2038,7 +2125,7 @@ impl BlockedBloomFilter {
     #[cfg_attr(not(target_feature = "aes"), target_feature(enable = "aes"))]
     #[inline]
     unsafe fn contains_batch_half_neon_ring_aes(
-        base_u64: *const u64,
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items: &[&[u8]],
@@ -2047,53 +2134,47 @@ impl BlockedBloomFilter {
         let len: usize = items.len();
         let units_u64: u64 = units as u64;
         unsafe {
-            if units <= 65_536 {
+            if units <= 524_288 {
                 let first_len: usize = items.get_unchecked(0).len();
                 if first_len.wrapping_sub(17) < 16 {
-                    if k == 7 {
-                        Self::contains_batch_half_neon_aes_l2::<1>(base_u64, units, k, items, dst);
-                    } else if k == 8 {
-                        Self::contains_batch_half_neon_aes_l2::<2>(base_u64, units, k, items, dst);
+                    if k == 8 {
+                        Self::contains_batch_half_neon_aes_l2::<true>(
+                            base_u8, units, k, items, dst,
+                        );
                     } else {
-                        Self::contains_batch_half_neon_aes_l2::<0>(base_u64, units, k, items, dst);
+                        Self::contains_batch_half_neon_aes_l2::<false>(
+                            base_u8, units, k, items, dst,
+                        );
                     }
                     return;
                 }
                 if first_len == 8 {
-                    if k == 7 {
-                        Self::contains_batch_half_neon_short_l2::<1, true>(
-                            base_u64, units, k, items, dst,
-                        );
-                    } else if k == 8 {
-                        Self::contains_batch_half_neon_short_l2::<2, true>(
-                            base_u64, units, k, items, dst,
+                    if k == 8 {
+                        Self::contains_batch_half_neon_short_l2::<true, true>(
+                            base_u8, units, k, items, dst,
                         );
                     } else {
-                        Self::contains_batch_half_neon_short_l2::<0, true>(
-                            base_u64, units, k, items, dst,
+                        Self::contains_batch_half_neon_short_l2::<false, true>(
+                            base_u8, units, k, items, dst,
                         );
                     }
                     return;
                 }
                 if first_len.wrapping_sub(9) < 8 {
-                    if k == 7 {
-                        Self::contains_batch_half_neon_short_l2::<1, false>(
-                            base_u64, units, k, items, dst,
-                        );
-                    } else if k == 8 {
-                        Self::contains_batch_half_neon_short_l2::<2, false>(
-                            base_u64, units, k, items, dst,
+                    if k == 8 {
+                        Self::contains_batch_half_neon_short_l2::<true, false>(
+                            base_u8, units, k, items, dst,
                         );
                     } else {
-                        Self::contains_batch_half_neon_short_l2::<0, false>(
-                            base_u64, units, k, items, dst,
+                        Self::contains_batch_half_neon_short_l2::<false, false>(
+                            base_u8, units, k, items, dst,
                         );
                     }
                     return;
                 }
             }
-            let mut ring: [(*const u64, u64); BLOOM_BATCH_PREFETCH] =
-                [(base_u64, 0); BLOOM_BATCH_PREFETCH];
+            let mut ring: [(*const u8, u64); BLOOM_BATCH_PREFETCH] =
+                [(base_u8, 0); BLOOM_BATCH_PREFETCH];
             let mut init: usize = 0;
             while init < BLOOM_BATCH_PREFETCH {
                 let hashes: [(u64, u64); 4] = hash_pair_4_aarch64_aes(
@@ -2105,10 +2186,10 @@ impl BlockedBloomFilter {
                 let mut lane: usize = 0;
                 while lane < 4 {
                     let (h1, h2): (u64, u64) = hashes[lane];
-                    let ptr: *const u64 =
-                        base_u64.add((((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                    let ptr: *const u8 =
+                        base_u8.add((((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
                     ring[init + lane] = (ptr, Self::mask_sub64(k, h2));
-                    Self::prefetch_read(ptr);
+                    Self::prefetch_read(ptr.cast::<u64>());
                     lane += 1;
                 }
                 init += 4;
@@ -2117,10 +2198,10 @@ impl BlockedBloomFilter {
             let mut i: usize = 0;
             while i + 4 <= main_end {
                 let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (rp0, m0): (*const u64, u64) = ring[s0];
-                let (rp1, m1): (*const u64, u64) = ring[s0 + 1];
-                let (rp2, m2): (*const u64, u64) = ring[s0 + 2];
-                let (rp3, m3): (*const u64, u64) = ring[s0 + 3];
+                let (rp0, m0): (*const u8, u64) = ring[s0];
+                let (rp1, m1): (*const u8, u64) = ring[s0 + 1];
+                let (rp2, m2): (*const u8, u64) = ring[s0 + 2];
+                let (rp3, m3): (*const u8, u64) = ring[s0 + 3];
                 dst.add(i)
                     .cast::<u32>()
                     .write_unaligned(Self::probe_4_sub64_pack(
@@ -2139,40 +2220,42 @@ impl BlockedBloomFilter {
                     items.get_unchecked(next + 2),
                     items.get_unchecked(next + 3),
                 );
-                let np0: *const u64 =
-                    base_u64.add((((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
-                let np1: *const u64 =
-                    base_u64.add((((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
-                let np2: *const u64 =
-                    base_u64.add((((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
-                let np3: *const u64 =
-                    base_u64.add((((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np0: *const u8 =
+                    base_u8.add((((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np1: *const u8 =
+                    base_u8.add((((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np2: *const u8 =
+                    base_u8.add((((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np3: *const u8 =
+                    base_u8.add((((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
                 ring[s0] = (np0, Self::mask_sub64(k, nh2_0));
                 ring[s0 + 1] = (np1, Self::mask_sub64(k, nh2_1));
                 ring[s0 + 2] = (np2, Self::mask_sub64(k, nh2_2));
                 ring[s0 + 3] = (np3, Self::mask_sub64(k, nh2_3));
-                Self::prefetch_read(np0);
-                Self::prefetch_read(np1);
-                Self::prefetch_read(np2);
-                Self::prefetch_read(np3);
+                Self::prefetch_read(np0.cast::<u64>());
+                Self::prefetch_read(np1.cast::<u64>());
+                Self::prefetch_read(np2.cast::<u64>());
+                Self::prefetch_read(np3.cast::<u64>());
                 i += 4;
             }
             while i < main_end {
                 let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (ptr, mask): (*const u64, u64) = ring[s];
-                dst.add(i).write((mask & !*ptr) == 0);
+                let (ptr, mask): (*const u8, u64) = ring[s];
+                let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 let (nh1, nh2): (u64, u64) =
                     hash_pair(items.get_unchecked(i + BLOOM_BATCH_PREFETCH));
-                let np: *const u64 =
-                    base_u64.add((((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np: *const u8 =
+                    base_u8.add((((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
                 ring[s] = (np, Self::mask_sub64(k, nh2));
-                Self::prefetch_read(np);
+                Self::prefetch_read(np.cast::<u64>());
                 i += 1;
             }
             while i < len {
                 let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (ptr, mask): (*const u64, u64) = ring[s];
-                dst.add(i).write((mask & !*ptr) == 0);
+                let (ptr, mask): (*const u8, u64) = ring[s];
+                let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
@@ -2312,36 +2395,36 @@ impl BlockedBloomFilter {
         }
     }
 
-    /// Converts four x86_64 `__m128i` `(h1, h2)` digests into four 64-bit sub-block pointers and probe masks.
+    /// Converts four x86_64 `__m128i` `(h1, h2)` digests into four byte-offset sub-window pointers and probe masks.
     ///
     /// # Arguments
     ///
     /// - `[__m128i; 4]` - Four 128-bit `(h1, h2)` digests.
-    /// - `*const u64` - Base pointer to the 64-bit sub-blocks.
+    /// - `*const u8` - Base byte pointer to the backing blocks.
     /// - `u32` - Configured hash count (`1..=8`).
-    /// - `u64` - Total 64-bit sub-block count.
+    /// - `u64` - Total byte-offset sub-window count.
     ///
     /// # Returns
     ///
-    /// - `([*const u64; 4], [u64; 4])` - Four target word pointers and four 64-bit masks.
+    /// - `([*const u8; 4], [u64; 4])` - Four target byte pointers and four 64-bit masks.
     #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
     #[target_feature(enable = "sse4.1")]
     #[inline]
     unsafe fn decode_4_sub64_x86(
         regs: [__m128i; 4],
-        base_u64: *const u64,
+        base_u8: *const u8,
         k: u32,
         units_u64: u64,
-    ) -> ([*const u64; 4], [u64; 4]) {
+    ) -> ([*const u8; 4], [u64; 4]) {
         unsafe {
             let h1_0: u64 = (_mm_cvtsi128_si64(regs[0]) as u32) as u64;
             let h1_1: u64 = (_mm_cvtsi128_si64(regs[1]) as u32) as u64;
             let h1_2: u64 = (_mm_cvtsi128_si64(regs[2]) as u32) as u64;
             let h1_3: u64 = (_mm_cvtsi128_si64(regs[3]) as u32) as u64;
-            let p0: *const u64 = base_u64.add(((h1_0.wrapping_mul(units_u64)) >> 32) as usize);
-            let p1: *const u64 = base_u64.add(((h1_1.wrapping_mul(units_u64)) >> 32) as usize);
-            let p2: *const u64 = base_u64.add(((h1_2.wrapping_mul(units_u64)) >> 32) as usize);
-            let p3: *const u64 = base_u64.add(((h1_3.wrapping_mul(units_u64)) >> 32) as usize);
+            let p0: *const u8 = base_u8.add(((h1_0.wrapping_mul(units_u64)) >> 32) as usize);
+            let p1: *const u8 = base_u8.add(((h1_1.wrapping_mul(units_u64)) >> 32) as usize);
+            let p2: *const u8 = base_u8.add(((h1_2.wrapping_mul(units_u64)) >> 32) as usize);
+            let p3: *const u8 = base_u8.add(((h1_3.wrapping_mul(units_u64)) >> 32) as usize);
             let m0: u64 = Self::mask_sub64(k, _mm_extract_epi64::<1>(regs[0]) as u64);
             let m1: u64 = Self::mask_sub64(k, _mm_extract_epi64::<1>(regs[1]) as u64);
             let m2: u64 = Self::mask_sub64(k, _mm_extract_epi64::<1>(regs[2]) as u64);
@@ -2350,19 +2433,19 @@ impl BlockedBloomFilter {
         }
     }
 
-    /// Evaluates a 32-ahead software-prefetched AES-NI + byte-rotated 64-bit Bloom membership batch on x86_64 release builds.
+    /// Evaluates a 32-ahead software-prefetched AES-NI + fixed-lane 8-byte Bloom membership batch on x86_64 release builds.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `&[&[u8]]` - Slice of element byte slices (`len >= BLOOM_BATCH_PREFETCH`).
     /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
     #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
     #[target_feature(enable = "avx2,aes,sse4.1")]
     unsafe fn contains_batch_half_x86_aes_avx2(
-        base_u64: *const u64,
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items: &[&[u8]],
@@ -2370,8 +2453,8 @@ impl BlockedBloomFilter {
     ) {
         let len: usize = items.len();
         let units_u64: u64 = units as u64;
-        let mut ring: [(*const u64, u64); BLOOM_BATCH_PREFETCH] =
-            [(base_u64, 0); BLOOM_BATCH_PREFETCH];
+        let mut ring: [(*const u8, u64); BLOOM_BATCH_PREFETCH] =
+            [(base_u8, 0); BLOOM_BATCH_PREFETCH];
         unsafe {
             let mut init: usize = 0;
             while init < BLOOM_BATCH_PREFETCH {
@@ -2384,10 +2467,10 @@ impl BlockedBloomFilter {
                 let mut lane: usize = 0;
                 while lane < 4 {
                     let (h1, h2): (u64, u64) = hashes[lane];
-                    let ptr: *const u64 =
-                        base_u64.add((((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                    let ptr: *const u8 =
+                        base_u8.add((((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
                     ring[init + lane] = (ptr, Self::mask_sub64(k, h2));
-                    Self::prefetch_read(ptr);
+                    Self::prefetch_read(ptr.cast::<u64>());
                     lane += 1;
                 }
                 init += 4;
@@ -2396,10 +2479,10 @@ impl BlockedBloomFilter {
             let mut i: usize = 0;
             while i + 4 <= main_end {
                 let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (p0, m0): (*const u64, u64) = ring[s0];
-                let (p1, m1): (*const u64, u64) = ring[s0 + 1];
-                let (p2, m2): (*const u64, u64) = ring[s0 + 2];
-                let (p3, m3): (*const u64, u64) = ring[s0 + 3];
+                let (p0, m0): (*const u8, u64) = ring[s0];
+                let (p1, m1): (*const u8, u64) = ring[s0 + 1];
+                let (p2, m2): (*const u8, u64) = ring[s0 + 2];
+                let (p3, m3): (*const u8, u64) = ring[s0 + 3];
                 dst.add(i)
                     .cast::<u32>()
                     .write_unaligned(Self::probe_4_sub64_pack([p0, p1, p2, p3], [m0, m1, m2, m3]));
@@ -2415,58 +2498,60 @@ impl BlockedBloomFilter {
                     items.get_unchecked(next + 2),
                     items.get_unchecked(next + 3),
                 );
-                let np0: *const u64 =
-                    base_u64.add((((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
-                let np1: *const u64 =
-                    base_u64.add((((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
-                let np2: *const u64 =
-                    base_u64.add((((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
-                let np3: *const u64 =
-                    base_u64.add((((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np0: *const u8 =
+                    base_u8.add((((nh1_0 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np1: *const u8 =
+                    base_u8.add((((nh1_1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np2: *const u8 =
+                    base_u8.add((((nh1_2 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np3: *const u8 =
+                    base_u8.add((((nh1_3 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
                 ring[s0] = (np0, Self::mask_sub64(k, nh2_0));
                 ring[s0 + 1] = (np1, Self::mask_sub64(k, nh2_1));
                 ring[s0 + 2] = (np2, Self::mask_sub64(k, nh2_2));
                 ring[s0 + 3] = (np3, Self::mask_sub64(k, nh2_3));
-                Self::prefetch_read(np0);
-                Self::prefetch_read(np1);
-                Self::prefetch_read(np2);
-                Self::prefetch_read(np3);
+                Self::prefetch_read(np0.cast::<u64>());
+                Self::prefetch_read(np1.cast::<u64>());
+                Self::prefetch_read(np2.cast::<u64>());
+                Self::prefetch_read(np3.cast::<u64>());
                 i += 4;
             }
             while i < main_end {
                 let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (ptr, mask): (*const u64, u64) = ring[s];
-                dst.add(i).write((mask & !*ptr) == 0);
+                let (ptr, mask): (*const u8, u64) = ring[s];
+                let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 let (nh1, nh2): (u64, u64) =
                     hash_pair(items.get_unchecked(i + BLOOM_BATCH_PREFETCH));
-                let np: *const u64 =
-                    base_u64.add((((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
+                let np: *const u8 =
+                    base_u8.add((((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize);
                 ring[s] = (np, Self::mask_sub64(k, nh2));
-                Self::prefetch_read(np);
+                Self::prefetch_read(np.cast::<u64>());
                 i += 1;
             }
             while i < len {
                 let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (ptr, mask): (*const u64, u64) = ring[s];
-                dst.add(i).write((mask & !*ptr) == 0);
+                let (ptr, mask): (*const u8, u64) = ring[s];
+                let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
     }
 
-    /// Evaluates a contiguous fixed-length `N`-byte (`17 <= N <= 32`) membership batch on x86_64 release builds using 8-way AES-NI + byte-rotated 64-bit probing.
+    /// Evaluates a contiguous fixed-length `N`-byte (`17 <= N <= 32`) membership batch on x86_64 release builds using 8-way AES-NI + fixed-lane 8-byte probing.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `&[[u8; N]]` - Contiguous fixed-length keys (`len >= 16`).
     /// - `*mut bool` - Destination buffer with capacity `>= items.len()`.
     #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
     #[target_feature(enable = "avx2,aes,sse4.1")]
     unsafe fn contains_batch_fixed_x86_aes_avx2<const N: usize>(
-        base_u64: *const u64,
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items: &[[u8; N]],
@@ -2481,12 +2566,12 @@ impl BlockedBloomFilter {
             let spec_rk: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(N as i64));
             let init0: [__m128i; 4] =
                 Self::hash_fixed_4_regs_x86_aes::<N>(items_base, spec_rk, key1);
-            let (mut p_lo, mut m_lo): ([*const u64; 4], [u64; 4]) =
-                Self::decode_4_sub64_x86(init0, base_u64, k, units_u64);
+            let (mut p_lo, mut m_lo): ([*const u8; 4], [u64; 4]) =
+                Self::decode_4_sub64_x86(init0, base_u8, k, units_u64);
             let init1: [__m128i; 4] =
                 Self::hash_fixed_4_regs_x86_aes::<N>(items_base.add(4 * N), spec_rk, key1);
-            let (mut p_hi, mut m_hi): ([*const u64; 4], [u64; 4]) =
-                Self::decode_4_sub64_x86(init1, base_u64, k, units_u64);
+            let (mut p_hi, mut m_hi): ([*const u8; 4], [u64; 4]) =
+                Self::decode_4_sub64_x86(init1, base_u8, k, units_u64);
             let mut i: usize = 0;
             let mut cur_kp: *const u8 = items_base.add(8 * N);
             let mut cur_dst: *mut u32 = dst.cast::<u32>();
@@ -2494,8 +2579,8 @@ impl BlockedBloomFilter {
                 let nxt0: [__m128i; 4] =
                     Self::hash_fixed_4_regs_x86_aes::<N>(cur_kp, spec_rk, key1);
                 cur_dst.write_unaligned(Self::probe_4_sub64_pack(p_lo, m_lo));
-                let (np_lo, nm_lo): ([*const u64; 4], [u64; 4]) =
-                    Self::decode_4_sub64_x86(nxt0, base_u64, k, units_u64);
+                let (np_lo, nm_lo): ([*const u8; 4], [u64; 4]) =
+                    Self::decode_4_sub64_x86(nxt0, base_u8, k, units_u64);
                 p_lo = np_lo;
                 m_lo = nm_lo;
                 let nxt1: [__m128i; 4] =
@@ -2505,8 +2590,8 @@ impl BlockedBloomFilter {
                     .add(1)
                     .write_unaligned(Self::probe_4_sub64_pack(p_hi, m_hi));
                 cur_dst = cur_dst.add(2);
-                let (np_hi, nm_hi): ([*const u64; 4], [u64; 4]) =
-                    Self::decode_4_sub64_x86(nxt1, base_u64, k, units_u64);
+                let (np_hi, nm_hi): ([*const u8; 4], [u64; 4]) =
+                    Self::decode_4_sub64_x86(nxt1, base_u8, k, units_u64);
                 p_hi = np_hi;
                 m_hi = nm_hi;
                 i += 8;
@@ -2520,18 +2605,19 @@ impl BlockedBloomFilter {
                 let (h1, h2): (u64, u64) = hash_pair(items.get_unchecked(i));
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 let mask: u64 = Self::mask_sub64(k, h2);
-                dst.add(i).write((mask & !*base_u64.add(idx)) == 0);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
     }
 
-    /// Evaluates a contiguous runtime-stride `17..=32`-byte membership batch on x86_64 release builds using 8-way AES-NI + byte-rotated 64-bit probing.
+    /// Evaluates a contiguous runtime-stride `17..=32`-byte membership batch on x86_64 release builds using 8-way AES-NI + fixed-lane 8-byte probing.
     ///
     /// # Arguments
     ///
-    /// - `*const u64` - Base pointer to the 64-bit sub-block words.
-    /// - `usize` - Total 64-bit sub-block count (`bit_len >> 6`).
+    /// - `*const u8` - Base byte pointer to the backing blocks.
+    /// - `usize` - Total byte-offset sub-window count (`(bit_len >> 3) - 7`).
     /// - `u32` - Configured hash count (`1..=8`).
     /// - `*const u8` - Pointer to the first byte of the contiguous uniform-stride key buffer.
     /// - `usize` - Runtime byte stride per key (`17..=32`).
@@ -2540,7 +2626,7 @@ impl BlockedBloomFilter {
     #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
     #[target_feature(enable = "avx2,aes,sse4.1")]
     unsafe fn contains_batch_stride_x86_aes_avx2_l2(
-        base_u64: *const u64,
+        base_u8: *const u8,
         units: usize,
         k: u32,
         items_base: *const u8,
@@ -2557,12 +2643,12 @@ impl BlockedBloomFilter {
             let spec_rk: __m128i = _mm_xor_si128(key0, _mm_cvtsi64_si128(stride as i64));
             let init0: [__m128i; 4] =
                 Self::hash_stride_4_regs_x86_aes(items_base, stride, spec_rk, key1);
-            let (mut p_lo, mut m_lo): ([*const u64; 4], [u64; 4]) =
-                Self::decode_4_sub64_x86(init0, base_u64, k, units_u64);
+            let (mut p_lo, mut m_lo): ([*const u8; 4], [u64; 4]) =
+                Self::decode_4_sub64_x86(init0, base_u8, k, units_u64);
             let init1: [__m128i; 4] =
                 Self::hash_stride_4_regs_x86_aes(items_base.add(stride4), stride, spec_rk, key1);
-            let (mut p_hi, mut m_hi): ([*const u64; 4], [u64; 4]) =
-                Self::decode_4_sub64_x86(init1, base_u64, k, units_u64);
+            let (mut p_hi, mut m_hi): ([*const u8; 4], [u64; 4]) =
+                Self::decode_4_sub64_x86(init1, base_u8, k, units_u64);
             let mut i: usize = 0;
             let mut cur_kp: *const u8 = items_base.add(stride8);
             let mut cur_dst: *mut u32 = dst.cast::<u32>();
@@ -2570,8 +2656,8 @@ impl BlockedBloomFilter {
                 let nxt0: [__m128i; 4] =
                     Self::hash_stride_4_regs_x86_aes(cur_kp, stride, spec_rk, key1);
                 cur_dst.write_unaligned(Self::probe_4_sub64_pack(p_lo, m_lo));
-                let (np_lo, nm_lo): ([*const u64; 4], [u64; 4]) =
-                    Self::decode_4_sub64_x86(nxt0, base_u64, k, units_u64);
+                let (np_lo, nm_lo): ([*const u8; 4], [u64; 4]) =
+                    Self::decode_4_sub64_x86(nxt0, base_u8, k, units_u64);
                 p_lo = np_lo;
                 m_lo = nm_lo;
                 let nxt1: [__m128i; 4] =
@@ -2581,8 +2667,8 @@ impl BlockedBloomFilter {
                     .add(1)
                     .write_unaligned(Self::probe_4_sub64_pack(p_hi, m_hi));
                 cur_dst = cur_dst.add(2);
-                let (np_hi, nm_hi): ([*const u64; 4], [u64; 4]) =
-                    Self::decode_4_sub64_x86(nxt1, base_u64, k, units_u64);
+                let (np_hi, nm_hi): ([*const u8; 4], [u64; 4]) =
+                    Self::decode_4_sub64_x86(nxt1, base_u8, k, units_u64);
                 p_hi = np_hi;
                 m_hi = nm_hi;
                 i += 8;
@@ -2597,7 +2683,8 @@ impl BlockedBloomFilter {
                 let (h1, h2): (u64, u64) = hash_pair(item);
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 let mask: u64 = Self::mask_sub64(k, h2);
-                dst.add(i).write((mask & !*base_u64.add(idx)) == 0);
+                let word: u64 = u64::from_le(base_u8.add(idx).cast::<u64>().read_unaligned());
+                dst.add(i).write((mask & !word) == 0);
                 i += 1;
             }
         }
@@ -2632,19 +2719,18 @@ impl BlockedBloomFilter {
         }
         let is_half: bool = self.hash_count() <= 8;
         let units: usize = if is_half {
-            self.bit_len() >> 6
+            (self.bit_len() >> 3) - 7
         } else {
             self.bit_len() >> 9
         };
-        let shift: usize = if is_half { 0 } else { 3 };
         let Self { blocks, .. } = self;
-        let base_u64: *const u64 = blocks.as_ptr().cast::<u64>();
+        let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
         #[cfg(target_arch = "aarch64")]
         #[cfg(any(target_feature = "aes", target_os = "macos"))]
         if is_half {
             unsafe {
                 Self::contains_batch_half_neon_ring_aes(
-                    base_u64,
+                    base_u8,
                     units,
                     self.hash_count(),
                     items,
@@ -2658,7 +2744,7 @@ impl BlockedBloomFilter {
         if is_half && has_x86_aes_avx2() {
             unsafe {
                 Self::contains_batch_half_x86_aes_avx2(
-                    base_u64,
+                    base_u8,
                     units,
                     self.hash_count(),
                     items,
@@ -2668,8 +2754,9 @@ impl BlockedBloomFilter {
             }
             return;
         }
-        let mut ring: [(*const u64, u64); BLOOM_BATCH_PREFETCH] =
-            [(base_u64, 0); BLOOM_BATCH_PREFETCH];
+        let idx_shift: u32 = u32::from(!is_half) * 6;
+        let mut ring: [(*const u8, u64); BLOOM_BATCH_PREFETCH] =
+            [(base_u8, 0); BLOOM_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < BLOOM_BATCH_PREFETCH {
             let hashes: [(u64, u64); 4] = unsafe {
@@ -2684,10 +2771,11 @@ impl BlockedBloomFilter {
             while lane < 4 {
                 let (h1, h2): (u64, u64) = hashes[lane];
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize;
-                let ptr: *const u64 = unsafe { base_u64.add(idx << shift) };
+                let byte_off: usize = idx << idx_shift;
+                let ptr: *const u8 = unsafe { base_u8.add(byte_off) };
                 ring[init + lane] = (ptr, h2);
                 unsafe {
-                    Self::prefetch_read(ptr);
+                    Self::prefetch_read(ptr.cast::<u64>());
                 }
                 lane += 1;
             }
@@ -2701,10 +2789,10 @@ impl BlockedBloomFilter {
             let k: u32 = self.hash_count();
             while i + 4 <= main_end {
                 let s0: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (p0, h2_0): (*const u64, u64) = ring[s0];
-                let (p1, h2_1): (*const u64, u64) = ring[s0 + 1];
-                let (p2, h2_2): (*const u64, u64) = ring[s0 + 2];
-                let (p3, h2_3): (*const u64, u64) = ring[s0 + 3];
+                let (p0, h2_0): (*const u8, u64) = ring[s0];
+                let (p1, h2_1): (*const u8, u64) = ring[s0 + 1];
+                let (p2, h2_2): (*const u8, u64) = ring[s0 + 2];
+                let (p3, h2_3): (*const u8, u64) = ring[s0 + 3];
                 unsafe {
                     let ms: [u64; 4] = [
                         Self::mask_sub64(k, h2_0),
@@ -2730,58 +2818,56 @@ impl BlockedBloomFilter {
                         items.get_unchecked(next + 3),
                     )
                 };
-                let np0: *const u64 = unsafe {
-                    base_u64
-                        .add((((nh1_0 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
+                let np0: *const u8 = unsafe {
+                    base_u8.add((((nh1_0 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
                 };
-                let np1: *const u64 = unsafe {
-                    base_u64
-                        .add((((nh1_1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
+                let np1: *const u8 = unsafe {
+                    base_u8.add((((nh1_1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
                 };
-                let np2: *const u64 = unsafe {
-                    base_u64
-                        .add((((nh1_2 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
+                let np2: *const u8 = unsafe {
+                    base_u8.add((((nh1_2 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
                 };
-                let np3: *const u64 = unsafe {
-                    base_u64
-                        .add((((nh1_3 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
+                let np3: *const u8 = unsafe {
+                    base_u8.add((((nh1_3 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
                 };
                 ring[s0] = (np0, nh2_0);
                 ring[s0 + 1] = (np1, nh2_1);
                 ring[s0 + 2] = (np2, nh2_2);
                 ring[s0 + 3] = (np3, nh2_3);
                 unsafe {
-                    Self::prefetch_read(np0);
-                    Self::prefetch_read(np1);
-                    Self::prefetch_read(np2);
-                    Self::prefetch_read(np3);
+                    Self::prefetch_read(np0.cast::<u64>());
+                    Self::prefetch_read(np1.cast::<u64>());
+                    Self::prefetch_read(np2.cast::<u64>());
+                    Self::prefetch_read(np3.cast::<u64>());
                 }
                 i += 4;
             }
             while i < main_end {
                 let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (ptr, h2): (*const u64, u64) = ring[s];
+                let (ptr, h2): (*const u8, u64) = ring[s];
                 unsafe {
                     let mask: u64 = Self::mask_sub64(k, h2);
-                    dst.add(i).write((mask & !*ptr) == 0);
+                    let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                    dst.add(i).write((mask & !word) == 0);
                 }
                 let (nh1, nh2): (u64, u64) =
                     hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
-                let np: *const u64 = unsafe {
-                    base_u64.add((((nh1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
+                let np: *const u8 = unsafe {
+                    base_u8.add((((nh1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize)
                 };
                 ring[s] = (np, nh2);
                 unsafe {
-                    Self::prefetch_read(np);
+                    Self::prefetch_read(np.cast::<u64>());
                 }
                 i += 1;
             }
             while i < len {
                 let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-                let (ptr, h2): (*const u64, u64) = ring[s];
+                let (ptr, h2): (*const u8, u64) = ring[s];
                 unsafe {
                     let mask: u64 = Self::mask_sub64(k, h2);
-                    dst.add(i).write((mask & !*ptr) == 0);
+                    let word: u64 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                    dst.add(i).write((mask & !word) == 0);
                 }
                 i += 1;
             }
@@ -2792,28 +2878,28 @@ impl BlockedBloomFilter {
         }
         while i < main_end {
             let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-            let (ptr, h2): (*const u64, u64) = ring[s];
-            let idx: usize = (unsafe { ptr.offset_from(base_u64) } as usize) >> 3;
+            let (ptr, h2): (*const u8, u64) = ring[s];
+            let idx: usize = (unsafe { ptr.offset_from(base_u8) } as usize) >> 6;
             let hit: bool = self.contains_wide_at(idx, h2);
             unsafe {
                 dst.add(i).write(hit);
             }
             let (nh1, nh2): (u64, u64) =
                 hash_pair(unsafe { items.get_unchecked(i + BLOOM_BATCH_PREFETCH) });
-            let np: *const u64 = unsafe {
-                base_u64
-                    .add(((((nh1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize) << 3)
+            let np: *const u8 = unsafe {
+                base_u8
+                    .add(((((nh1 as u32 as u64).wrapping_mul(units as u64)) >> 32) as usize) << 6)
             };
             ring[s] = (np, nh2);
             unsafe {
-                Self::prefetch_read(np);
+                Self::prefetch_read(np.cast::<u64>());
             }
             i += 1;
         }
         while i < len {
             let s: usize = i & (BLOOM_BATCH_PREFETCH - 1);
-            let (ptr, h2): (*const u64, u64) = ring[s];
-            let idx: usize = (unsafe { ptr.offset_from(base_u64) } as usize) >> 3;
+            let (ptr, h2): (*const u8, u64) = ring[s];
+            let idx: usize = (unsafe { ptr.offset_from(base_u8) } as usize) >> 6;
             let hit: bool = self.contains_wide_at(idx, h2);
             unsafe {
                 dst.add(i).write(hit);
@@ -2837,25 +2923,21 @@ impl BlockedBloomFilter {
         #[cfg(any(target_feature = "aes", target_os = "macos"))]
         {
             let k: u32 = self.hash_count();
-            let units: usize = self.bit_len() >> 6;
-            if k <= 8 && len >= 16 && (17..=32).contains(&N) && units <= 65_536 {
+            let units: usize = (self.bit_len() >> 3) - 7;
+            if k <= 8 && len >= 16 && (17..=32).contains(&N) && units <= 524_288 {
                 out.clear();
                 out.reserve(len);
                 let Self { blocks, .. } = self;
-                let base_u64: *const u64 = blocks.as_ptr().cast::<u64>();
+                let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
                 let dst: *mut bool = out.as_mut_ptr();
                 unsafe {
-                    if k == 7 {
-                        Self::contains_batch_fixed_neon_aes_l2::<N, 1>(
-                            base_u64, units, k, items, dst,
-                        );
-                    } else if k == 8 {
-                        Self::contains_batch_fixed_neon_aes_l2::<N, 2>(
-                            base_u64, units, k, items, dst,
+                    if k == 8 {
+                        Self::contains_batch_fixed_neon_aes_l2::<N, true>(
+                            base_u8, units, k, items, dst,
                         );
                     } else {
-                        Self::contains_batch_fixed_neon_aes_l2::<N, 0>(
-                            base_u64, units, k, items, dst,
+                        Self::contains_batch_fixed_neon_aes_l2::<N, false>(
+                            base_u8, units, k, items, dst,
                         );
                     }
                     out.set_len(len);
@@ -2866,16 +2948,16 @@ impl BlockedBloomFilter {
         #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
         {
             let k: u32 = self.hash_count();
-            let units: usize = self.bit_len() >> 6;
+            let units: usize = (self.bit_len() >> 3) - 7;
             if k <= 8 && len >= BLOOM_BATCH_PREFETCH && (17..=32).contains(&N) && has_x86_aes_avx2()
             {
                 out.clear();
                 out.reserve(len);
                 let Self { blocks, .. } = self;
-                let base_u64: *const u64 = blocks.as_ptr().cast::<u64>();
+                let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
                 let dst: *mut bool = out.as_mut_ptr();
                 unsafe {
-                    Self::contains_batch_fixed_x86_aes_avx2::<N>(base_u64, units, k, items, dst);
+                    Self::contains_batch_fixed_x86_aes_avx2::<N>(base_u8, units, k, items, dst);
                     out.set_len(len);
                 }
                 return;
@@ -2921,11 +3003,10 @@ impl BlockedBloomFilter {
         }
         let is_half: bool = self.hash_count() <= 8;
         let units: usize = if is_half {
-            self.bit_len() >> 6
+            (self.bit_len() >> 3) - 7
         } else {
             self.bit_len() >> 9
         };
-        let shift: usize = if is_half { 0 } else { 3 };
         let units_u64: u64 = units as u64;
         let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
         let mut init: usize = 0;
@@ -2944,14 +3025,15 @@ impl BlockedBloomFilter {
                 )
             };
             let Self { blocks, .. } = self;
-            let pf_base: *const u64 = blocks.as_ptr().cast::<u64>();
+            let pf_base: *const u8 = blocks.as_ptr().cast::<u8>();
             let mut lane: usize = 0;
             while lane < 4 {
                 let (h1, h2): (u64, u64) = hashes[lane];
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 ring[init + lane] = (idx, h2);
+                let byte_off: usize = if is_half { idx } else { idx << 6 };
                 unsafe {
-                    Self::prefetch_write(pf_base.add(idx << shift));
+                    Self::prefetch_write(pf_base.add(byte_off).cast::<u64>());
                 }
                 lane += 1;
             }
@@ -2986,8 +3068,9 @@ impl BlockedBloomFilter {
                 let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 ring[s0 + lane] = (nidx, nh2);
                 let Self { blocks, .. } = self;
+                let byte_off: usize = if is_half { nidx } else { nidx << 6 };
                 unsafe {
-                    Self::prefetch_write(blocks.as_ptr().cast::<u64>().add(nidx << shift));
+                    Self::prefetch_write(blocks.as_ptr().cast::<u8>().add(byte_off).cast::<u64>());
                 }
                 lane += 1;
             }
@@ -3013,8 +3096,9 @@ impl BlockedBloomFilter {
             let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
             ring[slot] = (nidx, nh2);
             let Self { blocks, .. } = self;
+            let byte_off: usize = if is_half { nidx } else { nidx << 6 };
             unsafe {
-                Self::prefetch_write(blocks.as_ptr().cast::<u64>().add(nidx << shift));
+                Self::prefetch_write(blocks.as_ptr().cast::<u8>().add(byte_off).cast::<u64>());
             }
             if is_half {
                 added += usize::from(self.insert_half_at(idx, h2));
@@ -3058,55 +3142,43 @@ impl BlockedBloomFilter {
         #[cfg(any(target_feature = "aes", target_os = "macos"))]
         if let Some((first_start, stride)) = uniform_info {
             let k: u32 = self.hash_count();
-            let units: usize = self.bit_len() >> 6;
-            if k <= 8 && len >= 16 && (17..=32).contains(&stride) && units <= 65_536 {
+            let units: usize = (self.bit_len() >> 3) - 7;
+            if k <= 8 && len >= 16 && (17..=32).contains(&stride) && units <= 524_288 {
                 let Self { blocks, .. } = self;
-                let base_u64: *const u64 = blocks.as_ptr().cast::<u64>();
+                let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
                 unsafe {
                     let start_ptr: *const u8 = data_ptr.add(first_start);
                     if stride == 28 {
                         let fixed: &[[u8; 28]] =
                             slice::from_raw_parts(start_ptr.cast::<[u8; 28]>(), len);
-                        if k == 7 {
-                            Self::contains_batch_fixed_neon_aes_l2::<28, 1>(
-                                base_u64, units, k, fixed, dst,
-                            );
-                        } else if k == 8 {
-                            Self::contains_batch_fixed_neon_aes_l2::<28, 2>(
-                                base_u64, units, k, fixed, dst,
+                        if k == 8 {
+                            Self::contains_batch_fixed_neon_aes_l2::<28, true>(
+                                base_u8, units, k, fixed, dst,
                             );
                         } else {
-                            Self::contains_batch_fixed_neon_aes_l2::<28, 0>(
-                                base_u64, units, k, fixed, dst,
+                            Self::contains_batch_fixed_neon_aes_l2::<28, false>(
+                                base_u8, units, k, fixed, dst,
                             );
                         }
                     } else if stride == 32 {
                         let fixed: &[[u8; 32]] =
                             slice::from_raw_parts(start_ptr.cast::<[u8; 32]>(), len);
-                        if k == 7 {
-                            Self::contains_batch_fixed_neon_aes_l2::<32, 1>(
-                                base_u64, units, k, fixed, dst,
-                            );
-                        } else if k == 8 {
-                            Self::contains_batch_fixed_neon_aes_l2::<32, 2>(
-                                base_u64, units, k, fixed, dst,
+                        if k == 8 {
+                            Self::contains_batch_fixed_neon_aes_l2::<32, true>(
+                                base_u8, units, k, fixed, dst,
                             );
                         } else {
-                            Self::contains_batch_fixed_neon_aes_l2::<32, 0>(
-                                base_u64, units, k, fixed, dst,
+                            Self::contains_batch_fixed_neon_aes_l2::<32, false>(
+                                base_u8, units, k, fixed, dst,
                             );
                         }
-                    } else if k == 7 {
-                        Self::contains_batch_stride_neon_aes_l2::<1>(
-                            base_u64, units, k, start_ptr, stride, len, dst,
-                        );
                     } else if k == 8 {
-                        Self::contains_batch_stride_neon_aes_l2::<2>(
-                            base_u64, units, k, start_ptr, stride, len, dst,
+                        Self::contains_batch_stride_neon_aes_l2::<true>(
+                            base_u8, units, k, start_ptr, stride, len, dst,
                         );
                     } else {
-                        Self::contains_batch_stride_neon_aes_l2::<0>(
-                            base_u64, units, k, start_ptr, stride, len, dst,
+                        Self::contains_batch_stride_neon_aes_l2::<false>(
+                            base_u8, units, k, start_ptr, stride, len, dst,
                         );
                     }
                     out.set_len(len);
@@ -3117,18 +3189,18 @@ impl BlockedBloomFilter {
         #[cfg(all(target_arch = "x86_64", not(debug_assertions)))]
         if let Some((first_start, stride)) = uniform_info {
             let k: u32 = self.hash_count();
-            let units: usize = self.bit_len() >> 6;
+            let units: usize = (self.bit_len() >> 3) - 7;
             if k <= 8
                 && len >= 16
                 && (17..=32).contains(&stride)
-                && units <= 65_536
+                && units <= 524_288
                 && has_x86_aes_avx2()
             {
                 let Self { blocks, .. } = self;
-                let base_u64: *const u64 = blocks.as_ptr().cast::<u64>();
+                let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
                 unsafe {
                     Self::contains_batch_stride_x86_aes_avx2_l2(
-                        base_u64,
+                        base_u8,
                         units,
                         k,
                         data_ptr.add(first_start),
@@ -3162,14 +3234,13 @@ impl BlockedBloomFilter {
         }
         let is_half: bool = self.hash_count() <= 8;
         let units: usize = if is_half {
-            self.bit_len() >> 6
+            (self.bit_len() >> 3) - 7
         } else {
             self.bit_len() >> 9
         };
-        let shift: usize = if is_half { 0 } else { 3 };
         let units_u64: u64 = units as u64;
         let Self { blocks, .. } = self;
-        let base_u64: *const u64 = blocks.as_ptr().cast::<u64>();
+        let base_u8: *const u8 = blocks.as_ptr().cast::<u8>();
         let mut ring: [(usize, u64); BLOOM_BATCH_PREFETCH] = [(0, 0); BLOOM_BATCH_PREFETCH];
         let mut init: usize = 0;
         while init < BLOOM_BATCH_PREFETCH {
@@ -3191,8 +3262,9 @@ impl BlockedBloomFilter {
                 let (h1, h2): (u64, u64) = hashes[lane];
                 let idx: usize = (((h1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 ring[init + lane] = (idx, h2);
+                let byte_off: usize = if is_half { idx } else { idx << 6 };
                 unsafe {
-                    Self::prefetch_read(base_u64.add(idx << shift));
+                    Self::prefetch_read(base_u8.add(byte_off).cast::<u64>());
                 }
                 lane += 1;
             }
@@ -3225,8 +3297,9 @@ impl BlockedBloomFilter {
                 let (nh1, nh2): (u64, u64) = hashes[lane];
                 let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
                 ring[s0 + lane] = (nidx, nh2);
+                let byte_off: usize = if is_half { nidx } else { nidx << 6 };
                 unsafe {
-                    Self::prefetch_read(base_u64.add(nidx << shift));
+                    Self::prefetch_read(base_u8.add(byte_off).cast::<u64>());
                 }
                 lane += 1;
             }
@@ -3254,8 +3327,9 @@ impl BlockedBloomFilter {
             let (nh1, nh2): (u64, u64) = hash_pair(item);
             let nidx: usize = (((nh1 as u32 as u64).wrapping_mul(units_u64)) >> 32) as usize;
             ring[slot] = (nidx, nh2);
+            let byte_off: usize = if is_half { nidx } else { nidx << 6 };
             unsafe {
-                Self::prefetch_read(base_u64.add(nidx << shift));
+                Self::prefetch_read(base_u8.add(byte_off).cast::<u64>());
                 let hit: bool = if is_half {
                     self.contains_half_at(idx, h2)
                 } else {

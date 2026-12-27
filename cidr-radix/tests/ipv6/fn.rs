@@ -262,3 +262,45 @@ fn test_ipv6_parser_oracle_against_std() {
         );
     }
 }
+
+#[test]
+fn test_round71_ipv6_simd_17_39_branch_coverage() {
+    let valid_long: [&str; 6] = [
+        "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+        "2001:db8:85a3:1234:5678:8a2e:370:7334",
+        "2001:db8::8a2e:0370:7334",
+        "::2001:0db8:85a3:7334",
+        "2001:0db8:85a3:7334::",
+        "0000:0000:0000:0000:0000:ffff:192.0.2.1",
+    ];
+    for addr_str in valid_long {
+        let expected: Ipv6Addr = Ipv6Addr::from_str(addr_str).unwrap();
+        let with_prefix: String = format!("{addr_str}/128");
+        let parsed: Ipv6Cidr = Ipv6Cidr::parse(&with_prefix).unwrap();
+        assert_eq!(parsed.network(), expected);
+    }
+    let invalid_long: [&str; 14] = [
+        ":2001:0db8:1:2:3:4",
+        "2001:0db8:1:2:3:4:",
+        "0123456789abcdef01",
+        "2001:0db8::1:2::3:4",
+        "2001:0db80:1:2:3:4:5",
+        "1:2:3:4:5:6:7::89ab",
+        "2001:0db8:0001:0002:0003",
+        "200g:0db8:0001:0002:0003:0004",
+        "2001:0db8:0001:000g:0003:0004",
+        "2001:0db8:85a3:0000:0000:8a2e:0370:733g",
+        "1:2:3:4:5:6:7:8:9a",
+        "2001:0db8:::1:2:3:4",
+        "2001:0db8:0001:0002:0003:0004:0005:0006:0007",
+        "::2001:0db8:0001:0002:0003:0004:0005:0006",
+    ];
+    for bad in invalid_long {
+        assert!(Ipv6Addr::from_str(bad).is_err());
+        let with_prefix: String = format!("{bad}/64");
+        assert_eq!(
+            Ipv6Cidr::parse(&with_prefix),
+            Err(IpCidrError::InvalidIpAddress)
+        );
+    }
+}
