@@ -4516,12 +4516,10 @@ where
             let mut guard: ShardWriteGuard<'_, ShardMap<K>> =
                 shard.write_map(reader_slots, overflow);
             let evicted: usize = guard.retain_active(policy, now_ns);
-            if evicted > 0 {
-                self.bump_shard_epoch(shard);
-                shard.get_count().store(guard.len(), Ordering::Relaxed);
-                self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
-                removed += evicted;
-            }
+            self.bump_shard_epoch(shard);
+            shard.get_count().store(guard.len(), Ordering::Relaxed);
+            self.get_total_len().fetch_sub(evicted, Ordering::Relaxed);
+            removed += evicted;
         }
         removed
     }
