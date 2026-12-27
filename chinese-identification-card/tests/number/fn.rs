@@ -593,3 +593,44 @@ fn test_mask_batch_and_fixed_batch_comprehensive() {
     ChineseIdCard::validate_batch_into(&twelve_str, &mut val_out);
     assert_eq!(val_out, vec![true; 12]);
 }
+
+#[test]
+fn test_fixed_batch_16way_neon_all_branches() {
+    let mut valid_25: Vec<[u8; 18]> = vec![*b"110101202311012176"; 25];
+    valid_25[1] = *b"11010519491231002X";
+    valid_25[17] = *b"11010519491231002X";
+    let mut val_out: Vec<bool> = Vec::new();
+    let mut parse_out: Vec<Option<ChineseIdInfo>> = Vec::new();
+    ChineseIdCard::validate_fixed_batch_into(&valid_25, &mut val_out);
+    assert_eq!(val_out, vec![true; 25]);
+    ChineseIdCard::parse_fixed_batch_into(&valid_25, &mut parse_out);
+    assert_eq!(parse_out.len(), 25);
+    assert!(
+        parse_out
+            .iter()
+            .all(|item: &Option<ChineseIdInfo>| item.is_some())
+    );
+    let mut mixed_digits_16: [[u8; 18]; 16] = [*b"110101202311012176"; 16];
+    mixed_digits_16[3] = *b"110101202311012171";
+    mixed_digits_16[11] = *b"110101202302292170";
+    ChineseIdCard::validate_fixed_batch_into(&mixed_digits_16, &mut val_out);
+    assert!(!val_out[3]);
+    assert!(val_out[0]);
+    ChineseIdCard::parse_fixed_batch_into(&mixed_digits_16, &mut parse_out);
+    assert!(parse_out[0].is_some());
+    assert!(parse_out[3].is_none());
+    assert!(parse_out[11].is_none());
+    let mut nondigit_16: [[u8; 18]; 16] = [*b"110101202311012176"; 16];
+    nondigit_16[2] = *b"11010a202311012176";
+    nondigit_16[14] = *b"1101012023110121a6";
+    ChineseIdCard::validate_fixed_batch_into(&nondigit_16, &mut val_out);
+    assert!(!val_out[2]);
+    assert!(!val_out[14]);
+    assert!(val_out[0]);
+    assert!(val_out[15]);
+    ChineseIdCard::parse_fixed_batch_into(&nondigit_16, &mut parse_out);
+    assert!(parse_out[2].is_none());
+    assert!(parse_out[14].is_none());
+    assert!(parse_out[0].is_some());
+    assert!(parse_out[15].is_some());
+}

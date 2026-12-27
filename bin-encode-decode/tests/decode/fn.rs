@@ -307,4 +307,26 @@ fn test_decode_affine_and_scrambled_charset_edge_cases() {
         bad_med_tail.replace_range(bad_med_tail.len() - 4..bad_med_tail.len(), "    ");
         let _: String = Decode::execute(cs, &bad_med_tail).unwrap();
     }
+    let gen_cs: &str = "!#$%&()*,-.:;<=>?@[]^_`{|}~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZab";
+    let gen_cs64: &str = &gen_cs[..64];
+    for n in [16usize, 20, 32, 48, 64, 80, 128] {
+        let src: String = "0123456789abcdefghijklmnopqrstuvwxyz"
+            .chars()
+            .cycle()
+            .take(n)
+            .collect();
+        Encode::execute_into(gen_cs64, &src, &mut enc).unwrap();
+        Decode::execute_into(gen_cs64, &enc, &mut dec).unwrap();
+        assert_eq!(dec, src);
+    }
+    let gen_enc_40: String = Encode::execute(gen_cs64, &"a".repeat(40)).unwrap();
+    let mut gen_bad_nul: String = gen_enc_40.clone();
+    let zero_sym: &str = &gen_cs64[0..1];
+    let four_zero: String = zero_sym.repeat(4);
+    gen_bad_nul.replace_range(0..4, &four_zero);
+    let _: String = Decode::execute(gen_cs64, &gen_bad_nul).unwrap();
+    let gen_enc_20: String = Encode::execute(gen_cs64, &"b".repeat(20)).unwrap();
+    let mut gen_bad_tail: String = gen_enc_20.clone();
+    gen_bad_tail.replace_range(gen_bad_tail.len() - 4..gen_bad_tail.len(), &four_zero);
+    let _: String = Decode::execute(gen_cs64, &gen_bad_tail).unwrap();
 }

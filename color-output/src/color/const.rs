@@ -19,8 +19,8 @@ pub(crate) const SGR_BYTE: u8 = b'm';
 /// Reset all graphic rendition attributes.
 pub(crate) const SGR_RESET: &str = "\x1b[0m";
 
-/// Native-endian `u32` representation of `"\x1b[0m"` for single-instruction SGR reset stores.
-pub(crate) const SGR_RESET_U32: u32 = u32::from_ne_bytes(*b"\x1b[0m");
+/// Native-endian `u64` representation of `"\x1b[0m\n\0\0\0"` for branchless SGR reset + newline stores.
+pub(crate) const SGR_RESET_NL_U64: u64 = u64::from_ne_bytes(*b"\x1b[0m\n\0\0\0");
 
 /// Per-lane bit weights packing four 16-byte NEON masks into one `u64` via `vpaddq_u8`.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -38,9 +38,6 @@ pub(crate) const MAX_SCRATCH_CAPACITY: usize = 8192;
 
 /// Line feed character.
 pub(crate) const LINE_FEED: char = '\n';
-
-/// Line feed byte.
-pub(crate) const LINE_FEED_BYTE: u8 = b'\n';
 
 /// Opening bracket byte for stack timestamp formatting.
 pub(crate) const OPEN_BRACKET_BYTE: u8 = b'[';
@@ -583,6 +580,135 @@ pub(crate) const SRGB_LUM_B: [f64; 256] = {
     while i < 256 {
         table[i] = 0.0722 * SRGB_TO_LINEAR[i];
         i += 1;
+    }
+    table
+};
+
+/// Precomputed ANSI CSI opening prefixes (`([u8; 32], len)`) for all `9 * 9 * 2 = 162` `(fg, bg, bold)` `Color` pairs.
+///
+/// Includes exact compile-time WCAG contrast adjustment whenever `fg == Color::Default`.
+pub(crate) const USE_PREFIX_LUT: [([u8; 32], u8); 162] = {
+    let color_rgb: [(u8, u8, u8); 9] = [
+        (128, 128, 128),
+        (0, 0, 0),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    let fg_codes: [&[u8]; 9] = [b"", b"30", b"31", b"32", b"33", b"34", b"35", b"36", b"37"];
+    let bg_codes: [&[u8]; 9] = [b"", b"40", b"41", b"42", b"43", b"44", b"45", b"46", b"47"];
+    let mut table: [([u8; 32], u8); 162] = [([0u8; 32], 0); 162];
+    let mut fg: usize = 0;
+    while fg < 9 {
+        let mut bg: usize = 0;
+        while bg < 9 {
+            let mut bold_idx: usize = 0;
+            while bold_idx < 2 {
+                let mut buf: [u8; 32] = [0u8; 32];
+                buf[0] = ESC_BYTE;
+                buf[1] = CSI_LBRACKET_BYTE;
+                let mut pos: usize = 2;
+                if bold_idx == 1 {
+                    buf[2] = SGR_BOLD_BYTE;
+                    buf[3] = SEMICOLON_BYTE;
+                    pos = 4;
+                }
+                let bg_b: &[u8] = bg_codes[bg];
+                if bg_b.len() == 2 {
+                    buf[pos] = bg_b[0];
+                    buf[pos + 1] = bg_b[1];
+                    pos += 2;
+                }
+                buf[pos] = SEMICOLON_BYTE;
+                pos += 1;
+                if fg == 0 {
+                    let (adj_is_rgb, ar, ag, ab): (bool, u8, u8, u8) = if bg == 0 {
+                        (true, 255, 255, 255)
+                    } else {
+                        let t_lum: f64 = SRGB_LUM_R[128] + SRGB_LUM_G[128] + SRGB_LUM_B[128];
+                        let (br, bgr, bb): (u8, u8, u8) = color_rgb[bg];
+                        let b_lum: f64 = SRGB_LUM_R[br as usize]
+                            + SRGB_LUM_G[bgr as usize]
+                            + SRGB_LUM_B[bb as usize];
+                        let lighter: f64 = if t_lum > b_lum { t_lum } else { b_lum };
+                        let darker: f64 = if t_lum < b_lum { t_lum } else { b_lum };
+                        if (lighter + 0.05) >= 4.5 * (darker + 0.05) {
+                            (false, 0, 0, 0)
+                        } else if b_lum > 0.5 {
+                            let nr_raw: u8 = (128.0 * 0.3) as u8;
+                            let nr: u8 = if nr_raw < 80 { nr_raw } else { 80 };
+                            let n_lum: f64 = SRGB_LUM_R[nr as usize]
+                                + SRGB_LUM_G[nr as usize]
+                                + SRGB_LUM_B[nr as usize];
+                            let l2: f64 = if n_lum > b_lum { n_lum } else { b_lum };
+                            let d2: f64 = if n_lum < b_lum { n_lum } else { b_lum };
+                            if (l2 + 0.05) >= 4.5 * (d2 + 0.05) {
+                                (true, nr, nr, nr)
+                            } else {
+                                (true, 0, 0, 0)
+                            }
+                        } else {
+                            let nr_raw: u8 = (128.0 * 2.5) as u8;
+                            let nr: u8 = if nr_raw > 200 { nr_raw } else { 200 };
+                            let n_lum: f64 = SRGB_LUM_R[nr as usize]
+                                + SRGB_LUM_G[nr as usize]
+                                + SRGB_LUM_B[nr as usize];
+                            let l2: f64 = if n_lum > b_lum { n_lum } else { b_lum };
+                            let d2: f64 = if n_lum < b_lum { n_lum } else { b_lum };
+                            if (l2 + 0.05) >= 4.5 * (d2 + 0.05) {
+                                (true, nr, nr, nr)
+                            } else {
+                                (true, 255, 255, 255)
+                            }
+                        }
+                    };
+                    if adj_is_rgb {
+                        buf[pos] = b'3';
+                        buf[pos + 1] = b'8';
+                        buf[pos + 2] = b';';
+                        buf[pos + 3] = b'2';
+                        buf[pos + 4] = b';';
+                        pos += 5;
+                        let rl: usize = U8_DEC_LEN[ar as usize] as usize;
+                        let mut k: usize = 0;
+                        while k <= rl {
+                            buf[pos + k] = U8_DEC_SEMI_BYTES[ar as usize][k];
+                            k += 1;
+                        }
+                        pos += rl + 1;
+                        let gl: usize = U8_DEC_LEN[ag as usize] as usize;
+                        let mut k: usize = 0;
+                        while k <= gl {
+                            buf[pos + k] = U8_DEC_SEMI_BYTES[ag as usize][k];
+                            k += 1;
+                        }
+                        pos += gl + 1;
+                        let bl: usize = U8_DEC_LEN[ab as usize] as usize;
+                        let mut k: usize = 0;
+                        while k < bl {
+                            buf[pos + k] = U8_DEC_SEMI_BYTES[ab as usize][k];
+                            k += 1;
+                        }
+                        pos += bl;
+                    }
+                } else {
+                    let fg_b: &[u8] = fg_codes[fg];
+                    buf[pos] = fg_b[0];
+                    buf[pos + 1] = fg_b[1];
+                    pos += 2;
+                }
+                buf[pos] = SGR_BYTE;
+                pos += 1;
+                table[(fg * 9 + bg) * 2 + bold_idx] = (buf, pos as u8);
+                bold_idx += 1;
+            }
+            bg += 1;
+        }
+        fg += 1;
     }
     table
 };

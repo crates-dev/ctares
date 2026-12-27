@@ -406,3 +406,65 @@ fn test_color_to_ansi_string_and_strip_ansi() {
     }
     assert_eq!(reuse, expected_concat);
 }
+
+#[test]
+fn test_use_prefix_lut_exhaustive_all_162_pairs() {
+    let all_colors: [Color; 9] = [
+        Color::Default,
+        Color::Black,
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::Magenta,
+        Color::Cyan,
+        Color::White,
+    ];
+    let mut batch: Vec<ColorOutput<'static>> = Vec::with_capacity(324);
+    let mut expected_batch: String = String::new();
+    let mut single_buf: String = String::new();
+    for &fg in &all_colors {
+        for &bg in &all_colors {
+            for bold in [false, true] {
+                for endl in [false, true] {
+                    let fg_t: ColorType = ColorType::Use(fg);
+                    let bg_t: ColorType = ColorType::Use(bg);
+                    let adj: ColorType = if matches!(fg, Color::Default) {
+                        ColorContrast::ensure_sufficient_contrast(&fg_t, &bg_t)
+                    } else {
+                        fg_t
+                    };
+                    let mut exp: String = String::from("\x1b[");
+                    if bold {
+                        exp.push_str("1;");
+                    }
+                    exp.push_str(&bg_t.get_str(DisplayType::Background));
+                    exp.push(';');
+                    exp.push_str(&adj.get_str(DisplayType::Text));
+                    exp.push('m');
+                    exp.push_str("hi");
+                    exp.push_str("\x1b[0m");
+                    if endl {
+                        exp.push('\n');
+                    }
+                    let mut builder: ColorOutputBuilder<'static> = ColorOutputBuilder::new();
+                    let seg: ColorOutput<'static> = *builder
+                        .text("hi")
+                        .color(fg_t)
+                        .bg_color(bg_t)
+                        .bold(bold)
+                        .endl(endl)
+                        .get_output();
+                    assert_eq!(seg.to_ansi_string(), exp);
+                    seg.write_ansi_into(&mut single_buf);
+                    assert_eq!(single_buf, exp);
+                    batch.push(seg);
+                    expected_batch.push_str(&exp);
+                }
+            }
+        }
+    }
+    let mut batch_buf: String = String::new();
+    ColorOutputList::write_batch_ansi_into(&batch, &mut batch_buf);
+    assert_eq!(batch_buf, expected_batch);
+}

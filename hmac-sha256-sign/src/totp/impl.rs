@@ -16,8 +16,9 @@ impl TotpSha256 {
     pub fn hotp_sha256(secret: &[u8], counter: u64, digits: u32) -> u32 {
         let clamped_digits: u32 = digits.clamp(6, 9);
         let modulo: u32 = TOTP_MODULOS[(clamped_digits - 6) as usize];
-        let key: HmacSha256Key = HmacSha256Key::new(secret);
-        hotp_sha256_with_key(&key, counter, modulo)
+        let mac: [u8; SHA256_DIGEST_LEN] =
+            HmacSha256Key::hmac_sha256(secret, &counter.to_be_bytes());
+        hotp_truncate(&mac, modulo)
     }
 
     /// Computes an RFC 6238 TOTP-SHA256 one-time code at `unix_secs` with `period_secs` and `digits`.

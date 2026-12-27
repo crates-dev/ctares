@@ -2985,6 +2985,111 @@ pub(crate) fn hmac_sha256_two_parts_hex(
     }
 }
 
+/// Verifies one canonical `(ts_digits_ptr, payload, sig_hex)` webhook via zero-stack pure-NEON ARMv8 SHA-2.
+///
+/// Builds block 0 via [`load_blk0_two_parts_be_aarch64`] and tail blocks (`rem < 56`) via
+/// [`load_tail_be_aarch64`] directly in NEON registers, eliminating stack staging and store-to-load stalls.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Precomputed inner HMAC midstate.
+/// - `&[u32; 8]` - Precomputed outer HMAC midstate.
+/// - `*const u8` - Pointer to 10 ASCII timestamp digits inside a canonical 80-byte header (`>= 16` readable bytes).
+/// - `&[u8]` - Raw webhook payload bytes.
+/// - `&[u8; DIGEST_HEX_CHARS]` - Candidate 64-byte lowercase hexadecimal signature.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff the computed HMAC-SHA256 hex digest matches `sig_bytes` in constant time.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(all(target_feature = "sha2", not(debug_assertions)), inline(always))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[cfg_attr(any(not(target_feature = "sha2"), debug_assertions), inline)]
+pub(crate) unsafe fn hmac_sha256_canonical_verify_aarch64(
+    inner: &[u32; 8],
+    outer: &[u32; 8],
+    ts_ptr: *const u8,
+    payload: &[u8],
+    sig_bytes: &[u8; DIGEST_HEX_CHARS],
+) -> bool {
+    unsafe {
+        let kptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let mut abcd: uint32x4_t = vld1q_u32(inner.as_ptr());
+        let mut efgh: uint32x4_t = vld1q_u32(inner.as_ptr().add(4));
+        let pay_len: usize = payload.len();
+        let total_msg: usize = 11 + pay_len;
+        let total_bits: u64 = ((64 + total_msg) as u64) * 8;
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        if total_msg >= 64 {
+            let m0_idx: uint8x16_t = vld1q_u8(BLK0_M0_BE_IDX.as_ptr());
+            let m0_dot: uint8x16_t = vld1q_u8(BLK0_DOT_BE.as_ptr());
+            let [b0, b1, b2, b3]: [uint32x4_t; 4] =
+                load_blk0_two_parts_be_aarch64(ts_ptr, payload.as_ptr(), m0_idx, m0_dot);
+            (abcd, efgh) = sha256_block_regs_aarch64(abcd, efgh, b0, b1, b2, b3, kptr);
+            let rest: &[u8] = &payload[53..];
+            let (chunks, tail): (&[[u8; 64]], &[u8]) = rest.as_chunks::<64>();
+            for chunk in chunks {
+                (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, chunk.as_ptr(), kptr);
+            }
+            let tail_len: usize = tail.len();
+            if tail_len == 0 {
+                let p0: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+                let p3: uint32x4_t = vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                    total_bits.rotate_right(32),
+                    vdupq_n_u64(0),
+                ));
+                (abcd, efgh) = sha256_block_regs_aarch64(abcd, efgh, p0, zero, zero, p3, kptr);
+            } else if tail_len < 56 {
+                let tail_off: usize = pay_len - tail_len;
+                let [t0, t1, t2, t3]: [uint32x4_t; 4] =
+                    load_tail_be_aarch64(payload.as_ptr(), pay_len, tail_off, tail_len, total_msg);
+                (abcd, efgh) = sha256_block_regs_aarch64(abcd, efgh, t0, t1, t2, t3, kptr);
+            } else {
+                let mut buf: [u8; 64] = [0u8; 64];
+                copy_short_le64(tail.as_ptr(), buf.as_mut_ptr(), tail_len);
+                buf[tail_len] = 0x80;
+                (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, buf.as_ptr(), kptr);
+                let p3: uint32x4_t = vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                    total_bits.rotate_right(32),
+                    vdupq_n_u64(0),
+                ));
+                (abcd, efgh) = sha256_block_regs_aarch64(abcd, efgh, zero, zero, zero, p3, kptr);
+            }
+        } else {
+            let mut buf: [u8; 64] = [0u8; 64];
+            let bp: *mut u8 = buf.as_mut_ptr();
+            write_unaligned(bp.cast::<u64>(), read_unaligned(ts_ptr.cast::<u64>()));
+            write_unaligned(
+                bp.add(8).cast::<u16>(),
+                read_unaligned(ts_ptr.add(8).cast::<u16>()),
+            );
+            *bp.add(10) = SIGNED_PAYLOAD_DOT;
+            copy_short_le64(payload.as_ptr(), bp.add(11), pay_len);
+            *bp.add(total_msg) = 0x80;
+            if total_msg >= 56 {
+                (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, bp, kptr);
+                let p3: uint32x4_t = vreinterpretq_u32_u64(vsetq_lane_u64::<1>(
+                    total_bits.rotate_right(32),
+                    vdupq_n_u64(0),
+                ));
+                (abcd, efgh) = sha256_block_regs_aarch64(abcd, efgh, zero, zero, zero, p3, kptr);
+            } else {
+                write_unaligned(bp.add(56).cast::<u64>(), total_bits.to_be());
+                (abcd, efgh) = sha256_block_ptr_aarch64(abcd, efgh, bp, kptr);
+            }
+        }
+        let out_abcd: uint32x4_t = vld1q_u32(outer.as_ptr());
+        let out_efgh: uint32x4_t = vld1q_u32(outer.as_ptr().add(4));
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let (fin_a, fin_e): (uint32x4_t, uint32x4_t) =
+            sha256_block_regs_aarch64(out_abcd, out_efgh, abcd, efgh, pad2, pad3, kptr);
+        let lut: uint8x16_t = vld1q_u8(HEX_LOWER_LUT.as_ptr());
+        let mask_0f: uint8x16_t = vdupq_n_u8(0x0f);
+        verify_regs_hex_eq_aarch64(fin_a, fin_e, sig_bytes, lut, mask_0f)
+    }
+}
+
 /// Computes HMAC-SHA256 of `part1 || part2` and verifies it against `sig_bytes` in constant time.
 ///
 /// # Arguments

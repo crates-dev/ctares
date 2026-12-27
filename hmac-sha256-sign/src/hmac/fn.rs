@@ -125,6 +125,162 @@ pub(crate) unsafe fn hmac_finish_outer_regs_aarch64(
     }
 }
 
+/// Expands `prk` and `info` directly into `out` via register-resident ARMv8 SHA-2 HKDF-Expand.
+///
+/// Hoists inner/outer HMAC midstates and outer padding vectors once in NEON registers, keeping
+/// `T(i-1)` register-resident across blocks without stack zeroing or byte-swap round-trips.
+///
+/// # Arguments
+///
+/// - `&[u8; SHA256_DIGEST_LEN]` - Pseudorandom key (PRK).
+/// - `&[u8]` - Application context `info` bytes.
+/// - `&mut [u8]` - Non-empty destination output buffer (`<= 255 * 32` bytes).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(target_feature = "sha2"), target_feature(enable = "sha2"))]
+#[inline]
+pub(crate) unsafe fn hmac_hkdf_expand_aarch64(
+    prk: &[u8; SHA256_DIGEST_LEN],
+    info: &[u8],
+    out: &mut [u8],
+) {
+    unsafe {
+        let k_ptr: *const u32 = black_box(SHA256_K.as_ptr());
+        let ((in_a, in_e), (out_a, out_e)): ((uint32x4_t, uint32x4_t), (uint32x4_t, uint32x4_t)) =
+            hmac_key_regs_aarch64(prk, k_ptr);
+        let zero: uint32x4_t = vdupq_n_u32(0);
+        let pad2: uint32x4_t = vsetq_lane_u32(0x8000_0000, zero, 0);
+        let pad3: uint32x4_t = vsetq_lane_u32(768, zero, 3);
+        let info_len: usize = info.len();
+        let total_out: usize = out.len();
+        let out_ptr: *mut u8 = out.as_mut_ptr();
+        let (mut prev_a, mut prev_e): (uint32x4_t, uint32x4_t) = if info_len <= 54 {
+            let mut blk: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            copy_short_le64_aarch64(info.as_ptr(), blk.as_mut_ptr(), info_len);
+            blk[info_len] = 1;
+            blk[info_len + 1] = 0x80;
+            let bits1: u64 = ((SHA256_BLOCK_LEN + info_len + 1) as u64) * 8;
+            write_unaligned(blk.as_mut_ptr().add(56).cast::<u64>(), bits1.to_be());
+            let (ia, ie): (uint32x4_t, uint32x4_t) =
+                sha256_block_ptr_aarch64(in_a, in_e, blk.as_ptr(), k_ptr);
+            sha256_block_regs_aarch64(out_a, out_e, ia, ie, pad2, pad3, k_ptr)
+        } else {
+            let mut st_a: uint32x4_t = in_a;
+            let mut st_e: uint32x4_t = in_e;
+            let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+                info.as_chunks::<SHA256_BLOCK_LEN>();
+            for ch in chunks {
+                (st_a, st_e) = sha256_block_ptr_aarch64(st_a, st_e, ch.as_ptr(), k_ptr);
+            }
+            let mut tail: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            copy_short_le64_aarch64(rem.as_ptr(), tail.as_mut_ptr(), rem.len());
+            tail[rem.len()] = 1;
+            let prefix_len: u64 = (SHA256_BLOCK_LEN + chunks.len() * SHA256_BLOCK_LEN) as u64;
+            let (ia, ie): (uint32x4_t, uint32x4_t) =
+                sha256_absorb_final_aarch64(st_a, st_e, prefix_len, &tail[..rem.len() + 1], k_ptr);
+            sha256_block_regs_aarch64(out_a, out_e, ia, ie, pad2, pad3, k_ptr)
+        };
+        if total_out >= SHA256_DIGEST_LEN {
+            vst1q_u8(out_ptr, vrev32q_u8(vreinterpretq_u8_u32(prev_a)));
+            vst1q_u8(out_ptr.add(16), vrev32q_u8(vreinterpretq_u8_u32(prev_e)));
+        } else {
+            let first: [u8; SHA256_DIGEST_LEN] = sha256_regs_to_bytes_aarch64(prev_a, prev_e);
+            copy_nonoverlapping(first.as_ptr(), out_ptr, total_out);
+            return;
+        }
+        let mut offset: usize = SHA256_DIGEST_LEN;
+        let mut counter: u8 = 2;
+        if info_len <= 22 {
+            let mut tail_tpl: [u8; 32] = [0u8; 32];
+            copy_short_le64_aarch64(info.as_ptr(), tail_tpl.as_mut_ptr(), info_len);
+            tail_tpl[info_len + 1] = 0x80;
+            let bits_n: u64 = ((SHA256_BLOCK_LEN + SHA256_DIGEST_LEN + info_len + 1) as u64) * 8;
+            write_unaligned(tail_tpl.as_mut_ptr().add(24).cast::<u64>(), bits_n.to_be());
+            let tpl_ptr: *const u8 = tail_tpl.as_ptr();
+            while offset < total_out {
+                tail_tpl[info_len] = counter;
+                let m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tpl_ptr)));
+                let m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(tpl_ptr.add(16))));
+                let (ia, ie): (uint32x4_t, uint32x4_t) =
+                    sha256_block_regs_aarch64(in_a, in_e, prev_a, prev_e, m2, m3, k_ptr);
+                (prev_a, prev_e) =
+                    sha256_block_regs_aarch64(out_a, out_e, ia, ie, pad2, pad3, k_ptr);
+                let rem_out: usize = total_out - offset;
+                if rem_out >= SHA256_DIGEST_LEN {
+                    vst1q_u8(
+                        out_ptr.add(offset),
+                        vrev32q_u8(vreinterpretq_u8_u32(prev_a)),
+                    );
+                    vst1q_u8(
+                        out_ptr.add(offset + 16),
+                        vrev32q_u8(vreinterpretq_u8_u32(prev_e)),
+                    );
+                    offset += SHA256_DIGEST_LEN;
+                } else {
+                    let blk_bytes: [u8; SHA256_DIGEST_LEN] =
+                        sha256_regs_to_bytes_aarch64(prev_a, prev_e);
+                    copy_nonoverlapping(blk_bytes.as_ptr(), out_ptr.add(offset), rem_out);
+                    return;
+                }
+                counter = counter.wrapping_add(1);
+            }
+            return;
+        }
+        while offset < total_out {
+            let mut blk0: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+            vst1q_u8(blk0.as_mut_ptr(), vrev32q_u8(vreinterpretq_u8_u32(prev_a)));
+            vst1q_u8(
+                blk0.as_mut_ptr().add(16),
+                vrev32q_u8(vreinterpretq_u8_u32(prev_e)),
+            );
+            let (ia, ie): (uint32x4_t, uint32x4_t) = if info_len < 32 {
+                copy_short_le64_aarch64(info.as_ptr(), blk0.as_mut_ptr().add(32), info_len);
+                blk0[32 + info_len] = counter;
+                sha256_absorb_final_aarch64(
+                    in_a,
+                    in_e,
+                    SHA256_BLOCK_LEN as u64,
+                    &blk0[..32 + info_len + 1],
+                    k_ptr,
+                )
+            } else {
+                copy_nonoverlapping(info.as_ptr(), blk0.as_mut_ptr().add(32), 32);
+                let (mut st_a, mut st_e): (uint32x4_t, uint32x4_t) =
+                    sha256_block_ptr_aarch64(in_a, in_e, blk0.as_ptr(), k_ptr);
+                let (chunks, rem): (&[[u8; SHA256_BLOCK_LEN]], &[u8]) =
+                    info[32..].as_chunks::<SHA256_BLOCK_LEN>();
+                for ch in chunks {
+                    (st_a, st_e) = sha256_block_ptr_aarch64(st_a, st_e, ch.as_ptr(), k_ptr);
+                }
+                let mut tail: [u8; SHA256_BLOCK_LEN] = [0u8; SHA256_BLOCK_LEN];
+                copy_short_le64_aarch64(rem.as_ptr(), tail.as_mut_ptr(), rem.len());
+                tail[rem.len()] = counter;
+                let prefix_len: u64 =
+                    (SHA256_BLOCK_LEN * 2 + chunks.len() * SHA256_BLOCK_LEN) as u64;
+                sha256_absorb_final_aarch64(st_a, st_e, prefix_len, &tail[..rem.len() + 1], k_ptr)
+            };
+            (prev_a, prev_e) = sha256_block_regs_aarch64(out_a, out_e, ia, ie, pad2, pad3, k_ptr);
+            let rem_out: usize = total_out - offset;
+            if rem_out >= SHA256_DIGEST_LEN {
+                vst1q_u8(
+                    out_ptr.add(offset),
+                    vrev32q_u8(vreinterpretq_u8_u32(prev_a)),
+                );
+                vst1q_u8(
+                    out_ptr.add(offset + 16),
+                    vrev32q_u8(vreinterpretq_u8_u32(prev_e)),
+                );
+                offset += SHA256_DIGEST_LEN;
+            } else {
+                let blk_bytes: [u8; SHA256_DIGEST_LEN] =
+                    sha256_regs_to_bytes_aarch64(prev_a, prev_e);
+                copy_nonoverlapping(blk_bytes.as_ptr(), out_ptr.add(offset), rem_out);
+                return;
+            }
+            counter = counter.wrapping_add(1);
+        }
+    }
+}
+
 /// Computes a one-shot HMAC-SHA256 tag using dual-stream ipad/opad and register-resident outer finish.
 ///
 /// # Arguments
