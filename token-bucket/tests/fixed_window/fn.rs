@@ -194,4 +194,70 @@ fn test_fixed_window_edge_paths_rewind_and_contention() {
         FixedWindowLimiter::new(FixedWindowConfig::from_nanos(2, u64::MAX).unwrap());
     assert!(wrap_fw.check_at_ns_mut(u64::MAX).is_allowed());
     assert!(wrap_fw.check_at_ns_mut(u64::MAX).is_allowed());
+    let mw_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(2, 100).unwrap();
+    let mw_a: FixedWindowLimiter = FixedWindowLimiter::new(mw_cfg);
+    let mw_b: FixedWindowLimiter = FixedWindowLimiter::new(mw_cfg);
+    let mw_ts: [u64; 10] = [10, 20, 30, 105, 110, 120, 400, 410, 420, 430];
+    let mut mw_out: Vec<RateLimitDecision> = Vec::new();
+    mw_a.check_batch_at_ns_into(&mw_ts, &mut mw_out);
+    let mw_exp: Vec<RateLimitDecision> = mw_ts.iter().map(|&t: &u64| mw_b.check_at_ns(t)).collect();
+    assert_eq!(mw_out, mw_exp);
+    let mw_nonmono_ts: [u64; 4] = [500, 610, 550, 700];
+    mw_a.check_batch_at_ns_into(&mw_nonmono_ts, &mut mw_out);
+    let mw_nonmono_exp: Vec<RateLimitDecision> = mw_nonmono_ts
+        .iter()
+        .map(|&t: &u64| mw_b.check_at_ns(t))
+        .collect();
+    assert_eq!(mw_out, mw_nonmono_exp);
+    let mw_ahead_a: FixedWindowLimiter = FixedWindowLimiter::new(mw_cfg);
+    let mw_ahead_b: FixedWindowLimiter = FixedWindowLimiter::new(mw_cfg);
+    let _: RateLimitDecision = mw_ahead_a.check_at_ns(500);
+    let _: RateLimitDecision = mw_ahead_b.check_at_ns(500);
+    let mw_ahead_ts: [u64; 3] = [10, 110, 210];
+    mw_ahead_a.check_batch_at_ns_into(&mw_ahead_ts, &mut mw_out);
+    let mw_ahead_exp: Vec<RateLimitDecision> = mw_ahead_ts
+        .iter()
+        .map(|&t: &u64| mw_ahead_b.check_at_ns(t))
+        .collect();
+    assert_eq!(mw_out, mw_ahead_exp);
+    let mw_ovf_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(2, 1_000_000_000).unwrap();
+    let mw_ovf_a: FixedWindowLimiter = FixedWindowLimiter::new(mw_ovf_cfg);
+    let mw_ovf_b: FixedWindowLimiter = FixedWindowLimiter::new(mw_ovf_cfg);
+    let mw_ovf_ts: [u64; 4] = [0, u64::MAX - 50, u64::MAX - 20, u64::MAX];
+    mw_ovf_a.check_batch_at_ns_into(&mw_ovf_ts, &mut mw_out);
+    let mw_ovf_exp: Vec<RateLimitDecision> = mw_ovf_ts
+        .iter()
+        .map(|&t: &u64| mw_ovf_b.check_at_ns(t))
+        .collect();
+    assert_eq!(mw_out, mw_ovf_exp);
+    let mw_conc_cfg: FixedWindowConfig = FixedWindowConfig::from_nanos(1_000_000, 100).unwrap();
+    let mw_conc_lim: Arc<FixedWindowLimiter> = Arc::new(FixedWindowLimiter::new(mw_conc_cfg));
+    let mw_bar: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let mw_stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let mw_ts_shared: Arc<AtomicU64> = Arc::new(AtomicU64::new(10_000));
+    let mw_lim_t: Arc<FixedWindowLimiter> = Arc::clone(&mw_conc_lim);
+    let mw_bar_t: Arc<Barrier> = Arc::clone(&mw_bar);
+    let mw_stop_t: Arc<AtomicBool> = Arc::clone(&mw_stop);
+    let mw_ts_t: Arc<AtomicU64> = Arc::clone(&mw_ts_shared);
+    let mw_writer: JoinHandle<()> = thread::spawn(move || {
+        mw_bar_t.wait();
+        while !mw_stop_t.load(Ordering::Relaxed) {
+            let cur_ts: u64 = mw_ts_t.load(Ordering::Relaxed);
+            let _: RateLimitDecision = mw_lim_t.check_at_ns(cur_ts);
+        }
+    });
+    mw_bar.wait();
+    let mut mw_conc_out: Vec<RateLimitDecision> = Vec::with_capacity(32);
+    let mut mw_conc_ts: [u64; 32] = [0u64; 32];
+    for round in 1..=1_000u64 {
+        let base_ts: u64 = round * 10_000;
+        mw_ts_shared.store(base_ts, Ordering::Relaxed);
+        for (idx, slot) in mw_conc_ts.iter_mut().enumerate() {
+            *slot = base_ts + (idx as u64) * 100;
+        }
+        mw_conc_lim.check_batch_at_ns_into(&mw_conc_ts, &mut mw_conc_out);
+        assert_eq!(mw_conc_out.len(), 32);
+    }
+    mw_stop.store(true, Ordering::Relaxed);
+    mw_writer.join().unwrap();
 }

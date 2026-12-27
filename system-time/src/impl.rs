@@ -115,7 +115,12 @@ impl SystemClock {
     /// - `bool` - Whether the year is a leap year.
     #[inline]
     pub fn is_leap_year(year: u64) -> bool {
-        (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+        let mask: u64 = if year.wrapping_mul(LEAP_INV_25) <= LEAP_MAX_DIV_25 {
+            15
+        } else {
+            3
+        };
+        (year & mask) == 0
     }
 
     /// Gets the current time, including the date and time.
@@ -204,7 +209,7 @@ impl SystemClock {
             let raw_month: u32 = n3 >> 16;
             let day: u64 =
                 u64::from((((n3 & 0xFFFF).wrapping_mul(EAF_DAY_DIV_MUL)) >> EAF_DAY_DIV_SHIFT) + 1);
-            let is_jan_feb: u32 = u32::from(raw_month >= 13);
+            let is_jan_feb: u32 = u32::from(doy >= EAF_JAN_FEB_DOY_THRESHOLD);
             let month: u64 = u64::from(raw_month - 12 * is_jan_feb);
             let year: u64 =
                 century * YEARS_PER_CENTURY + u64::from(year_of_century) + u64::from(is_jan_feb);

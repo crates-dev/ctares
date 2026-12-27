@@ -922,6 +922,108 @@ impl RetrySchedule {
                 }
             }
             JitterMode::Equal => {
+                if mult == 20 && cap < u64::MAX {
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    if cap <= (i32::MAX as u64) {
+                        let neon_consts: (int32x4_t, uint32x4_t, uint32x4_t) = unsafe {
+                            (
+                                vdupq_n_s32(NEON_DIV_1000_MAGIC),
+                                vdupq_n_u32(MILLIS_PER_SEC_U32),
+                                vdupq_n_u32(NANOS_PER_MILLI_U32),
+                            )
+                        };
+                        while idx + 3 < limit && attempt + 4 <= 31 && (base_ms << 2) < cap {
+                            let b0: u64 = base_ms;
+                            let b1: u64 = b0 << 1;
+                            let b2: u64 = b0 << 2;
+                            let b3: u64 = (b0 << 3).min(cap);
+                            base_ms = b3.saturating_add(b3).min(cap);
+                            attempt += 4;
+                            let s0: u64 = st.wrapping_add(JITTER_MIX_INC);
+                            let s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+                            let s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+                            let s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+                            st = s3;
+                            let h0: u64 = b0 >> 1;
+                            let h1: u64 = b1 >> 1;
+                            let h2: u64 = b2 >> 1;
+                            let h3: u64 = b3 >> 1;
+                            let m0: u64 = h0
+                                + (u128::from(splitmix_rand(s0))
+                                    .wrapping_mul(u128::from((b0 - h0) + 1))
+                                    >> 64) as u64;
+                            let m1: u64 = h1
+                                + (u128::from(splitmix_rand(s1))
+                                    .wrapping_mul(u128::from((b1 - h1) + 1))
+                                    >> 64) as u64;
+                            let m2: u64 = h2
+                                + (u128::from(splitmix_rand(s2))
+                                    .wrapping_mul(u128::from((b2 - h2) + 1))
+                                    >> 64) as u64;
+                            let m3: u64 = h3
+                                + (u128::from(splitmix_rand(s3))
+                                    .wrapping_mul(u128::from((b3 - h3) + 1))
+                                    >> 64) as u64;
+                            unsafe {
+                                let (sa, na): (uint32x4_t, uint32x4_t) =
+                                    compute_durations_ms_quad_neon((m0, m1, m2, m3), neon_consts);
+                                write_durations_quad_neon(dst.add(idx), sa, na);
+                            }
+                            idx += 4;
+                        }
+                    }
+                    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+                    if cap <= (i32::MAX as u64) {
+                        let sse2_consts: (__m128i, __m128i, __m128i) = unsafe {
+                            (
+                                _mm_set1_epi32(SSE2_DIV_1000_MAGIC as i32),
+                                _mm_set1_epi32(MILLIS_PER_SEC_U32 as i32),
+                                _mm_set1_epi32(NANOS_PER_MILLI_U32 as i32),
+                            )
+                        };
+                        while idx + 3 < limit && attempt + 4 <= 31 && (base_ms << 2) < cap {
+                            let b0: u64 = base_ms;
+                            let b1: u64 = b0 << 1;
+                            let b2: u64 = b0 << 2;
+                            let b3: u64 = (b0 << 3).min(cap);
+                            base_ms = b3.saturating_add(b3).min(cap);
+                            attempt += 4;
+                            let s0: u64 = st.wrapping_add(JITTER_MIX_INC);
+                            let s1: u64 = s0.wrapping_add(JITTER_MIX_INC);
+                            let s2: u64 = s1.wrapping_add(JITTER_MIX_INC);
+                            let s3: u64 = s2.wrapping_add(JITTER_MIX_INC);
+                            st = s3;
+                            let h0: u64 = b0 >> 1;
+                            let h1: u64 = b1 >> 1;
+                            let h2: u64 = b2 >> 1;
+                            let h3: u64 = b3 >> 1;
+                            let m0: u64 = h0
+                                + (u128::from(splitmix_rand(s0))
+                                    .wrapping_mul(u128::from((b0 - h0) + 1))
+                                    >> 64) as u64;
+                            let m1: u64 = h1
+                                + (u128::from(splitmix_rand(s1))
+                                    .wrapping_mul(u128::from((b1 - h1) + 1))
+                                    >> 64) as u64;
+                            let m2: u64 = h2
+                                + (u128::from(splitmix_rand(s2))
+                                    .wrapping_mul(u128::from((b2 - h2) + 1))
+                                    >> 64) as u64;
+                            let m3: u64 = h3
+                                + (u128::from(splitmix_rand(s3))
+                                    .wrapping_mul(u128::from((b3 - h3) + 1))
+                                    >> 64) as u64;
+                            unsafe {
+                                write_durations_ms_quad_sse2(
+                                    dst.add(idx),
+                                    (m0, m1, m2, m3),
+                                    sse2_consts,
+                                );
+                            }
+                            idx += 4;
+                        }
+                    }
+                }
                 while idx < limit && attempt < 31 && base_ms < cap {
                     let cur_base: u64 = base_ms;
                     base_ms = advance_delay_ms(cur_base, mult, cap);

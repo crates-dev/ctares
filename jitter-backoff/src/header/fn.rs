@@ -36,10 +36,29 @@ pub(crate) fn trim_fast(value: &str) -> &[u8] {
 #[inline(always)]
 pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
     let len: usize = bytes.len();
+    let ptr: *const u8 = bytes.as_ptr();
+    if len <= 3 {
+        let b0: u8 = unsafe { *ptr }.wrapping_sub(b'0');
+        let b1: u8 = unsafe { *ptr.add(len >> 1) }.wrapping_sub(b'0');
+        let b2: u8 = unsafe { *ptr.add(len - 1) }.wrapping_sub(b'0');
+        if (b1 | b2) > 9 {
+            return None;
+        }
+        let d0: u64 = u64::from(b0);
+        let d1: u64 = u64::from(b1);
+        let d2: u64 = u64::from(b2);
+        let acc: u64 = if len == 3 {
+            d0 * 100 + d1 * 10 + d2
+        } else if len == 2 {
+            d0 * 10 + d2
+        } else {
+            d0
+        };
+        return Some(acc);
+    }
     if len <= 19 {
         let mut acc: u64 = 0;
         let mut idx: usize = 0;
-        let ptr: *const u8 = bytes.as_ptr();
         while idx + 4 <= len {
             let chunk: u32 = u32::from_le(unsafe { ptr.add(idx).cast::<u32>().read_unaligned() });
             let dig: u32 = chunk.wrapping_sub(0x3030_3030);

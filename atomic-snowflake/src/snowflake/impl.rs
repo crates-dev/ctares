@@ -351,6 +351,27 @@ impl SnowflakeId {
         };
         Ok(Self::from_u64(total))
     }
+    /// Parses an 8-byte ASCII decimal chunk into `(value, invalid_mask)` using single-multiply SWAR folding.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to at least 8 readable bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Parsed 8-digit integer and non-zero validation mask if any byte is not `'0'..='9'`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn parse_8_digits_swar_raw(ptr: *const u8) -> (u64, u64) {
+        let chunk: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let digits: u64 = chunk.wrapping_sub(SWAR_ASCII_ZERO);
+        let invalid: u64 = (chunk.wrapping_add(SWAR_ABOVE_NINE_BIAS) | digits) & SWAR_SIGN_BITS;
+        let pairs: u64 = (digits.wrapping_mul(SWAR_PAIR_MUL) >> 8) & SWAR_PAIR_MASK;
+        let quads: u64 = (pairs.wrapping_mul(SWAR_QUAD_MUL) >> 16) & SWAR_QUAD_MASK;
+        let val: u64 = quads.wrapping_mul(SWAR_OCT_MUL) >> 32;
+        (val, invalid)
+    }
+
     /// Parses an 8-byte ASCII decimal chunk into `0..=99_999_999` using branchless SWAR arithmetic.
     ///
     /// # Arguments
@@ -362,15 +383,11 @@ impl SnowflakeId {
     /// - `Option<u64>` - Parsed 8-digit integer, or `None` if any byte is not `'0'..='9'`.
     #[inline(always)]
     unsafe fn parse_8_digits_swar(ptr: *const u8) -> Option<u64> {
-        let chunk: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
-        let digits: u64 = chunk.wrapping_sub(SWAR_ASCII_ZERO);
-        let invalid: u64 = (chunk.wrapping_add(SWAR_ABOVE_NINE_BIAS) | digits) & SWAR_SIGN_BITS;
+        let (val, invalid): (u64, u64) = unsafe { Self::parse_8_digits_swar_raw(ptr) };
         if invalid != 0 {
             return None;
         }
-        let pairs: u64 = (digits.wrapping_mul(10) + (digits >> 8)) & SWAR_PAIR_MASK;
-        let quads: u64 = (pairs.wrapping_mul(100) + (pairs >> 16)) & SWAR_QUAD_MASK;
-        Some((quads.wrapping_mul(10_000) + (quads >> 32)) as u32 as u64)
+        Some(val)
     }
 
     /// Parses a base-10 unsigned 64-bit string into a [`SnowflakeId`] using 8-digit SWAR chunks.
@@ -390,25 +407,24 @@ impl SnowflakeId {
             return Err(IdError::InvalidSnowflakeString);
         }
         let ptr: *const u8 = bytes.as_ptr();
-        if (16..=19).contains(&len) {
-            let (Some(hi8), Some(lo8)): (Option<u64>, Option<u64>) =
-                (unsafe { Self::parse_8_digits_swar(ptr) }, unsafe {
-                    Self::parse_8_digits_swar(ptr.add(8))
-                })
-            else {
+        let extra: usize = len.wrapping_sub(16);
+        if extra < 4 {
+            let (hi8, inv_hi): (u64, u64) =
+                unsafe { Self::parse_8_digits_swar_raw(ptr.add(extra)) };
+            let (lo8, inv_lo): (u64, u64) =
+                unsafe { Self::parse_8_digits_swar_raw(ptr.add(extra + 8)) };
+            let head_raw: u32 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() });
+            let head_shift: u32 = ((4 - extra) << 3) as u32;
+            let head_padded: u32 = ((u64::from(head_raw) << head_shift) as u32)
+                | ((0x3030_3030u64 >> (32 - head_shift)) as u32);
+            let head_dig: u32 = head_padded.wrapping_sub(0x3030_3030);
+            let inv_head: u32 = (head_padded.wrapping_add(0x4646_4646) | head_dig) & 0x8080_8080;
+            if ((inv_hi | inv_lo) | u64::from(inv_head)) != 0 {
                 return Err(IdError::InvalidSnowflakeString);
-            };
-            let mut acc: u64 = hi8 * POW10_8 + lo8;
-            let mut pos: usize = 16;
-            while pos < len {
-                let d: u8 = unsafe { *ptr.add(pos) }.wrapping_sub(ASCII_ZERO_BYTE);
-                if d > 9 {
-                    return Err(IdError::InvalidSnowflakeString);
-                }
-                acc = acc * 10 + u64::from(d);
-                pos += 1;
             }
-            return Ok(Self::from_u64(acc));
+            let head_pairs: u32 = (head_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
+            let prefix: u64 = u64::from((head_pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF);
+            return Ok(Self::from_u64(prefix * POW10_16 + hi8 * POW10_8 + lo8));
         }
         let mut acc: u64 = 0;
         let mut pos: usize = 0;

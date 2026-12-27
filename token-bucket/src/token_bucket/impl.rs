@@ -605,6 +605,12 @@ impl TokenBucketCell {
                         i += 1;
                     }
                 } else {
+                    let mut step_end_ns: u64 = first_step
+                        .checked_add(1)
+                        .and_then(|s: u64| s.checked_mul(step_ns))
+                        .unwrap_or(0);
+                    let empty_reset_extra: u64 = (capacity - 1).saturating_mul(step_ns);
+                    let no_mul_overflow: bool = capacity.checked_mul(step_ns).is_some();
                     while i < len {
                         let ts: u64 = unsafe { *timestamps_ns.get_unchecked(i) };
                         if ts < prev_ts {
@@ -612,19 +618,45 @@ impl TokenBucketCell {
                             break;
                         }
                         prev_ts = ts;
-                        let cur_step: u64 = config.div_step_ns(ts);
-                        let base_rem_ns: u64 = step_ns - (ts - cur_step.wrapping_mul(step_ns));
-                        let diff: u64 = cur_step - prev_step;
-                        prev_step = cur_step;
-                        let avail: u64 = sim_tokens.saturating_add(diff).min(capacity);
+                        let (cur_step, base_rem_ns, avail): (u64, u64, u64) = if ts < step_end_ns {
+                            (prev_step, step_end_ns - ts, sim_tokens)
+                        } else {
+                            let next_end: u64 = step_end_ns.checked_add(step_ns).unwrap_or(0);
+                            if step_end_ns != 0 && ts < next_end {
+                                let step1: u64 = prev_step + 1;
+                                prev_step = step1;
+                                step_end_ns = next_end;
+                                (
+                                    step1,
+                                    next_end - ts,
+                                    sim_tokens.saturating_add(1).min(capacity),
+                                )
+                            } else {
+                                let cur_step_val: u64 = config.div_step_ns(ts);
+                                let rem_val: u64 =
+                                    step_ns - (ts - cur_step_val.wrapping_mul(step_ns));
+                                let diff_val: u64 = cur_step_val - prev_step;
+                                prev_step = cur_step_val;
+                                step_end_ns = ts.checked_add(rem_val).unwrap_or(0);
+                                (
+                                    cur_step_val,
+                                    rem_val,
+                                    sim_tokens.saturating_add(diff_val).min(capacity),
+                                )
+                            }
+                        };
                         if avail >= 1 {
                             let rem: u64 = avail - 1;
                             sim_tokens = rem;
                             last_committed_step = cur_step;
                             last_committed_tokens = rem;
                             mutated = true;
-                            let reset_after_ns: u64 = base_rem_ns
-                                .saturating_add((capacity - rem - 1).saturating_mul(step_ns));
+                            let reset_after_ns: u64 = if no_mul_overflow {
+                                base_rem_ns + (capacity - rem - 1).wrapping_mul(step_ns)
+                            } else {
+                                base_rem_ns
+                                    .saturating_add((capacity - rem - 1).saturating_mul(step_ns))
+                            };
                             unsafe {
                                 dst.add(i).write(RateLimitDecision::new(
                                     true,
@@ -635,8 +667,11 @@ impl TokenBucketCell {
                                 ));
                             }
                         } else {
-                            let reset_after_ns: u64 =
-                                base_rem_ns.saturating_add((capacity - 1).saturating_mul(step_ns));
+                            let reset_after_ns: u64 = if no_mul_overflow {
+                                base_rem_ns + empty_reset_extra
+                            } else {
+                                base_rem_ns.saturating_add(empty_reset_extra)
+                            };
                             unsafe {
                                 dst.add(i).write(RateLimitDecision::new(
                                     false,
