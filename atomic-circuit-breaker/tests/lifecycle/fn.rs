@@ -302,6 +302,8 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     let cb: CircuitBreaker = CircuitBreaker::new(cfg).unwrap();
     assert_eq!(cb.allow_batch(0), 0);
     assert_eq!(cb.allow_batch(16), 16);
+    assert_eq!(cb.allow_batch_at_ns(0, 0), 0);
+    assert_eq!(cb.allow_batch_at_ns(16, 0), 16);
     cb.record_success_batch_at_ns(0, 100);
     cb.record_failure_batch_at_ns(0, 100);
     cb.record_success_batch_at_ns(5, 100);
@@ -373,4 +375,127 @@ fn test_batch_apis_and_coarse_deadline_boundaries() {
     rate_mix_cb.record_success_at_ns(0);
     rate_mix_cb.record_failure_at_ns(0);
     assert_eq!(rate_mix_cb.state(), CircuitState::Closed);
+    let count_min_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_threshold(Some(2))
+        .with_failure_rate_bps(None)
+        .with_minimum_calls(4)
+        .with_window_ns(10_000_000);
+    let count_min_cb: CircuitBreaker = CircuitBreaker::new(count_min_cfg).unwrap();
+    count_min_cb.record_success_at_ns(0);
+    count_min_cb.record_failure_at_ns(0);
+    count_min_cb.record_failure_at_ns(0);
+    assert_eq!(count_min_cb.state(), CircuitState::Closed);
+    count_min_cb.record_success_at_ns(0);
+    count_min_cb.record_failure_at_ns(0);
+    assert_eq!(count_min_cb.state(), CircuitState::Open);
+    let sat_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(None)
+        .with_failure_rate_bps(Some(10_000))
+        .with_minimum_calls(1_000_000)
+        .with_window_ns(10_000_000_000);
+    let sat_cb: CircuitBreaker = CircuitBreaker::new(sat_cfg).unwrap();
+    sat_cb.record_success_at_ns(0);
+    for _ in 0..=u16::MAX {
+        sat_cb.record_failure_at_ns(0);
+    }
+    assert_eq!(
+        sat_cb.snapshot_at_ns(0).get_consecutive_failures(),
+        u16::MAX
+    );
+    let live_batch_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(5))
+        .with_failure_rate_bps(None)
+        .with_window_ns(10_000_000_000)
+        .with_cooldown_ns(10_000_000);
+    let live_batch_cb: CircuitBreaker = CircuitBreaker::new(live_batch_cfg).unwrap();
+    live_batch_cb.record_success_batch(0);
+    live_batch_cb.record_failure_batch(0);
+    live_batch_cb.record_success_batch(16);
+    assert_eq!(live_batch_cb.snapshot().get_window_successes(), 16);
+    assert_eq!(live_batch_cb.state(), CircuitState::Closed);
+    live_batch_cb.record_failure_batch(2);
+    assert_eq!(live_batch_cb.snapshot().get_window_failures(), 2);
+    assert_eq!(live_batch_cb.state(), CircuitState::Closed);
+    live_batch_cb.record_failure_batch(3);
+    assert_eq!(live_batch_cb.state(), CircuitState::Open);
+    let shared_fail_cb: Arc<CircuitBreaker> = Arc::new(
+        CircuitBreaker::new(
+            CircuitBreakerConfig::new()
+                .with_consecutive_failure_threshold(Some(100))
+                .with_failure_rate_bps(None)
+                .with_window_ns(10_000_000_000),
+        )
+        .unwrap(),
+    );
+    shared_fail_cb.record_success_at_ns(0);
+    shared_fail_cb.record_failure_at_ns(0);
+    let peer_cb: Arc<CircuitBreaker> = Arc::clone(&shared_fail_cb);
+    thread::spawn(move || {
+        peer_cb.record_failure_at_ns(0);
+    })
+    .join()
+    .unwrap();
+    shared_fail_cb.record_failure_at_ns(0);
+    assert_eq!(
+        shared_fail_cb.snapshot_at_ns(0).get_consecutive_failures(),
+        3
+    );
+    let acq_cfg: CircuitBreakerConfig = CircuitBreakerConfig::new()
+        .with_consecutive_failure_threshold(Some(2))
+        .with_failure_rate_bps(None)
+        .with_cooldown_ns(1_000_000)
+        .with_half_open_max_probes(3)
+        .with_half_open_success_threshold(2);
+    let acq_cb: CircuitBreaker = CircuitBreaker::new(acq_cfg).unwrap();
+    let (n_zero, d_zero): (usize, CircuitDecision) = acq_cb.try_acquire_batch(0);
+    assert_eq!(n_zero, 0);
+    assert!(!d_zero.is_allowed());
+    assert_eq!(d_zero.get_state(), CircuitState::Closed);
+    let (n_closed, d_closed): (usize, CircuitDecision) = acq_cb.try_acquire_batch(64);
+    assert_eq!(n_closed, 64);
+    assert!(d_closed.is_allowed());
+    assert!(!d_closed.is_probe());
+    assert_eq!(d_closed.get_state(), CircuitState::Closed);
+    let (n_at_closed, d_at_closed): (usize, CircuitDecision) = acq_cb.try_acquire_batch_at_ns(8, 0);
+    assert_eq!(n_at_closed, 8);
+    assert!(d_at_closed.is_allowed());
+    acq_cb.force_open_at_ns(1_000);
+    let (n_open_wait, d_open_wait): (usize, CircuitDecision) =
+        acq_cb.try_acquire_batch_at_ns(4, 500_000);
+    assert_eq!(n_open_wait, 0);
+    assert!(!d_open_wait.is_allowed());
+    assert_eq!(d_open_wait.get_state(), CircuitState::Open);
+    assert!(d_open_wait.get_retry_after_ns() > 0);
+    let (n_open_zero, d_open_zero): (usize, CircuitDecision) =
+        acq_cb.try_acquire_batch_at_ns(0, 2_000_000);
+    assert_eq!(n_open_zero, 0);
+    assert!(!d_open_zero.is_allowed());
+    assert_eq!(d_open_zero.get_state(), CircuitState::Open);
+    assert_eq!(d_open_zero.get_retry_after_ns(), 0);
+    let (n_ho_1, d_ho_1): (usize, CircuitDecision) = acq_cb.try_acquire_batch_at_ns(2, 2_000_000);
+    assert_eq!(n_ho_1, 2);
+    assert!(d_ho_1.is_allowed());
+    assert!(d_ho_1.is_probe());
+    assert_eq!(d_ho_1.get_state(), CircuitState::HalfOpen);
+    let (n_ho_2, d_ho_2): (usize, CircuitDecision) = acq_cb.try_acquire_batch_at_ns(4, 2_000_000);
+    assert_eq!(n_ho_2, 1);
+    assert!(d_ho_2.is_allowed());
+    assert!(d_ho_2.is_probe());
+    let (n_ho_sat, d_ho_sat): (usize, CircuitDecision) =
+        acq_cb.try_acquire_batch_at_ns(4, 2_000_000);
+    assert_eq!(n_ho_sat, 0);
+    assert!(!d_ho_sat.is_allowed());
+    assert!(!d_ho_sat.is_probe());
+    assert_eq!(d_ho_sat.get_state(), CircuitState::HalfOpen);
+    acq_cb.force_open();
+    assert_eq!(acq_cb.allow_batch(4), 0);
+    let (n_live_open, d_live_open): (usize, CircuitDecision) = acq_cb.try_acquire_batch(4);
+    assert_eq!(n_live_open, 0);
+    assert!(!d_live_open.is_allowed());
+    assert_eq!(d_live_open.get_state(), CircuitState::Open);
+    thread::sleep(Duration::from_millis(3));
+    assert_eq!(acq_cb.allow_batch(2), 2);
+    assert_eq!(acq_cb.allow_batch(4), 1);
+    assert_eq!(acq_cb.allow_batch(4), 0);
 }

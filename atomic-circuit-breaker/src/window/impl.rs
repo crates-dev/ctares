@@ -263,9 +263,7 @@ impl SlidingWindow {
             bucket_ns,
             owner_tid: AtomicU64::new(0),
             active_stripes: AtomicU32::new(0),
-            has_owner_successes: AtomicBool::new(false),
-            has_owner_failures: AtomicBool::new(false),
-            has_shared_failures: AtomicBool::new(false),
+            window_flags: AtomicU32::new(0),
             consec_reset_seq: AtomicU32::new(0),
             shared_consec: AtomicU64::new(0),
             owner_successes,
@@ -286,34 +284,66 @@ impl SlidingWindow {
         &self.active_stripes
     }
 
-    /// Returns a reference to the owner-successes activity flag.
+    /// Returns a reference to the packed window activity bitfield.
     ///
     /// # Returns
     ///
-    /// - `&AtomicBool` - Owner-successes flag reference.
+    /// - `&AtomicU32` - Packed activity bitfield reference.
     #[inline(always)]
-    pub(crate) fn get_has_owner_successes(&self) -> &AtomicBool {
-        &self.has_owner_successes
+    pub(crate) fn get_window_flags(&self) -> &AtomicU32 {
+        &self.window_flags
     }
 
-    /// Returns a reference to the owner-failures activity flag.
+    /// Sets every flag bit present in `bits` with `Release` ordering if not already set.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// - `&AtomicBool` - Owner-failures flag reference.
+    /// - `u32` - Bitmask of activity flags to enable.
     #[inline(always)]
-    pub(crate) fn get_has_owner_failures(&self) -> &AtomicBool {
-        &self.has_owner_failures
+    fn set_window_flags(&self, bits: u32) {
+        if (self.get_window_flags().load(Ordering::Relaxed) & bits) != bits {
+            let _: u32 = self.get_window_flags().fetch_or(bits, Ordering::Release);
+        }
     }
 
-    /// Returns a reference to the shared-failures activity flag.
+    /// Extracts the clamped epoch-0 owner failure count for `generation` from `owner_failures[0]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Active closed circuit generation.
     ///
     /// # Returns
     ///
-    /// - `&AtomicBool` - Shared-failures flag reference.
+    /// - `u32` - Owner failure count in bucket 0 for `(generation, cycle = 0)` clamped to `u16::MAX`.
     #[inline(always)]
-    pub(crate) fn get_has_shared_failures(&self) -> &AtomicBool {
-        &self.has_shared_failures
+    fn extract_epoch0_owner_consec(&self, generation: u32) -> u32 {
+        let word: u64 =
+            unsafe { self.get_owner_failures().get_unchecked(0) }.load(Ordering::Relaxed);
+        let expected_tag: u64 = ((generation as u64) & BUCKET_GEN_MASK) << BUCKET_CYCLE_BITS;
+        let matches: u64 = u64::from((word >> BUCKET_COUNT_BITS) == expected_tag).wrapping_neg();
+        ((word & BUCKET_COUNT_MASK) & matches).min(u64::from(u16::MAX)) as u32
+    }
+
+    /// Reads the owner consecutive failure count from either implicit bucket 0 or `owner_consec`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Active closed circuit generation.
+    /// - `u32` - Observed `window_flags` bitmask loaded with at least `Acquire` ordering.
+    /// - `u64` - Active 32-bit consecutive-streak tag.
+    ///
+    /// # Returns
+    ///
+    /// - `u32` - Owner consecutive failure count clamped to `u16::MAX`.
+    #[inline(always)]
+    fn load_owner_consecutive(&self, generation: u32, flags: u32, tag: u64) -> u32 {
+        if (flags & FLAG_OWNER_FAILURES) == 0 {
+            return 0;
+        }
+        if (flags & (FLAG_ANY_SUCCESS | FLAG_OWNER_CONSEC_ACTIVE)) == 0 {
+            return self.extract_epoch0_owner_consec(generation);
+        }
+        Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag)
     }
 
     /// Returns the consecutive-streak invalidation sequence counter.
@@ -386,10 +416,10 @@ impl SlidingWindow {
     /// - `u16` - Current consecutive failure count clamped to `u16::MAX`.
     #[inline(always)]
     pub(crate) fn load_closed_consecutive(&self, generation: u32) -> u16 {
+        let flags: u32 = self.get_window_flags().load(Ordering::Acquire);
         let tag: u64 = self.consec_tag(generation);
-        let owner_cnt: u32 =
-            Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag);
-        let shared_cnt: u32 = if self.get_has_shared_failures().load(Ordering::Relaxed) {
+        let owner_cnt: u32 = self.load_owner_consecutive(generation, flags, tag);
+        let shared_cnt: u32 = if (flags & FLAG_SHARED_FAILURES) != 0 {
             Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag)
         } else {
             0
@@ -406,15 +436,17 @@ impl SlidingWindow {
     /// - `u32` - Active closed circuit generation.
     #[inline(always)]
     pub(crate) fn clear_closed_consecutive(&self, generation: u32) {
-        if !(self.get_has_owner_failures().load(Ordering::Relaxed)
-            | self.get_has_shared_failures().load(Ordering::Relaxed))
-        {
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (flags & (FLAG_OWNER_CONSEC_ACTIVE | FLAG_SHARED_FAILURES)) == 0 {
             return;
         }
         let tag: u64 = self.consec_tag(generation);
-        let owner_active: bool =
-            Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag) != 0;
-        let shared_active: bool = if self.get_has_shared_failures().load(Ordering::Relaxed) {
+        let owner_active: bool = if (flags & FLAG_OWNER_CONSEC_ACTIVE) != 0 {
+            Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag) != 0
+        } else {
+            false
+        };
+        let shared_active: bool = if (flags & FLAG_SHARED_FAILURES) != 0 {
             Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag) != 0
         } else {
             false
@@ -454,10 +486,7 @@ impl SlidingWindow {
     /// - `u16` - Updated saturating total consecutive failure count.
     #[inline(always)]
     pub(crate) fn add_shared_consecutive(&self, generation: u32, delta: u16) -> u16 {
-        if !self.get_has_shared_failures().load(Ordering::Relaxed) {
-            self.get_has_shared_failures()
-                .store(true, Ordering::Release);
-        }
+        self.set_window_flags(FLAG_SHARED_FAILURES);
         let tag: u64 = self.consec_tag(generation);
         let tag_prefix: u64 = tag << 32;
         let delta_u32: u32 = u32::from(delta);
@@ -472,8 +501,8 @@ impl SlidingWindow {
                 Some(tag_prefix | u64::from(next))
             },
         );
-        let owner_cnt: u32 =
-            Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag);
+        let flags: u32 = self.get_window_flags().load(Ordering::Acquire);
+        let owner_cnt: u32 = self.load_owner_consecutive(generation, flags, tag);
         owner_cnt
             .saturating_add(new_shared)
             .min(u32::from(u16::MAX)) as u16
@@ -486,8 +515,7 @@ impl SlidingWindow {
     /// - `bool` - Whether any success bucket may be non-zero.
     #[inline(always)]
     pub(crate) fn has_any_successes(&self) -> bool {
-        self.get_has_owner_successes().load(Ordering::Relaxed)
-            | (self.get_active_stripes().load(Ordering::Relaxed) != 0)
+        (self.get_window_flags().load(Ordering::Relaxed) & FLAG_ANY_SUCCESS) != 0
     }
 
     /// Returns the owner-exclusive 16-slot atomic failure counter array.
@@ -584,7 +612,8 @@ impl SlidingWindow {
     /// Explicitly clears all 16 ring buckets for both successes and failures.
     #[inline(always)]
     pub(crate) fn clear(&self) {
-        if self.get_has_owner_successes().swap(false, Ordering::AcqRel) {
+        let prev_flags: u32 = self.get_window_flags().swap(0, Ordering::AcqRel);
+        if (prev_flags & FLAG_OWNER_SUCCESSES) != 0 {
             for stripe in self.get_owner_successes() {
                 for counter in stripe {
                     counter.store(0, Ordering::Release);
@@ -599,26 +628,27 @@ impl SlidingWindow {
                 counter.store(0, Ordering::Release);
             }
         }
-        if self.get_has_owner_failures().swap(false, Ordering::AcqRel) {
+        if (prev_flags & FLAG_OWNER_FAILURES) != 0 {
+            self.get_owner_consec().store(0, Ordering::Release);
             for counter in self.get_owner_failures() {
                 counter.store(0, Ordering::Release);
             }
         }
-        if self.get_has_shared_failures().swap(false, Ordering::AcqRel) {
+        if (prev_flags & FLAG_SHARED_FAILURES) != 0 {
             for counter in self.get_failures() {
                 counter.store(0, Ordering::Release);
             }
         }
     }
 
-    /// Records a single success using the owner-exclusive load/store fast path or shared atomic stripes.
+    /// Records a single success and clears any active consecutive failure streak using one activity-flag load.
     ///
     /// # Arguments
     ///
     /// - `u32` - Current circuit breaker generation.
     /// - `u64` - Current monotonic timestamp in nanoseconds.
     #[inline(always)]
-    pub(crate) fn record_success(&self, generation: u32, now_ns: u64) {
+    pub(crate) fn record_success_and_clear_consec(&self, generation: u32, now_ns: u64) {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
         let epoch: u64 = self.epoch_of(now_ns);
@@ -632,14 +662,19 @@ impl SlidingWindow {
         };
         let prev: u64 = atomic.load(Ordering::Relaxed);
         let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
         if (owner == tid)
-            & self.get_has_owner_successes().load(Ordering::Relaxed)
+            & ((flags & FLAG_OWNER_SUCCESSES) != 0)
             & ((prev ^ cur_shifted_tag) < BUCKET_COUNT_SAFE_MAX)
         {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+            if (flags & FLAG_ANY_FAILURE) != 0 {
+                self.clear_closed_consecutive(generation);
+            }
             return;
         }
         self.record_success_general(generation, now_ns, tid, owner, slot, cycle);
+        self.clear_closed_consecutive(generation);
     }
 
     /// Cold path handling multi-epoch owner rollovers, initial ownership claim, and concurrent writers.
@@ -682,10 +717,7 @@ impl SlidingWindow {
                 generation,
                 cycle,
             );
-            if !self.get_has_owner_successes().load(Ordering::Relaxed) {
-                self.get_has_owner_successes()
-                    .store(true, Ordering::Release);
-            }
+            self.set_window_flags(FLAG_OWNER_SUCCESSES);
             return;
         }
         let group: usize = Self::current_thread_group();
@@ -697,6 +729,7 @@ impl SlidingWindow {
                 .get_active_stripes()
                 .fetch_or(stripe_bit, Ordering::Release);
         }
+        self.set_window_flags(FLAG_SHARED_SUCCESSES);
         Self::increment_counter(
             unsafe {
                 self.get_successes()
@@ -709,7 +742,7 @@ impl SlidingWindow {
         );
     }
 
-    /// Records a single failure for `(generation, epoch)` and increments the isolated owner consecutive streak with zero RMWs.
+    /// Records a single failure for `(generation, epoch)` with a zero-RMW implicit epoch-0 streak fast path.
     ///
     /// # Arguments
     ///
@@ -718,13 +751,13 @@ impl SlidingWindow {
     ///
     /// # Returns
     ///
-    /// - `(u16, Option<u64>)` - Updated saturating consecutive failure count and exact single-slot window total when known.
+    /// - `(u16, Option<u64>, bool)` - Saturating consecutive failures, exact single-slot window total when known, and whether any successes exist.
     #[inline(always)]
     pub(crate) fn record_failure_at_epoch(
         &self,
         generation: u32,
         epoch: u64,
-    ) -> (u16, Option<u64>) {
+    ) -> (u16, Option<u64>, bool) {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
@@ -733,10 +766,15 @@ impl SlidingWindow {
         let prev: u64 = atomic.load(Ordering::Relaxed);
         let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
         let delta: u64 = prev ^ cur_shifted_tag;
-        if (owner == tid)
-            & self.get_has_owner_failures().load(Ordering::Relaxed)
-            & (delta < BUCKET_COUNT_SAFE_MAX)
-        {
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        let fast_owner: bool = (owner == tid) & (delta < BUCKET_COUNT_SAFE_MAX);
+        if fast_owner & (flags == FLAG_OWNER_FAILURES) & (epoch == 0) {
+            atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
+            let count: u64 = delta + 1;
+            let consec: u16 = count.min(u64::from(u16::MAX)) as u16;
+            return (consec, Some(count), false);
+        }
+        if fast_owner & ((flags & FLAG_EXPLICIT_OWNER_CONSEC) == FLAG_EXPLICIT_OWNER_CONSEC) {
             atomic.store(prev.wrapping_add(1), Ordering::Relaxed);
             let tag: u64 = self.consec_tag(generation);
             let tag_prefix: u64 = tag << 32;
@@ -752,26 +790,28 @@ impl SlidingWindow {
                 owner_consec.store(tag_prefix | 1, Ordering::Relaxed);
                 1
             };
-            if !self.get_has_shared_failures().load(Ordering::Relaxed) {
+            let has_successes: bool = (flags & FLAG_ANY_SUCCESS) != 0;
+            if (flags & FLAG_SHARED_FAILURES) == 0 {
                 let fast_total: Option<u64> = (epoch == 0).then_some(delta + 1);
-                return (next_owner as u16, fast_total);
+                return (next_owner as u16, fast_total, has_successes);
             }
             let shared_cnt: u32 =
                 Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag);
             let consec: u16 = next_owner
                 .saturating_add(shared_cnt)
                 .min(u32::from(u16::MAX)) as u16;
-            return (consec, None);
+            return (consec, None, has_successes);
         }
-        let consec: u16 = self.record_failure_general(generation, tid, owner, slot, cycle);
-        (consec, None)
+        let consec: u16 = self.record_failure_general(generation, epoch, tid, owner, slot, cycle);
+        (consec, None, self.has_any_successes())
     }
 
-    /// Cold path handling failure ownership claim, epoch rollovers, and concurrent failure writers.
+    /// Cold path handling failure ownership claim, epoch rollovers, implicit-to-explicit streak transition, and concurrent writers.
     ///
     /// # Arguments
     ///
     /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Precomputed bucket epoch.
     /// - `u64` - Calling thread token.
     /// - `u64` - Previously observed owner thread token.
     /// - `usize` - Precomputed ring slot index (`0..16`).
@@ -785,6 +825,7 @@ impl SlidingWindow {
     fn record_failure_general(
         &self,
         generation: u32,
+        epoch: u64,
         tid: u64,
         owner: u64,
         slot: usize,
@@ -799,21 +840,45 @@ impl SlidingWindow {
             owner
         };
         if actual_owner == tid {
+            let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+            if (epoch == 0) && ((flags & (FLAG_ANY_SUCCESS | FLAG_OWNER_CONSEC_ACTIVE)) == 0) {
+                Self::increment_owner_counter(
+                    unsafe { self.get_owner_failures().get_unchecked(0) },
+                    generation,
+                    0,
+                );
+                self.set_window_flags(FLAG_OWNER_FAILURES);
+                let owner_cnt: u32 = self.extract_epoch0_owner_consec(generation);
+                let shared_cnt: u32 = if (flags & FLAG_SHARED_FAILURES) != 0 {
+                    let tag: u64 = self.consec_tag(generation);
+                    Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag)
+                } else {
+                    0
+                };
+                return owner_cnt
+                    .saturating_add(shared_cnt)
+                    .min(u32::from(u16::MAX)) as u16;
+            }
+            let tag: u64 = self.consec_tag(generation);
+            let prev_owner: u32 = if (flags & FLAG_OWNER_CONSEC_ACTIVE) == 0 {
+                if (flags & FLAG_ANY_SUCCESS) == 0 {
+                    self.extract_epoch0_owner_consec(generation)
+                } else {
+                    0
+                }
+            } else {
+                Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag)
+            };
+            let next_owner: u32 = prev_owner.saturating_add(1).min(u32::from(u16::MAX));
             Self::increment_owner_counter(
                 unsafe { self.get_owner_failures().get_unchecked(slot) },
                 generation,
                 cycle,
             );
-            if !self.get_has_owner_failures().load(Ordering::Relaxed) {
-                self.get_has_owner_failures().store(true, Ordering::Release);
-            }
-            let tag: u64 = self.consec_tag(generation);
-            let base: u32 =
-                Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag);
-            let next_owner: u32 = base.saturating_add(1).min(u32::from(u16::MAX));
             self.get_owner_consec()
                 .store((tag << 32) | u64::from(next_owner), Ordering::Relaxed);
-            let shared_cnt: u32 = if self.get_has_shared_failures().load(Ordering::Relaxed) {
+            self.set_window_flags(FLAG_EXPLICIT_OWNER_CONSEC);
+            let shared_cnt: u32 = if (flags & FLAG_SHARED_FAILURES) != 0 {
                 Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag)
             } else {
                 0
@@ -830,34 +895,117 @@ impl SlidingWindow {
         self.add_shared_consecutive(generation, 1)
     }
 
-    /// Records `count` successes for `(generation, now_ns)` in a single bucket update.
+    /// Adds `delta` to an owner-exclusive tagged bucket counter with one relaxed load and store.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AtomicU64` - Target owner-exclusive packed atomic counter.
+    /// - `u32` - Active generation.
+    /// - `u64` - Wrapped 28-bit ring cycle.
+    /// - `u64` - Positive count delta (`>= 1`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    fn add_owner_counter(atomic: &AtomicU64, generation: u32, cur_cycle: u64, delta: u64) {
+        let cur_gen: u64 = (generation as u64) & BUCKET_GEN_MASK;
+        let cur_shifted_tag: u64 = (cur_gen << 54) | (cur_cycle << BUCKET_COUNT_BITS);
+        let clamped_delta: u64 = delta.min(BUCKET_COUNT_MASK);
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_count: u64 = prev ^ cur_shifted_tag;
+        if cur_count <= BUCKET_COUNT_MASK {
+            let next_count: u64 = cur_count
+                .saturating_add(clamped_delta)
+                .min(BUCKET_COUNT_MASK);
+            atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+            return;
+        }
+        if Self::next_word_slow(prev, cur_gen, cur_cycle, cur_shifted_tag).is_some() {
+            atomic.store(cur_shifted_tag | clamped_delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` successes and clears any active consecutive failure streak with zero RMWs on owner paths.
     ///
     /// # Arguments
     ///
     /// - `u32` - Current circuit breaker generation.
     /// - `u64` - Monotonic timestamp in nanoseconds.
     /// - `u64` - Number of successes to add (`>= 1`).
-    #[inline(always)]
-    pub(crate) fn record_success_batch(&self, generation: u32, now_ns: u64, count: u64) {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn record_success_batch_and_clear_consec(
+        &self,
+        generation: u32,
+        now_ns: u64,
+        count: u64,
+    ) {
+        let tid: u64 = Self::current_thread_token();
+        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
         let epoch: u64 = self.epoch_of(now_ns);
         let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
         let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
-        let tid: u64 = Self::current_thread_token();
-        let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
-        if owner == tid && self.get_has_owner_successes().load(Ordering::Relaxed) {
-            let atomic: &AtomicU64 = unsafe {
-                self.get_owner_successes()
-                    .get_unchecked(slot)
-                    .get_unchecked(0)
-            };
-            let prev: u64 = atomic.load(Ordering::Relaxed);
-            let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
-            let cur_count: u64 = prev ^ cur_shifted_tag;
-            if cur_count <= BUCKET_COUNT_MASK {
-                let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
-                atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
-                return;
+        let atomic: &AtomicU64 = unsafe {
+            self.get_owner_successes()
+                .get_unchecked(slot)
+                .get_unchecked(0)
+        };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
+        let cur_count: u64 = prev ^ cur_shifted_tag;
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (owner == tid) & ((flags & FLAG_OWNER_SUCCESSES) != 0) & (cur_count <= BUCKET_COUNT_MASK)
+        {
+            let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
+            atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+            if (flags & FLAG_ANY_FAILURE) != 0 {
+                self.clear_closed_consecutive(generation);
             }
+            return;
+        }
+        self.record_success_batch_general(generation, tid, owner, (slot, cycle), count);
+        self.clear_closed_consecutive(generation);
+    }
+
+    /// Cold path handling batch success ownership claim, epoch rollovers, and concurrent writers.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Calling thread token.
+    /// - `u64` - Previously observed owner thread token.
+    /// - `(usize, u64)` - Tuple of precomputed `(slot, cycle)`.
+    /// - `u64` - Number of successes to add (`>= 1`).
+    #[cold]
+    #[inline(never)]
+    fn record_success_batch_general(
+        &self,
+        generation: u32,
+        tid: u64,
+        owner: u64,
+        bucket: (usize, u64),
+        count: u64,
+    ) {
+        let (slot, cycle): (usize, u64) = bucket;
+        let actual_owner: u64 = if owner == 0 {
+            let _: Result<u64, u64> =
+                self.get_owner_tid()
+                    .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+            self.get_owner_tid().load(Ordering::Relaxed)
+        } else {
+            owner
+        };
+        if actual_owner == tid {
+            Self::add_owner_counter(
+                unsafe {
+                    self.get_owner_successes()
+                        .get_unchecked(slot)
+                        .get_unchecked(0)
+                },
+                generation,
+                cycle,
+                count,
+            );
+            self.set_window_flags(FLAG_OWNER_SUCCESSES);
+            return;
         }
         let group: usize = Self::current_thread_group();
         let lane: usize = group << SUCCESS_STRIPE_SHIFT;
@@ -867,6 +1015,7 @@ impl SlidingWindow {
                 .get_active_stripes()
                 .fetch_or(stripe_bit, Ordering::Release);
         }
+        self.set_window_flags(FLAG_SHARED_SUCCESSES);
         Self::add_counter(
             unsafe {
                 self.get_successes()
@@ -880,29 +1029,161 @@ impl SlidingWindow {
         );
     }
 
-    /// Records `count` failures for `(generation, epoch)` in a single bucket update.
+    /// Records `count` failures for `(generation, epoch)` with a zero-RMW owner fast path.
     ///
     /// # Arguments
     ///
     /// - `u32` - Current circuit breaker generation.
     /// - `u64` - Precomputed bucket epoch.
     /// - `u64` - Number of failures to add (`>= 1`).
-    #[inline(always)]
-    pub(crate) fn record_failure_batch_at_epoch(&self, generation: u32, epoch: u64, count: u64) {
-        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
-        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+    ///
+    /// # Returns
+    ///
+    /// - `(u16, Option<u64>, bool)` - Saturating consecutive failures, exact single-slot window total when known, and whether any successes exist.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn record_failure_batch_at_epoch(
+        &self,
+        generation: u32,
+        epoch: u64,
+        count: u64,
+    ) -> (u16, Option<u64>, bool) {
         let tid: u64 = Self::current_thread_token();
         let owner: u64 = self.get_owner_tid().load(Ordering::Relaxed);
-        if owner == tid && self.get_has_owner_failures().load(Ordering::Relaxed) {
-            let atomic: &AtomicU64 = unsafe { self.get_owner_failures().get_unchecked(slot) };
-            let prev: u64 = atomic.load(Ordering::Relaxed);
-            let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
-            let cur_count: u64 = prev ^ cur_shifted_tag;
-            if cur_count <= BUCKET_COUNT_MASK {
-                let next_count: u64 = cur_count.saturating_add(count).min(BUCKET_COUNT_MASK);
-                atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
-                return;
+        let slot: usize = (epoch as usize) & SLIDING_WINDOW_MASK;
+        let cycle: u64 = (epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
+        let atomic: &AtomicU64 = unsafe { self.get_owner_failures().get_unchecked(slot) };
+        let prev: u64 = atomic.load(Ordering::Relaxed);
+        let cur_shifted_tag: u64 = ((generation as u64) << 54) | (cycle << BUCKET_COUNT_BITS);
+        let delta: u64 = prev ^ cur_shifted_tag;
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        let fast_owner: bool = (owner == tid) & (delta <= BUCKET_COUNT_MASK);
+        if fast_owner & (flags == FLAG_OWNER_FAILURES) & (epoch == 0) {
+            let next_count: u64 = delta.saturating_add(count).min(BUCKET_COUNT_MASK);
+            atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+            let consec: u16 = next_count.min(u64::from(u16::MAX)) as u16;
+            return (consec, Some(next_count), false);
+        }
+        if fast_owner & ((flags & FLAG_EXPLICIT_OWNER_CONSEC) == FLAG_EXPLICIT_OWNER_CONSEC) {
+            let next_count: u64 = delta.saturating_add(count).min(BUCKET_COUNT_MASK);
+            atomic.store(cur_shifted_tag | next_count, Ordering::Relaxed);
+            let tag: u64 = self.consec_tag(generation);
+            let tag_prefix: u64 = tag << 32;
+            let add_consec: u32 = count.min(u64::from(u16::MAX)) as u32;
+            let owner_consec: &AtomicU64 = self.get_owner_consec();
+            let cw: u64 = owner_consec.load(Ordering::Relaxed);
+            let prev_owner: u32 = Self::extract_tagged_u32(cw, tag);
+            let next_owner: u32 = prev_owner
+                .saturating_add(add_consec)
+                .min(u32::from(u16::MAX));
+            owner_consec.store(tag_prefix | u64::from(next_owner), Ordering::Relaxed);
+            let has_successes: bool = (flags & FLAG_ANY_SUCCESS) != 0;
+            if (flags & FLAG_SHARED_FAILURES) == 0 {
+                let fast_total: Option<u64> = (epoch == 0).then_some(next_count);
+                return (next_owner as u16, fast_total, has_successes);
             }
+            let shared_cnt: u32 =
+                Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag);
+            let consec: u16 = next_owner
+                .saturating_add(shared_cnt)
+                .min(u32::from(u16::MAX)) as u16;
+            return (consec, None, has_successes);
+        }
+        let consec: u16 = self.record_failure_batch_general(
+            generation,
+            epoch,
+            (tid, owner),
+            (slot, cycle),
+            count,
+        );
+        (consec, None, self.has_any_successes())
+    }
+
+    /// Cold path handling batch failure ownership claim, rollovers, streak transition, and concurrent writers.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Current circuit breaker generation.
+    /// - `u64` - Precomputed bucket epoch.
+    /// - `(u64, u64)` - Tuple of `(calling_tid, observed_owner_tid)`.
+    /// - `(usize, u64)` - Tuple of precomputed `(slot, cycle)`.
+    /// - `u64` - Number of failures to add (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Updated saturating consecutive failure count.
+    #[cold]
+    #[inline(never)]
+    fn record_failure_batch_general(
+        &self,
+        generation: u32,
+        epoch: u64,
+        threads: (u64, u64),
+        bucket: (usize, u64),
+        count: u64,
+    ) -> u16 {
+        let (tid, owner): (u64, u64) = threads;
+        let (slot, cycle): (usize, u64) = bucket;
+        let add_consec: u16 = count.min(u64::from(u16::MAX)) as u16;
+        let actual_owner: u64 = if owner == 0 {
+            let _: Result<u64, u64> =
+                self.get_owner_tid()
+                    .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+            self.get_owner_tid().load(Ordering::Relaxed)
+        } else {
+            owner
+        };
+        if actual_owner == tid {
+            let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+            if (epoch == 0) && ((flags & (FLAG_ANY_SUCCESS | FLAG_OWNER_CONSEC_ACTIVE)) == 0) {
+                Self::add_owner_counter(
+                    unsafe { self.get_owner_failures().get_unchecked(0) },
+                    generation,
+                    0,
+                    count,
+                );
+                self.set_window_flags(FLAG_OWNER_FAILURES);
+                let owner_cnt: u32 = self.extract_epoch0_owner_consec(generation);
+                let shared_cnt: u32 = if (flags & FLAG_SHARED_FAILURES) != 0 {
+                    let tag: u64 = self.consec_tag(generation);
+                    Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag)
+                } else {
+                    0
+                };
+                return owner_cnt
+                    .saturating_add(shared_cnt)
+                    .min(u32::from(u16::MAX)) as u16;
+            }
+            let tag: u64 = self.consec_tag(generation);
+            let prev_owner: u32 = if (flags & FLAG_OWNER_CONSEC_ACTIVE) == 0 {
+                if (flags & FLAG_ANY_SUCCESS) == 0 {
+                    self.extract_epoch0_owner_consec(generation)
+                } else {
+                    0
+                }
+            } else {
+                Self::extract_tagged_u32(self.get_owner_consec().load(Ordering::Relaxed), tag)
+            };
+            let next_owner: u32 = prev_owner
+                .saturating_add(u32::from(add_consec))
+                .min(u32::from(u16::MAX));
+            Self::add_owner_counter(
+                unsafe { self.get_owner_failures().get_unchecked(slot) },
+                generation,
+                cycle,
+                count,
+            );
+            self.get_owner_consec()
+                .store((tag << 32) | u64::from(next_owner), Ordering::Relaxed);
+            self.set_window_flags(FLAG_EXPLICIT_OWNER_CONSEC);
+            let shared_cnt: u32 = if (flags & FLAG_SHARED_FAILURES) != 0 {
+                Self::extract_tagged_u32(self.get_shared_consec().load(Ordering::Relaxed), tag)
+            } else {
+                0
+            };
+            return next_owner
+                .saturating_add(shared_cnt)
+                .min(u32::from(u16::MAX)) as u16;
         }
         Self::add_counter(
             unsafe { self.get_failures().get_unchecked(slot) },
@@ -910,10 +1191,7 @@ impl SlidingWindow {
             cycle,
             count,
         );
-        if !self.get_has_shared_failures().load(Ordering::Relaxed) {
-            self.get_has_shared_failures()
-                .store(true, Ordering::Release);
-        }
+        self.add_shared_consecutive(generation, add_consec)
     }
 
     /// Atomically adds `delta` to a single tagged bucket counter with saturating clamp.
@@ -1006,7 +1284,8 @@ impl SlidingWindow {
     #[inline(always)]
     pub(crate) fn sum_successes_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
         let mut total: u64 = 0;
-        if self.get_has_owner_successes().load(Ordering::Relaxed) {
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (flags & FLAG_OWNER_SUCCESSES) != 0 {
             fence(Ordering::Acquire);
             let cur_slot: usize = (cur_epoch as usize) & SLIDING_WINDOW_MASK;
             let cur_cycle: u64 = (cur_epoch >> SLIDING_WINDOW_SHIFT) & BUCKET_CYCLE_MASK;
@@ -1062,10 +1341,11 @@ impl SlidingWindow {
     #[inline(always)]
     pub(crate) fn sum_failures_at_epoch(&self, generation: u32, cur_epoch: u64) -> u64 {
         let mut total: u64 = 0;
-        if self.get_has_owner_failures().load(Ordering::Relaxed) {
+        let flags: u32 = self.get_window_flags().load(Ordering::Relaxed);
+        if (flags & FLAG_OWNER_FAILURES) != 0 {
             total += Self::sum_array_at_epoch(self.get_owner_failures(), generation, cur_epoch);
         }
-        if self.get_has_shared_failures().load(Ordering::Relaxed) {
+        if (flags & FLAG_SHARED_FAILURES) != 0 {
             fence(Ordering::Acquire);
             total += Self::sum_array_at_epoch(self.get_failures(), generation, cur_epoch);
         }

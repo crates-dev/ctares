@@ -43,6 +43,10 @@ thread_local! {
             datetime_dot_buf: AlignedBuf {
                 bytes: [0u8; DATETIME_DOT_BUF_LEN],
             },
+            datetime_millis_buf: AlignedBuf {
+                bytes: [0u8; DATETIME_MILLIS_BUF_LEN],
+            },
+            cached_ms: u64::MAX,
             rfc3339_buf: AlignedBuf {
                 bytes: [0u8; RFC3339_BUF_LEN],
             },

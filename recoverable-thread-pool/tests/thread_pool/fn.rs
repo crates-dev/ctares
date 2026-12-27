@@ -685,7 +685,420 @@ fn test_thread_pool_throughput_benchmark() {
     }
     let batch_mops: f64 = batch_total as f64 * 1_000.0 / batch_start.elapsed().as_nanos() as f64;
     drop(batch_pool);
+    let non_pow2_pool: ThreadPool = ThreadPool::new(3);
+    let non_pow2_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    for _ in 0..4_200usize {
+        let d: Arc<AtomicUsize> = Arc::clone(&non_pow2_done);
+        assert!(
+            non_pow2_pool
+                .execute(move || {
+                    d.fetch_add(1, Ordering::Relaxed);
+                })
+                .is_ok()
+        );
+    }
+    while non_pow2_done.load(Ordering::Acquire) < 4_200 {
+        yield_now();
+    }
+    drop(non_pow2_pool);
+    let partial_4w: ThreadPool = ThreadPool::new(4);
+    let partial_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected_partial: usize = 0;
+    for count in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+        let d: Arc<AtomicUsize> = Arc::clone(&partial_done);
+        let enq: usize =
+            partial_4w.execute_batch((0..count).filter(|_: &usize| true).map(|_: usize| {
+                let dc: Arc<AtomicUsize> = Arc::clone(&d);
+                move || {
+                    dc.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        assert_eq!(enq, count);
+        expected_partial += count;
+    }
+    while partial_done.load(Ordering::Acquire) < expected_partial {
+        yield_now();
+    }
+    drop(partial_4w);
+    let partial_3w: ThreadPool = ThreadPool::new(3);
+    let partial_3w_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected_3w: usize = 0;
+    for count in [0usize, 1, 2, 3, 4, 5, 7] {
+        let d: Arc<AtomicUsize> = Arc::clone(&partial_3w_done);
+        let enq: usize =
+            partial_3w.execute_batch((0..count).filter(|_: &usize| true).map(|_: usize| {
+                let dc: Arc<AtomicUsize> = Arc::clone(&d);
+                move || {
+                    dc.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        assert_eq!(enq, count);
+        expected_3w += count;
+    }
+    while partial_3w_done.load(Ordering::Acquire) < expected_3w {
+        yield_now();
+    }
+    sleep(Duration::from_millis(5));
+    let wake_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let wd: Arc<AtomicUsize> = Arc::clone(&wake_done);
+    assert!(
+        partial_3w
+            .execute(move || {
+                wd.fetch_add(1, Ordering::Release);
+            })
+            .is_ok()
+    );
+    while wake_done.load(Ordering::Acquire) < 1 {
+        yield_now();
+    }
+    drop(partial_3w);
+    let zero_pool: ThreadPool = ThreadPool::new(0);
+    let mut zero_batch: ProducerBatch<'_, _> = zero_pool.producer_batch();
+    assert!(!zero_batch.push(|| {}));
+    assert_eq!(zero_batch.submitted(), 0);
+    assert_eq!(zero_batch.flush(), 0);
+    drop(zero_batch);
+    assert_eq!(zero_pool.submit_many(8, |_: usize| || {}), 0);
+    assert_eq!(zero_pool.submit_many_static(8, |_: usize| {}), 0);
+    drop(zero_pool);
+    let one_pool: ThreadPool = ThreadPool::new(1);
+    let one_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let one_ref: Arc<AtomicUsize> = Arc::clone(&one_done);
+    assert_eq!(
+        one_pool.submit_many(5, move |_: usize| {
+            let d: Arc<AtomicUsize> = Arc::clone(&one_ref);
+            move || {
+                d.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+        5
+    );
+    let one_ref2: Arc<AtomicUsize> = Arc::clone(&one_done);
+    assert_eq!(
+        one_pool.submit_many(1, move |_: usize| {
+            let d: Arc<AtomicUsize> = Arc::clone(&one_ref2);
+            move || {
+                d.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+        1
+    );
+    assert_eq!(one_pool.submit_many(0, |_: usize| || {}), 0);
+    while one_done.load(Ordering::Acquire) < 6 {
+        yield_now();
+    }
+    drop(one_pool);
+    let pb3_pool: ThreadPool = ThreadPool::new(3);
+    let pb3_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    {
+        let mut pb3: ProducerBatch<'_, _> = pb3_pool.producer_batch_with_chunk_size(0);
+        for idx in 0..7usize {
+            let d: Arc<AtomicUsize> = Arc::clone(&pb3_done);
+            assert!(pb3.push(move || {
+                if idx == 3 {
+                    panic!("expected batch panic");
+                }
+                d.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(pb3.submitted(), 7);
+    }
+    let pb3_ref: Arc<AtomicUsize> = Arc::clone(&pb3_done);
+    assert_eq!(
+        pb3_pool.submit_many(10, move |_: usize| {
+            let d: Arc<AtomicUsize> = Arc::clone(&pb3_ref);
+            move || {
+                d.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+        10
+    );
+    let pb3_ref2: Arc<AtomicUsize> = Arc::clone(&pb3_done);
+    assert_eq!(
+        pb3_pool.submit_many(3 * 512 + 2, move |_: usize| {
+            let d: Arc<AtomicUsize> = Arc::clone(&pb3_ref2);
+            move || {
+                d.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+        3 * 512 + 2
+    );
+    {
+        let mut pb3_flush: ProducerBatch<'_, _> = pb3_pool.producer_batch_with_chunk_size(8);
+        for _ in 0..4usize {
+            let d: Arc<AtomicUsize> = Arc::clone(&pb3_done);
+            assert!(pb3_flush.push(move || {
+                d.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(pb3_flush.flush(), 4);
+    }
+    {
+        let mut pb3_multi: ProducerBatch<'_, _> = pb3_pool.producer_batch_with_chunk_size(2);
+        for _ in 0..7usize {
+            let d: Arc<AtomicUsize> = Arc::clone(&pb3_done);
+            assert!(pb3_multi.push(move || {
+                d.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(pb3_multi.submitted(), 7);
+    }
+    while pb3_done.load(Ordering::Acquire) < 16 + (3 * 512 + 2) + 4 + 7 {
+        yield_now();
+    }
+    drop(pb3_pool);
+    let pb4_pool: ThreadPool = ThreadPool::new(4);
+    let pb4_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut pb4_expected: usize = 0;
+    for count in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+        let d: Arc<AtomicUsize> = Arc::clone(&pb4_done);
+        let enq: usize = pb4_pool.submit_many(count, move |_: usize| {
+            let dc: Arc<AtomicUsize> = Arc::clone(&d);
+            move || {
+                dc.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(enq, count);
+        pb4_expected += count;
+    }
+    while pb4_done.load(Ordering::Acquire) < pb4_expected {
+        yield_now();
+    }
+    reset_counters(&SP_COUNTERS);
+    let pb_tasks: usize = 400_000;
+    let pb_start: Instant = Instant::now();
+    {
+        let mut pb: ProducerBatch<'_, _> = pb4_pool.producer_batch();
+        for i in 0..pb_tasks {
+            let stripe: usize = i & 15;
+            assert!(pb.push(move || {
+                SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(pb.flush(), pb_tasks);
+    }
+    while sum_counters(&SP_COUNTERS) < pb_tasks {
+        yield_now();
+    }
+    let pb_mops: f64 = pb_tasks as f64 * 1_000.0 / pb_start.elapsed().as_nanos() as f64;
+    reset_counters(&SP_COUNTERS);
+    let pbq_start: Instant = Instant::now();
+    {
+        let make_sp: fn(usize) -> _ = |stripe: usize| {
+            move || {
+                SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut pbq: ProducerBatch<'_, _> = pb4_pool.producer_batch();
+        let mut q_idx: usize = 0;
+        while q_idx < pb_tasks {
+            assert!(pbq.push_quad([
+                make_sp(q_idx & 15),
+                make_sp((q_idx + 1) & 15),
+                make_sp((q_idx + 2) & 15),
+                make_sp((q_idx + 3) & 15),
+            ]));
+            q_idx += 4;
+        }
+        assert_eq!(pbq.flush(), pb_tasks);
+    }
+    while sum_counters(&SP_COUNTERS) < pb_tasks {
+        yield_now();
+    }
+    let pbq_mops: f64 = pb_tasks as f64 * 1_000.0 / pbq_start.elapsed().as_nanos() as f64;
+    reset_counters(&SP_COUNTERS);
+    let pbfn_start: Instant = Instant::now();
+    {
+        let mut pbfn: ProducerBatch<'_, _> = pb4_pool.producer_batch();
+        assert_eq!(
+            pbfn.push_batch_fn(pb_tasks, |i: usize| {
+                let stripe: usize = i & 15;
+                move || {
+                    SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            pb_tasks
+        );
+        assert_eq!(pbfn.flush(), pb_tasks);
+    }
+    while sum_counters(&SP_COUNTERS) < pb_tasks {
+        yield_now();
+    }
+    let pbfn_mops: f64 = pb_tasks as f64 * 1_000.0 / pbfn_start.elapsed().as_nanos() as f64;
+    {
+        let d_edge: Arc<AtomicUsize> = Arc::clone(&pb4_done);
+        let make_edge = move || {
+            let dc: Arc<AtomicUsize> = Arc::clone(&d_edge);
+            move || {
+                dc.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut pb_edge: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(2);
+        assert_eq!(pb_edge.push_batch_fn(0, |_: usize| make_edge()), 0);
+        assert!(pb_edge.push(make_edge()));
+        assert_eq!(pb_edge.push_batch_fn(1, |_: usize| make_edge()), 1);
+        assert!(pb_edge.push_quad([make_edge(), make_edge(), make_edge(), make_edge()]));
+        assert_eq!(pb_edge.push_batch_fn(10, |_: usize| make_edge()), 10);
+        assert_eq!(pb_edge.push_batch_fn(5, |_: usize| make_edge()), 5);
+        assert_eq!(pb_edge.flush(), 21);
+    }
+    pb4_expected += 21;
+    let zero_pb_pool: ThreadPool = ThreadPool::new(0);
+    {
+        let make_nop: fn() -> fn() = || || {};
+        let mut zpb: ProducerBatch<'_, _> = zero_pb_pool.producer_batch();
+        assert!(!zpb.push_quad([make_nop(), make_nop(), make_nop(), make_nop()]));
+        assert_eq!(zpb.push_batch_fn(4, |_: usize| make_nop()), 0);
+    }
+    let two_pb_pool: ThreadPool = ThreadPool::new(2);
+    let two_pb_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    {
+        let d_two: Arc<AtomicUsize> = Arc::clone(&two_pb_done);
+        let make_two = move || {
+            let dc: Arc<AtomicUsize> = Arc::clone(&d_two);
+            move || {
+                dc.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut tpb: ProducerBatch<'_, _> = two_pb_pool.producer_batch_with_chunk_size(2);
+        assert_eq!(tpb.push_batch_fn(5, |_: usize| make_two()), 5);
+        assert!(tpb.push_quad([make_two(), make_two(), make_two(), make_two()]));
+        assert_eq!(tpb.flush(), 9);
+    }
+    while two_pb_done.load(Ordering::Acquire) < 9 {
+        yield_now();
+    }
+    drop(two_pb_pool);
+    reset_counters(&SP_COUNTERS);
+    let sm_start: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        let _: usize = pb4_pool.submit_many(batch_chunk, |i: usize| {
+            let stripe: usize = i & 15;
+            move || {
+                SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+    while sum_counters(&SP_COUNTERS) < batch_total {
+        yield_now();
+    }
+    let sm_mops: f64 = batch_total as f64 * 1_000.0 / sm_start.elapsed().as_nanos() as f64;
+    assert_eq!(pb4_pool.submit_many_static(0, |_: usize| {}), 0);
+    let pb4_zst_done: usize = pb4_pool.submit_many(6, |_: usize| || {});
+    assert_eq!(pb4_zst_done, 6);
+    let pb4_zst_big: usize = pb4_pool.submit_many(10, |_: usize| || {});
+    assert_eq!(pb4_zst_big, 10);
+    {
+        let mut pb4_one: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(1);
+        for idx in 0..5usize {
+            let d: Arc<AtomicUsize> = Arc::clone(&pb4_done);
+            assert!(pb4_one.push(move || {
+                if idx == 2 {
+                    panic!("expected 4w single-chunk panic");
+                }
+                d.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(pb4_one.submitted(), 5);
+        assert_eq!(pb4_one.flush(), 5);
+        assert_eq!(pb4_one.flush(), 5);
+    }
+    {
+        let mut pb4_slab_panic: ProducerBatch<'_, _> = pb4_pool.producer_batch_with_chunk_size(4);
+        for idx in 0..10usize {
+            let d: Arc<AtomicUsize> = Arc::clone(&pb4_done);
+            assert!(pb4_slab_panic.push(move || {
+                if idx == 5 {
+                    panic!("expected 4w slab chunk panic");
+                }
+                d.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(pb4_slab_panic.submitted(), 10);
+    }
+    while pb4_done.load(Ordering::Acquire) < pb4_expected + 4 + 9 {
+        yield_now();
+    }
+    let static_panic_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let static_panic_ref: Arc<AtomicUsize> = Arc::clone(&static_panic_done);
+    assert_eq!(
+        pb4_pool.submit_many_static(12, move |idx: usize| {
+            if idx == 5 {
+                panic!("expected static range panic");
+            }
+            static_panic_ref.fetch_add(1, Ordering::Relaxed);
+        }),
+        12
+    );
+    while static_panic_done.load(Ordering::Acquire) < 11 {
+        yield_now();
+    }
+    let static_small_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let static_small_ref: Arc<AtomicUsize> = Arc::clone(&static_small_done);
+    assert_eq!(
+        pb4_pool.submit_many_static(2, move |_: usize| {
+            static_small_ref.fetch_add(1, Ordering::Relaxed);
+        }),
+        2
+    );
+    while static_small_done.load(Ordering::Acquire) < 2 {
+        yield_now();
+    }
+    reset_counters(&SP_COUNTERS);
+    let sms_start: Instant = Instant::now();
+    for _ in 0..batch_rounds {
+        let _: usize = pb4_pool.submit_many_static(batch_chunk, |i: usize| {
+            let stripe: usize = i & 15;
+            SP_COUNTERS[stripe].0.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    while sum_counters(&SP_COUNTERS) < batch_total {
+        yield_now();
+    }
+    let sms_mops: f64 = batch_total as f64 * 1_000.0 / sms_start.elapsed().as_nanos() as f64;
+    drop(pb4_pool);
+    let sp_ovf_pool: ThreadPool = ThreadPool::new(2);
+    let ovf_enter_1: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let ovf_enter_2: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let ovf_release: Arc<Barrier> = Arc::new(Barrier::new(3));
+    let e1: Arc<Barrier> = Arc::clone(&ovf_enter_1);
+    let r1: Arc<Barrier> = Arc::clone(&ovf_release);
+    assert_eq!(
+        sp_ovf_pool.execute_batch([move || {
+            let _: BarrierWaitResult = e1.wait();
+            let _: BarrierWaitResult = r1.wait();
+        }]),
+        1
+    );
+    let _: BarrierWaitResult = ovf_enter_1.wait();
+    let e2: Arc<Barrier> = Arc::clone(&ovf_enter_2);
+    let r2: Arc<Barrier> = Arc::clone(&ovf_release);
+    assert_eq!(
+        sp_ovf_pool.execute_batch([move || {
+            let _: BarrierWaitResult = e2.wait();
+            let _: BarrierWaitResult = r2.wait();
+        }]),
+        1
+    );
+    let _: BarrierWaitResult = ovf_enter_2.wait();
+    let sp_ovf_done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let sp_ovf_total: usize = 9_000;
+    for _ in 0..sp_ovf_total {
+        let c: Arc<AtomicUsize> = Arc::clone(&sp_ovf_done);
+        assert!(
+            sp_ovf_pool
+                .execute(move || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                })
+                .is_ok()
+        );
+    }
+    let _: BarrierWaitResult = ovf_release.wait();
+    while sp_ovf_done.load(Ordering::Acquire) < sp_ovf_total {
+        yield_now();
+    }
+    drop(sp_ovf_pool);
     println!(
-        "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s"
+        "[bench recoverable-thread-pool] sp_4w={sp_mops:.2}M/s mp_4p4w={mp_mops:.2}M/s fork_join_4w={fj_mops:.2}M/s batch_4w={batch_mops:.2}M/s producer_batch_4w={pb_mops:.2}M/s producer_batch_quad_4w={pbq_mops:.2}M/s producer_batch_fn_4w={pbfn_mops:.2}M/s submit_many_4w={sm_mops:.2}M/s submit_many_static_4w={sms_mops:.2}M/s"
     );
 }

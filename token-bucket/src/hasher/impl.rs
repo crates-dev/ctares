@@ -209,6 +209,85 @@ impl FastBuildHasher {
     {
         self.hash_one(value)
     }
+
+    /// Computes two 64-bit string hashes in parallel, overlapping 128-bit `wymix` multiplies for short keys.
+    ///
+    /// Matches `(self.hash_str(a), self.hash_str(b))` bit-for-bit across all key lengths.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - First borrowed UTF-8 key slice.
+    /// - `&str` - Second borrowed UTF-8 key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Pair of avalanched 64-bit hashes `(hash_str(a), hash_str(b))`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn hash_str_pair(&self, a: &str, b: &str) -> (u64, u64) {
+        let ba: &[u8] = a.as_bytes();
+        let bb: &[u8] = b.as_bytes();
+        let la: usize = ba.len();
+        let lb: usize = bb.len();
+        if (WORD_BYTES..=16).contains(&la) & (WORD_BYTES..=16).contains(&lb) {
+            let seed: u64 = self.get_seed();
+            let pa: *const u8 = ba.as_ptr();
+            let pb: *const u8 = bb.as_ptr();
+            let a0: u64 = u64::from_le(unsafe { pa.cast::<u64>().read_unaligned() });
+            let a1: u64 =
+                u64::from_le(unsafe { pa.add(la - WORD_BYTES).cast::<u64>().read_unaligned() });
+            let b0: u64 = u64::from_le(unsafe { pb.cast::<u64>().read_unaligned() });
+            let b1: u64 =
+                u64::from_le(unsafe { pb.add(lb - WORD_BYTES).cast::<u64>().read_unaligned() });
+            let ha: u64 =
+                FastHasher::wymix(a0 ^ MIX_PRIME_A ^ (la as u64), a1.rotate_left(32) ^ seed) ^ 0xff;
+            let hb: u64 =
+                FastHasher::wymix(b0 ^ MIX_PRIME_A ^ (lb as u64), b1.rotate_left(32) ^ seed) ^ 0xff;
+            return (ha, hb);
+        }
+        (self.hash_str(a), self.hash_str(b))
+    }
+
+    /// Computes a single-shot 64-bit hash directly for `&str` matching `str::hash` bit-for-bit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Borrowed UTF-8 key slice.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Avalanched 64-bit hash identical to `hash_value::<str>(key)`.
+    #[inline(always)]
+    pub(crate) fn hash_str(&self, key: &str) -> u64 {
+        let bytes: &[u8] = key.as_bytes();
+        let len: usize = bytes.len();
+        let seed: u64 = self.get_seed();
+        if len > 16 {
+            let mut hasher: FastHasher = FastHasher::new(seed);
+            hasher.write_long(bytes);
+            return hasher.get_state() ^ 0xff;
+        }
+        let ptr: *const u8 = bytes.as_ptr();
+        let (a, b): (u64, u64) = if len >= WORD_BYTES {
+            let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+            let w1: u64 =
+                u64::from_le(unsafe { ptr.add(len - WORD_BYTES).cast::<u64>().read_unaligned() });
+            (w0, w1.rotate_left(32))
+        } else if len >= 4 {
+            let lo: u64 = u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() }) as u64;
+            let hi: u64 =
+                u32::from_le(unsafe { ptr.add(len - 4).cast::<u32>().read_unaligned() }) as u64;
+            (lo, hi)
+        } else if len > 0 {
+            let packed: u64 = ((unsafe { *ptr } as u64) << 16)
+                | ((unsafe { *ptr.add(len >> 1) } as u64) << 8)
+                | (unsafe { *ptr.add(len - 1) } as u64);
+            (packed, 0)
+        } else {
+            (0, 0)
+        };
+        FastHasher::wymix(a ^ MIX_PRIME_A ^ (len as u64), b ^ seed) ^ 0xff
+    }
 }
 
 /// Implements `BuildHasher` for `FastBuildHasher`.

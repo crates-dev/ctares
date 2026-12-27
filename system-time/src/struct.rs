@@ -4,8 +4,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SystemClock;
 
-/// 8-byte aligned fixed-width ASCII byte buffer enabling non-overlapping aligned `u64` reads.
-#[repr(align(8))]
+/// 16-byte aligned fixed-width ASCII byte buffer enabling non-overlapping aligned `u128` reads.
+#[repr(align(16))]
 pub(crate) struct AlignedBuf<const N: usize> {
     /// Underlying ASCII byte array.
     pub(crate) bytes: [u8; N],
@@ -60,6 +60,10 @@ pub(crate) struct TimeFormatCache {
     pub(crate) date_buf: AlignedBuf<DATE_BUF_LEN>,
     /// Cached `YYYY-MM-DD HH:MM:SS.` ASCII prefix buffer for `anchor_sec`.
     pub(crate) datetime_dot_buf: AlignedBuf<DATETIME_DOT_BUF_LEN>,
+    /// Cached `YYYY-MM-DD HH:MM:SS.sss` ASCII buffer for `(formatted_sec, cached_ms)`.
+    pub(crate) datetime_millis_buf: AlignedBuf<DATETIME_MILLIS_BUF_LEN>,
+    /// Sub-second millisecond (`0..=999`) currently formatted in `datetime_millis_buf`, or `u64::MAX`.
+    pub(crate) cached_ms: u64,
     /// Cached RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` ASCII buffer for `anchor_sec`.
     pub(crate) rfc3339_buf: AlignedBuf<RFC3339_BUF_LEN>,
     /// Cached RFC 1123 GMT ASCII buffer for `anchor_sec`.

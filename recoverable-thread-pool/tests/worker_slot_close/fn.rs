@@ -83,11 +83,14 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
     assert_eq!(Arc::strong_count(&drop_cnt), 1);
     let batch_race: Arc<ChaseLevDeque> = Arc::new(ChaseLevDeque::with_capacity(16));
     let stop_race: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let start_race: Arc<Barrier> = Arc::new(Barrier::new(3));
     let mut steal_handles: Vec<JoinHandle<usize>> = Vec::with_capacity(2);
     for _ in 0..2usize {
         let dq: Arc<ChaseLevDeque> = Arc::clone(&batch_race);
         let done: Arc<AtomicBool> = Arc::clone(&stop_race);
+        let ready: Arc<Barrier> = Arc::clone(&start_race);
         steal_handles.push(thread::spawn(move || {
+            let _: BarrierWaitResult = ready.wait();
             let mut n: usize = 0;
             while !done.load(Ordering::Relaxed) {
                 if dq.steal_top().is_some() {
@@ -100,11 +103,12 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
             n
         }));
     }
+    let _: BarrierWaitResult = start_race.wait();
     let mut local_pop: Vec<InlineTask> = Vec::with_capacity(8);
     let mut saw_rollback: bool = false;
     let mut popped_total: usize = 0;
     let mut rounds: usize = 0;
-    while rounds < 20_000 && !saw_rollback {
+    while rounds < 200_000 && !saw_rollback {
         for _ in 0..4usize {
             batch_race.push_bottom(InlineTask::new_raw(|| {}));
         }
@@ -117,6 +121,9 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
         }
         while batch_race.pop_bottom().is_some() {
             popped_total += 1;
+        }
+        if rounds & 1023 == 1023 {
+            thread::yield_now();
         }
         rounds += 1;
     }
@@ -134,6 +141,16 @@ fn test_chase_lev_deque_grow_lifo_fifo_and_drop() {
     assert!(refresh_deque.steal_top().is_some());
     refresh_deque.push_bottom(InlineTask::new_raw(|| {}));
     assert_eq!(refresh_deque.len_approx(), 4);
+    let rollback_deque: ChaseLevDeque = ChaseLevDeque::with_capacity(8);
+    for _ in 0..6usize {
+        rollback_deque.push_bottom(InlineTask::new_raw(|| {}));
+    }
+    for _ in 0..4usize {
+        assert!(rollback_deque.steal_top().is_some());
+    }
+    let mut rollback_dst: Vec<InlineTask> = Vec::new();
+    assert!(rollback_deque.pop_batch_into(&mut rollback_dst, 8, 2));
+    assert_eq!(rollback_dst.len(), 1);
 }
 
 #[test]
@@ -162,6 +179,34 @@ fn test_inbox_swap_and_spin_flag_contention() {
     }
     assert_eq!(ran.load(Ordering::SeqCst), 6);
     assert!(!slot.drain_inbox_swap(&mut batch));
+    let empty_inbox_slot: WorkerSlot = WorkerSlot::new();
+    empty_inbox_slot.inbox.len.store(1, Ordering::Release);
+    assert!(!empty_inbox_slot.steal_peer_batch(&mut batch));
+    assert!(!empty_inbox_slot.drain_inbox_swap(&mut batch));
+    empty_inbox_slot.inbox.len.store(0, Ordering::Release);
+    let q_fallback: SharedQueue = SharedQueue::new(2);
+    let busy_tid: usize = SingleProducerLane::current_tid().wrapping_add(2) | 1;
+    q_fallback.slots[1]
+        .ring
+        .owner_tid
+        .store(busy_tid, Ordering::Relaxed);
+    let fallback_total: usize = SP_HOME_WARMUP_TASKS + 64;
+    for _ in 0..fallback_total {
+        q_fallback.enqueue(InlineTask::new_raw(|| {}));
+    }
+    let mut drained_fb: usize = 0;
+    let mut fb_buf: Vec<InlineTask> = Vec::new();
+    for slot_ref in q_fallback.slots.iter() {
+        while slot_ref.ring.drain_into(&mut fb_buf, false) {
+            drained_fb += fb_buf.len();
+            fb_buf.clear();
+        }
+        while slot_ref.drain_inbox_swap(&mut fb_buf) {
+            drained_fb += fb_buf.len();
+            fb_buf.clear();
+        }
+    }
+    assert_eq!(drained_fb, fallback_total);
     let flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
     let flag_c: Arc<AtomicBool> = Arc::clone(&flag);
     let releaser: JoinHandle<()> = thread::spawn(move || {

@@ -3,6 +3,9 @@ use super::*;
 /// A concurrent, thread-safe map where keys are strings and values are broadcast channels.
 pub type DashMapStringBroadcast<T> = DashMap<String, Broadcast<T>, BuildHasherDefault<XxHash3_64>>;
 
+/// Semantic alias for [`PrehashedKey`] identifying a pre-hashed broadcast channel topic key.
+pub type TopicKey = PrehashedKey;
+
 /// Internal sharded open-addressing storage for `BroadcastMap`.
 pub(super) type BroadcastMapStorage<T> = BroadcastShardedMap<T>;
 

@@ -170,6 +170,36 @@ pub(crate) fn hash_bytes(seed: u64, input: &[u8]) -> u64 {
     folded_mul(a ^ HASH_SECRET_1 ^ (len as u64), b ^ seed ^ HASH_SECRET_2)
 }
 
+/// Hashes two independent byte slices concurrently to expose 128-bit multiply ILP in batch sends.
+///
+/// # Arguments
+///
+/// - `u64` - Initial hash state seed.
+/// - `&[u8]` - First byte slice to hash.
+/// - `&[u8]` - Second byte slice to hash.
+///
+/// # Returns
+///
+/// - `(u64, u64)` - Finalized 64-bit hash digests for `(a, b)`.
+#[inline(always)]
+pub(crate) fn hash_bytes_pair(seed: u64, a: &[u8], b: &[u8]) -> (u64, u64) {
+    let a_len: usize = a.len();
+    let b_len: usize = b.len();
+    if (a_len.wrapping_sub(8) <= 8) & (b_len.wrapping_sub(8) <= 8) {
+        let a_ptr: *const u8 = a.as_ptr();
+        let b_ptr: *const u8 = b.as_ptr();
+        let a0: u64 = unsafe { read_u64_le_at(a_ptr, 0) };
+        let a1: u64 = unsafe { read_u64_le_at(a_ptr, a_len - 8) }.rotate_left(32);
+        let b0: u64 = unsafe { read_u64_le_at(b_ptr, 0) };
+        let b1: u64 = unsafe { read_u64_le_at(b_ptr, b_len - 8) }.rotate_left(32);
+        let seed_mix: u64 = seed ^ HASH_SECRET_2;
+        let ha: u64 = folded_mul(a0 ^ HASH_SECRET_1 ^ (a_len as u64), a1 ^ seed_mix);
+        let hb: u64 = folded_mul(b0 ^ HASH_SECRET_1 ^ (b_len as u64), b1 ^ seed_mix);
+        return (ha, hb);
+    }
+    (hash_bytes(seed, a), hash_bytes(seed, b))
+}
+
 /// Out-of-line byte equality path for slices longer than 16 bytes or shorter than 4 bytes.
 ///
 /// # Arguments
@@ -221,6 +251,43 @@ pub(crate) fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
         }
     }
     fast_bytes_eq_fallback(a, b)
+}
+
+/// Returns a non-zero odd thread token unique to the calling OS thread.
+///
+/// Uses a single `mrs tpidrro_el0` register read on macOS ARM64 and the cached
+/// per-thread slot counter on all other targets.
+///
+/// # Returns
+///
+/// - `u64` - Non-zero odd thread identifier (never `0` or `2`).
+#[inline(always)]
+pub(crate) fn current_thread_token() -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let raw: u64;
+        unsafe {
+            asm!(
+                "mrs {}, tpidrro_el0",
+                out(reg) raw,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        (raw & !7) | 1
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let raw_id: usize = THREAD_READER_SLOT.with(|cell: &Cell<usize>| {
+            let cached: usize = cell.get();
+            if cached != READER_SLOT_UNINIT {
+                return cached;
+            }
+            let assigned: usize = NEXT_READER_SLOT.fetch_add(1, Ordering::Relaxed);
+            cell.set(assigned);
+            assigned
+        });
+        ((raw_id as u64) << 1) | 1
+    }
 }
 
 /// Registers Linux `MEMBARRIER_CMD_PRIVATE_EXPEDITED` once per process for zero-fence fast paths.

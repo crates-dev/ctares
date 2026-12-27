@@ -60,3 +60,27 @@ pub(crate) const SUCCESS_TOTAL_STRIPES: usize = SUCCESS_THREAD_GROUPS * SUCCESS_
 
 /// Headroom below `BUCKET_COUNT_MASK` allowing wait-free `fetch_add` without tag overflow.
 pub(crate) const BUCKET_COUNT_SAFE_MAX: u64 = BUCKET_COUNT_MASK - 65_535;
+
+/// Window activity bit indicating the single owner has recorded at least one success.
+pub(crate) const FLAG_OWNER_SUCCESSES: u32 = 1 << 0;
+
+/// Window activity bit indicating the single owner has recorded at least one failure.
+pub(crate) const FLAG_OWNER_FAILURES: u32 = 1 << 1;
+
+/// Window activity bit indicating concurrent or batch failures were written to shared lanes.
+pub(crate) const FLAG_SHARED_FAILURES: u32 = 1 << 2;
+
+/// Window activity bit indicating concurrent or batch successes were written to shared stripes.
+pub(crate) const FLAG_SHARED_SUCCESSES: u32 = 1 << 3;
+
+/// Window activity bit indicating `owner_consec` tracks the owner consecutive failure streak explicitly.
+pub(crate) const FLAG_OWNER_CONSEC_ACTIVE: u32 = 1 << 4;
+
+/// Combined mask testing whether any success (owner or shared) has been recorded since last clear.
+pub(crate) const FLAG_ANY_SUCCESS: u32 = FLAG_OWNER_SUCCESSES | FLAG_SHARED_SUCCESSES;
+
+/// Combined mask testing whether any failure (owner or shared) has been recorded since last clear.
+pub(crate) const FLAG_ANY_FAILURE: u32 = FLAG_OWNER_FAILURES | FLAG_SHARED_FAILURES;
+
+/// Combined mask indicating both owner failures and explicit `owner_consec` tracking are active.
+pub(crate) const FLAG_EXPLICIT_OWNER_CONSEC: u32 = FLAG_OWNER_FAILURES | FLAG_OWNER_CONSEC_ACTIVE;

@@ -117,7 +117,17 @@ fn test_config_validation_and_error_display() {
     let inner_err: CallError<&str> = CallError::Inner("downstream failure");
     assert_eq!(inner_err.to_string(), "downstream failure");
     let def_clock: CircuitClock = CircuitClock::default();
-    let _: u64 = def_clock.now_ns();
+    let t0: u64 = def_clock.now_ns();
+    let t1: u64 = def_clock.now_ns();
+    assert!(t1 >= t0);
+    thread::sleep(Duration::from_millis(2));
+    let t2: u64 = def_clock.now_ns();
+    let t3: u64 = def_clock.now_ns();
+    assert!(t2 > t0);
+    assert!(t3 >= t2);
+    thread::sleep(Duration::from_millis(2));
+    let t4: u64 = def_clock.now_ns();
+    assert!(t4 > t2);
     let from_clock: CircuitClock = CircuitClock::from_instant(Instant::now());
     let _: u64 = from_clock.now_ns();
 }

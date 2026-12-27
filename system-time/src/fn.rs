@@ -289,75 +289,100 @@ fn write_two_digits(buf: &mut [u8], pos: usize, value: u64) {
     buf[pos + 1] = DIGIT_PAIRS[idx + 1];
 }
 
-/// Writes `'.'` + three-digit decimal integer (`000`..=`999`) to raw pointer `dst` in one 32-bit store.
+/// Formats `value` (`0..=999`) into the 3 millisecond digit slots of `cache.datetime_millis_buf`.
 ///
 /// # Arguments
 ///
-/// - `*mut u8` - Destination pointer with at least 4 writable bytes.
-/// - `u64` - The value in `0..=999` to format.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) unsafe fn write_dot_three_digits_ptr(dst: *mut u8, value: u64) {
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+/// - `u64` - Sub-second milliseconds in `0..=999`.
+#[cold]
+#[inline(never)]
+fn update_millis_digits_cold(cache: &mut TimeFormatCache, value: u64) {
     let hundreds: u64 = (value * 41) >> 12;
     let rem: usize = (value - hundreds * 100) as usize;
+    let dst: *mut u8 = cache.datetime_millis_buf.bytes.as_mut_ptr();
     unsafe {
-        let pair: [u8; 2] = (*DIGIT_PAIRS_U16.as_ptr().add(rem)).to_ne_bytes();
-        let packed: u32 =
-            u32::from_ne_bytes([TIME_DOT, ASCII_ZERO + (hundreds as u8), pair[0], pair[1]]);
-        dst.cast::<u32>().write_unaligned(packed);
+        dst.add(DATETIME_DOT_BUF_LEN)
+            .write(ASCII_ZERO + (hundreds as u8));
+        dst.add(DATETIME_DOT_BUF_LEN + 1)
+            .cast::<u16>()
+            .write_unaligned(*DIGIT_PAIRS_U16.as_ptr().add(rem));
+    }
+    cache.cached_ms = value;
+}
+
+/// Ensures `cache.datetime_millis_buf` holds the current `YYYY-MM-DD HH:MM:SS.sss` ASCII bytes.
+///
+/// # Arguments
+///
+/// - `&mut TimeFormatCache` - Thread-local timestamp cache.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn refresh_time_millis_cache(cache: &mut TimeFormatCache) {
+    let (_, millisecond): (u64, u64) = cached_sec_and_subsec_ms(cache);
+    if cache.cached_ms != millisecond {
+        update_millis_digits_cold(cache, millisecond);
     }
 }
 
-/// Writes a six-digit decimal integer (`000000`..=`999999`) to raw pointer `dst` in two stores.
+/// Writes 26-byte `YYYY-MM-DD HH:MM:SS.ssssss` from 16-byte aligned `src` into `dst` in three non-overlapping stores.
 ///
 /// # Arguments
 ///
-/// - `*mut u8` - Destination pointer with at least 6 writable bytes.
-/// - `u64` - The value in `0..=999_999` to format.
-#[inline]
-pub(crate) unsafe fn write_six_digits_ptr(dst: *mut u8, value: u64) {
+/// - `*const u8` - 16-byte aligned `datetime_dot_buf` pointer (`>= 20` readable bytes).
+/// - `*mut u8` - Destination pointer with at least 26 writable bytes.
+/// - `u64` - Sub-second microseconds in `0..=999_999`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn write_time_micros_ptr(src: *const u8, dst: *mut u8, value: u64) {
     let d01: u64 = (value * DIV_10000_MUL) >> DIV_10000_SHIFT;
     let rem4: u64 = value - d01 * 10_000;
     let d23: u64 = (rem4 * DIV_100_MUL) >> DIV_100_SHIFT;
     let d45: u64 = rem4 - d23 * 100;
     let pairs: *const u16 = DIGIT_PAIRS_U16.as_ptr();
     unsafe {
-        let p01: u32 = u32::from(*pairs.add(d01 as usize));
-        let p23: u32 = u32::from(*pairs.add(d23 as usize));
-        dst.cast::<u32>().write_unaligned(p01 | (p23 << 16));
-        dst.add(4)
+        let head16: u128 = src.cast::<u128>().read();
+        let mid4: [u8; 4] = src.add(16).cast::<[u8; 4]>().read();
+        let b01: [u8; 2] = (*pairs.add(d01 as usize)).to_ne_bytes();
+        let b23: [u8; 2] = (*pairs.add(d23 as usize)).to_ne_bytes();
+        let mid8: u64 = u64::from_ne_bytes([
+            mid4[0], mid4[1], mid4[2], mid4[3], b01[0], b01[1], b23[0], b23[1],
+        ]);
+        dst.cast::<u128>().write_unaligned(head16);
+        dst.add(16).cast::<u64>().write_unaligned(mid8);
+        dst.add(24)
             .cast::<u16>()
             .write_unaligned(*pairs.add(d45 as usize));
     }
 }
 
-/// Writes `'.'` + 6 microsecond digits + `'Z'` (8 bytes) to raw pointer `dst` in one `u64` store.
+/// Writes 27-byte `YYYY-MM-DDTHH:MM:SS.ssssssZ` from 16-byte aligned `src` into `dst` in four non-overlapping stores.
 ///
 /// # Arguments
 ///
-/// - `*mut u8` - Destination pointer with at least 8 writable bytes.
+/// - `*const u8` - 16-byte aligned `rfc3339_buf` pointer (`>= 20` readable bytes).
+/// - `*mut u8` - Destination pointer with at least 27 writable bytes.
 /// - `u64` - Sub-second microseconds in `0..=999_999`.
-#[inline]
-pub(crate) unsafe fn write_rfc3339_micros_tail_ptr(dst: *mut u8, value: u64) {
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn write_rfc3339_micros_ptr(src: *const u8, dst: *mut u8, value: u64) {
     let d01: u64 = (value * DIV_10000_MUL) >> DIV_10000_SHIFT;
     let rem4: u64 = value - d01 * 10_000;
     let d23: u64 = (rem4 * DIV_100_MUL) >> DIV_100_SHIFT;
     let d45: u64 = rem4 - d23 * 100;
     let pairs: *const u16 = DIGIT_PAIRS_U16.as_ptr();
     unsafe {
+        let head16: u128 = src.cast::<u128>().read();
+        let mid4: [u8; 4] = src.add(16).cast::<[u8; 4]>().read();
         let b01: [u8; 2] = (*pairs.add(d01 as usize)).to_ne_bytes();
         let b23: [u8; 2] = (*pairs.add(d23 as usize)).to_ne_bytes();
-        let b45: [u8; 2] = (*pairs.add(d45 as usize)).to_ne_bytes();
-        let packed: u64 = u64::from_ne_bytes([
-            TIME_DOT,
-            b01[0],
-            b01[1],
-            b23[0],
-            b23[1],
-            b45[0],
-            b45[1],
-            RFC3339_Z_SUFFIX,
+        let mid8: u64 = u64::from_ne_bytes([
+            mid4[0], mid4[1], mid4[2], TIME_DOT, b01[0], b01[1], b23[0], b23[1],
         ]);
-        dst.cast::<u64>().write_unaligned(packed);
+        dst.cast::<u128>().write_unaligned(head16);
+        dst.add(16).cast::<u64>().write_unaligned(mid8);
+        dst.add(24)
+            .cast::<u16>()
+            .write_unaligned(*pairs.add(d45 as usize));
+        dst.add(26).write(RFC3339_Z_SUFFIX);
     }
 }
 
@@ -424,63 +449,57 @@ pub(crate) unsafe fn copy_non_overlapping_10(src: *const u8, dst: *mut u8) {
     }
 }
 
-/// Copies 19 bytes from 8-byte aligned `src` into `dst` using non-overlapping `u64` + `u64` + `u16` + `u8` writes.
+/// Copies 19 bytes from 16-byte aligned `src` into `dst` using non-overlapping `u128` + `u16` + `u8` writes.
 ///
 /// # Arguments
 ///
-/// - `*const u8` - 8-byte aligned source pointer (`>= 19` readable bytes).
+/// - `*const u8` - 16-byte aligned source pointer (`>= 19` readable bytes).
 /// - `*mut u8` - Destination pointer (`>= 19` writable bytes).
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) unsafe fn copy_non_overlapping_19(src: *const u8, dst: *mut u8) {
     unsafe {
-        let w0: u64 = src.cast::<u64>().read();
-        let w1: u64 = src.add(8).cast::<u64>().read();
-        let w2: u16 = src.add(16).cast::<u16>().read();
-        let w3: u8 = src.add(18).read();
-        dst.cast::<u64>().write_unaligned(w0);
-        dst.add(8).cast::<u64>().write_unaligned(w1);
-        dst.add(16).cast::<u16>().write_unaligned(w2);
-        dst.add(18).write(w3);
+        let w0: u128 = src.cast::<u128>().read();
+        let w1: u16 = src.add(16).cast::<u16>().read();
+        let w2: u8 = src.add(18).read();
+        dst.cast::<u128>().write_unaligned(w0);
+        dst.add(16).cast::<u16>().write_unaligned(w1);
+        dst.add(18).write(w2);
     }
 }
 
-/// Copies 20 bytes from 8-byte aligned `src` into `dst` using non-overlapping `u64` + `u64` + `u32` writes.
+/// Copies 20 bytes from 16-byte aligned `src` into `dst` using non-overlapping `u128` + `u32` writes.
 ///
 /// # Arguments
 ///
-/// - `*const u8` - 8-byte aligned source pointer (`>= 20` readable bytes).
+/// - `*const u8` - 16-byte aligned source pointer (`>= 20` readable bytes).
 /// - `*mut u8` - Destination pointer (`>= 20` writable bytes).
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) unsafe fn copy_non_overlapping_20(src: *const u8, dst: *mut u8) {
     unsafe {
-        let w0: u64 = src.cast::<u64>().read();
-        let w1: u64 = src.add(8).cast::<u64>().read();
-        let w2: u32 = src.add(16).cast::<u32>().read();
-        dst.cast::<u64>().write_unaligned(w0);
-        dst.add(8).cast::<u64>().write_unaligned(w1);
-        dst.add(16).cast::<u32>().write_unaligned(w2);
+        let w0: u128 = src.cast::<u128>().read();
+        let w1: u32 = src.add(16).cast::<u32>().read();
+        dst.cast::<u128>().write_unaligned(w0);
+        dst.add(16).cast::<u32>().write_unaligned(w1);
     }
 }
 
-/// Copies 29 bytes from 8-byte aligned `src` into `dst` using non-overlapping `u64` x 3 + `u32` + `u8` writes.
+/// Copies 29 bytes from 16-byte aligned `src` into `dst` using non-overlapping `u128` + `u64` + `u32` + `u8` writes.
 ///
 /// # Arguments
 ///
-/// - `*const u8` - 8-byte aligned source pointer (`>= 29` readable bytes).
+/// - `*const u8` - 16-byte aligned source pointer (`>= 29` readable bytes).
 /// - `*mut u8` - Destination pointer (`>= 29` writable bytes).
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) unsafe fn copy_non_overlapping_29(src: *const u8, dst: *mut u8) {
     unsafe {
-        let w0: u64 = src.cast::<u64>().read();
-        let w1: u64 = src.add(8).cast::<u64>().read();
-        let w2: u64 = src.add(16).cast::<u64>().read();
-        let w3: u32 = src.add(24).cast::<u32>().read();
-        let w4: u8 = src.add(28).read();
-        dst.cast::<u64>().write_unaligned(w0);
-        dst.add(8).cast::<u64>().write_unaligned(w1);
-        dst.add(16).cast::<u64>().write_unaligned(w2);
-        dst.add(24).cast::<u32>().write_unaligned(w3);
-        dst.add(28).write(w4);
+        let w0: u128 = src.cast::<u128>().read();
+        let w1: u64 = src.add(16).cast::<u64>().read();
+        let w2: u32 = src.add(24).cast::<u32>().read();
+        let w3: u8 = src.add(28).read();
+        dst.cast::<u128>().write_unaligned(w0);
+        dst.add(16).cast::<u64>().write_unaligned(w1);
+        dst.add(24).cast::<u32>().write_unaligned(w2);
+        dst.add(28).write(w3);
     }
 }
 
@@ -595,6 +614,9 @@ fn populate_formatted_buffers(cache: &mut TimeFormatCache, total_seconds: u64) {
         second,
     );
     cache.datetime_dot_buf.bytes[DATETIME_BUF_LEN] = TIME_DOT;
+    cache.datetime_millis_buf.bytes[..DATETIME_DOT_BUF_LEN]
+        .copy_from_slice(&cache.datetime_dot_buf.bytes);
+    cache.cached_ms = u64::MAX;
     cache
         .date_buf
         .bytes

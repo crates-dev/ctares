@@ -239,7 +239,22 @@ impl CircuitBreaker {
     /// - `usize` - Number of admitted calls (`0..=count`).
     #[inline(always)]
     pub fn allow_batch(&self, count: usize) -> usize {
-        self.allow_batch_at_ns(count, self.get_clock().now_ns())
+        if count == 0 {
+            return 0;
+        }
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        let tag: u64 = current >> STATE_SHIFT;
+        if tag == STATE_CLOSED {
+            return count;
+        }
+        let now_ns: u64 = self.get_clock().now_ns();
+        if tag == STATE_OPEN {
+            let coarse_deadline_ns: u64 = (current & COARSE_DEADLINE_MASK) << COARSE_DEADLINE_SHIFT;
+            if now_ns < coarse_deadline_ns {
+                return 0;
+            }
+        }
+        self.allow_batch_slow_at_ns(count, now_ns)
     }
 
     /// Evaluates admission for a batch of `count` calls at monotonic timestamp `now_ns`.
@@ -320,6 +335,150 @@ impl CircuitBreaker {
                 ))
             });
         admitted
+    }
+
+    /// Evaluates batch admission using the embedded clock, returning the admitted count and decision metadata.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `usize` - Number of calls requested in the batch.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, CircuitDecision)` - Tuple of `(admitted_count, decision)`.
+    #[inline(always)]
+    pub fn try_acquire_batch(&self, count: usize) -> (usize, CircuitDecision) {
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        if (current >> STATE_SHIFT) == STATE_CLOSED {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            return (
+                count,
+                CircuitDecision::new(count > 0, CircuitState::Closed, generation, 0, false),
+            );
+        }
+        self.try_acquire_batch_at_ns(count, self.get_clock().now_ns())
+    }
+
+    /// Evaluates batch admission at monotonic timestamp `now_ns`, returning the admitted count and decision metadata.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `usize` - Number of calls requested in the batch.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, CircuitDecision)` - Tuple of `(admitted_count, decision)`.
+    #[inline(always)]
+    pub fn try_acquire_batch_at_ns(&self, count: usize, now_ns: u64) -> (usize, CircuitDecision) {
+        let current: u64 = self.get_state_word().load(Ordering::Relaxed);
+        let tag: u64 = current >> STATE_SHIFT;
+        if tag == STATE_CLOSED {
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            return (
+                count,
+                CircuitDecision::new(count > 0, CircuitState::Closed, generation, 0, false),
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        if tag == STATE_OPEN {
+            fence(Ordering::Acquire);
+            let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+            let opened_at: u64 = self.load_opened_at_relaxed(generation);
+            let elapsed: u64 = now_ns.saturating_sub(opened_at);
+            let cooldown_ns: u64 = self.get_config().get_cooldown_ns();
+            if elapsed < cooldown_ns {
+                return (
+                    0,
+                    CircuitDecision::new(
+                        false,
+                        CircuitState::Open,
+                        generation,
+                        cooldown_ns - elapsed,
+                        false,
+                    ),
+                );
+            }
+        }
+        self.try_acquire_batch_slow_at_ns(count, now_ns)
+    }
+
+    /// Cold batch admission path handling `Open` cooldown expiry and `HalfOpen` probe batching with decision metadata.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `usize` - Number of calls requested in the batch.
+    /// - `u64` - Monotonic timestamp in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, CircuitDecision)` - Tuple of `(admitted_count, decision)`.
+    #[cold]
+    #[inline(never)]
+    fn try_acquire_batch_slow_at_ns(&self, count: usize, now_ns: u64) -> (usize, CircuitDecision) {
+        let state_atomic: &AtomicU64 = self.get_state_word();
+        let cooldown_ns: u64 = self.get_config().get_cooldown_ns();
+        let max_probes: u16 = self.get_config().get_half_open_max_probes();
+        let mut admitted: usize = 0;
+        let mut decision: CircuitDecision =
+            CircuitDecision::new(false, CircuitState::Closed, 0, 0, false);
+        let _: Result<u64, u64> =
+            state_atomic.try_update(Ordering::AcqRel, Ordering::Acquire, |current: u64| {
+                let tag: u64 = current >> STATE_SHIFT;
+                let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
+                if tag == STATE_OPEN {
+                    let opened_at: u64 = self.load_opened_at_relaxed(generation);
+                    let elapsed: u64 = now_ns.saturating_sub(opened_at);
+                    if elapsed < cooldown_ns {
+                        admitted = 0;
+                        decision = CircuitDecision::new(
+                            false,
+                            CircuitState::Open,
+                            generation,
+                            cooldown_ns - elapsed,
+                            false,
+                        );
+                        return None;
+                    }
+                    if count == 0 {
+                        admitted = 0;
+                        decision =
+                            CircuitDecision::new(false, CircuitState::Open, generation, 0, false);
+                        return None;
+                    }
+                    let take: u16 = count.min(usize::from(max_probes)) as u16;
+                    let next_gen: u32 = Self::next_generation(generation);
+                    admitted = usize::from(take);
+                    decision =
+                        CircuitDecision::new(true, CircuitState::HalfOpen, next_gen, 0, true);
+                    return Some(Self::pack_state(STATE_HALF_OPEN, next_gen, take, 0));
+                }
+                let dispatched: u16 = ((current >> HI_AUX_SHIFT) & AUX_MASK) as u16;
+                let succeeded: u16 = (current & AUX_MASK) as u16;
+                let avail: u16 = max_probes.saturating_sub(dispatched);
+                let take_probe: u16 = count.min(usize::from(avail)) as u16;
+                let is_closed: usize = usize::from(tag == STATE_CLOSED);
+                let can_probe: bool = (tag == STATE_HALF_OPEN) & (take_probe > 0);
+                admitted = is_closed * count + (1 - is_closed) * usize::from(take_probe);
+                let allowed: bool = admitted > 0;
+                decision = CircuitDecision::new(
+                    allowed,
+                    Self::decode_state(current),
+                    generation,
+                    0,
+                    can_probe,
+                );
+                can_probe.then_some(Self::pack_state(
+                    STATE_HALF_OPEN,
+                    generation,
+                    dispatched.wrapping_add(take_probe),
+                    succeeded,
+                ))
+            });
+        (admitted, decision)
     }
 
     /// Evaluates admission using the embedded clock, returning a detailed `CircuitDecision`.
@@ -624,6 +783,17 @@ impl CircuitBreaker {
         self.record_failure_internal(Some(decision.get_generation()), now_ns);
     }
 
+    /// Records `count` successful call outcomes using the embedded monotonic clock in one window update.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `u64` - Number of successful calls to record.
+    #[inline(always)]
+    pub fn record_success_batch(&self, count: u64) {
+        self.record_success_batch_at_ns(count, self.get_clock().now_ns());
+    }
+
     /// Records `count` successful call outcomes at monotonic timestamp `now_ns` in one window update.
     ///
     /// # Arguments
@@ -640,14 +810,24 @@ impl CircuitBreaker {
         let tag: u64 = current >> STATE_SHIFT;
         if tag == STATE_CLOSED {
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            let window: &SlidingWindow = self.get_window();
-            window.record_success_batch(generation, now_ns, count);
-            window.clear_closed_consecutive(generation);
+            self.get_window()
+                .record_success_batch_and_clear_consec(generation, now_ns, count);
             return;
         }
         if tag == STATE_HALF_OPEN {
             self.record_success_half_open_batch(None, count.min(u64::from(u16::MAX)) as u16);
         }
+    }
+
+    /// Records `count` failed call outcomes using the embedded monotonic clock in one window update.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The circuit breaker.
+    /// - `u64` - Number of failed calls to record.
+    #[inline(always)]
+    pub fn record_failure_batch(&self, count: u64) {
+        self.record_failure_batch_at_ns(count, self.get_clock().now_ns());
     }
 
     /// Records `count` failed call outcomes at monotonic timestamp `now_ns` in one window update.
@@ -666,12 +846,17 @@ impl CircuitBreaker {
         let tag: u64 = current >> STATE_SHIFT;
         let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
         if tag == STATE_CLOSED {
-            let epoch: u64 = self.get_window().epoch_of(now_ns);
-            self.get_window()
-                .record_failure_batch_at_epoch(generation, epoch, count);
-            let add_consec: u16 = count.min(u64::from(u16::MAX)) as u16;
-            let new_consec: u16 = self.add_closed_consecutive(generation, add_consec);
-            if self.should_trip_closed_at_epoch(generation, new_consec, epoch, None) {
+            let window: &SlidingWindow = self.get_window();
+            let epoch: u64 = window.epoch_of(now_ns);
+            let (new_consec, fast_failures, has_successes): (u16, Option<u64>, bool) =
+                window.record_failure_batch_at_epoch(generation, epoch, count);
+            if let Some(f) = fast_failures
+                && !has_successes
+                && f.max(u64::from(new_consec)) < self.get_fast_no_trip_limit()
+            {
+                return;
+            }
+            if self.should_trip_closed_at_epoch(generation, new_consec, epoch, fast_failures) {
                 self.try_trip_to_open(generation, now_ns);
             }
             return;
@@ -679,21 +864,6 @@ impl CircuitBreaker {
         if tag == STATE_HALF_OPEN {
             self.try_trip_to_open(generation, now_ns);
         }
-    }
-
-    /// Implements the `add_closed_consecutive` operation on [`CircuitBreaker`].
-    ///
-    /// # Arguments
-    ///
-    /// - `u32` - A 32-bit unsigned integer (`u32`).
-    /// - `u16` - A `u16` parameter.
-    ///
-    /// # Returns
-    ///
-    /// - `u16` - A `u16` value.
-    #[inline(always)]
-    fn add_closed_consecutive(&self, target_gen: u32, delta: u16) -> u16 {
-        self.get_window().add_shared_consecutive(target_gen, delta)
     }
 
     /// Reads the current saturating consecutive failure streak for closed generation `generation`.
@@ -878,9 +1048,8 @@ impl CircuitBreaker {
         }
         if (current >> STATE_SHIFT) == STATE_CLOSED {
             let generation: u32 = ((current >> GEN_SHIFT) & GEN_MASK) as u32;
-            let window: &SlidingWindow = self.get_window();
-            window.record_success(generation, now_ns);
-            window.clear_closed_consecutive(generation);
+            self.get_window()
+                .record_success_and_clear_consec(generation, now_ns);
             return;
         }
         self.record_success_slow(expected_gen, current);
@@ -968,10 +1137,10 @@ impl CircuitBreaker {
         if tag == STATE_CLOSED {
             let window: &SlidingWindow = self.get_window();
             let epoch: u64 = window.epoch_of(now_ns);
-            let (new_consec, fast_failures): (u16, Option<u64>) =
+            let (new_consec, fast_failures, has_successes): (u16, Option<u64>, bool) =
                 window.record_failure_at_epoch(generation, epoch);
             if let Some(f) = fast_failures
-                && !window.has_any_successes()
+                && !has_successes
                 && f.max(u64::from(new_consec)) < self.get_fast_no_trip_limit()
             {
                 return;

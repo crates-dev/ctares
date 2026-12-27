@@ -274,6 +274,12 @@ fn test_zero_alloc_bytes_format_and_benchmark() {
         acc = acc.wrapping_add(s.as_bytes()[0] as usize);
     }
     let rfc_str_ns: f64 = start_rfc.elapsed().as_nanos() as f64 / iters as f64;
+    let start_rfc_bytes: Instant = Instant::now();
+    for _ in 0..iters {
+        let b: [u8; 20] = black_box(SystemClock::rfc3339_bytes());
+        acc = acc.wrapping_add(b[0] as usize);
+    }
+    let rfc_bytes_ns: f64 = start_rfc_bytes.elapsed().as_nanos() as f64 / iters as f64;
     let start_ms_bytes: Instant = Instant::now();
     for _ in 0..iters {
         let b: [u8; 23] = black_box(SystemClock::time_millis_bytes());
@@ -282,7 +288,7 @@ fn test_zero_alloc_bytes_format_and_benchmark() {
     let millis_bytes_ns: f64 = start_ms_bytes.elapsed().as_nanos() as f64 / iters as f64;
     black_box(acc);
     println!(
-        "[bench system-time] gmt_string={gmt_str_ns:.2}ns/op gmt_bytes={gmt_bytes_ns:.2}ns/op rfc3339_string={rfc_str_ns:.2}ns/op time_millis_bytes={millis_bytes_ns:.2}ns/op time_micros_string={micros_str_ns:.2}ns/op time_micros_bytes={micros_bytes_ns:.2}ns/op"
+        "[bench system-time] gmt_string={gmt_str_ns:.2}ns/op gmt_bytes={gmt_bytes_ns:.2}ns/op rfc3339_string={rfc_str_ns:.2}ns/op rfc3339_bytes={rfc_bytes_ns:.2}ns/op time_millis_bytes={millis_bytes_ns:.2}ns/op time_micros_string={micros_str_ns:.2}ns/op time_micros_bytes={micros_bytes_ns:.2}ns/op"
     );
 }
 
@@ -303,4 +309,8 @@ fn test_unix_utc_timestamp_accessors_consistency() {
     assert_eq!(rfc_us[19], b'.');
     assert_eq!(rfc_us[26], b'Z');
     assert!(rfc_us[20..26].iter().all(|b: &u8| b.is_ascii_digit()));
+    thread::sleep(Duration::from_millis(2));
+    let nanos_calib_1: u64 = SystemClock::unix_nanos();
+    let nanos_calib_2: u64 = SystemClock::unix_nanos();
+    assert!(nanos_calib_2 >= nanos_calib_1);
 }

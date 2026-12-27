@@ -109,12 +109,23 @@ pub(crate) struct WorkerSlot {
     pub(crate) parker: UnsafeCell<Option<Thread>>,
 }
 
+/// Cache-line-isolated external single-producer dispatch lane.
+#[repr(align(128))]
+pub(crate) struct SingleProducerLane {
+    /// Non-zero odd thread token of the unique external producer (`0` unclaimed, `2` disabled).
+    pub(crate) owner_tid: AtomicUsize,
+    /// Producer-exclusive monotonic task dispatch cursor avoiding TLS calls on `execute`.
+    pub(crate) cursor: UnsafeCell<usize>,
+    /// Producer-exclusive home worker slot index matching `THREAD_DISPATCH` on claim.
+    pub(crate) home: UnsafeCell<usize>,
+}
+
 /// Sharded pool queue distributing tasks across per-worker cache-line-aligned Chase-Lev slots.
 pub(crate) struct SharedQueue {
     /// Per-worker sharded work-stealing slots.
     pub(crate) slots: Box<[WorkerSlot]>,
-    /// First external producer thread token observed, enabling immediate multi-producer detection on task #1.
-    pub(crate) first_producer: AtomicUsize,
+    /// External single-producer fast lane avoiding TLS reads on hardware-register platforms.
+    pub(crate) sp_lane: SingleProducerLane,
     /// Sticky flag switching external producers to home-ring affinity once multiple producers contend.
     pub(crate) multi_producer: AtomicBool,
     /// Cache-line-isolated count of parked workers avoiding false sharing with `slots`.
@@ -142,4 +153,31 @@ pub struct ThreadPool {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) queue: Arc<SharedQueue>,
+}
+
+/// Reusable batched task submitter amortizing one worker ring publish across many closures
+/// using stack-resident raw write pointers on 4-worker pools.
+pub struct ProducerBatch<'a, F: RecoverableFunction> {
+    /// Target shared pool queue receiving flushed worker chunks.
+    pub(crate) queue: &'a SharedQueue,
+    /// Non-zero producer thread token captured once on batch creation.
+    pub(crate) tid: usize,
+    /// Configured number of worker slots (`0` for zero-worker pools).
+    pub(crate) worker_count: usize,
+    /// Maximum jobs buffered per worker chunk before automatic ring flush (`>= 1`).
+    pub(crate) chunk_size: usize,
+    /// Inline raw write pointers for the 4-worker zero-indirection fast path (`null` when unused).
+    pub(crate) fast_ptrs: [*mut F; 4],
+    /// Inline owned vectors backing `fast_ptrs` on the 4-worker fast path.
+    pub(crate) fast_vecs: [Vec<F>; 4],
+    /// Current round-robin worker lane (`0..worker_count`) on the general path.
+    pub(crate) next_slot: usize,
+    /// Packed 4-worker cursor (`row * 4 + slot`, `0..fast_limit4`) on the 4-worker fast path.
+    pub(crate) fast_cursor: usize,
+    /// Packed flush threshold (`chunk_size * 4`, or `0` when the 4-worker fast path is disabled).
+    pub(crate) fast_limit4: usize,
+    /// Total jobs already flushed (plus general-path buffered jobs when `fast_limit4 == 0`).
+    pub(crate) submitted: usize,
+    /// General per-worker staging vectors used when `worker_count != 4`.
+    pub(crate) buckets: Vec<Vec<F>>,
 }

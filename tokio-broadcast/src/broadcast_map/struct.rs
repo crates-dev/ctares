@@ -17,6 +17,33 @@ pub struct BroadcastTopic<T: BroadcastTrait> {
     pub(super) channel: Broadcast<T>,
 }
 
+/// Direct zero-probe cached handle to a single hot broadcast channel obtained from [`BroadcastMap`].
+///
+/// Eliminates repeated key hashing, reader-slot fencing, and shard probing while keeping the handle
+/// compact (a single pointer) for L1-resident hot sends.
+#[derive(Clone)]
+pub struct TopicHandle<T: BroadcastTrait> {
+    /// Underlying shared broadcast channel handle keeping the ring buffer alive.
+    pub(super) channel: Broadcast<T>,
+}
+
+/// Pre-hashed topic key eliminating repeated key hashing and shard index computation on hot sends.
+#[derive(Clone, Debug)]
+pub struct PrehashedKey {
+    /// Precomputed 64-bit hash matching [`BroadcastMap`] internal string hashing.
+    pub(super) hash: u64,
+    /// Precomputed shard partition index in `0..MAP_SHARD_COUNT`.
+    pub(super) shard_idx: usize,
+    /// Originating [`BroadcastMap`] instance ID for bound slot-hint validation (`0` when unbound).
+    pub(super) map_id: u64,
+    /// Structural mutation epoch of the target shard when `slot_hint` was captured (`0` when unbound).
+    pub(super) shard_epoch: u64,
+    /// Bound slot index (`0..2` inline, `2 + idx` overflow, or `PREHASHED_SLOT_NONE`).
+    pub(super) slot_hint: u32,
+    /// Compact inline-or-heap UTF-8 key bytes for exact collision verification.
+    pub(super) key: SmallKey,
+}
+
 /// Single occupied entry inside a shard or open-addressing table.
 #[derive(Clone, Debug)]
 pub(crate) struct BroadcastSlot<T: BroadcastTrait> {
@@ -28,21 +55,21 @@ pub(crate) struct BroadcastSlot<T: BroadcastTrait> {
     pub(super) value: Broadcast<T>,
 }
 
-/// Open-addressing hash table storing string-keyed broadcast channels within one shard.
-#[derive(Clone, Debug)]
+/// Open-addressing hash table stored inline inside each cache-line-aligned shard.
+#[repr(C)]
 pub(crate) struct BroadcastShardTable<T: BroadcastTrait> {
-    /// Active power-of-two slot capacity.
-    pub(super) cap: usize,
+    /// Active power-of-two slot capacity (`0` when empty).
+    pub(super) cap: u32,
+    /// Number of occupied live entries.
+    pub(super) len: u32,
+    /// Number of tombstones in control metadata.
+    pub(super) tombstones: u32,
     /// Inline 1-byte per-slot control metadata used whenever `cap <= SHARD_INLINE_CTRL_CAP`.
     pub(super) inline_ctrl: [u8; SHARD_INLINE_CTRL_CAP],
+    /// Parallel slot records initialized iff `ctrl[idx] >= SLOT_OCCUPIED_BIT`.
+    pub(super) slots: Box<[MaybeUninit<BroadcastSlot<T>>]>,
     /// Heap-backed 1-byte per-slot control metadata used only when `cap > SHARD_INLINE_CTRL_CAP`.
-    pub(super) ctrl: Vec<u8>,
-    /// Parallel slot records.
-    pub(super) slots: Vec<Option<BroadcastSlot<T>>>,
-    /// Number of occupied live entries.
-    pub(super) len: usize,
-    /// Number of tombstones in control metadata.
-    pub(super) tombstones: usize,
+    pub(super) ctrl: Box<[u8]>,
 }
 
 /// Cache-line-isolated per-thread reader slot eliminating cross-core RW lock bouncing and RMW ops.
@@ -61,15 +88,37 @@ pub(super) struct OverflowReaders {
     pub(super) readers: AtomicU32,
 }
 
+/// Per-shard channel storage holding up to two channels inline on the shard cache line
+/// before spilling additional entries into an open-addressing hash table.
+#[repr(C)]
+pub(crate) struct ShardStorage<T: BroadcastTrait> {
+    /// Number of occupied entries in `inline_slots` (`0`, `1`, or `2`).
+    pub(super) inline_len: u8,
+    /// Two inline channel slots co-located on the shard's 128-byte cache line.
+    pub(super) inline_slots: [MaybeUninit<BroadcastSlot<T>>; 2],
+    /// Heap-allocated open-addressing overflow table created only when a shard holds >2 keys.
+    pub(super) overflow: Option<Box<BroadcastShardTable<T>>>,
+}
+
 /// Cache-line-aligned shard protecting a `ShardStorage` with an asymmetric Dekker RW lock.
-#[repr(align(128))]
+#[repr(C, align(128))]
 pub(super) struct BroadcastShard<T: BroadcastTrait> {
     /// Exclusive writer flag (`0` unlocked, `1` writer active or draining readers).
     pub(super) writer_flag: AtomicU32,
     /// Atomic per-shard live channel count enabling O(1) empty-shard skipping.
     pub(super) count: AtomicUsize,
-    /// Protected inline-or-table shard storage.
+    /// Monotonic structural mutation epoch invalidating bound [`PrehashedKey`] slot hints on writes.
+    pub(super) epoch: AtomicU64,
+    /// Protected 2-slot inline + overflow shard storage.
     pub(super) storage: UnsafeCell<ShardStorage<T>>,
+}
+
+/// Panic-safe RAII owned-slot shared read guard releasing a thread-private `ReaderSlot` with zero branches.
+pub(super) struct OwnedReadGuard<'a> {
+    /// Target owned thread-private atomic reader counter.
+    pub(super) counter: &'a AtomicU32,
+    /// Previous nesting depth restored on drop.
+    pub(super) prev: u32,
 }
 
 /// Panic-safe RAII shared read guard releasing its `ReaderSlot` or `OverflowReaders` on drop.
@@ -100,6 +149,8 @@ pub(super) struct BroadcastBatchGuard<'a> {
 
 /// Fixed 64-shard concurrent map with cache-line-isolated per-thread reader slots.
 pub(super) struct BroadcastShardedMap<T: BroadcastTrait> {
+    /// Unique non-zero map instance identifier guarding bound [`PrehashedKey`] slot hints.
+    pub(super) map_id: u64,
     /// Atomic total live channel count across all shards for O(1) `len` / `is_empty`.
     pub(super) total_len: AtomicUsize,
     /// Fixed array of 32 cache-line-isolated per-thread reader slots.
