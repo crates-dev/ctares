@@ -117,7 +117,7 @@ pub(crate) fn trim_fast(value: &str) -> &[u8] {
     }
     let first: u8 = bytes[0];
     let last: u8 = bytes[len - 1];
-    if first > b' ' && first < 0x80 && last > b' ' && last < 0x80 {
+    if first.wrapping_sub(0x21).max(last.wrapping_sub(0x21)) < 0x5f {
         return bytes;
     }
     value.trim().as_bytes()
@@ -334,9 +334,6 @@ pub(crate) fn parse_imf_fixdate_bytes(bytes: &[u8]) -> Option<u64> {
             let key: u32 = w1 as u32;
             let idx: usize = ((((w1 >> 8) as u8).wrapping_add((w1 >> 16) as u8)) & 31) as usize;
             let meta: u64 = MONTH_TABLE[idx];
-            if (meta as u32) != key {
-                return None;
-            }
             let y_raw: u32 = (w1 >> 32) as u32;
             let y_dig: u32 = y_raw.wrapping_sub(0x3030_3030);
             let bad_y: u32 = (y_dig | y_raw.wrapping_add(0x4646_4646)) & 0x8080_8080;
@@ -347,11 +344,14 @@ pub(crate) fn parse_imf_fixdate_bytes(bytes: &[u8]) -> Option<u64> {
             let dhms_dig: u64 = dhms_raw.wrapping_sub(0x3030_3030_3030_3030);
             let bad_dhms: u64 =
                 (dhms_dig | dhms_raw.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080;
-            if (u64::from(bad_y) | bad_dhms) != 0 {
+            let mut err_mask: u64 = u64::from((meta as u32) ^ key);
+            err_mask |= u64::from(bad_y);
+            err_mask |= bad_dhms;
+            if err_mask != 0 {
                 return None;
             }
             let y_pairs: u32 = (y_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF;
-            let year: u32 = (y_pairs.wrapping_mul(6_553_601) >> 16) & 0xFFFF;
+            let year: u32 = y_pairs.wrapping_mul(6_553_601) >> 16;
             let dhms_vals: u64 = (dhms_dig.wrapping_mul(2561) >> 8) & 0x00FF_00FF_00FF_00FF;
             let adj: u64 = dhms_vals.wrapping_sub(1);
             let bad_range: u64 =
@@ -362,13 +362,14 @@ pub(crate) fn parse_imf_fixdate_bytes(bytes: &[u8]) -> Option<u64> {
             let day: u32 = (dhms_vals & 0xFF) as u32;
             let hour: u32 = ((dhms_vals >> 16) & 0xFF) as u32;
             let minute: u32 = ((dhms_vals >> 32) & 0xFF) as u32;
-            let second: u32 = ((dhms_vals >> 48) & 0xFF) as u32;
+            let second: u32 = (dhms_vals >> 48) as u32;
             let y: u32 = year - ((meta >> 32) as u32 & 1);
-            let doy: u32 = ((meta >> 33) as u32) + day - 1;
-            let c: u32 = y / 100;
-            let days: u64 = u64::from(((y * 1461) >> 2) - c + (c >> 2) + doy - 719_468);
+            let doy: u32 = ((meta >> 33) as u32) + day;
+            let c: u32 = (y * 5_243) >> 19;
+            let days: u64 = u64::from(((y * 1461) >> 2) - c + (c >> 2) + doy - 719_469);
             return Some(
-                days * 86_400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second),
+                (days * 86_400 + u64::from(hour) * 3600)
+                    + (u64::from(minute) * 60 + u64::from(second)),
             );
         }
     }

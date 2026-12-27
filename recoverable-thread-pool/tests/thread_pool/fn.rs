@@ -1283,3 +1283,37 @@ fn test_wave28_single_worker_nested_and_batch_rearm_coverage() {
     }
     drop(pool4);
 }
+
+#[test]
+fn test_wave29_enqueue_many_general_and_4w_contiguous_coverage() {
+    let pool3: ThreadPool = ThreadPool::new(3);
+    let done3: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected3: usize = 0;
+    for n in [4usize, 15usize, 6_145usize] {
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done3);
+        assert_eq!(
+            pool3.submit_many(n, move |_: usize| make_wave28_inc_job(Arc::clone(&d_ref))),
+            n
+        );
+        expected3 += n;
+    }
+    while done3.load(Ordering::Acquire) < expected3 {
+        yield_now();
+    }
+    drop(pool3);
+    let pool4: ThreadPool = ThreadPool::new(4);
+    let done4: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut expected4: usize = 0;
+    for n in [9usize, 10usize, 11usize, 17usize] {
+        let d_ref: Arc<AtomicUsize> = Arc::clone(&done4);
+        assert_eq!(
+            pool4.submit_many(n, move |_: usize| make_wave28_inc_job(Arc::clone(&d_ref))),
+            n
+        );
+        expected4 += n;
+    }
+    while done4.load(Ordering::Acquire) < expected4 {
+        yield_now();
+    }
+    drop(pool4);
+}

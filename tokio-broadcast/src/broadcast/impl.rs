@@ -162,10 +162,8 @@ impl<T: BroadcastTrait> BroadcastInner<T> {
         ensure_membarrier_registered();
         let cap: usize = capacity.next_power_of_two();
         let mut slots: Vec<UnsafeCell<MaybeUninit<T>>> = Vec::with_capacity(cap);
-        let mut idx: usize = 0;
-        while idx < cap {
-            slots.push(UnsafeCell::new(MaybeUninit::uninit()));
-            idx += 1;
+        unsafe {
+            slots.set_len(cap);
         }
         Self {
             rx_count: AtomicUsize::new(0),

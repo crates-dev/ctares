@@ -365,3 +365,25 @@ fn test_wave26_compute_date_neri_schneider_boundaries() {
     assert_eq!(d_hi_ext.1, d_lo_large.1);
     assert_eq!(d_hi_ext.2 + 1, d_lo_large.2);
 }
+
+#[test]
+fn test_wave29_hw_clock_bias_refresh_coverage() {
+    let h: thread::JoinHandle<()> = thread::spawn(|| {
+        let m0: [u8; 23] = SystemClock::time_millis_bytes();
+        assert_eq!(m0[19], b'.');
+        thread::sleep(Duration::from_millis(2));
+        let m1: [u8; 23] = SystemClock::time_millis_bytes();
+        assert_eq!(m1[19], b'.');
+        let u0: [u8; 26] = SystemClock::time_micros_bytes();
+        assert_eq!(u0[19], b'.');
+        thread::sleep(Duration::from_millis(1));
+        let u1: [u8; 26] = SystemClock::time_micros_bytes();
+        assert_eq!(u1[19], b'.');
+        let r0: [u8; 27] = SystemClock::rfc3339_micros_bytes();
+        assert_eq!(r0[26], b'Z');
+        thread::sleep(Duration::from_millis(1));
+        let r1: [u8; 27] = SystemClock::rfc3339_micros_bytes();
+        assert_eq!(r1[26], b'Z');
+    });
+    h.join().unwrap();
+}

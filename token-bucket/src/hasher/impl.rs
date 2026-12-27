@@ -274,7 +274,7 @@ impl FastBuildHasher {
         let bb: &[u8] = b.as_bytes();
         let la: usize = ba.len();
         let lb: usize = bb.len();
-        if (WORD_BYTES..=16).contains(&la) & (WORD_BYTES..=16).contains(&lb) {
+        if la.wrapping_sub(WORD_BYTES).max(lb.wrapping_sub(WORD_BYTES)) <= 8 {
             let seed: u64 = self.get_seed();
             let pa: *const u8 = ba.as_ptr();
             let pb: *const u8 = bb.as_ptr();
