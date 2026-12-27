@@ -1449,3 +1449,61 @@ fn test_dotenv_sink_squote_non_closing_tail_r67() {
     assert_eq!(cfg.get("B"), Some("double_ok"));
     assert_eq!(cfg.get("C"), Some("single_ok"));
 }
+
+#[test]
+fn test_dotenv_quoted_block_fast_paths_r73() {
+    let mut doc: String = String::new();
+    doc.push_str("DQ_CLEAN=\"alpha_123\"\n");
+    doc.push_str("SQ_CLEAN='beta_456'\n");
+    doc.push_str("EMPTY=\n");
+    doc.push_str("SP_VAL= \n");
+    doc.push_str("UNBAL=foo\"\n");
+    doc.push_str("CROSS_SQ='single_value_crossing_the_64_byte_simd_block_boundary_here'\n");
+    doc.push_str("SQ_SPACE='hello # world'\n");
+    doc.push_str("DQ_SPACE=\"hello world\"\n");
+    doc.push_str("CROSS_DQ=\"double_value_crossing_the_next_64_byte_simd_block_boundary\"\n");
+    doc.push_str("SP_VAL2= \n");
+    doc.push_str("TAIL_PLAIN=done_value_padding_for_full_64_byte_block_end_0123456789\n");
+    let mut pairs: Vec<(&[u8], &[u8])> = Vec::new();
+    DotenvParser::parse_bytes_into(doc.as_bytes(), &mut pairs).unwrap();
+    assert_eq!(pairs.len(), 11);
+    assert_eq!(pairs[0], (b"DQ_CLEAN".as_slice(), b"alpha_123".as_slice()));
+    assert_eq!(pairs[1], (b"SQ_CLEAN".as_slice(), b"beta_456".as_slice()));
+    assert_eq!(pairs[2], (b"EMPTY".as_slice(), b"".as_slice()));
+    assert_eq!(pairs[3], (b"SP_VAL".as_slice(), b"".as_slice()));
+    assert_eq!(
+        pairs[6],
+        (b"SQ_SPACE".as_slice(), b"hello # world".as_slice())
+    );
+    assert_eq!(
+        pairs[7],
+        (b"DQ_SPACE".as_slice(), b"hello world".as_slice())
+    );
+    let view: EnvView<'_> = EnvView::parse(&doc).unwrap();
+    assert_eq!(view.get("DQ_CLEAN"), Some("alpha_123"));
+    assert_eq!(view.get("SQ_CLEAN"), Some("beta_456"));
+    assert_eq!(view.get("SQ_SPACE"), Some("hello # world"));
+    assert_eq!(view.get("DQ_SPACE"), Some("hello world"));
+    assert_eq!(
+        view.get("CROSS_SQ"),
+        Some("single_value_crossing_the_64_byte_simd_block_boundary_here")
+    );
+    assert_eq!(
+        view.get("CROSS_DQ"),
+        Some("double_value_crossing_the_next_64_byte_simd_block_boundary")
+    );
+    let cfg: EnvConfig = EnvConfig::from_dotenv_str(&doc).unwrap();
+    assert_eq!(cfg.get("DQ_CLEAN"), Some("alpha_123"));
+    assert_eq!(cfg.get("SQ_CLEAN"), Some("beta_456"));
+    assert_eq!(cfg.get("SQ_SPACE"), Some("hello # world"));
+    let mut cfg_idx: EnvConfig = EnvConfig::from_dotenv_str("SEED=1\n").unwrap();
+    assert_eq!(cfg_idx.get("SEED"), Some("1"));
+    let tmp_idx: PathBuf = temp_dir().join("dotenv_typed_quoted_block_idx_r73.env");
+    write(&tmp_idx, &doc).unwrap();
+    cfg_idx.merge_dotenv_file(&tmp_idx).unwrap();
+    let _: io::Result<()> = remove_file(&tmp_idx);
+    assert_eq!(cfg_idx.get("DQ_CLEAN"), Some("alpha_123"));
+    assert_eq!(cfg_idx.get("SQ_CLEAN"), Some("beta_456"));
+    assert_eq!(cfg_idx.get("SQ_SPACE"), Some("hello # world"));
+    assert_eq!(cfg_idx.get("SP_VAL"), Some(""));
+}

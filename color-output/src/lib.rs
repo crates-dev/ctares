@@ -31,8 +31,9 @@ use std::{
     cell::UnsafeCell,
     fmt::{self, Display},
     io::{self, StdoutLock, Write, stdout},
+    mem::MaybeUninit,
     ops::Deref,
     ptr::{copy_nonoverlapping, read_unaligned, write_unaligned},
-    slice::Iter,
+    slice::{Iter, from_raw_parts},
     str::{Lines, from_utf8_unchecked},
 };

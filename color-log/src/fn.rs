@@ -944,6 +944,71 @@ unsafe fn copy_ts_and_64b_neon(dst: *mut u8, ts_v: uint8x16_t, ts_hi: u32, src: 
     }
 }
 
+/// Emits one LF-only (`no \r`) line of length `<= 91` using 6 NEON loads and 7 clean 16-byte fused stores.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with at least `112` writable bytes.
+/// - `uint8x16_t` - Low 16 bytes of the cached timestamp prefix.
+/// - `uint8x16_t` - High 4 bytes of the cached timestamp prefix positioned at lanes `12..16`.
+/// - `*const u8` - Source pointer to line start with at least `92` readable bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn copy_ts_and_92b_fused_neon(
+    dst: *mut u8,
+    ts_v: uint8x16_t,
+    ts_hi_v: uint8x16_t,
+    src: *const u8,
+) {
+    unsafe {
+        let v0: uint8x16_t = vld1q_u8(src);
+        let v1: uint8x16_t = vld1q_u8(src.add(12));
+        let v2: uint8x16_t = vld1q_u8(src.add(28));
+        let v3: uint8x16_t = vld1q_u8(src.add(44));
+        let v4: uint8x16_t = vld1q_u8(src.add(60));
+        let v5: uint8x16_t = vld1q_u8(src.add(76));
+        vst1q_u8(dst, ts_v);
+        vst1q_u8(dst.add(16), vextq_u8::<12>(ts_hi_v, v0));
+        vst1q_u8(dst.add(32), v1);
+        vst1q_u8(dst.add(48), v2);
+        vst1q_u8(dst.add(64), v3);
+        vst1q_u8(dst.add(80), v4);
+        vst1q_u8(dst.add(96), v5);
+    }
+}
+
+/// Emits one LF-only (`no \r`) line of length `<= 91` using SSE2 vector loads and stores.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor with at least `116` writable bytes.
+/// - `__m128i` - Low 16 bytes of the cached timestamp prefix.
+/// - `u32` - High 4 bytes of the cached timestamp prefix.
+/// - `*const u8` - Source pointer to line start with at least `96` readable bytes.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+unsafe fn copy_ts_and_96b_sse2(dst: *mut u8, ts_v: __m128i, ts_hi: u32, src: *const u8) {
+    unsafe {
+        let v0: __m128i = _mm_loadu_si128(src.cast::<__m128i>());
+        let v1: __m128i = _mm_loadu_si128(src.add(16).cast::<__m128i>());
+        let v2: __m128i = _mm_loadu_si128(src.add(32).cast::<__m128i>());
+        let v3: __m128i = _mm_loadu_si128(src.add(48).cast::<__m128i>());
+        let v4: __m128i = _mm_loadu_si128(src.add(64).cast::<__m128i>());
+        let v5: __m128i = _mm_loadu_si128(src.add(80).cast::<__m128i>());
+        _mm_storeu_si128(dst.cast::<__m128i>(), ts_v);
+        dst.add(16).cast::<u32>().write_unaligned(ts_hi);
+        let body: *mut u8 = dst.add(20);
+        _mm_storeu_si128(body.cast::<__m128i>(), v0);
+        _mm_storeu_si128(body.add(16).cast::<__m128i>(), v1);
+        _mm_storeu_si128(body.add(32).cast::<__m128i>(), v2);
+        _mm_storeu_si128(body.add(48).cast::<__m128i>(), v3);
+        _mm_storeu_si128(body.add(64).cast::<__m128i>(), v4);
+        _mm_storeu_si128(body.add(80).cast::<__m128i>(), v5);
+    }
+}
+
 /// Emits one LF-only (`no \r`) line of length `<= 63` using SSE2 vector loads and stores.
 ///
 /// # Arguments
@@ -1067,14 +1132,14 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
         }
         return;
     }
-    let min_init: usize = total_in + 106;
+    let min_init: usize = total_in + 138;
     if out.capacity() < min_init {
-        let est_out: usize = total_in + ((total_in >> 4) + 6) * 21;
+        let est_out: usize = total_in + ((total_in >> 4) + 7) * 21;
         out.reserve(est_out);
     }
     let mut base_dst: *mut u8 = out.as_mut_ptr();
     let mut end_cap: *mut u8 = unsafe { base_dst.add(out.capacity()) };
-    let mut end_safe: *mut u8 = unsafe { end_cap.sub(84) };
+    let mut end_safe: *mut u8 = unsafe { end_cap.sub(116) };
     let mut dst: *mut u8 = base_dst;
     let mut pos: usize = 0;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1160,6 +1225,21 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
                         }
                         pos = nl_pos + 1;
                         rem_m &= rem_m - 1;
+                    } else if raw_len <= 91
+                        && (rem_m & (rem_m - 1)) == 0
+                        && pos + 96 <= total_in
+                        && dst <= end_safe
+                        && unsafe { *ptr.add(nl_pos - 1) } != CR_BYTE
+                    {
+                        unsafe {
+                            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                            copy_ts_and_92b_fused_neon(dst, ts_v, ts_hi_v, ptr.add(pos));
+                            #[cfg(target_arch = "x86_64")]
+                            copy_ts_and_96b_sse2(dst, ts_v, ts_hi, ptr.add(pos));
+                            dst = dst.add(raw_len + 21);
+                        }
+                        pos = nl_pos + 1;
+                        break;
                     } else {
                         let (b, d, e, p): (*mut u8, *mut u8, *mut u8, usize) = unsafe {
                             drain_mask_64_slow(
@@ -1172,7 +1252,7 @@ pub(crate) fn common_log_into_str(input: &str, out_str: &mut String) {
                         base_dst = b;
                         dst = d;
                         end_cap = e;
-                        end_safe = unsafe { end_cap.sub(84) };
+                        end_safe = unsafe { end_cap.sub(116) };
                         pos = p;
                         break;
                     }

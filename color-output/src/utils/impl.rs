@@ -524,7 +524,15 @@ impl ColorPrinter {
     /// - `String` - Plain text with all CSI sequences removed.
     #[inline]
     pub fn strip_ansi(input: &str) -> String {
-        let mut out: String = String::new();
+        let bytes: &[u8] = input.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 {
+            return String::new();
+        }
+        if unsafe { *bytes.get_unchecked(0) } != ESC_BYTE && find_esc_simd(bytes, 0) == len {
+            return input.to_owned();
+        }
+        let mut out: String = String::with_capacity(len);
         Self::strip_ansi_into(input, &mut out);
         out
     }

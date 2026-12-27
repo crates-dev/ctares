@@ -1,27 +1,5 @@
 use super::*;
 
-/// Formats a `u8` in base 10 into a stack buffer and returns the number of written ASCII bytes.
-///
-/// # Arguments
-///
-/// - `&mut [u8]` - Destination ASCII byte buffer (at least 3 bytes from `pos`).
-/// - `usize` - Starting index in `buf`.
-/// - `u8` - Byte value to format.
-///
-/// # Returns
-///
-/// - `usize` - Number of ASCII bytes written (1, 2, or 3).
-#[inline(always)]
-pub(crate) fn write_u8_to_bytes(buf: &mut [u8], pos: usize, value: u8) -> usize {
-    let idx: usize = value as usize;
-    let len: usize = U8_DEC_LEN[idx] as usize;
-    let digits: &[u8; 4] = &U8_DEC_SEMI_BYTES[idx];
-    unsafe {
-        copy_nonoverlapping(digits.as_ptr(), buf.as_mut_ptr().add(pos), len);
-    }
-    len
-}
-
 /// Writes the ANSI SGR color parameter for `color_type` into a raw stack pointer with at least 20 bytes slack.
 ///
 /// # Arguments

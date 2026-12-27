@@ -270,3 +270,17 @@ fn test_strip_ansi_16byte_simd_block_edges_r63() {
         format!("{}\x1b", "h".repeat(11))
     );
 }
+
+#[test]
+fn test_strip_ansi_plain_and_rgb_display_r73() {
+    assert_eq!(ColorPrinter::strip_ansi(""), "");
+    let plain: &str = "plain ascii text without escape codes 0123456789abcdefghijklmnopqrstuvwxyz";
+    assert_eq!(ColorPrinter::strip_ansi(plain), plain);
+    assert_eq!(ColorPrinter::strip_ansi("\x1b[31mred\x1b[0m"), "red");
+    assert_eq!(
+        ColorPrinter::strip_ansi("prefix \x1b[32mgreen\x1b[0m"),
+        "prefix green"
+    );
+    assert_eq!(format!("{}", ColorType::Rgb(0, 128, 255)), "38;2;0;128;255");
+    assert_eq!(format!("{}", ColorType::Rgb(9, 10, 100)), "38;2;9;10;100");
+}

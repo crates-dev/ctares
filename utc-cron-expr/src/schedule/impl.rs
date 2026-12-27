@@ -1077,15 +1077,34 @@ impl CronSchedule {
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
         let mut written: usize = 1;
         loop {
-            while rem_days != 0 && written < count {
-                let next_day: u32 = rem_days.trailing_zeros();
-                rem_days &= rem_days - 1;
-                let ts: i64 =
-                    (month_start_days + i64::from(next_day - 1)) * 86_400 + first_hms_secs;
-                unsafe {
-                    dst.add(written).write(ts);
+            if rem_days != 0 {
+                let month_base_secs: i64 = (month_start_days - 1) * 86_400 + first_hms_secs;
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let run: usize = (shifted.trailing_ones() as usize).min(count - written);
+                    if run >= 4 {
+                        unsafe {
+                            Self::fill_uniform_stride(
+                                month_base_secs + i64::from(lo) * 86_400,
+                                86_400,
+                                run,
+                                dst.add(written),
+                            );
+                        }
+                        written += run;
+                        rem_days = 0;
+                    }
                 }
-                written += 1;
+                while rem_days != 0 && written < count {
+                    let next_day: u32 = rem_days.trailing_zeros();
+                    rem_days &= rem_days - 1;
+                    unsafe {
+                        dst.add(written)
+                            .write(month_base_secs + i64::from(next_day) * 86_400);
+                    }
+                    written += 1;
+                }
             }
             if written >= count {
                 return;
@@ -1562,15 +1581,36 @@ impl CronSchedule {
             year_start_days + UtcDateTime::month_offset_in_year(year, month);
         let mut written: usize = 1;
         loop {
-            while rem_days != 0 && written < count {
-                let prev_day: u32 = 63 - rem_days.leading_zeros();
-                rem_days ^= 1u64 << prev_day;
-                let ts: i64 =
-                    (month_start_days + i64::from(prev_day - 1)) * 86_400 + first_hms_secs;
-                unsafe {
-                    dst.add(written).write(ts);
+            if rem_days != 0 {
+                let month_base_secs: i64 = (month_start_days - 1) * 86_400 + first_hms_secs;
+                let lo: u32 = rem_days.trailing_zeros();
+                let shifted: u64 = rem_days >> lo;
+                if (shifted & (shifted + 1)) == 0 {
+                    let total_bits: u32 = shifted.trailing_ones();
+                    let run: usize = (total_bits as usize).min(count - written);
+                    if run >= 4 {
+                        let hi: u32 = lo + total_bits - 1;
+                        unsafe {
+                            Self::fill_uniform_stride(
+                                month_base_secs + i64::from(hi) * 86_400,
+                                -86_400,
+                                run,
+                                dst.add(written),
+                            );
+                        }
+                        written += run;
+                        rem_days = 0;
+                    }
                 }
-                written += 1;
+                while rem_days != 0 && written < count {
+                    let prev_day: u32 = 63 - rem_days.leading_zeros();
+                    rem_days ^= 1u64 << prev_day;
+                    unsafe {
+                        dst.add(written)
+                            .write(month_base_secs + i64::from(prev_day) * 86_400);
+                    }
+                    written += 1;
+                }
             }
             if written >= count {
                 return;

@@ -1885,6 +1885,65 @@ pub(crate) unsafe fn match_byte_64_simd(ptr: *const u8, needle: u8) -> u64 {
     }
 }
 
+/// Tests whether `bytes[val_start..clean_end]` is a simple single- or double-quoted value with no escapes or `$`.
+///
+/// Uses the already-computed 64-byte SIMD structural masks (`non_clean_mask` for double quotes and
+/// `non_plain_mask` for single quotes) to prove simple values inside the active block in one bitwise AND
+/// before falling back to SIMD special-byte scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full `.env` input byte slice.
+/// - `(usize, usize, usize)` - `(val_start, clean_end, block_off)` offsets with `clean_end >= val_start + 2`.
+/// - `(u64, u64)` - Active 64-byte block `(non_clean_mask, non_plain_mask)`.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff the quoted value can be emitted directly as `val_start + 1..clean_end - 1`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_endian = "little")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn is_simple_quoted_in_block(bytes: &[u8], span: (usize, usize, usize), masks: (u64, u64)) -> bool {
+    let (val_start, clean_end, block_off): (usize, usize, usize) = span;
+    let (non_clean_mask, non_plain_mask): (u64, u64) = masks;
+    let ptr: *const u8 = bytes.as_ptr();
+    let lead: u8 = unsafe { *ptr.add(val_start) };
+    let tail: u8 = unsafe { *ptr.add(clean_end - 1) };
+    if lead != tail {
+        return false;
+    }
+    let inner_start: usize = val_start + 1;
+    let inner_end: usize = clean_end - 1;
+    if lead == BYTE_DQUOTE {
+        if inner_start >= block_off {
+            let inner_bits: u64 =
+                ((1u64 << (inner_end - block_off)) - 1) & (u64::MAX << (inner_start - block_off));
+            if (non_clean_mask & inner_bits) == 0 {
+                return true;
+            }
+        }
+        return find_dq_special_simd(unsafe { bytes.get_unchecked(..inner_end) }, inner_start)
+            == inner_end;
+    }
+    if lead == BYTE_SQUOTE {
+        if inner_start >= block_off {
+            let inner_bits: u64 =
+                ((1u64 << (inner_end - block_off)) - 1) & (u64::MAX << (inner_start - block_off));
+            if (non_plain_mask & inner_bits) == 0 {
+                return true;
+            }
+        }
+        return find_byte_simd(
+            unsafe { bytes.get_unchecked(..inner_end) },
+            inner_start,
+            BYTE_SQUOTE,
+            SWAR_SQUOTE,
+        ) == inner_end;
+    }
+    false
+}
+
 /// Scans remaining 64-byte blocks into an already-indexed [`DotenvSink`] using NEON/SSE2 structural masks.
 ///
 /// # Arguments
@@ -2002,6 +2061,24 @@ where
             } else {
                 line_end
             };
+            if !key_dirty && eq_pos > cur_start && first_b > BYTE_ASCII_NINE {
+                let val_start: usize = eq_pos + 1;
+                if clean_end >= val_start + 2
+                    && is_simple_quoted_in_block(
+                        bytes,
+                        (val_start, clean_end, block_off),
+                        (non_clean_mask, non_plain_mask),
+                    )
+                {
+                    sink.upsert_entry(
+                        base + cur_start,
+                        base + eq_pos,
+                        base + val_start + 1,
+                        base + clean_end - 1,
+                    );
+                    continue;
+                }
+            }
             let _: (u64, u8) = parse_line_bounds(
                 (content, bytes, base),
                 (cur_start, clean_end, *line_no),
@@ -2420,47 +2497,34 @@ where
                 };
                 if !key_dirty && eq_pos > cur_start && first_b > BYTE_ASCII_NINE {
                     let val_start: usize = eq_pos + 1;
-                    if clean_end >= val_start + 2 {
-                        let lead: u8 = unsafe { *ptr.add(val_start) };
-                        let tail: u8 = unsafe { *ptr.add(clean_end - 1) };
-                        let simple_quoted: bool = if lead == BYTE_DQUOTE && tail == BYTE_DQUOTE {
-                            find_dq_special_simd(
-                                unsafe { bytes.get_unchecked(..clean_end - 1) },
-                                val_start + 1,
-                            ) == clean_end - 1
-                        } else if lead == BYTE_SQUOTE && tail == BYTE_SQUOTE {
-                            find_byte_simd(
-                                unsafe { bytes.get_unchecked(..clean_end - 1) },
-                                val_start + 1,
-                                BYTE_SQUOTE,
-                                SWAR_SQUOTE,
-                            ) == clean_end - 1
-                        } else {
-                            false
-                        };
-                        if simple_quoted {
-                            let cur_key: &[u8] = unsafe { bytes.get_unchecked(cur_start..eq_pos) };
-                            let (next_fp, next_state): (u64, u8) = cert_key_unique(
-                                bytes,
-                                base,
-                                unsafe { from_raw_parts(out_ptr, out_len) },
-                                cur_key,
-                                &mut bloom_slot,
-                                (prev_fp, dedup_state),
-                            );
-                            prev_fp = next_fp;
-                            dedup_state = next_state;
-                            unsafe {
-                                out_ptr.add(out_len).write(EnvEntry {
-                                    key_start: (base + cur_start) as u32,
-                                    key_end: (base + eq_pos) as u32,
-                                    val_start: (base + val_start + 1) as u32,
-                                    val_end: (base + clean_end - 1) as u32,
-                                });
-                            }
-                            out_len += 1;
-                            continue;
+                    if clean_end >= val_start + 2
+                        && is_simple_quoted_in_block(
+                            bytes,
+                            (val_start, clean_end, block_off),
+                            (non_clean_mask, non_plain_mask),
+                        )
+                    {
+                        let cur_key: &[u8] = unsafe { bytes.get_unchecked(cur_start..eq_pos) };
+                        let (next_fp, next_state): (u64, u8) = cert_key_unique(
+                            bytes,
+                            base,
+                            unsafe { from_raw_parts(out_ptr, out_len) },
+                            cur_key,
+                            &mut bloom_slot,
+                            (prev_fp, dedup_state),
+                        );
+                        prev_fp = next_fp;
+                        dedup_state = next_state;
+                        unsafe {
+                            out_ptr.add(out_len).write(EnvEntry {
+                                key_start: (base + cur_start) as u32,
+                                key_end: (base + eq_pos) as u32,
+                                val_start: (base + val_start + 1) as u32,
+                                val_end: (base + clean_end - 1) as u32,
+                            });
                         }
+                        out_len += 1;
+                        continue;
                     }
                 }
                 let entries: &mut Vec<EnvEntry> = sink.entries_mut();
@@ -3042,14 +3106,33 @@ pub(crate) fn parse_bytes_into_slice<'a>(
                 if cur_start == line_end || first_b == BYTE_HASH {
                     continue;
                 }
-                unsafe {
-                    out.set_len(out_len);
-                }
                 let clean_end: usize = if unsafe { *ptr.add(line_end - 1) } == BYTE_CR {
                     line_end - 1
                 } else {
                     line_end
                 };
+                if !key_dirty && eq_pos > cur_start && first_b > BYTE_ASCII_NINE {
+                    let val_start: usize = eq_pos + 1;
+                    if clean_end >= val_start + 2
+                        && is_simple_quoted_in_block(
+                            bytes,
+                            (val_start, clean_end, block_off),
+                            (non_clean_mask, non_plain_mask),
+                        )
+                    {
+                        unsafe {
+                            out_ptr.add(out_len).write((
+                                bytes.get_unchecked(cur_start..eq_pos),
+                                bytes.get_unchecked(val_start + 1..clean_end - 1),
+                            ));
+                        }
+                        out_len += 1;
+                        continue;
+                    }
+                }
+                unsafe {
+                    out.set_len(out_len);
+                }
                 parse_bytes_line(bytes, (cur_start, clean_end, line_no), out)?;
                 out_ptr = out.as_mut_ptr();
                 out_len = out.len();

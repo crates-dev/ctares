@@ -681,3 +681,20 @@ fn test_parse_batch_16way_neon_all_branches_r63() {
     assert!(out[12].is_none());
     assert!(out[15].is_some());
 }
+
+#[test]
+fn test_mask_into_neon_all_branches_r73() {
+    let mut buf: String = String::new();
+    assert!(ChineseIdCard::mask_into("110101202311012176", &mut buf));
+    assert_eq!(buf, "110101********2176");
+    assert!(ChineseIdCard::mask_into("11010519491231002X", &mut buf));
+    assert_eq!(buf, "110105********002X");
+    assert!(!ChineseIdCard::mask_into("12345", &mut buf));
+    assert!(buf.is_empty());
+    assert!(!ChineseIdCard::mask_into("11010120231101A176", &mut buf));
+    assert!(buf.is_empty());
+    assert!(!ChineseIdCard::mask_into("1101012023110121X6", &mut buf));
+    assert!(buf.is_empty());
+    assert!(!ChineseIdCard::mask_into("110101202311012170", &mut buf));
+    assert!(buf.is_empty());
+}

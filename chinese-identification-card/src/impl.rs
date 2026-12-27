@@ -3548,6 +3548,45 @@ impl ChineseIdCard {
         }
     }
 
+    /// Validates a single 18-byte candidate and writes its birth-date-redacted 18 bytes at `dst` in one NEON load.
+    ///
+    /// # Arguments
+    ///
+    /// - `*const u8` - Pointer to 18 candidate ASCII bytes.
+    /// - `*mut u8` - Destination pointer with capacity for 18 bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when valid (and `dst[..18]` has been populated), `false` otherwise.
+    #[cfg(target_arch = "aarch64")]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    unsafe fn validate_and_mask_18_neon(src: *const u8, dst: *mut u8) -> bool {
+        unsafe {
+            let raw: uint8x16_t = vld1q_u8(src);
+            let tail16: u16 = read_unaligned(src.add(16).cast::<u16>());
+            let d16: u8 = (tail16 as u8).wrapping_sub(ASCII_ZERO);
+            let chk: u8 = (tail16 >> 8) as u8;
+            let digits: uint8x16_t = vsubq_u8(raw, vdupq_n_u8(ASCII_ZERO));
+            let weights: uint8x16_t = vld1q_u8(WEIGHTS.as_ptr());
+            let max_d: u8 = vmaxvq_u8(digits);
+            let sum16: u32 = u32::from(vaddlvq_u8(vmulq_u8(digits, weights)));
+            if max_d.max(d16) > 9 {
+                return false;
+            }
+            let sum: u32 = sum16 + (u32::from(d16) << 1);
+            let q: u32 = (sum * 2979) >> 15;
+            let rem: usize = (sum - q * 11) as usize;
+            if *CHECK_CODES.get_unchecked(rem) != chk {
+                return false;
+            }
+            let mask_v: uint8x16_t = vld1q_u8(MASK_NEON_SELECT.as_ptr());
+            vst1q_u8(dst, vbslq_u8(mask_v, vdupq_n_u8(MASK_BYTE), raw));
+            write_unaligned(dst.add(16).cast::<u16>(), tail16);
+            true
+        }
+    }
+
     /// Validates `id_number` and writes its birth-date-redacted form (`6..14` replaced with `'*'`) into `out`.
     ///
     /// Clears `out` and reuses its heap capacity to avoid per-call allocations.
@@ -3564,27 +3603,47 @@ impl ChineseIdCard {
     pub fn mask_into(id_number: &str, out_str: &mut String) -> bool {
         out_str.clear();
         let bytes: &[u8] = id_number.as_bytes();
-        if !Self::is_valid_id_bytes(bytes) {
-            return false;
+        #[cfg(target_arch = "aarch64")]
+        {
+            if bytes.len() != ID_CARD_LEN {
+                return false;
+            }
+            let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+            if out.capacity() < ID_CARD_LEN {
+                out.reserve_exact(ID_CARD_LEN);
+            }
+            unsafe {
+                if !Self::validate_and_mask_18_neon(bytes.as_ptr(), out.as_mut_ptr()) {
+                    return false;
+                }
+                out.set_len(ID_CARD_LEN);
+            }
+            true
         }
-        let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
-        if out.capacity() < ID_CARD_LEN {
-            out.reserve_exact(ID_CARD_LEN);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if !Self::is_valid_id_bytes(bytes) {
+                return false;
+            }
+            let out: &mut Vec<u8> = unsafe { out_str.as_mut_vec() };
+            if out.capacity() < ID_CARD_LEN {
+                out.reserve_exact(ID_CARD_LEN);
+            }
+            let src: *const u8 = bytes.as_ptr();
+            let dst: *mut u8 = out.as_mut_ptr();
+            let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
+            // SAFETY: `out` has capacity `>= ID_CARD_LEN` (18) and `bytes` has validated ASCII length 18.
+            unsafe {
+                copy_nonoverlapping(src, dst, MASK_START);
+                write_unaligned(dst.add(MASK_START).cast::<u64>(), stars);
+                write_unaligned(
+                    dst.add(MASK_END).cast::<u32>(),
+                    read_unaligned(src.add(MASK_END).cast::<u32>()),
+                );
+                out.set_len(ID_CARD_LEN);
+            }
+            true
         }
-        let src: *const u8 = bytes.as_ptr();
-        let dst: *mut u8 = out.as_mut_ptr();
-        let stars: u64 = u64::from_ne_bytes([MASK_BYTE; MASK_END - MASK_START]);
-        // SAFETY: `out` has capacity `>= ID_CARD_LEN` (18) and `bytes` has validated ASCII length 18.
-        unsafe {
-            copy_nonoverlapping(src, dst, MASK_START);
-            write_unaligned(dst.add(MASK_START).cast::<u64>(), stars);
-            write_unaligned(
-                dst.add(MASK_END).cast::<u32>(),
-                read_unaligned(src.add(MASK_END).cast::<u32>()),
-            );
-            out.set_len(ID_CARD_LEN);
-        }
-        true
     }
 
     /// Validates `id_number` and redacts its 8 birth-date digits (`6..14`) with `'*'`.
