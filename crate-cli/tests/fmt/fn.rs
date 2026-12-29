@@ -3498,3 +3498,121 @@ fn test_round100_json_fast_escaped_strings_and_floats_parity() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_execute_unified_fmt_inherits_ancestor_workspace_edition() {
+    let root: PathBuf = temp_dir().join("crate_cli_ancestor_ws_edition_test");
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+    let rust2024_src: &str = "pub fn check(input: Option<usize>) -> bool {\n    if let Some(limit) = input\n        && limit > 0\n    {\n        return true;\n    }\n    false\n}\n";
+    let fast_ws: PathBuf = root.join("fast_ws");
+    let fast_member: PathBuf = fast_ws.join("pages/drop");
+    create_dir_all(fast_member.join("src")).await.unwrap();
+    write(
+        fast_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pages/drop\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(
+        fast_member.join("Cargo.toml"),
+        "[package]\nname = \"drop_member\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    write(fast_member.join("src/lib.rs"), rust2024_src)
+        .await
+        .unwrap();
+    let fast_check: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&fast_member, true).await;
+    assert!(
+        fast_check.is_ok(),
+        "fast ancestor workspace edition 2024 check failed: {fast_check:?}"
+    );
+    let fast_write: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&fast_member, false).await;
+    assert!(
+        fast_write.is_ok(),
+        "fast ancestor workspace edition 2024 write failed: {fast_write:?}"
+    );
+    let ml_ws: PathBuf = root.join("ml_ws");
+    let mid_plain: PathBuf = ml_ws.join("mid_plain");
+    let mid_ml: PathBuf = mid_plain.join("mid_ml");
+    let mid_bad: PathBuf = mid_ml.join("mid_bad");
+    let ml_member: PathBuf = mid_bad.join("leaf");
+    create_dir_all(ml_member.join("src")).await.unwrap();
+    write(
+        ml_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mid_plain/mid_ml/mid_bad/leaf\"]\n\n[workspace.package]\ndescription = \"\"\"\nmulti\nline\n\"\"\"\nedition = \"2024\"\n",
+    )
+    .await
+    .unwrap();
+    write(
+        mid_plain.join("Cargo.toml"),
+        "[package]\nname = \"mid_plain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .await
+    .unwrap();
+    write(
+        mid_ml.join("Cargo.toml"),
+        "[package]\nname = \"mid_ml\"\nversion = \"0.1.0\"\ndescription = \"\"\"\nmid\nml\n\"\"\"\n",
+    )
+    .await
+    .unwrap();
+    write(mid_bad.join("Cargo.toml"), "[broken\ndesc = \"\"\"\n")
+        .await
+        .unwrap();
+    write(
+        ml_member.join("Cargo.toml"),
+        "[package]\nname = \"ml_leaf\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    write(ml_member.join("src/lib.rs"), rust2024_src)
+        .await
+        .unwrap();
+    let ml_check: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&ml_member, true).await;
+    assert!(
+        ml_check.is_ok(),
+        "multiline ancestor workspace edition 2024 check failed: {ml_check:?}"
+    );
+    let inner_ws: PathBuf = fast_ws.join("inner_ws");
+    let inner_member: PathBuf = inner_ws.join("member");
+    create_dir_all(inner_member.join("src")).await.unwrap();
+    write(
+        inner_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\n",
+    )
+    .await
+    .unwrap();
+    write(
+        inner_member.join("Cargo.toml"),
+        "[package]\nname = \"inner_member\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    write(inner_member.join("src/lib.rs"), rust2024_src)
+        .await
+        .unwrap();
+    let boundary_check: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&inner_member, true).await;
+    assert!(
+        boundary_check.is_err(),
+        "nearest workspace boundary without edition must not inherit outer edition"
+    );
+    let standalone: PathBuf = root.join("standalone");
+    create_dir_all(standalone.join("src")).await.unwrap();
+    write(
+        standalone.join("Cargo.toml"),
+        "[package]\nname = \"standalone\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+    )
+    .await
+    .unwrap();
+    write(standalone.join("src/lib.rs"), "pub fn ok() {}\n")
+        .await
+        .unwrap();
+    let standalone_check: Result<UnifiedFmtReport, io::Error> =
+        WorkspaceFormatter::execute_unified_fmt(&standalone, true).await;
+    assert!(standalone_check.is_ok());
+    let _: Result<(), io::Error> = remove_dir_all(&root).await;
+}
