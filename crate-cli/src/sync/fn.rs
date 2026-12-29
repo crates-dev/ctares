@@ -274,6 +274,7 @@ pub(crate) fn fast_scan_root_workspace_manifest(
 ) -> Option<FastWorkspaceRoot> {
     let mut section: u8 = 0;
     let mut in_members_array: bool = false;
+    let mut saw_workspace: bool = false;
     let mut saw_members: bool = false;
     let mut members: Vec<String> = Vec::new();
     let mut ws_pkg_version: Option<String> = None;
@@ -298,13 +299,16 @@ pub(crate) fn fast_scan_root_workspace_manifest(
             let header: &str = strip_toml_line_comment(trimmed);
             if header == TOML_SEC_WORKSPACE {
                 section = 1;
+                saw_workspace = true;
             } else if header == TOML_SEC_WORKSPACE_PKG {
                 section = 2;
+                saw_workspace = true;
             } else if header == TOML_SEC_PACKAGE {
                 section = 3;
                 has_root_package = true;
             } else if header == TOML_SEC_WORKSPACE_DEPS {
                 section = 4;
+                saw_workspace = true;
             } else if collect_deps && header.starts_with(TOML_PREFIX_WORKSPACE_DEPS_SUB) {
                 return None;
             } else {
@@ -365,6 +369,7 @@ pub(crate) fn fast_scan_root_workspace_manifest(
         workspace_version: ws_pkg_version.or(pkg_version),
         workspace_edition: ws_pkg_edition,
         members,
+        saw_workspace,
         saw_members,
         has_root_package,
         dep_index,

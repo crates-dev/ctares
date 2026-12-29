@@ -1560,6 +1560,42 @@ fn collect_package_rust_targets(
     Some((edition, bucket))
 }
 
+/// Walks ancestor directories of `start_dir` to resolve `[workspace.package].edition` for a member manifest.
+///
+/// Stops at the nearest ancestor `Cargo.toml` declaring a `[workspace]` table so edition inheritance
+/// never crosses an enclosing Cargo workspace boundary.
+///
+/// # Arguments
+///
+/// - `&Path` - Canonical directory containing a package manifest without its own `[workspace]` table.
+///
+/// # Returns
+///
+/// - `Option<String>` - Inherited workspace edition identifier, or `None` when none is declared.
+fn find_ancestor_workspace_edition(start_dir: &Path) -> Option<String> {
+    let mut current: Option<&Path> = start_dir.parent();
+    while let Some(dir) = current {
+        let candidate: PathBuf = dir.join(CARGO_TOML);
+        if let Ok(text) = fs::read_to_string(&candidate) {
+            if let Some(fast) = fast_scan_root_workspace_manifest(&text, false) {
+                if fast.saw_workspace {
+                    return fast.workspace_edition;
+                }
+            } else if let Ok(doc) = from_str::<Value>(&text)
+                && let Some(ws) = doc.get(TOML_WORKSPACE)
+            {
+                return ws
+                    .get(TOML_PACKAGE)
+                    .and_then(|pkg: &Value| pkg.get(TOML_EDITION))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
+        current = dir.parent();
+    }
+    None
+}
+
 /// Collects all Rust source files belonging to a Cargo workspace or single-package manifest, grouped by edition.
 ///
 /// Returns `None` when the manifest is missing, unparseable, or uses glob workspace members so the caller
@@ -1580,49 +1616,57 @@ pub(crate) fn collect_workspace_rust_targets(
         .parent()
         .filter(|p: &&Path| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (ws_edition_owned, pkg_dirs): (Option<String>, Vec<PathBuf>) = if let Some(fast_root) =
-        fast_scan_root_workspace_manifest(&content, false)
-        && (fast_root.saw_members || fast_root.has_root_package)
-    {
-        let mut dirs: Vec<PathBuf> = Vec::with_capacity(fast_root.members.len() + 1);
-        for member_str in &fast_root.members {
-            if member_str.contains('*') || member_str.contains('?') || member_str.contains('[') {
-                return None;
-            }
-            dirs.push(workspace_root.join(member_str));
-        }
-        if fast_root.has_root_package {
-            dirs.push(workspace_root.to_path_buf());
-        }
-        (fast_root.workspace_edition, dirs)
-    } else {
-        let doc: Value = from_str::<Value>(&content).ok()?;
-        let ws_ed: Option<String> = doc
-            .get(TOML_WORKSPACE)
-            .and_then(|ws: &Value| ws.get(TOML_PACKAGE))
-            .and_then(|pkg: &Value| pkg.get(TOML_EDITION))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(members) = doc
-            .get(TOML_WORKSPACE)
-            .and_then(|ws: &Value| ws.get(TOML_MEMBERS))
-            .and_then(Value::as_array)
+    let (saw_workspace, mut ws_edition_owned, pkg_dirs): (bool, Option<String>, Vec<PathBuf>) =
+        if let Some(fast_root) = fast_scan_root_workspace_manifest(&content, false)
+            && (fast_root.saw_members || fast_root.has_root_package)
         {
-            for member in members {
-                let member_str: &str = member.as_str()?;
+            let mut dirs: Vec<PathBuf> = Vec::with_capacity(fast_root.members.len() + 1);
+            for member_str in &fast_root.members {
                 if member_str.contains('*') || member_str.contains('?') || member_str.contains('[')
                 {
                     return None;
                 }
                 dirs.push(workspace_root.join(member_str));
             }
-        }
-        if doc.get(TOML_PACKAGE).is_some() {
-            dirs.push(workspace_root.to_path_buf());
-        }
-        (ws_ed, dirs)
-    };
+            if fast_root.has_root_package {
+                dirs.push(workspace_root.to_path_buf());
+            }
+            (fast_root.saw_workspace, fast_root.workspace_edition, dirs)
+        } else {
+            let doc: Value = from_str::<Value>(&content).ok()?;
+            let ws_table: Option<&Value> = doc.get(TOML_WORKSPACE);
+            let ws_ed: Option<String> = ws_table
+                .and_then(|ws: &Value| ws.get(TOML_PACKAGE))
+                .and_then(|pkg: &Value| pkg.get(TOML_EDITION))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(members) = ws_table
+                .and_then(|ws: &Value| ws.get(TOML_MEMBERS))
+                .and_then(Value::as_array)
+            {
+                for member in members {
+                    let member_str: &str = member.as_str()?;
+                    if member_str.contains('*')
+                        || member_str.contains('?')
+                        || member_str.contains('[')
+                    {
+                        return None;
+                    }
+                    dirs.push(workspace_root.join(member_str));
+                }
+            }
+            if doc.get(TOML_PACKAGE).is_some() {
+                dirs.push(workspace_root.to_path_buf());
+            }
+            (ws_table.is_some(), ws_ed, dirs)
+        };
+    if !saw_workspace {
+        let resolved_root: PathBuf = fs::canonicalize(workspace_root)
+            .ok()
+            .unwrap_or(workspace_root.to_path_buf());
+        ws_edition_owned = find_ancestor_workspace_edition(&resolved_root);
+    }
     let ws_edition: Option<&str> = ws_edition_owned.as_deref();
     if pkg_dirs.is_empty() {
         return None;

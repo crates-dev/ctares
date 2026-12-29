@@ -28,6 +28,8 @@ pub(crate) struct FastWorkspaceRoot {
     pub(crate) workspace_edition: Option<String>,
     /// Declared `[workspace.members]` entries in order.
     pub(crate) members: Vec<String>,
+    /// Whether any `[workspace]` table header appeared in the manifest.
+    pub(crate) saw_workspace: bool,
     /// Whether `[workspace.members]` was present in the manifest.
     pub(crate) saw_members: bool,
     /// Whether the root manifest also declares `[package]`.
